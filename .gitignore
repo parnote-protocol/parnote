@@ -1,0 +1,17 @@
+.DS_Store
+*.swp
+*.tmp
+.env*
+*.key
+*.pem
+*.zkey
+*.ptau
+*.wtns
+*.r1cs
+*.sym
+target/
+test-ledger/
+node_modules/
+__pycache__/
+dist/
+build/
