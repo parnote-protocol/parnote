@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-pool` Protocol Specification
 
-- **Status:** FROZEN (Gate 0, audit remediation revision 2)
+- **Status:** FROZEN (Gate 0, audit remediation revision 3)
 - **License:** CC0-1.0
 - **Program:** `parnote-pool` (Pinocchio, SBPFv3, deployed `--final` with no upgrade authority)
 - **Vectors:** [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json)

@@ -3544,7 +3544,7 @@
           },
           "other_chain_id": {
             "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
-            "chain_id_ascii": "zephyr:ZPH",
+            "chain_id_ascii": "monero:XMR",
             "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
             "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
             "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
@@ -3643,7 +3643,7 @@
           },
           "other_chain_id": {
             "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
-            "chain_id_ascii": "zephyr:ZPH",
+            "chain_id_ascii": "monero:XMR",
             "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
             "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
             "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
@@ -3742,7 +3742,7 @@
           },
           "other_chain_id": {
             "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
-            "chain_id_ascii": "zephyr:ZPH",
+            "chain_id_ascii": "monero:XMR",
             "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
             "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
             "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
@@ -3841,7 +3841,7 @@
           },
           "other_chain_id": {
             "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
-            "chain_id_ascii": "zephyr:ZPH",
+            "chain_id_ascii": "monero:XMR",
             "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
             "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
             "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",

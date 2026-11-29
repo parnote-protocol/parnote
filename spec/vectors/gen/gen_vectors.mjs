@@ -702,7 +702,7 @@ function pokVerify(role, ctx, Kb, zLe) {
   return mulG(z).equals(EP.fromHex(Kb).add(EP.fromHex(Pb).multiplyUnsafe(c)));
 }
 const ctxHex = (x) => ({
-  chain_id_hex: hex(x.chain_id), chain_id_ascii: 'zephyr:ZPH', program_id_hex: hex(x.program_id),
+  chain_id_hex: hex(x.chain_id), chain_id_ascii: Buffer.from(x.chain_id).toString('latin1').replace(/\0+$/, ''), program_id_hex: hex(x.program_id),
   alice_salt_hex: hex(x.alice_salt), bob_salt_hex: hex(x.bob_salt),
   S_a_hex: hex(x.S_a), S_b_hex: hex(x.S_b), U_a_hex: hex(x.U_a), U_b_hex: hex(x.U_b),
 });

@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-escrow-ed25519` Specification
 
-- **Status:** FROZEN (Gate 0, audit remediation revision 2)
+- **Status:** FROZEN (Gate 0, audit remediation revision 3)
 - **License:** CC0-1.0
 - **Program:** `parnote-escrow-ed25519` (Pinocchio, SBPFv3, deployed `--final`, independently of `parnote-pool`)
 - **Vectors:** [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json); **Model:** [`model/escrow_two_chain.tla`](model/escrow_two_chain.tla); **Reference:** [`ref-state-machine/`](ref-state-machine/)
@@ -164,6 +164,14 @@ Anyone who knows the terms may submit `create_swap`; the resulting state is a pu
 
 The proof binds `recipient.key = escrow_vault_pda` and `adapter_data_hash = terms_hash` through `ext_hash`, and the pool executes it only with the vault PDA as signer, which only this program can provide. The withdrawal therefore cannot be executed outside `fund_swap_from_pool`, cannot be redirected to other terms, and is atomic with `Unfunded -> Open`. If the CPI fails (stale root, nullifier race) the transaction reverts, nothing is spent and Alice retries with a fresh proof; no secret is involved.
 
+**Third-party relayers (rent griefing).** `create_swap` costs its `payer` the `EscrowState` rent, and that rent is later returned to `state_rent_dest = alice_refund_auth`, not to the payer. A relayer that sponsored `create_swap` alone could therefore be drained: the requester never funds, waits for `t0`, and `close_unfunded` hands the relayer's rent to `alice_refund_auth`. A third-party relayer that pays for `create_swap` MUST therefore:
+
+1. require the complete, valid `fund_swap_from_pool` proof **before** paying for anything, and verify it off chain against the terms (`recipient = escrow_vault_pda`, `adapter_data_hash = terms_hash`, `public_out >= vault_required`);
+2. require the proof to pay it: `bind_fee_recipient = 1` with the relayer's own account as `fee_recipient`, and `fee >= state_rent + 2 * rent_min_0 + gas`, where `state_rent` is the rent-exempt minimum for 400 bytes, `2 * rent_min_0` covers the two nullifier accounts it funds as pool `payer`, and `gas` is its transaction and priority fees;
+3. submit `[create_swap, fund_swap_from_pool]` as one **atomic bundle** (for example a Jito bundle), so that either both land and the fee is paid, or neither lands and no rent is spent.
+
+This is an operational requirement on relayers, not an on-chain rule; a user who pays for her own `create_swap` (from any funded wallet) is unaffected, and the rent returns to her `alice_refund_auth`.
+
 **`close_unfunded`** (permissionless, no signer beyond the fee payer of the transaction). Allowed iff `status == Unfunded` and `now >= t0`. It transfers the entire `escrow_vault_pda` balance (only `griefer_dust` can be there) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the state, so the vault ends at exactly `0` lamports. `fund_swap_from_pool` (`now < t0`) and `close_unfunded` (`now >= t0`) are never enabled together, and after `t0` the same terms can never be opened again (`open_ts < t0` fails).
 
 ### 5.5 Public Opening: `open_swap_public` (1 instruction)
@@ -213,20 +221,23 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 ### 6.4 SDK Signing Rules (normative for `parnote-sdk`)
 
 1. **Blockhash only.** Every escrow transaction is signed with a standard `recent_blockhash`, **never** a durable nonce, so an unlanded transaction expires after 150 blocks (about 60 to 90 s) and can never be included late.
-2. **Chain view.** Before signing `claim(s_b)` or `refund(s_a)` the SDK MUST obtain its view of the chain as follows, and MUST abort automatic signing if any part fails:
+2. **Chain view.** The SDK obtains its view of the chain as follows:
    - (a) `EscrowState`, `Sysvar::Clock` and the `recent_blockhash` (with its `lastValidBlockHeight`) are read at commitment `"finalized"`;
    - (b) at least **two independent** Solana RPC endpoints (different operators) return byte-identical `EscrowState` data, and their `Clock::unix_timestamp` values differ by at most `SDK_RPC_CLOCK_SPREAD_MAX = 30` s. `now_lo` and `now_hi` are the smallest and largest of those timestamps; every "not before" condition below is evaluated on `now_lo` and every "not after" condition on `now_hi`;
-   - (c) local clock sanity: `|now - device_utc| <= SDK_CLOCK_SKEW_MAX = 120` s for both `now_lo` and `now_hi`; and, for `refund` from `Ready`, the device's monotonic clock shows at least `claim_window + 60` s elapsed since this device observed its own `set_ready` at `"finalized"`. If no such observation exists (for example after a restart or seed-only recovery), automatic signing is aborted and the user must confirm explicitly after the SDK has shown both clocks.
+   - (c) local clock sanity: `|now - device_utc| <= SDK_CLOCK_SKEW_MAX = 120` s for both `now_lo` and `now_hi`; and, for `refund` from `Ready`, a local monotonic timer shows at least `claim_window + 60` s elapsed since this process observed `Ready` (see the timer rule below).
 
-   The same view (a) to (c) is used for `set_ready`, for Bob's lock decision (item 6) and for `cancel_mutual` (item 7). The device clock is never used alone; it only vetoes.
+   **Scope of the vetoes.** (b) and (c) are vetoes on the **initial** broadcast of a secret, that is while no `SECRET_BROADCAST(kind)` record exists in the WAL (item 5): if any part fails, the SDK MUST abort automatic signing of that first `claim(s_b)` or `refund(s_a)`. They also gate `set_ready`, Bob's lock decision (item 6) and `cancel_mutual` (item 7). They do **not** apply to retries: once `SECRET_BROADCAST(kind)` is persisted, item 5 governs and nothing in (b) or (c) may stop the party from re-signing. The device clock is never used alone; it only vetoes, and only before the secret is public.
+
+   **Monotonic timer for `refund` from `Ready`.** The timer normally starts when the process observes its own `set_ready` at `"finalized"`. After a restart or seed-only recovery there is no such in-process timestamp. In that case, provided no `SECRET_BROADCAST(refund)` record exists, an SDK (including an unattended headless maker) that first observes `Ready` at `"finalized"` across `>= 2` RPCs starts a **fresh** local monotonic timer of `claim_window + 60` s at that observation. Automatic `refund(s_a)` MAY proceed once **both** `now_lo >= tcd + 60` **and** `claim_window + 60` s have elapsed on that timer, while `now_hi <= t2 - 900`. This is safe without any history: the swap was already `Ready` when the timer started, so `tcd` cannot lie later than `claim_window` after the start, whatever the RPCs report. Interactive user confirmation (after the SDK has shown both clocks) is required only when the fresh timer cannot complete before the cutoff, that is when `now_hi + claim_window + 60 > t2 - 900` at the first observation.
 3. **Initial `claim`.** Bob signs his first `claim(s_b)` only while `now_hi <= tcd - 600`.
 4. **Initial `refund`.** Alice signs her first `refund(s_a)` from `Ready` only while `tcd + 60 <= now_lo` and `now_hi <= t2 - 900`, and from `Open` only while `t0 <= now_lo` and `now_hi <= t2 - 900` (and subject to item 9).
 5. **Broadcasting a secret is irrevocable.** Broadcasting `refund(s_a)` or `claim(s_b)` publishes the secret even if the transaction never lands. The SDK MUST append and `fsync` a write-ahead-log (WAL) record `SECRET_BROADCAST(kind)` **before** the first network send, and from then on:
    - after broadcasting `refund(s_a)`, Alice MUST NEVER sign `set_ready` for that swap, and MUST keep retrying `refund(s_a)` with fresh `recent_blockhash` values for as long as `refund` is valid on chain, that is until `t2`. The `t2 - 900` cutoff applies only to the **initial** broadcast;
    - after broadcasting `claim(s_b)`, Bob MUST NEVER co-sign `cancel_mutual` for that swap, and MUST keep retrying `claim(s_b)` until `tcd`. The `tcd - 600` cutoff applies only to the **initial** broadcast;
+   - **retries are never vetoed.** Once `SECRET_BROADCAST(kind)` is in the WAL, the party MUST NOT stop retrying because of local clock skew (item 2(c)), missing monotonic history, RPC clock spread (item 2(b)) or the unavailability of all but one RPC endpoint. It keeps re-signing with a fresh `"finalized"` `recent_blockhash` from **any** reachable RPC, and stops only when `>= 2` RPCs report a terminal `EscrowState` at `"finalized"`, or when `now_lo` has passed `t2` (`refund`) or `tcd` (`claim`). If fewer than two RPCs are reachable, `now_lo` is unknown and the party keeps retrying; a retry that lands outside its window fails harmlessly, because the secret is already public;
    - a transaction is **in flight** from the moment it is signed until either it is observed in a `"finalized"` block or the `"finalized"` tip's block height (item 2) exceeds its `lastValidBlockHeight`. Nothing else ends the in-flight state: not a timeout, an RPC error or a `"confirmed"` status;
    - each party keeps at most one **kind** of escrow transaction in flight, and Alice never has `set_ready` and `refund` in flight together. Retries of the same secret-carrying instruction may overlap;
-   - a party restored by seed-only recovery (Section 11) has no WAL and MUST assume its secret may already be public: a recovered Alice never signs `set_ready`, and a recovered Bob never co-signs `cancel_mutual`.
+   - a party restored by seed-only recovery (Section 11) has no WAL and MUST assume its secret may already be public: a recovered Alice never signs `set_ready`, and a recovered Bob never co-signs `cancel_mutual`. Its own first `refund` or `claim` after recovery is an initial broadcast (items 2 to 4, with the fresh-timer rule of item 2).
 6. **Lock.** Bob broadcasts the target-chain lock only while the swap is `Open` (never `Unfunded`) in the view of item 2, the terms match, `now_hi <= t0 - 300`, item 10 passes, and no `LOCAL_ABORTED` record exists for the swap (item 7). This applies to every direction.
 7. **`cancel_mutual`.** It carries no secret, but a co-signed cancel that lands after Bob locked would strand his funds, so honest Bob co-signs only if all of the following hold:
    - he inspected the **full transaction message**: it contains exactly one `cancel_mutual` instruction for this swap's accounts, optionally `ComputeBudget` instructions, and nothing else; it uses a standard `recent_blockhash` he fetched himself per item 2; it contains no `AdvanceNonceAccount` instruction and no nonce account;
@@ -236,9 +247,9 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 
    Alice may co-sign at any time (the same message inspection applies to her).
 8. **`set_ready`.** Alice signs `set_ready` only after `check_lock_output` (Section 10.2) passes, never after item 5 forbids it, and she applies an extra `+1..4` target-chain block jitter before signing.
-9. **No refund race at `t0`.** While the swap is `Open`, `now_hi <= t_ready_deadline`, and a lock output to `(S, V)` that satisfies Section 10.2 items 3 to 5 is visible in the target-chain mempool or chain with `double_spend_seen == false`, honest Alice MUST NOT automatically sign `refund`: she waits for the confirmations and signs `set_ready`, or refunds once `now_lo > t_ready_deadline`. This rule never applies after she has broadcast `refund(s_a)` (item 5 takes precedence).
-10. **Profile floors and height hint (both parties).** Before Alice signs `create_swap` or `open_swap_public`, and before Bob locks target funds, each side MUST verify on the agreed terms, with `now` from item 2:
-    - `t0 >= now + SDK_T0_FLOOR` (`900` s); a maker acting as Bob for a `SOL -> ZEPH` taker additionally requires `t0 >= now + 3_600`;
+9. **No refund race at `t0`.** While the swap is `Open`, `now_lo <= t_ready_deadline`, and a lock output to `(S, V)` that satisfies Section 10.2 items 3 to 5 is visible in the target-chain mempool or chain with `double_spend_seen == false`, honest Alice MUST NOT automatically sign `refund`: she waits for the confirmations and signs `set_ready`, or refunds once `now_lo > t_ready_deadline`. This rule never applies after she has broadcast `refund(s_a)` (item 5 takes precedence).
+10. **Profile floors and height hint (both parties).** Before Alice signs `create_swap` or `open_swap_public`, and before Bob locks target funds, each side MUST verify on the agreed terms, with `now_hi` from item 2:
+    - `t0 >= now_hi + SDK_T0_FLOOR` (`900` s); a maker acting as Bob for a `SOL -> ZEPH` taker additionally requires `t0 >= now_hi + 3_600`;
     - `target_min_conf >= tier(payout_amount)` (Section 10.3);
     - `t_ready_deadline >= t0 + max(3_600, target_min_conf * 240)`, so the lock can reach `target_min_conf` confirmations (120 s target block time, factor 2) before `set_ready` closes;
     - `claim_window >= SDK_CLAIM_WINDOW_FLOOR` (`1_800` s) and the on-chain guards of Section 5.1;
@@ -247,6 +258,12 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 
     A party that receives terms failing any floor MUST refuse the swap; it MUST NOT "fix up" the terms.
 11. **Shielded opening.** Alice signs `fund_swap_from_pool` only against an `Unfunded` state whose `terms_hash` she recomputed, and SHOULD do so early enough that the swap is `Open` before `t0 - 300`. If it is not, Bob simply does not lock (item 6), Alice refunds from `t0`, and nothing is lost.
+12. **Early `close_settled_state`.** Closing the settled state before `settled_at + RETENTION` needs both auth signatures (Section 8.3) and destroys the recovery record, so a party co-signs it only if all of the following hold:
+    - (a) `vault_settled == true` in the settled layout at `"finalized"` across `>= 2` RPCs (item 2 (a) and (b));
+    - (b) if the party is the target-chain sweeper for this outcome (Alice on `Claimed`, Bob on `Refunded`), its `sweep_split_output` transaction (Section 10.4) is confirmed on the target chain. It MUST NOT co-sign before sweeping, in particular not while it is waiting out the `+5..30 min` sweep jitter;
+    - (c) it inspected the **full transaction message**: exactly one `close_settled_state` instruction for this swap's accounts, optionally `ComputeBudget` instructions, and nothing else (never `set_ready`, `cancel_mutual` or any other escrow instruction); a standard `recent_blockhash` it fetched itself; no `AdvanceNonceAccount` instruction and no nonce account.
+
+    A party that is not the sweeper (the `SOL` winner, or either party on `Punished` / `Cancelled`) needs only (a) and (c). Declining is always safe: after the retention period anyone can close the state.
 
 ## 7. Settlement
 
@@ -351,7 +368,7 @@ The recovering party is Alice after `Claimed` (she sweeps with `s_b`) and Bob af
 
 ### 8.3 `close_settled_state`
 
-Allowed iff `vault_settled` and (`now >= settled_at + 2_592_000` or both `alice_refund_auth` and `bob_claim_auth` sign). It transfers any lamports that reached `escrow_vault_pda` after settlement (System `Transfer`, `invoke_signed`) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the account. After the retention period anyone may submit it.
+Allowed iff `vault_settled` and (`now >= settled_at + 2_592_000` or both `alice_refund_auth` and `bob_claim_auth` sign). It transfers any lamports that reached `escrow_vault_pda` after settlement (System `Transfer`, `invoke_signed`) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the account. After the retention period anyone may submit it. Early closing deletes the only on-chain copy of the recovery tuple (Section 11), so the SDK co-signs it only under Section 6.4 item 12: settled at `"finalized"` on `>= 2` RPCs, the co-signer's own target-chain sweep already confirmed, and a fully inspected message.
 
 ## 9. Off-Chain Key Setup
 
@@ -456,8 +473,12 @@ A party that lost its device recovers from its seed alone:
    - full layout (before settlement): `asset_chain_tag`, own salt, `S_a`, `S_b`, `U_a`, `U_b`, `zeph_height_hint`, `status`, `revealed_scalar`;
    - settled layout: `asset_chain_tag`, `recovery_salt` (own salt), `counterparty_U`, `counterparty_S`, `zeph_height_hint`, `status`, `revealed_scalar`.
 3. Select the chain: `asset_chain_tag` MUST be a tag the SDK supports, and it alone selects the daemon, the `CryptoNoteChainWallet` implementation and the asset to sweep. An unknown tag aborts; the SDK never guesses a chain.
-4. Recompute `s_self`, `u_self` (Section 9.2) and `S_self = s_self * G`. Run `escrow_point_check` on `counterparty_U` and `counterparty_S`; require `revealed != 0`, `revealed < l` and **`revealed * G == counterparty_S`**; apply the rogue-key rule to `(S_self, counterparty_S)`. In the full layout the party additionally checks that its own stored key equals `S_self`.
-5. Recompute `v` (Section 9.3), `S = S_self + counterparty_S` and `V`, check the address (Section 9.5), scan from `zeph_height_hint.saturating_sub(10)` and sweep with `s = (s_self + revealed) mod l` (Section 10.4). `SOL` outcomes are settled with the winner auth key (deadline-free).
+4. Dispatch on `(role, status)`. Only two combinations lead to a target-chain sweep, and they are exactly the ones in which `revealed_scalar != 0` is the counterparty's secret:
+   - **(Alice, `Claimed`)** and **(Bob, `Refunded`)**: the party is the target-chain sweeper. Continue with step 5.
+   - **Live states (`Open`, `Ready`)**: nothing has been revealed (`revealed_scalar == 0`); there is no sweep. The party recomputes its own keys, checks that its stored key equals `S_self`, and continues with the Solana transitions of Section 6 under the recovered-party rules of Section 6.4 (items 2 and 5): Alice may `refund` in its window and never signs `set_ready`; Bob may `claim` (after `check_lock_output` on his own lock) or `punish` from `t2`, and never co-signs `cancel_mutual`.
+   - **`SOL`-winner states** ((Bob, `Claimed`), (Alice, `Refunded`), (Bob, `Punished`), (Alice, `Cancelled`)): the party settles with `settle_public` or `settle_to_pool` if the vault is not yet settled (deadline-free). It has nothing to sweep with a revealed scalar; on `Refunded` Alice's own `s_a` is the revealed value.
+   - **Remaining combinations** ((Alice, `Punished`), (Bob, `Cancelled`)): no on-chain action. `revealed_scalar == 0`, so the SDK MUST NOT attempt the sweep branch.
+5. Sweep branch, for (Alice, `Claimed`) and (Bob, `Refunded`) only. Recompute `s_self`, `u_self` (Section 9.2) and `S_self = s_self * G`. Run `escrow_point_check` on `counterparty_U` and `counterparty_S`; require `revealed != 0`, `revealed < l` and **`revealed * G == counterparty_S`**; apply the rogue-key rule to `(S_self, counterparty_S)`. In the full layout the party additionally checks that its own stored key equals `S_self`. Then recompute `v` (Section 9.3), `S = S_self + counterparty_S` and `V`, check the address (Section 9.5), scan from `zeph_height_hint.saturating_sub(10)` and sweep with `s = (s_self + revealed) mod l` (Section 10.4).
 6. A recovered party has no WAL and follows Section 6.4 item 5 (last bullet). An `Unfunded` state needs no recovery: no funds were ever in it, and anyone can `close_unfunded` from `t0`.
 
 The 30-day retention of the settled layout is what makes step 2 possible after the counterparty has already settled; TLC shows that closing the state at settlement strands a crashed party's target-chain funds (`model/mutations/mut_no_retention.cfg`). A party that recovers later than `settled_at + 30 days` may find the state closed (assumption A5, Section 13.1).

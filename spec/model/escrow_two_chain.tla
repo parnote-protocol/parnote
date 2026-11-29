@@ -304,13 +304,13 @@ BobSweepBack ==
 (***************************************************************************)
 (* Joint and settlement actions                                            *)
 (***************************************************************************)
-\* cancel_mutual carries no secret. Honest Bob co-signs only if no lock output exists
-\* and he has never broadcast claim(s_b). The co-signed transaction is modelled as landing
+\* cancel_mutual carries no secret. Honest Bob co-signs only if no lock output exists,
+\* he has never broadcast claim(s_b), and he was not restored by seed-only recovery (no WAL). The co-signed transaction is modelled as landing
 \* atomically: Section 6.4 item 7 (LOCAL_ABORTED fsynced before co-signing, no lock
 \* afterwards, recent_blockhash only) is what makes that abstraction sound.
 CancelMutual ==
     /\ AliceActive /\ BobActive /\ CanCancel /\ aTx = "none" /\ bTx = "none"
-    /\ (bobHonest => (zLock = "none" /\ zph = "BobWallet" /\ ~pubSb))
+    /\ (bobHonest => (zLock = "none" /\ zph = "BobWallet" /\ ~pubSb /\ ~bCrashed))
     /\ esc' = "Cancelled"
     /\ UNCHANGED <<now, aliceHonest, bobHonest, tcd, revealed, stateAlive, sol, pubSa, pubSb,
                    aTx, aUntil, bTx, bUntil, zLock, zValid, zConf, wConf, zph, aUp, bUp,

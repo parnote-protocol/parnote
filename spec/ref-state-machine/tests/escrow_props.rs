@@ -490,6 +490,9 @@ proptest! {
         let wd = PoolWithdrawal { accepted: true, public_out: e.vault_required(), pool_fee: 5_000, pool_fee_recipient: relayer };
         if relayer.is_escrow_pda() {
             prop_assert_eq!(e.fund_swap_from_pool(w.open_ts, wd, &mut l), Err(EscrowError::ForbiddenAlias));
+            // The alias is rejected unconditionally, also when the pool fee is zero.
+            prop_assert_eq!(e.fund_swap_from_pool(w.open_ts, PoolWithdrawal { pool_fee: 0, ..wd }, &mut l), Err(EscrowError::ForbiddenAlias));
+            prop_assert_eq!(e.status, Status::Unfunded);
         }
         prop_assert_eq!(e.fund_swap_from_pool(w.t0 + late, wd, &mut l), Err(EscrowError::WindowClosed));
         prop_assert_eq!(l, snap);

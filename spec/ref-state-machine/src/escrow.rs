@@ -415,7 +415,8 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         if now >= self.terms.t0 {
             return Err(EscrowError::WindowClosed);
         }
-        if w.pool_fee > 0 && w.pool_fee_recipient.is_escrow_pda() {
+        // Unconditional: a duplicate escrow PDA meta is rejected even when `pool_fee == 0`.
+        if w.pool_fee_recipient.is_escrow_pda() {
             return Err(EscrowError::ForbiddenAlias);
         }
         if !w.accepted || w.public_out == 0 {

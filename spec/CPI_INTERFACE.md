@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-cpi` Interface Specification
 
-- **Status:** FROZEN (Gate 0, audit remediation revision 2)
+- **Status:** FROZEN (Gate 0, audit remediation revision 3)
 - **License:** CC0-1.0
 - **Crate:** `programs/parnote-cpi` (`MIT OR Apache-2.0`, zero dependencies beyond the Solana program ABI types)
 
@@ -33,7 +33,8 @@ The crate MUST compile for both SBPF (`programs/*`) and host targets with no hea
    - The 2-instruction pattern "top-level `transact` with `recipient = adapter vault`, then an adapter instruction" is **FORBIDDEN**. Its `transact` can be ripped out and landed alone, stranding the lamports in a vault with no adapter state (vault bricking), and the pair does not fit a Tx v0 packet together with the adapter's own data.
    - `parnote-escrow-ed25519` uses the 2-transaction opening `create_swap` then `fund_swap_from_pool` (`ESCROW_ED25519.md` Section 5.4): the second transaction performs the CPI with `adapter_data_hash = terms_hash` and `recipient = escrow_vault_pda`.
    - An SDK MUST NOT produce a proof with `flags & 0x02 == 0` whose recipient is an adapter-controlled account.
-5. **Fee recipient:** adapters that relay proofs through a dedicated relayer SHOULD set `bind_fee_recipient = 1`. Open searcher bounties use `bind_fee_recipient = 0`. An adapter MUST reject a pool `fee_recipient` equal to any account it owns or signs for (its vault and state PDAs).
+5. **Fee recipient:** adapters that relay proofs through a dedicated relayer SHOULD set `bind_fee_recipient = 1`. Open searcher bounties use `bind_fee_recipient = 0`. An adapter MUST reject a pool `fee_recipient` equal to any account it owns or signs for (its vault and state PDAs), whatever the `fee` amount.
+   - **Sponsored adapter setup:** when a third-party relayer pays rent for an adapter state that the same proof later funds (for example `create_swap` before `fund_swap_from_pool`, where the rent returns to `state_rent_dest = alice_refund_auth` and not to the relayer), the relayer MUST hold the valid funding proof upfront, the proof MUST set `bind_fee_recipient = 1` with the relayer as `fee_recipient` and `fee >= state_rent + 2 * rent_min_0 + gas`, and the relayer MUST submit `[create_swap, fund_swap_from_pool]` as an atomic bundle (for example a Jito bundle). Otherwise the requester can grief the relayer's rent through `close_unfunded` (`ESCROW_ED25519.md` Section 5.4).
 6. **Adapter data:** `has_adapter_data_hash = 1` binds 32 adapter-defined bytes into the proof. `parnote-escrow-ed25519` v3 sets it to `1` with `adapter_data_hash = terms_hash` in `fund_swap_from_pool` and pins it to `0` in `settle_to_pool` (a deposit needs no recipient binding). The adapter, not the caller, appends the hash to the CPI data, so a caller cannot substitute another value.
 7. **Payer:** the account an adapter passes as the pool `payer` MUST be a signer of the outer transaction and MUST NOT be a pool account (`PROTOCOL_POOL.md` Section 5.2.1 rule 2).
 
