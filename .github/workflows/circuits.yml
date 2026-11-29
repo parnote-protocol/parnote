@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Circuits gate: Poseidon constants regeneration, warning-free circom build,
+# hard < 2^15 constraint budget, differential vectors and witness tests.
+name: circuits
+
+on:
+  push:
+    paths:
+      - "circuits/**"
+      - "spec/vectors/v3_test_vectors.json"
+      - ".github/workflows/circuits.yml"
+  pull_request:
+    paths:
+      - "circuits/**"
+      - "spec/vectors/v3_test_vectors.json"
+      - ".github/workflows/circuits.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  circuits:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: circuits
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install circom 2.2.3
+        run: cargo install --locked --git https://github.com/iden3/circom --tag v2.2.3 circom
+      - name: Circuits CI gate
+        run: bash scripts/ci.sh

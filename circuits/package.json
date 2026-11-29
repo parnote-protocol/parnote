@@ -1,0 +1,17 @@
+{
+  "name": "parnote-circuits",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Parnote v3 depth-32 2-in-2-out transact circuit (BN254 Groth16)",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "gen:constants": "node scripts/gen_poseidon_constants.mjs",
+    "build": "bash scripts/build.sh",
+    "check:constraints": "node scripts/check_constraints.mjs",
+    "test": "node --test test/*.test.mjs",
+    "ci": "bash scripts/ci.sh"
+  }
+}

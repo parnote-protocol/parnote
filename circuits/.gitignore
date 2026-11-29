@@ -1,0 +1,11 @@
+# Build outputs and toolchain artifacts are never committed.
+node_modules/
+build/
+*.r1cs
+*.wasm
+*.sym
+*.ptau
+*.zkey
+*.wtns
+*_js/
+*_cpp/
