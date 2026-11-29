@@ -1,0 +1,194 @@
+{
+ "source": "KS2 Zephyr kill switch: every pair locked, verified (view-only wallet2) and swept (full-key wallet2) with stock unmodified zephyr-wallet-rpc v2.3.0-67c5f53b8 on the zephyrd-devnet regtest chain; H_s cross-checked against wallet2 deterministic view-key derivation",
+ "hash": "H_s(x) = sc_reduce32(Keccak256(x)), original Keccak-256 (cn_fast_hash), NOT NIST SHA3-256; digest read little-endian, reduced mod l",
+ "formulas": {
+  "Z_uv": "u_a * U_b == u_b * U_a (plain scalar multiplication, no cofactor)",
+  "address": "CryptoNote standard address (prefix, S = S_a + S_b, V = v*G)",
+  "s_a": "H_s(\"parnote-sa-v3\" || seed_A || program_id || alice_salt)",
+  "s_b": "H_s(\"parnote-sb-v3\" || seed_B || program_id || bob_salt)",
+  "u_a": "H_s(\"parnote-ua-v3\" || seed_A || program_id || alice_salt)",
+  "u_b": "H_s(\"parnote-ub-v3\" || seed_B || program_id || bob_salt)",
+  "v": "H_s(\"parnote-view-v3\" || Z_uv || U_a || U_b); if v == 0 append counter byte 0x01, 0x02, ..."
+ },
+ "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+ "program_id_derivation": "Keccak256(\"parnote-ks2-test-escrow-program-id-v3\")",
+ "test_seed_derivation": "seed_X = Keccak256(\"parnote-ks2-test-seed-{alice,bob}-v3\")",
+ "address_prefix": {
+  "hex": "0x6241d18c0",
+  "source": "src/cryptonote_config.h:226 (mainnet; regtest wallets use the mainnet prefix)",
+  "u64": 26375690432
+ },
+ "v3_pairs": [
+  {
+   "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+   "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+   "S_sum_hex": "2f24485ee47ba207589fc025f680fb306749aab9592e4b211aadf7ce72fad96d",
+   "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+   "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7",
+   "V_hex": "46b3b653a08638ed1d54041fb2a0c136e64309b8de0bb886aae8af73c95f4f49",
+   "Z_uv_hex": "b7c3120d8901377285862e9c67c3e3feb72e9eff463579693fc1d110aedd1967",
+   "address": "ZEPHYR2SQBHGsaRS7zFkgX7MHgxFFaLkyY17TProHVCAbXpHZcaWDemEzHesuWoQdZ6JWU1uuiYgpXvSp5GZUDgJLNGxeXwANfr3Q",
+   "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+   "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+   "id": "v3-nowrap",
+   "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+   "s_a_le_hex": "667338727d87d123c8567648fcc6135d7917d34599f3328b9830ae9a599fe903",
+   "s_a_plus_s_b_ge_l": false,
+   "s_b_le_hex": "1b462e334a13579b88ad51a89b5c96cd7f2de9a36ad03fbb39b49c25ffa3ae05",
+   "s_sum_le_hex": "81b966a5c79a28bf5004c8f09723aa2af944bce903c47246d2e44ac058439809",
+   "seed_a_hex": "fb1b2353bf884c4f36cdabc92f7cb1d523b853e9844dd1790ff0e1d119ba3262",
+   "seed_b_hex": "abc92e86c3626462c0ebbe431567931a4f5c39a7f036578bb0f6a29a1547fefa",
+   "u_a_le_hex": "88fcd0772649746f5ba1b9b084c6db64f66d2ca330d7db0a9b5306e53d0fac00",
+   "u_b_le_hex": "9696b3fad15ee1690451332f469c17f6e88c1c5e51fe0e16f78cb93165dde507",
+   "v_le_hex": "ff0816bf90975716d59846600da169e8a75a59a50ec36e1c71013086598c4601",
+   "view_counter": 0
+  },
+  {
+   "S_a_hex": "b82dde8903e298ed9cf1d0c4ed1f6b96f2534d8b9c764e6f2822d89dfcb7f5ee",
+   "S_b_hex": "702ef58d6ce0aaac688ee211f9b3fd424e65ab9151156b3ca2afc19001f194c4",
+   "S_sum_hex": "65a72c30a71d2c73dd683308831b4cbc56a7b6f5a326b3afbee611f0bef937cd",
+   "U_a_hex": "39eaed6359bbef699029c118267d0194ecd345bbcc1b0b61b7101f27ffa4fd22",
+   "U_b_hex": "c3c26d29e5b5d41f1a9d4ba7ce67c944aa9208fe990ac986bf140aab1ea86227",
+   "V_hex": "8586138040a0e92408e2fd023e0b366a491dc81d3d608abb17d9dc9d8d4b0c89",
+   "Z_uv_hex": "97d1315f9d2e7cedeeac776256288d1187c039be0776c5f61bd8d6810842887f",
+   "address": "ZEPHYR2ki9H98zbShM3xp22RaYexDt4VTi5zQ1SE9aUYhGYBk66ZVgWNTD9fVug83v1NkiQRNLWrK5tfQnrVrzqqTMTAK3H2PsV4c",
+   "alice_salt_hex": "2dd035bfe30e3fbec4e247582fcd0946",
+   "bob_salt_hex": "da13162ecc0fd47ec98ca6449c471890",
+   "id": "v3-wrap",
+   "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+   "s_a_le_hex": "60ad5c5fa16d22e467e9ada152910606cf836f129e6b3444cbc677d13fde2c0c",
+   "s_a_plus_s_b_ge_l": true,
+   "s_b_le_hex": "976dfc81b7065f700dfbcc3c3ac3084e4ce2141eba81e6b414b530954cbc910c",
+   "s_sum_le_hex": "0a4763843e116ffc9e47833bae5a303f1b66843058ed1af9df7ba8668c9abe08",
+   "seed_a_hex": "fb1b2353bf884c4f36cdabc92f7cb1d523b853e9844dd1790ff0e1d119ba3262",
+   "seed_b_hex": "abc92e86c3626462c0ebbe431567931a4f5c39a7f036578bb0f6a29a1547fefa",
+   "u_a_le_hex": "b95830276e57e2cf669bae72ffb9f6fea9af9a0390cb08d759f00eaff0394b0c",
+   "u_b_le_hex": "79680dafac3e81c6b0eddd47959d8241374a0eb6a8a4e4fc546491d73557ad00",
+   "v_le_hex": "51d565d6f944c31c4ea7c83e99c9777ac4cd54e2945bbe716ebf03f865d9700f",
+   "view_counter": 0
+  }
+ ],
+ "ks1_cross_check": [
+  {
+   "S_a_hex": "7d76209800c7f89de9c7d6803523c0fe7b3ef0464f1ca0ff76b10e57e8f2e629",
+   "S_b_hex": "6b31e864bc772317ef23e7872a10983907fca47607b283ab5b9c90a7f691d7db",
+   "S_sum_hex": "00f0c4fb06769bbdf99691c8b91729391133ed1f600e9ad778e597427f58addc",
+   "V_hex": "206830fa0b310dad40e85470ed48a1c54acf8104bb3535fe5a9369ac88aff3dd",
+   "address": "ZEPHYR2At75izG3SX2wK7naaGMDQGfa5a6FNyqQ6zVEWC87J74wbZcsipjmC9zxeYsKtXscTVh3FE1nuAQqWq9SGVro8N8FvtY43U",
+   "id": "ks1-split-nowrap",
+   "ks2_test_view_key_derivation": "v = H_s(\"parnote-ks2-ks1pair-view-v3\" || S_a || S_b) (test-only; KS1 pairs carry no U keys)",
+   "offline_recheck": {
+    "S_a_plus_S_b_eq_S_sum": true,
+    "s_a_G_eq_S_a": true,
+    "s_a_plus_s_b_mod_l_eq_s_sum": true,
+    "s_b_G_eq_S_b": true,
+    "s_sum_G_eq_S_sum": true,
+    "wrap_flag_matches": true
+   },
+   "s_a_le_hex": "452c836d61d1e1b324abdf78f4f4ff54e548f0ddc75aac34a03fe42c09075100",
+   "s_a_plus_s_b_ge_l": false,
+   "s_b_le_hex": "b16870c46d2d11870758d1feaec4518c3a414df4f70b023051cfad80b6ba5b08",
+   "s_sum_le_hex": "f694f331cffef23a2c03b177a3b951e11f8a3dd2bf66ae64f10e92adbfc1ac08",
+   "v_le_hex": "5b8cce4e5c96d6b3a2290df3ca2e3941667d1db37e4fe9a1fad66deddd419800"
+  },
+  {
+   "S_a_hex": "c36a6bfac8fb211968e8fad5770f0497dc86590d0727a833bf23187a1048acb8",
+   "S_b_hex": "f3f5b947a2ec83913a1380c2d384d97bc6998fa68b4d9ad409a0c73b8a6c63a7",
+   "S_sum_hex": "6709362ca19ee9204c29baa2c22b47bd5587ef28f4525bcd668d6ca37ba5c864",
+   "V_hex": "2d151c068c288b04d0a6f7696b8108dee8eebd923f4cb7bc4aacffa7c787ae6d",
+   "address": "ZEPHYR2mB5w8Tyq7MDgbvRUDxk2edwmUJ7rJupMnYi4KULzQvpScuaj26X6Yfik32nJdhv8hmuVCpRTnLWUHNYjxV4ftWo4W6EZ5H",
+   "id": "ks1-split-wrap",
+   "ks2_test_view_key_derivation": "v = H_s(\"parnote-ks2-ks1pair-view-v3\" || S_a || S_b) (test-only; KS1 pairs carry no U keys)",
+   "offline_recheck": {
+    "S_a_plus_S_b_eq_S_sum": true,
+    "s_a_G_eq_S_a": true,
+    "s_a_plus_s_b_mod_l_eq_s_sum": true,
+    "s_b_G_eq_S_b": true,
+    "s_sum_G_eq_S_sum": true,
+    "wrap_flag_matches": true
+   },
+   "s_a_le_hex": "6bb98fc192c6039b37e612843e39bf506d63e0722d32743f544c4bfbcf828e0b",
+   "s_a_plus_s_b_ge_l": true,
+   "s_b_le_hex": "dd166fcd0e3076039701de47e7a66f5bbc4a4231b05236736c95b5102dc79c08",
+   "s_sum_le_hex": "5bfc083287936746f84af92847e64f9729ae22a4dd84aab2c0e1000cfd492b04",
+   "v_le_hex": "48f730e8df101d134aacabb953119ddf7b3e2212ee26a2cde7dd82c68d561609"
+  }
+ ],
+ "torsion_E8": [
+  {
+   "k": 1,
+   "order": 8,
+   "T_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+   "S_a_plus_T_hex": "95615f9a31bc7637a363cf9c98eb77a87d43e42832450f9978b7ca9eae34d60d"
+  },
+  {
+   "k": 2,
+   "order": 4,
+   "T_hex": "0000000000000000000000000000000000000000000000000000000000000080",
+   "S_a_plus_T_hex": "39a11d5b7e48780bac8ef0d4b91175f903a9326634fd18552074a696a136665c"
+  },
+  {
+   "k": 3,
+   "order": 8,
+   "T_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+   "S_a_plus_T_hex": "97ed4554a1b146c9935daf46440a61f6f89e77cc84590625f6813a4fce92a4f4"
+  },
+  {
+   "k": 4,
+   "order": 2,
+   "T_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "S_a_plus_T_hex": "99d9a05588d30f505b710657fcafdcdfa5d9bd57bafca210ed5a768036f441a8"
+  },
+  {
+   "k": 5,
+   "order": 8,
+   "T_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+   "S_a_plus_T_hex": "589ea065ce4389c85c9c30636714885782bc1bd7cdbaf0668748356151cb29f2"
+  },
+  {
+   "k": 6,
+   "order": 4,
+   "T_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "S_a_plus_T_hex": "b45ee2a481b787f453710f2b46ee8a06fc56cd99cb02e7aadf8b59695ec999a3"
+  },
+  {
+   "k": 7,
+   "order": 8,
+   "T_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+   "S_a_plus_T_hex": "5612baab5e4eb9366ca250b9bbf59e09076188337ba6f9da097ec5b0316d5b0b"
+  }
+ ],
+ "live_status": {
+  "chain": "zephyrd-devnet (FAKECHAIN-only patch: HF 7 below 481500, HF 11 from 481500; no oracle contact), stock zephyr-wallet-rpc",
+  "validate_address": "PASS (11 of 11, ks2-zephyr-harness/logs/results/validate-vectors.result.json)",
+  "wallet2_Hs_crosscheck": "PASS (ks2-zephyr-harness/logs/10-setup-wallets.jsonl)",
+  "ks1-split-nowrap": "PASS lock+verify+claim sweep (logs/results/ks1-nowrap.result.json)",
+  "ks1-split-wrap": "PASS lock+verify+claim sweep (logs/results/ks1-wrap.result.json)",
+  "v3-nowrap": "PASS claim, refund, fresh-process recovery Alice and Bob (logs/results/v3-nowrap-*.result.json)",
+  "v3-wrap": "PASS claim, refund, fresh-process recovery Alice and Bob (logs/results/v3-wrap-*.result.json)"
+ },
+ "ks1_shared_pairs": [
+  {
+   "S_a_hex": "7d76209800c7f89de9c7d6803523c0fe7b3ef0464f1ca0ff76b10e57e8f2e629",
+   "S_b_hex": "6b31e864bc772317ef23e7872a10983907fca47607b283ab5b9c90a7f691d7db",
+   "S_sum_hex": "00f0c4fb06769bbdf99691c8b91729391133ed1f600e9ad778e597427f58addc",
+   "derivation": "s_x = SHA512(\"parnote-ks1-split-s{a,b}-0\") mod l (wide reduction)",
+   "id": "ks1-split-nowrap",
+   "s_a_le_hex": "452c836d61d1e1b324abdf78f4f4ff54e548f0ddc75aac34a03fe42c09075100",
+   "s_a_plus_s_b_ge_l": false,
+   "s_b_le_hex": "b16870c46d2d11870758d1feaec4518c3a414df4f70b023051cfad80b6ba5b08",
+   "s_sum_le_hex": "f694f331cffef23a2c03b177a3b951e11f8a3dd2bf66ae64f10e92adbfc1ac08"
+  },
+  {
+   "S_a_hex": "c36a6bfac8fb211968e8fad5770f0497dc86590d0727a833bf23187a1048acb8",
+   "S_b_hex": "f3f5b947a2ec83913a1380c2d384d97bc6998fa68b4d9ad409a0c73b8a6c63a7",
+   "S_sum_hex": "6709362ca19ee9204c29baa2c22b47bd5587ef28f4525bcd668d6ca37ba5c864",
+   "derivation": "s_x = SHA512(\"parnote-ks1-split-s{a,b}-1\") mod l (wide reduction)",
+   "id": "ks1-split-wrap",
+   "s_a_le_hex": "6bb98fc192c6039b37e612843e39bf506d63e0722d32743f544c4bfbcf828e0b",
+   "s_a_plus_s_b_ge_l": true,
+   "s_b_le_hex": "dd166fcd0e3076039701de47e7a66f5bbc4a4231b05236736c95b5102dc79c08",
+   "s_sum_le_hex": "5bfc083287936746f84af92847e64f9729ae22a4dd84aab2c0e1000cfd492b04"
+  }
+ ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "parnote-spec-vector-gen",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Independent (non-Rust) generator for spec/vectors/v3_test_vectors.json",
+  "license": "CC0-1.0",
+  "type": "module",
+  "scripts": {
+    "gen": "node gen_vectors.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0",
+    "@solana/web3.js": "1.98.4",
+    "circomlibjs": "0.1.7"
+  }
+}

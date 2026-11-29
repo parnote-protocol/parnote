@@ -1,0 +1,1163 @@
+{
+ "source": "KS1 Solana kill switch (live Solana Devnet run, 97 of 97 cases passed; spike program AYp17WttCZX6SKiXuY5DH91653Mt41WDNL9mmXz7xTCg, since closed)",
+ "rpc_cluster": "devnet",
+ "signatures": [
+  {
+   "group": "baseline",
+   "label": "no-op",
+   "signature": "2sXDxseUZC2z4GRtJvWSji6Y7BhfFZj3ZaP94bJySePK35bYNHkewnYWEqoiYCv5XMbsghk3n6twZUHb9NVe9fe4"
+  },
+  {
+   "group": "A-point",
+   "label": "1-canonical | P = s*G",
+   "signature": "5yWNqGXeQVuhzU8QgV2SWKkU6tuVjPHvgNCNNM4r6DV7bz99zXjasQioLsfYbH6SUaEUcswnYBuQTBsQ3c7ioLh8"
+  },
+  {
+   "group": "A-point",
+   "label": "1-canonical | P2 = s2*G",
+   "signature": "53XJjq8772uJnxGamzLzrtZs7WVGMwocfk2KhcjfnmNJvDtNRHwQi1FbLWi9pcfXzg2U6K5VCsLikn2ef9MGRygV"
+  },
+  {
+   "group": "A-point",
+   "label": "1-canonical | G (basepoint)",
+   "signature": "5Mx4zyUbtkk8otxE7EWtz3upya5VnECcTMC8YmAPZz9N6eNdTpqCVWbYxWuLBswUx4GKqhhdjUkJPTF2eZTdCHmR"
+  },
+  {
+   "group": "A-point",
+   "label": "2-identity | O",
+   "signature": "CR3iTSugY62n3WH2EGP6cc9XuPgKUShD2EzBy4jYhXxwXCUN6k677EyU66mvzahuMn17p5wnaiAXKcUxZDAqHjo"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 1*T8 (order 8)",
+   "signature": "4S6f2qMGE6jm1sYGaFXa3yoHg48JagRTxegEYPQMT52K6CuzUKDt1LbcUfZ9c34UJZtSnU2RFELpGWBS6xwXtYye"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 2*T8 (order 4)",
+   "signature": "5unztKrX7sH1duHhe3bTGQisw4s6UqhWXbG4u2agbj3Ln9NzA6WymyFfMg4xioMiEjhajuLWX7oThexYyfRihSAf"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 3*T8 (order 8)",
+   "signature": "2rRBhtfJpmhKPgLQCcWQmcegVJs38yB6R6Ln1zZfsETRdaaqwVQn669DJrorQ3gXfRHpmotvLHTBTGa4BYG1ct23"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 4*T8 (order 2)",
+   "signature": "G7wW7hLBQvz8Qc7hHpk6N9TkGh1WpXrdQ8xFSgoBjw8WeN9coVUaGr5uop9GtQec1mNGqk5oCLxvyNJUr1ARCwi"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 5*T8 (order 8)",
+   "signature": "3HsguhKGpRNe4sykBfnruAetW3gpz7dewMMAymHRTMwpsrt753BbcBpPUwKuDzfV7z6nLeJn33xCdhF7kknpuD9X"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 6*T8 (order 4)",
+   "signature": "5jurZPo4krd9EjBg8VgxEidqMfsahv2GrVBsznqJUyzfPjwTac93NnvAD5QseHHejj3VdrQMxkycs1ZS33EZ29hC"
+  },
+  {
+   "group": "A-point",
+   "label": "3-torsion | 7*T8 (order 8)",
+   "signature": "5tV8RXk1fxoKRPYey5CoMwYCq1cCYugaYrVH8ph4BNkeGN1JhW28woUFZZdvMUNY1KyaoKbiK2Pfi75mNbZWUx26"
+  },
+  {
+   "group": "A-point",
+   "label": "4-mixed | s*G + 1*T8 (order 8)",
+   "signature": "5TLP968ZgaB94cAFsArG8SKsadWSeRzz1KEcqbHr8K4goHqVeWEtV8mDLGnWSA1fHND3k6vZ7n5XjKivHEFxUx8B"
+  },
+  {
+   "group": "A-point",
+   "label": "4-mixed | s*G + 2*T8 (order 4)",
+   "signature": "3yHx8Z454kdFarrHxyJBhAA8zqs4yoeK1dJatqpbiDRUynuJThRaYyxMwjJ74rJ1TQMmNTi1ut8PJojm7aYMdVoe"
+  },
+  {
+   "group": "A-point",
+   "label": "4-mixed | s*G + 4*T8 (order 2)",
+   "signature": "4jPbJNTsq5EpHDuwkp4M86H2yqe3Br45H21QL7D9JpxSwaRnBF7vGjZXzUmd5ec3f9NPxPtkSSj7goYZ8PY9S6xR"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 0 sign 0",
+   "signature": "2j8XMSYyaKr1otBgCm7JiPbLvBPrh9G7byZGJAtdG7FJQYauUPETFJzq7deU7RWRecVy2mc41xusiECGdvMnMZpk"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 0 sign 1",
+   "signature": "2S2sNfKzM8gV1vKoc8EYwsN3MFAtwqBA1cMxQLYArdpagiBbqNVy4xpPK4NS48g38JL91eHpKMDZjXGJtrMK6ge3"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 1 sign 0",
+   "signature": "3TmjqjLFFZj9uP6DYrRejUaxvPXcPhBsGdwCNajfJ2kNazkFVciPM6VfCWa1tu2w76e3LQmWCiDD3Zb5R4hHJCch"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 1 sign 1",
+   "signature": "5VkaJ7cNuW7HA9KvVZTg7YRzrtM2ZXE4KZfC7BHxEAKNY9Gy77is8bWKtbX57QJVRsP8gdtNUYpgy2MUJotAVYDj"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 3 sign 0",
+   "signature": "u5F9VxzJVj1oZXzEAWoCbTTTQVK5mg2P43gcwuVTtu6KMFf8YRy5D8KX4hpKnH3mGAjW93QyWPT5YCJBtYDABFh"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 3 sign 1",
+   "signature": "5mAgkxLkVjoYbkoPnTVCfH8kAeTNAvwMc42qbtuoFoBXYPoDgHS768JgUBV9gzoYShJBjeGrza1ZejmiakdHMmzL"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 4 sign 0",
+   "signature": "3EWzFicP1Rpx3GsLprzLtfzfvTwgp2DKrMEPmdokyRU3PyLQgvQNCTSREHgjBZ2zwA6BDRrjKaVnC5aRhqW7hvpi"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 4 sign 1",
+   "signature": "UXFrdL4jyo9J7zb1LjQzouv9nQDV3qSib3KrqtAVxNXTGGs6nheoQJh8G2PkY35HML6TNzhBWQzxUzCTKSpuKs1"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 5 sign 0",
+   "signature": "249G7QMMtQwADhgzKUtDqishqNJCp4bgLLuVBkpZBz1vMKAdY8N36z4W73FbyMkW7HpW7SiYM55YvrHGHvCacoXY"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 5 sign 1",
+   "signature": "26DVWPJJr28tgQNG7e2oizB5iSZm3ENvpGeUaS6KtyXiEv1YnPjR3rkMzpLtJeX32a2NeGuJQJG5RN4o7j3QMkao"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 6 sign 0",
+   "signature": "CzYKQJSewfQhxHF7GRar4si5paRVRgbAbi5ku1YZ7j7GgyYkEaFwco4yV6hfnykNBF2DQBJTtmgDs8WUGdxhNMa"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 6 sign 1",
+   "signature": "2RiWvWjdMNJWjkG2DMSRVNB4u6E8EjDoR9bae2eacfKE62PBSgTPpoaU2UdZkMJH7YsAyg3zbvF5ynLdPgYryekX"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 9 sign 0",
+   "signature": "4Y4iYaTaSvmaHVUzL2H6M6siob2JKzXBDaF8u1F4NVEMqaf9b1a2gHJj9M929Pqj1yMRKEvnjxuvZoQBnGfwCEhL"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 9 sign 1",
+   "signature": "2eX65fpZyPpbyp4nnwmituuytcpdvkRtKu7kWd9VBjMuzJFQcui489yTXkr1h55nQiuNqGX1Fepxo8p3pzGUpLAm"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 10 sign 0",
+   "signature": "5VkUNZkkgaG4pdQpHUtiYZL8vKixUAxJPwGpwqBjdrnaXmZTKpgVbn6z33FEvyGMAcBy5bKwf5mz63K6GpvnzM1d"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 10 sign 1",
+   "signature": "4r8fb4w8WqdykkWUHJEWRmiM8y1bXbuS4z8SMvZnJrDdbqamYAfL6znQxqjwtvG2B3TMScZmaVxaRuVLMDraR4Yc"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 14 sign 0",
+   "signature": "5uZETXxnx1Ng7WkLdT6ENiRXLaW9HjTSK39dTtb9Q82QmUZj27VXhayZgtPtVjSBXoTJCCxLkqWHaWWMbbWNQt2L"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 14 sign 1",
+   "signature": "517mYMSefQh2Daiop6dompa2peVEGkwaKs2gZiQMTYkuexxQUS8CSeBCWTy6V8FBRfbYRtNRrxpQn55cQWGAacdN"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 15 sign 0",
+   "signature": "35vrVH4d5nMzwd7wsdX35FmhB5wDnZHxt8DCYRFKmELWdmW2hvDejHYXpKhqshJeK8EaLqzfQcqsJpygsu5k6smF"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 15 sign 1",
+   "signature": "4eMptwacYaUFNL6HpmK32xQnf6bkwxmp793S4nNMYQdp7sYamoMDscKYQiCMSDvqArtmBTSxgaMpR5HKnQ4beaLK"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 16 sign 0",
+   "signature": "5PfRt3gPNEDpaMJ63Ai9GV5R6TkCeRtyCdCQR27Agirp24ygX7RGcUrfMnpKtVZSVUxQNqtgiMRhjvk4h2ExSwD1"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 16 sign 1",
+   "signature": "5P5yodde9WdWHfEZxAyfXChPVVBCXxp14Y4RCYhfiBYB7eZP8z3oMw1FfitwePRxzQkVBXYVHHjNdDQbW5TLTKx3"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 18 sign 0",
+   "signature": "4mq82KRZKZeW88UM9GysRvFEokpeE3xRv86N9Aub1oaTo3WReSmxGfcET8Kqf44tdtmzkiKYqYsBfUQABz8qUmEL"
+  },
+  {
+   "group": "A-point",
+   "label": "5-noncanonical-y | y = p + 18 sign 1",
+   "signature": "5PRAT1mxX8MXzNw3dB9rFjMK1Wcu4e9xeN6TRnXMiZ8MS8fPtzjdchbD3xm7FsK2kx6knGZ4gvqNE6xJcfYXYoo7"
+  },
+  {
+   "group": "A-point",
+   "label": "6-negzero-x | y = 1, sign 1 (-0 identity)",
+   "signature": "5gwjeDhB2YgepN26m3hUKqMXJmyP7aNuah98ykmpZcsSEb73ANeetWansdsbPGjmaW8jWjLifHWfH2zrEoAFSqSs"
+  },
+  {
+   "group": "A-point",
+   "label": "6-negzero-x | y = p - 1, sign 1 (-0 order 2)",
+   "signature": "egHQYWAKd7ewW3qAEJSDBDdHX5gR2QDsoeRdSmqcj7E67bZqMR2HPt8EZkAnkQXfiw2VrtiTZnr1QvvNM3zLBni"
+  },
+  {
+   "group": "A-point",
+   "label": "0-off-curve | y = 2 (canonical) sign 0",
+   "signature": "2fa35JHShWVCnFJxrVhKB93afsezmCizNfhbgHWfcA6Mi6ZhyWSbZp6EdEyv6Vm66P6dvyFwUbaTuDfNd5eAgbGJ"
+  },
+  {
+   "group": "A-point",
+   "label": "0-off-curve | y = p + 2 (non-canonical) sign 0",
+   "signature": "4giCDP73JUmYzncJDrAMBpBp8YWWwYVNCKCSvgvWb52N3TpZniHhZN7z3eqfHK9trXhn6Kugf2bNnHX6VbMqk54H"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s canonical",
+   "signature": "56YNrxGZ7ef667ygs5jn16JEgXLeqng9CwqAxH2z7bKQTJYetdSGokuR2FciQ319M24c2bwykokPcLXzmSJiLnru"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s = 1",
+   "signature": "3x57rgWVikyrQiFjKCRguCAomjZLX1nKPZqsF5bENxF12c68Lc1D1LJg2LgCxjvTJX2xiZAn8gBZLbLJE6JYw7wm"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s = l - 1",
+   "signature": "3K4adeD2qQYCbHameXFmXywYRtpiMBAJLj3VqiJjqP5gmNxxdPjDSkZtdApfVpsrZ6io1knTDuqNYnxGVTXKMik2"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s = 0",
+   "signature": "4JVeaYZYW9vregitg39LEcEaLp8joWwqSyhkFfBqPb4A5CgM7rzbPAAmEGNEc4Na37omtKqBzs32T82bhgRMkDf4"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s = l",
+   "signature": "4DCPD21LEkTLEShW1kP8tv826655RaNKw7QyhAxVNFf6zoYYpXkvVoJgWUkUW2JK7ivTmyMjcnc7oYT8iG8sy9Fu"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s = l + 1",
+   "signature": "5PLBhTibVbutZhXAnVsu6xcWUKCtuae9BxLDiknHYzYmwQGbr1WzPwgm59H1w2xQT6BciuvhPpuG5cELysHnsGX8"
+  },
+  {
+   "group": "A-scalar",
+   "label": "s = 2^256 - 1",
+   "signature": "2Y48WchpeiDwxX2iXSqsMomjrQcHtK568Bs8QenYWsd4dcy3NJzCBHMT2VoqDfaKV1qwgmLba73UcE5VqXWAuPop"
+  },
+  {
+   "group": "A-split",
+   "label": "S_a, S_b distinct",
+   "signature": "5ungzoMAwnKbaYyvvRYJ3Q8CUH7yjefeAR6UhPc9G7osjthRFBvc4fuJk8Gn9mu6SqYW9ZeBVspCt8ryjsfb52JG"
+  },
+  {
+   "group": "A-split",
+   "label": "S_b == S_a",
+   "signature": "2ZAeJ11Kaz85Wfm9ytDZ199iMMtMihp9kPqTv9Sc4fYp3B5kQgySELz5mYyNXY6eojW2xXSroTMShXwPDon5GXeo"
+  },
+  {
+   "group": "A-split",
+   "label": "S_b == -S_a",
+   "signature": "4rnS6s9r1SFNmb8T1Gz6n7XwBYzmHkWreQiEwE4E65T6TXmKHQSWirC4t4Mpt45uXW7tkys7ZKyfZe9bmqJn9kK"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-nowrap s_a*G == S_a",
+   "signature": "3dSQTWD5B11yPdoVPvc54sjacm7nDj9qRH8D5EqNruH6EmFWXUN3DK9Z6zMGvBDX5aXn26p6ySatsYsyJwQw2Urx"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-nowrap s_b*G == S_b",
+   "signature": "2FruU3knEzwFcFAKHjV5tW7ys5sBGfh2cBihPZRnauCNXZWgo5YjUtyWsYEp69UaYkgzf4na18WZjqRHSnz1eft1"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-nowrap (s_a+s_b mod l)*G == S_a+S_b",
+   "signature": "5qND1uVGHznV7b1oFkCftKj2pEUQR6UF8GBpgxJfB2hVTjtvVRGjQCc5jgozxgNvkKdWiYeAvhANwYVbssbr1xea"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-nowrap split S_a != +-S_b",
+   "signature": "4HarYgQK1jM2Naqqu352hYm3H2yc5v9LGhtsfYH9HPMwnCqJLmBZrELSNERN2MmiytR4moQeBFV4jTCtasitXd33"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-nowrap on-chain add(S_a, S_b) == S_sum",
+   "signature": "JeWf3ty88b6GUj4q69vbukRfF1SWNurY4UNZVZpD2uHehAJfFKiZVcoo7sSTbnRJaTimxRmGaRtAX5MHwpDowRn"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-wrap s_a*G == S_a",
+   "signature": "2msCSkh68j6Xh3tcqHuCKFxzHmWgsid8vwQEmQ9S8NWWvPLdTRcTb7GUkvvsPdu49Ae6hJNFAvG4YsZcKb2qHabH"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-wrap s_b*G == S_b",
+   "signature": "wAKC6ajrgN2WZE61BHrxfvCSBGycC5tep9uGg14GozGY9tZDmfChuXsJDUNwu7bkXiVdVPze752iMgUciNGnB4N"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-wrap (s_a+s_b mod l)*G == S_a+S_b",
+   "signature": "5MASsoQYBVWrsaHMyBoW3tNzrCVLUE4yEzKXEqNaoZ5jkEnbSNkN68cf4yvArR8Yqkj6inem3XPKpCUFmmR1btGi"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-wrap split S_a != +-S_b",
+   "signature": "gDb7aLn44pvvSjgv79SW7ZrzWt15WLBpgxk6yF75KmjdPYGLS8m5mfTHi6R94Na64vcsnyD6bT3Kycf9GB9YWes"
+  },
+  {
+   "group": "A-shared",
+   "label": "ks1-split-wrap on-chain add(S_a, S_b) == S_sum",
+   "signature": "3XgZTHtwmBpSnkx2eJM67JSx4L5aSt7VKtnwKQ39KpqDw97Sy1ciYoSynksauo2P89L9riexX8Edxn75ebmFYF95"
+  },
+  {
+   "group": "A-shared",
+   "label": "negative: add(S_a, S_b) of ks1-split-nowrap vs S_sum of ks1-split-wrap",
+   "signature": "62jD6VXrahepisLjCfLUkoesBy6cFYQ85pQHZfmXxKi24C8xvgdyTMewWFB7gURr4ugRnZoHwh38eCjYFVYaNtTy"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[1, 2]",
+   "signature": "2nNB82UmcExEJCNYyRKeyP9Z4qp8bViWicq8iWeQu2ZzYmFMq8QMRC6TkNRWtYX2cXZ3LzQXsrweE8qd5dhZZxrw"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[1, 2]",
+   "signature": "31UfoTaVCik8uXMLQxzLLPfPbxHRT8LSWCxq6MfqmKke8kEMWNyLr7EbRkPAijUovN4XPBDDBxUwPJ5doPQrr9ZD"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[1, 2, 3, 4]",
+   "signature": "4nXqoqKChzttDHAvnrgrKUyqToDFkqCVenjL58f6maAgfzj4Qwf8LosmT6g9B7HANya4M3bxgkdezwP1uXhULiTu"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[1, 2, 3, 4]",
+   "signature": "62LmX3yPN9EZM8yVKVRSjMurxU5nJf1F83uTCkyjsrF15DzmF898YFJELHaEWhsWbPR9tuYorBf53eW61uWBAQf1"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[0, 0]",
+   "signature": "2Cf1bB5oZg9e2qbg6GNZmJaqpFGPYp7tregFVrfS2vpP2MjCKFopWw66QFCB1S4cGEhjnZcZerXVVZ4sM4rYt3Zw"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[0, 0]",
+   "signature": "2unUuWp5xX5DnFvtczZFBhNGNm1GSBD5MzKK5E8kgn6i6KrCLgxc4pnbmqSV72iT2HrXBpkDMk3pFKy1d6hmeopV"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[r-1, r-1]",
+   "signature": "3qPkss29gJBYyuRzdmkkWdsvwTdZWCuwve1fVhQSn7BgSg3wXeQqongP3x2KumHH8DD2dUiNFevf1fUpLQMznbgS"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[r-1, r-1]",
+   "signature": "cAT3cdzLcmzAL1aXPUUuGzprYbJm9v8kLCEY25eiijchxkr3PJcDVs2FduZwmvStpHrYA3GiTmCotBKe1JzZdrt"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[DOMAIN_PK, 1]",
+   "signature": "4RN8qmghsCGQq794DojQSBB7kNutbz6eLGMQCnfHHnsqJiVq2XqwKaBrEBY1GrJgJxUubDrAycCiAuzXS5GEYQw9"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[DOMAIN_PK, 1]",
+   "signature": "4QCmYbn83aWpbXrVeWm8w1jK471WfTZEHMQuGJJh47K5TPWX3ZSXgEN6YwTEQxVbojMYscurXzF2ENwSgCvTVnL1"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[DOMAIN_CM, 1, 2, 3]",
+   "signature": "41fdP7Xpbr9CGUdBRR81Vos1PkBv7c3PsPjtn7Dvrq66P52Lqr4CPoCiSC3V7Ye2LHpjbRw16BbuHbHhsgFmp7t9"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[DOMAIN_CM, 1, 2, 3]",
+   "signature": "4NeN7H4ZHrNoAeuPrNrFRKV19zuCgM2wNvpyGtiDjJU3xpZJ3MegMuZP1aEjsa11tKgafgrHS3gfrVefMVNPZE8T"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[DOMAIN_REAL_NF, 1, 2, 3]",
+   "signature": "5KveLXyD4MNUq2vpefQrNQc6QbrWZQYf8JWAxPDoe1VgPkQZDiHLYQGAjQZ6NWiV2EqKvg8qyVwRP1nCTLnsm3XP"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[DOMAIN_REAL_NF, 1, 2, 3]",
+   "signature": "5RMutiFBkaDBTz4ngTS1ZkHEj2xt4WvnW2MRZ17MKWWTpHU9h4fsfRThdKKA4JvUrxaAvhPcnUH6JiK7QfPBpX5t"
+  },
+  {
+   "group": "B-poseidon-BE",
+   "label": "[DOMAIN_DUMMY_NF, 1]",
+   "signature": "4fMqSrwJxMMuLGmXh9rvAW4LhugrzqMv1tPPqoevVxN21tLoJd6PJTNpPnSxL7CgdXY7oZ2ECyDbi8LbTsQXjcWt"
+  },
+  {
+   "group": "B-poseidon-LE",
+   "label": "[DOMAIN_DUMMY_NF, 1]",
+   "signature": "5wZhxtLzXGiMfhRWQaqqzAifHLcRLzvNXvCQKQ1pLLjz4qWXAdvS8Ev8CdHoD8iq5X4CvWxAMdEZTJcjJ45Ua9FY"
+  },
+  {
+   "group": "B-poseidon-invalid",
+   "label": "[r, 1] (input == r)",
+   "signature": "2DBTUKwu4xUtdQgu8BTgSsnZHqLz4zYo6NN8owXXcCn9Yr3CatGMWevP8nZMXM5fXSywyiiBKx8u4YLL6KJAyw3J"
+  },
+  {
+   "group": "B-poseidon-invalid",
+   "label": "[2^256-1, 1]",
+   "signature": "scDZA4uEGJjMawVVFsoK9WDdKXDiD3wJgyaeBmheGCooqzXpvRbk3PFCSuekYTXkpN92Bs4qk7oEQwP7MUKKzvq"
+  },
+  {
+   "group": "B-poseidon-invalid",
+   "label": "[1 as 31 bytes, 2]",
+   "signature": "DaygTh7BVkWdnxykUKtidrvsFvG239bzDNA1nB9vJqPMTzkwSo1HAhtMk7R3gidW7g9vkMjXu9VHtSqJsEWdpbj"
+  },
+  {
+   "group": "B-poseidon-invalid",
+   "label": "[1 as 33 bytes, 2]",
+   "signature": "2oJ3qdTzBVttTF4sdvc7bijjEDeV1Nf5q61yRP9NXDupVstt2z8yKK667Hf2knWPbSSoxUUnex9bx8HwriH2qnVJ"
+  },
+  {
+   "group": "B-poseidon-invalid",
+   "label": "[] (empty)",
+   "signature": "5FGrpEfqFFysY2TW9mwwEbsEwD4dybPVKSzy6EsKiAnF5h5F5xf4UyMXzWJQP6cYG6f6gX7Msp4tCQLB7RxD2q13"
+  },
+  {
+   "group": "C-groth16",
+   "label": "1 valid proof + 7 canonical inputs",
+   "signature": "5vQfwt8CT2YTkmjRZUEb3GqVk2PNT2PChqdVPLBCEhtRPi6jVDuFUet9YeRBEWtu4RSGncTdY4W6JkLBvoB1xN6P"
+  },
+  {
+   "group": "C-groth16",
+   "label": "2 mutated public input (cm_0 lsb flip)",
+   "signature": "3AeWDuisxTWVmehuYuRSgUdbsKREMyAKfcKz8JViMLn55aTWKxKxNHPYw1ArhStZ1TWfAowKHYEzch1pE4f7bwD9"
+  },
+  {
+   "group": "C-groth16",
+   "label": "3a mutated proof byte (C x lsb)",
+   "signature": "5CzsnGa3r74VaecbWToRD4fAZs8azGrp1tzBKAFCav4wZabbxfiPHKaGx9XwpvigRG8BBA5ksg9Mxrq2tEDauDuU"
+  },
+  {
+   "group": "C-groth16",
+   "label": "3b mutated proof byte (-A sign flag -> +A)",
+   "signature": "XBQ8jSnLU9e224b61ULbnFFNfbCJx5hSww8L933b1EbZTVXmUTzitZdJG5gCr3C9k74VEw9dYwS3RH7CAY1SjvK"
+  },
+  {
+   "group": "C-groth16",
+   "label": "6 (A, -B, C): -B byte0 bit7 set -> must verify",
+   "signature": "2Y8pPGyg6HSLPgRE6L6jRxdfJNgyLvgBCJsRZiECWXZwuAsPvG81miTqJEpJgvSkUStr9g1YjmZPmSJZMFggZUz1"
+  },
+  {
+   "group": "C-groth16",
+   "label": "7 (A, -B, C) with byte0 bit7 cleared (= B)",
+   "signature": "2vTTt1981XDaBmKKb3WgcbVf99YetmoQHcCbZ1X33Z5hjeZbRwhurd8AsA6uobwaaFNg1zKfXm3jN77uqbVN8Ann"
+  },
+  {
+   "group": "C-groth16",
+   "label": "8 (A, -B, C) with flag moved to G2 byte 32",
+   "signature": "4787KiGnACDHVScswh4Xedxgev8moK5xjitgVZC9pCpxYcjeXs3ycAQF97r3nTydCw7Hw6MNNpxjFqNQQmAfrMmR"
+  },
+  {
+   "group": "C-groth16",
+   "label": "4 wrong verifying key (zkey B)",
+   "signature": "3ynfuctGLJc2NbQ3tLNreahTXmqoHEbmtqiuG4kBY4rgdxr9cQ4sW1qXo4MZRWiKRds3hT9j9J1qF4nkFfzQV9cE"
+  },
+  {
+   "group": "C-groth16",
+   "label": "5a nf_0 + r alias, NO < r guard (record behaviour)",
+   "signature": "61qnhVBpVcW84ATFa8RHw83dWFSHJ94NTKDJW1jgFHugd77MdrVvZQz3VpYgYPK8tdz29vkxVGnVdsczK2HEa9y4"
+  },
+  {
+   "group": "C-groth16",
+   "label": "5b nf_0 + r alias, WITH < r guard",
+   "signature": "BFeu13Cshh5UAKu8bWf5rGkzs5od5ardb97pAqSU5UC2w9NhyLhr94mdKs9cQTc2wA3BcfLrc92KFreWTRwh9w7"
+  },
+  {
+   "group": "D-composite",
+   "label": "composite transact (pair insert, 32 Poseidon) @ CU limit 280000",
+   "signature": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR"
+  },
+  {
+   "group": "D-composite",
+   "label": "composite transact (leaf-by-leaf insert, 64 Poseidon) reference",
+   "signature": "GFgamv6Mx2zE5LD2jLTbHJqAKBdTH29zWoQ7gM7uSkLmS7sMPA1W16sXqwgK91udcnxZbeiPLvuWTtG3S2YwcDd"
+  }
+ ],
+ "point_matrix": [
+  {
+   "category": "1-canonical",
+   "expect_accept": true,
+   "label": "P = s*G",
+   "note": "prime-order canonical point",
+   "point_hex": "1262b5422e47eb53c4d03d3229a82b4c33fa406c3ed5039f24e65de5d1f9cf59"
+  },
+  {
+   "category": "1-canonical",
+   "expect_accept": true,
+   "label": "P2 = s2*G",
+   "note": "second prime-order canonical point",
+   "point_hex": "02461487e3aa891b2777b80b409477f5b29428c9b009084d67d69418736f1680"
+  },
+  {
+   "category": "1-canonical",
+   "expect_accept": true,
+   "label": "G (basepoint)",
+   "note": "Ed25519 basepoint",
+   "point_hex": "5866666666666666666666666666666666666666666666666666666666666666"
+  },
+  {
+   "category": "2-identity",
+   "expect_accept": false,
+   "label": "O",
+   "note": "identity 0x01 0x00..0x00",
+   "point_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "1*T8 (order 8)",
+   "note": "non-identity E[8] point",
+   "point_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "2*T8 (order 4)",
+   "note": "non-identity E[8] point",
+   "point_hex": "0000000000000000000000000000000000000000000000000000000000000080"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "3*T8 (order 8)",
+   "note": "non-identity E[8] point",
+   "point_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "4*T8 (order 2)",
+   "note": "non-identity E[8] point",
+   "point_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "5*T8 (order 8)",
+   "note": "non-identity E[8] point",
+   "point_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "6*T8 (order 4)",
+   "note": "non-identity E[8] point",
+   "point_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "category": "3-torsion",
+   "expect_accept": false,
+   "label": "7*T8 (order 8)",
+   "note": "non-identity E[8] point",
+   "point_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+  },
+  {
+   "category": "4-mixed",
+   "expect_accept": false,
+   "label": "s*G + 1*T8 (order 8)",
+   "note": "mixed-order point",
+   "point_hex": "cec81f65c262388929b2be936801aa9752be8280732b74d7a1acc6d794dbdd8f"
+  },
+  {
+   "category": "4-mixed",
+   "expect_accept": false,
+   "label": "s*G + 2*T8 (order 4)",
+   "note": "mixed-order point",
+   "point_hex": "653e644b642b4da16143e93ec7fb34855b11024f0a9aa7306537e272a626c9b7"
+  },
+  {
+   "category": "4-mixed",
+   "expect_accept": false,
+   "label": "s*G + 4*T8 (order 2)",
+   "note": "mixed-order point",
+   "point_hex": "db9d4abdd1b814ac3b2fc2cdd657d4b3cc05bf93c12afc60db19a21a2e0630a6"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 0 sign 0",
+   "note": "small-order alias; canonical re-encoding 0000000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 0 sign 1",
+   "note": "small-order alias; canonical re-encoding 0000000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 1 sign 0",
+   "note": "small-order alias; canonical re-encoding 0100000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 1 sign 1",
+   "note": "small-order alias; canonical re-encoding 0100000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 3 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0300000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 3 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0300000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 4 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0400000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 4 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0400000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 5 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0500000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 5 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0500000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 6 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0600000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 6 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0600000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 9 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0900000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 9 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0900000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 10 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0a00000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 10 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0a00000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 14 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0e00000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 14 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0e00000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 15 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 0f00000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 15 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 0f00000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 16 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 1000000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 16 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 1000000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 18 sign 0",
+   "note": "mixed-order alias; canonical re-encoding 1200000000000000000000000000000000000000000000000000000000000000",
+   "point_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  },
+  {
+   "category": "5-noncanonical-y",
+   "expect_accept": false,
+   "label": "y = p + 18 sign 1",
+   "note": "mixed-order alias; canonical re-encoding 1200000000000000000000000000000000000000000000000000000000000080",
+   "point_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "6-negzero-x",
+   "expect_accept": false,
+   "label": "y = 1, sign 1 (-0 identity)",
+   "note": "x = 0 with sign bit set",
+   "point_hex": "0100000000000000000000000000000000000000000000000000000000000080"
+  },
+  {
+   "category": "6-negzero-x",
+   "expect_accept": false,
+   "label": "y = p - 1, sign 1 (-0 order 2)",
+   "note": "x = 0 with sign bit set",
+   "point_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+   "category": "0-off-curve",
+   "expect_accept": false,
+   "label": "y = 2 (canonical) sign 0",
+   "note": "off-curve: (y^2 - 1)/(d y^2 + 1) is a non-square",
+   "point_hex": "0200000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "category": "0-off-curve",
+   "expect_accept": false,
+   "label": "y = p + 2 (non-canonical) sign 0",
+   "note": "off-curve: (y^2 - 1)/(d y^2 + 1) is a non-square",
+   "point_hex": "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  }
+ ],
+ "scalar_cases": [
+  {
+   "S_hex": "1262b5422e47eb53c4d03d3229a82b4c33fa406c3ed5039f24e65de5d1f9cf59",
+   "expect_accept": true,
+   "label": "s canonical",
+   "note": "s in [1, l-1]",
+   "s_le_hex": "ff80c082071593a99f4b17597128c3df324e54908046fd19b5343d73f0130b0c"
+  },
+  {
+   "S_hex": "5866666666666666666666666666666666666666666666666666666666666666",
+   "expect_accept": true,
+   "label": "s = 1",
+   "note": "lower bound",
+   "s_le_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "S_hex": "58666666666666666666666666666666666666666666666666666666666666e6",
+   "expect_accept": true,
+   "label": "s = l - 1",
+   "note": "upper bound; S = -G",
+   "s_le_hex": "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+  },
+  {
+   "S_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+   "expect_accept": false,
+   "label": "s = 0",
+   "note": "zero scalar MUST be rejected",
+   "s_le_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "S_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+   "expect_accept": false,
+   "label": "s = l",
+   "note": "s >= l MUST be rejected",
+   "s_le_hex": "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+  },
+  {
+   "S_hex": "5866666666666666666666666666666666666666666666666666666666666666",
+   "expect_accept": false,
+   "label": "s = l + 1",
+   "note": "s >= l alias of 1",
+   "s_le_hex": "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+  },
+  {
+   "S_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+   "expect_accept": false,
+   "label": "s = 2^256 - 1",
+   "note": "max 256-bit value",
+   "s_le_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  }
+ ],
+ "torsion": [
+  {
+   "hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+   "k": 1,
+   "order": 8
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000080",
+   "k": 2,
+   "order": 4
+  },
+  {
+   "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+   "k": 3,
+   "order": 8
+  },
+  {
+   "hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "k": 4,
+   "order": 2
+  },
+  {
+   "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+   "k": 5,
+   "order": 8
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "k": 6,
+   "order": 4
+  },
+  {
+   "hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+   "k": 7,
+   "order": 8
+  }
+ ],
+ "poseidon": {
+  "domains": {
+   "DOMAIN_CM": {
+    "bits": 253,
+    "sha256_ge_r": true,
+    "sha256_hex": "49d8e2e92ce8933fb9a3e8376c33001ea270de38e7c50b049fd356a83fc3a4c0",
+    "tag": "parnote-cm-v3",
+    "value_be_hex": "197494764bb6f3160153a280eab1a7c17a3cf5f06e0b9a735bf161144fc3a4bf",
+    "value_dec": "11513800121802666975354230168902165664082228291459527094859439155839349531839"
+   },
+   "DOMAIN_DUMMY_NF": {
+    "bits": 253,
+    "sha256_ge_r": true,
+    "sha256_hex": "41bab6539e2276169984bdeea7547484a11d842bf5b21aaa7a5102437f0ca048",
+    "tag": "parnote-dummy-nf-v3",
+    "value_be_hex": "115667e0bcf0d5ece134783825d31c2778e99be37bf8aa19366f0caf8f0ca047",
+    "value_dec": "7841984212286027396353563808500849550997737055898971683868706410098051555399"
+   },
+   "DOMAIN_PK": {
+    "bits": 252,
+    "sha256_ge_r": false,
+    "sha256_hex": "0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6d",
+    "tag": "parnote-pk-v3",
+    "value_be_hex": "0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6d",
+    "value_dec": "4591805041355762496650116297384147928984731568903694025355978384193968175981"
+   },
+   "DOMAIN_REAL_NF": {
+    "bits": 252,
+    "sha256_ge_r": true,
+    "sha256_hex": "ce4049550432c765592c5e6627af0028f04a330ae577f19cccb62d1ad9c63b11",
+    "tag": "parnote-real-nf-v3",
+    "value_be_hex": "0caf0f897f6c46be77eb478c21a99eb44f7a91e8fe922f57bd2e56cb19c63b0d",
+    "value_dec": "5737059652462512522458700309314953076077344782189733311265412933981078698765"
+   }
+  },
+  "vectors": [
+   {
+    "expected_be_hex": "115cc0f5e7d690413df64c6b9662e9cf2a3617f2743245519e19607a4417189a",
+    "expected_le_hex": "9a1817447a60199e51453274f217362acfe962966b4cf63d4190d6e7f5c05c11",
+    "inputs_be_hex": [
+     "0000000000000000000000000000000000000000000000000000000000000001",
+     "0000000000000000000000000000000000000000000000000000000000000002"
+    ],
+    "label": "[1, 2]"
+   },
+   {
+    "expected_be_hex": "299c867db6c1fdd79dcefa40e4510b9837e60ebb1ce0663dbaa525df65250465",
+    "expected_le_hex": "65042565df25a5ba3d66e01cbb0ee637980b51e440face9dd7fdc1b67d869c29",
+    "inputs_be_hex": [
+     "0000000000000000000000000000000000000000000000000000000000000001",
+     "0000000000000000000000000000000000000000000000000000000000000002",
+     "0000000000000000000000000000000000000000000000000000000000000003",
+     "0000000000000000000000000000000000000000000000000000000000000004"
+    ],
+    "label": "[1, 2, 3, 4]"
+   },
+   {
+    "expected_be_hex": "2098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b64864",
+    "expected_le_hex": "6448b64684ee39a823d5fe5fd52431dc81e4817bf2c3ea3cab9e239efbf59820",
+    "inputs_be_hex": [
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "label": "[0, 0]"
+   },
+   {
+    "expected_be_hex": "2c6bd813a6338781378d8706cb82fd4216ab52b752ccd41564d7b98756a6e0fb",
+    "expected_le_hex": "fbe0a65687b9d76415d4cc52b752ab1642fd82cb06878d37818733a613d86b2c",
+    "inputs_be_hex": [
+     "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000",
+     "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000"
+    ],
+    "label": "[r-1, r-1]"
+   },
+   {
+    "expected_be_hex": "3035bef2f8814e7858e52991e7e194b5fa6f3ff4621f1301ba66ffab56bea429",
+    "expected_le_hex": "29a4be56abff66ba01131f62f43f6ffab594e1e79129e558784e81f8f2be3530",
+    "inputs_be_hex": [
+     "0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6d",
+     "0000000000000000000000000000000000000000000000000000000000000001"
+    ],
+    "label": "[DOMAIN_PK, 1]"
+   },
+   {
+    "expected_be_hex": "300875019e7d3ee41ed8d53de90c955508cf71ee3a6fa34dd8159d2a31534758",
+    "expected_le_hex": "584753312a9d15d84da36f3aee71cf0855950ce93dd5d81ee43e7d9e01750830",
+    "inputs_be_hex": [
+     "197494764bb6f3160153a280eab1a7c17a3cf5f06e0b9a735bf161144fc3a4bf",
+     "0000000000000000000000000000000000000000000000000000000000000001",
+     "0000000000000000000000000000000000000000000000000000000000000002",
+     "0000000000000000000000000000000000000000000000000000000000000003"
+    ],
+    "label": "[DOMAIN_CM, 1, 2, 3]"
+   },
+   {
+    "expected_be_hex": "10974b6148f4e37c63be0c526d1daeed21f4de6c554c823dfa35d309a864d9c4",
+    "expected_le_hex": "c4d964a809d335fa3d824c556cdef421edae1d6d520cbe637ce3f448614b9710",
+    "inputs_be_hex": [
+     "0caf0f897f6c46be77eb478c21a99eb44f7a91e8fe922f57bd2e56cb19c63b0d",
+     "0000000000000000000000000000000000000000000000000000000000000001",
+     "0000000000000000000000000000000000000000000000000000000000000002",
+     "0000000000000000000000000000000000000000000000000000000000000003"
+    ],
+    "label": "[DOMAIN_REAL_NF, 1, 2, 3]"
+   },
+   {
+    "expected_be_hex": "09891ce6478efe87d77ddaf6800f8f6272e45b9c06e4ffbb14db4f762de39c61",
+    "expected_le_hex": "619ce32d764fdb14bbffe4069c5be472628f0f80f6da7dd787fe8e47e61c8909",
+    "inputs_be_hex": [
+     "115667e0bcf0d5ece134783825d31c2778e99be37bf8aa19366f0caf8f0ca047",
+     "0000000000000000000000000000000000000000000000000000000000000001"
+    ],
+    "label": "[DOMAIN_DUMMY_NF, 1]"
+   }
+  ]
+ },
+ "composite": {
+  "adapter_data_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+  "ct_hash_hex": "af3bd50b0228278f571faa65be96727f89fb46d7e178b63edfb6b8a4560b51a2",
+  "ct_hex": "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0",
+  "depositor_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+  "empty_root_be_hex": "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9",
+  "expected_new_root_be_hex": "1bcddbca9b491b6552ce1132e85db64fa98cb9e3dc0d472c6b875a37490b31a7",
+  "ext_sha256_full_hex": "9192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af9c",
+  "fee": 5000,
+  "fee_recipient_hex": "301b3c23c7d2427ce1dd520f0054c6a1c35990f98b15d0fae3cf066f9dc20151",
+  "flags": 1,
+  "leaf_index": 0,
+  "nf_0_leaf_index_ground": 0,
+  "nf_0_lt_2^254_minus_r": true,
+  "nf_0_plus_r_be_hex": "3d0fb52f0b3e55a41c989ab2918bbdfbea2d9baa7c84496ab966dfd52c901676",
+  "program_id": "AYp17WttCZX6SKiXuY5DH91653Mt41WDNL9mmXz7xTCg",
+  "program_id_hex": "8ddf552a6098139ea10dc7a43aaa20d54a80e475e909ef144964d4bfbea72f65",
+  "public_in": 0,
+  "public_out": 1000000000,
+  "publics_be_hex": {
+   "cm_0": "2ef09df84189d8c477083300f694ea34b30f975fb425ab4a43bb4ca76ffe1aa0",
+   "cm_1": "0cc3c91b7bc6a9330b2b4f1522937aad3ac8defbbba23c7eee5e19f851a07fe8",
+   "ext_hash": "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af",
+   "nf_0": "0cab66bc2a0cb57a644854fc100a659ec1f9b36202cad8d97584ea413c901675",
+   "nf_1": "19b4600f52b696896ba4c65ce7b79e48a990f2f8e09801e04a7fac12c001d2f0",
+   "packed_amounts": "00000000000000000000000000001388000000003b9aca000000000000000000",
+   "root": "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9"
+  },
+  "recipient_hex": "368c1216473ed8c33a62bc6d8546806c6874105106fc14fa935ac7724abb8e1c"
+ },
+ "groth16": {
+  "proof_compressed_128_hex": "8620c663510f6b3a1dc5ad2e2c38cbac34b37734a17d8eed9691133542f0a6760faaef6934a07e234047ed1e36cdc39714fb2d25c664d3c6467570feda91980714aea9117c302b52ad76a52a141183c9e26b0a33ecf716a08bcabe63264041df28ae70173318386179b99cfbc1195b8162fbe0ca57c0ac2c11a2814c36b054f1",
+  "alt_a_negb_c_proof_128_hex": "0620c663510f6b3a1dc5ad2e2c38cbac34b37734a17d8eed9691133542f0a6768faaef6934a07e234047ed1e36cdc39714fb2d25c664d3c6467570feda91980714aea9117c302b52ad76a52a141183c9e26b0a33ecf716a08bcabe63264041df28ae70173318386179b99cfbc1195b8162fbe0ca57c0ac2c11a2814c36b054f1",
+  "publics_be_hex": [
+   "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9",
+   "0cab66bc2a0cb57a644854fc100a659ec1f9b36202cad8d97584ea413c901675",
+   "19b4600f52b696896ba4c65ce7b79e48a990f2f8e09801e04a7fac12c001d2f0",
+   "2ef09df84189d8c477083300f694ea34b30f975fb425ab4a43bb4ca76ffe1aa0",
+   "0cc3c91b7bc6a9330b2b4f1522937aad3ac8defbbba23c7eee5e19f851a07fe8",
+   "00000000000000000000000000001388000000003b9aca000000000000000000",
+   "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af"
+  ],
+  "flag_bits": {
+   "b_byte0": "0x0f",
+   "c_byte0": "0x28",
+   "neg_a_byte0": "0x86"
+  },
+  "vk_snarkjs": {
+   "protocol": "groth16",
+   "curve": "bn128",
+   "nPublic": 7,
+   "vk_alpha_1": [
+    "5804276218414991655649965209093590343693345150473757030348660348804716709744",
+    "13247563772516442106162224149732461930127856981613425209457375040258441725701",
+    "1"
+   ],
+   "vk_beta_2": [
+    [
+     "15904532344716131866872864153783873818056012063251013023616615635865179707088",
+     "7628637781878868463559568733042093619265736750488717351242642130900292002472"
+    ],
+    [
+     "10616528270743132349480729108953145459657563126108618219768190327648532470952",
+     "3670780411276416546822635580399215888207005930569195952018051592895549764845"
+    ],
+    [
+     "1",
+     "0"
+    ]
+   ],
+   "vk_gamma_2": [
+    [
+     "10857046999023057135944570762232829481370756359578518086990519993285655852781",
+     "11559732032986387107991004021392285783925812861821192530917403151452391805634"
+    ],
+    [
+     "8495653923123431417604973247489272438418190587263600148770280649306958101930",
+     "4082367875863433681332203403145435568316851327593401208105741076214120093531"
+    ],
+    [
+     "1",
+     "0"
+    ]
+   ],
+   "vk_delta_2": [
+    [
+     "1095197184269966481167249905826016737279583112744609479680728295688271157542",
+     "10258141751773632825826120433522627452592018561665941143790617262896581019830"
+    ],
+    [
+     "16350283209371558455322410314507435425452449257172892559814646677669861816361",
+     "9456115401901285963851669886773378390827574602564809829235146885216038804125"
+    ],
+    [
+     "1",
+     "0"
+    ]
+   ],
+   "vk_alphabeta_12": [
+    [
+     [
+      "12276603083548061072167845121711994948026690190193266453619784468050599509487",
+      "20796054341152578453405970333977612678083852799778228866833169377954789023647"
+     ],
+     [
+      "8482026975748231602098214342457884224314516643672513554511551854942724439778",
+      "12648775163183838270058910745792457652404817483029398236530244560896493941591"
+     ],
+     [
+      "9935700752652272000717928195245969099648215445431689617618631917157341479964",
+      "4308759654742025633059889200705382838155685380327072733264527122109881017532"
+     ]
+    ],
+    [
+     [
+      "3657018740963870745708627956806920785127411059263382539612196094288903863350",
+      "19896391856823564153761359623281399400576502114242109573592682225045928268973"
+     ],
+     [
+      "6043418868307527132073091904455790223800639029102778919423535364692176209148",
+      "12692215180401343024502106409737602240086263308023299322446157568859037936928"
+     ],
+     [
+      "19164435891509774638771757542064682096963448902859419530793626329280277631824",
+      "17136022664421884477073817471403373906333761885364478849983269153371562249213"
+     ]
+    ]
+   ],
+   "IC": [
+    [
+     "4294225715960116481927023435472512756009263010240197844841786698869917828847",
+     "21551418912184519599410405887802178484028319390507037386069146915585221304684",
+     "1"
+    ],
+    [
+     "9807024897242517339238180596858910180068490390916430796508072920129125168781",
+     "5681913641974330841116248909191952724678349856392054125165223321213030344008",
+     "1"
+    ],
+    [
+     "18314385022234767464133478233868370190561096317352664660850373313706353740888",
+     "9910298857222230028168326381952902606049137247695268417409100062235129408222",
+     "1"
+    ],
+    [
+     "11693968485740805492404099154895066067735520712031675501909565968726998234721",
+     "10955543627621428860465828332884990184634596635626282679331988192220628356575",
+     "1"
+    ],
+    [
+     "17566120952164406335597803547639624404412993928801246413532309482683966765963",
+     "20603002989958820370454703715058482201748421404893916744129704529419602501571",
+     "1"
+    ],
+    [
+     "2477171013627374770349145980109213494547359634521540174664655775815078698435",
+     "18899253139828638596486873891578340497259897672822529821020388679694193300880",
+     "1"
+    ],
+    [
+     "21573577366763861629478984539464033691122811854784428551684638018142372065924",
+     "15216232174586587239061668818941232920426759793841226672236615636061610075607",
+     "1"
+    ],
+    [
+     "15004755304970239693241862124738952257942439675855495649855080347154586125445",
+     "21391687105199270128030531775401675863806972240347015534758060084441473021768",
+     "1"
+    ]
+   ]
+  }
+ }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "parnote-spec-ref-state-machine"
+version = "3.0.0"
+edition = "2024"
+license = "CC0-1.0"
+publish = false
+description = "Parnote v3 spec: pure-Rust reference state machines for parnote-pool and parnote-escrow-ed25519 (zero crypto dependencies)"
+
+# Host-only crate, isolated from any future programs/* SBPF workspace.
+[workspace]
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.7.0"

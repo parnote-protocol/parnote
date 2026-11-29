@@ -1,0 +1,4011 @@
+{
+  "name": "Parnote v3 test vectors",
+  "spec_version": "v3",
+  "status": "FROZEN",
+  "license": "CC0-1.0",
+  "generated_by": "spec/vectors/gen/gen_vectors.mjs (independent JavaScript generator; never the Rust verifier)",
+  "verified_by": [
+    "spec/ref-vectors (Rust: sha2, sha3, curve25519-dalek, light-poseidon, ark-groth16)",
+    "spec/vectors/gen/xcheck_vectors.py (CPython standard library; every vector that lists python-script provenance)"
+  ],
+  "provenance_rule": "Every vector lists at least one independent source: a KS1 Solana Devnet transaction signature (ks1-devnet-tx), a KS2 stock wallet2 transcript (ks2-wallet2), the JavaScript generator (node-script), the Python cross-checker (python-script), or snarkjs (snarkjs-groth16). No vector is generated and asserted by the same Rust crate.",
+  "encoding": {
+    "bn254_scalar": "32-byte big-endian, canonical (< r)",
+    "ed25519_scalar": "32-byte little-endian, canonical (< l)",
+    "ed25519_point": "32-byte compressed Edwards-Y (RFC 8032), canonical",
+    "integers": "decimal strings (u64/i64 exceed JSON safe integers)",
+    "solana_pubkey": "32 bytes hex, base58 where given"
+  },
+  "constants": {
+    "r_bn254_dec": "21888242871839275222246405745257275088548364400416034343698204186575808495617",
+    "r_bn254_be_hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001",
+    "ed25519_l_dec": "7237005577332262213973186563042994240857116359379907606001950938285454250989",
+    "ed25519_l_le_hex": "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+    "ed25519_p_dec": "57896044618658097711785492504343953926634992332820282019728792003956564819949",
+    "tvl_start_lamports": "100000000000",
+    "tvl_end_lamports": "10000000000000",
+    "tvl_ramp_seconds": "7776000",
+    "min_claim_window_s": "1200",
+    "min_refund_window_s": "1200",
+    "escrow_retention_s": "2592000",
+    "ct_len": 89,
+    "root_history_len": 4096,
+    "tree_depth": 32,
+    "test_pool_program_id_rule": "SHA256(\"parnote-gate0-test-pool-program-id-v3\")",
+    "test_pool_program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+    "test_escrow_program_id_rule": "SHA256(\"parnote-gate0-test-escrow-program-id-v3\")",
+    "test_escrow_program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+    "test_key_rule": "Test account keys are SHA256(ascii(label)) for the labels \"parnote-gate0-test-*\"; they are test constants, not real accounts."
+  },
+  "vectors": [
+    {
+      "id": "domain.DOMAIN_PK",
+      "family": "domain_constant",
+      "description": "DOMAIN_PK = BigEndian(SHA256(ascii(\"parnote-pk-v3\"))) mod r_BN254, 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4RN8qmghsCGQq794DojQSBB7kNutbz6eLGMQCnfHHnsqJiVq2XqwKaBrEBY1GrJgJxUubDrAycCiAuzXS5GEYQw9",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_PK, 1]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "tag": "parnote-pk-v3"
+      },
+      "expected": {
+        "sha256_be_hex": "0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6d",
+        "sha256_ge_r": false,
+        "value_be_hex": "0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6d",
+        "bit_length": 252
+      }
+    },
+    {
+      "id": "domain.DOMAIN_CM",
+      "family": "domain_constant",
+      "description": "DOMAIN_CM = BigEndian(SHA256(ascii(\"parnote-cm-v3\"))) mod r_BN254, 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "41fdP7Xpbr9CGUdBRR81Vos1PkBv7c3PsPjtn7Dvrq66P52Lqr4CPoCiSC3V7Ye2LHpjbRw16BbuHbHhsgFmp7t9",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_CM, 1, 2, 3]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "tag": "parnote-cm-v3"
+      },
+      "expected": {
+        "sha256_be_hex": "49d8e2e92ce8933fb9a3e8376c33001ea270de38e7c50b049fd356a83fc3a4c0",
+        "sha256_ge_r": true,
+        "value_be_hex": "197494764bb6f3160153a280eab1a7c17a3cf5f06e0b9a735bf161144fc3a4bf",
+        "bit_length": 253
+      }
+    },
+    {
+      "id": "domain.DOMAIN_REAL_NF",
+      "family": "domain_constant",
+      "description": "DOMAIN_REAL_NF = BigEndian(SHA256(ascii(\"parnote-real-nf-v3\"))) mod r_BN254, 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5KveLXyD4MNUq2vpefQrNQc6QbrWZQYf8JWAxPDoe1VgPkQZDiHLYQGAjQZ6NWiV2EqKvg8qyVwRP1nCTLnsm3XP",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_REAL_NF, 1, 2, 3]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "tag": "parnote-real-nf-v3"
+      },
+      "expected": {
+        "sha256_be_hex": "ce4049550432c765592c5e6627af0028f04a330ae577f19cccb62d1ad9c63b11",
+        "sha256_ge_r": true,
+        "value_be_hex": "0caf0f897f6c46be77eb478c21a99eb44f7a91e8fe922f57bd2e56cb19c63b0d",
+        "bit_length": 252
+      }
+    },
+    {
+      "id": "domain.DOMAIN_DUMMY_NF",
+      "family": "domain_constant",
+      "description": "DOMAIN_DUMMY_NF = BigEndian(SHA256(ascii(\"parnote-dummy-nf-v3\"))) mod r_BN254, 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4fMqSrwJxMMuLGmXh9rvAW4LhugrzqMv1tPPqoevVxN21tLoJd6PJTNpPnSxL7CgdXY7oZ2ECyDbi8LbTsQXjcWt",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_DUMMY_NF, 1]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "tag": "parnote-dummy-nf-v3"
+      },
+      "expected": {
+        "sha256_be_hex": "41bab6539e2276169984bdeea7547484a11d842bf5b21aaa7a5102437f0ca048",
+        "sha256_ge_r": true,
+        "value_be_hex": "115667e0bcf0d5ece134783825d31c2778e99be37bf8aa19366f0caf8f0ca047",
+        "bit_length": 253
+      }
+    },
+    {
+      "id": "poseidon.1_2",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 3) over [1, 2]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2nNB82UmcExEJCNYyRKeyP9Z4qp8bViWicq8iWeQu2ZzYmFMq8QMRC6TkNRWtYX2cXZ3LzQXsrweE8qd5dhZZxrw",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [1, 2]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "31UfoTaVCik8uXMLQxzLLPfPbxHRT8LSWCxq6MfqmKke8kEMWNyLr7EbRkPAijUovN4XPBDDBxUwPJ5doPQrr9ZD",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [1, 2]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "115cc0f5e7d690413df64c6b9662e9cf2a3617f2743245519e19607a4417189a"
+      }
+    },
+    {
+      "id": "poseidon.1_2_3_4",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 5) over [1, 2, 3, 4]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4nXqoqKChzttDHAvnrgrKUyqToDFkqCVenjL58f6maAgfzj4Qwf8LosmT6g9B7HANya4M3bxgkdezwP1uXhULiTu",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [1, 2, 3, 4]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "62LmX3yPN9EZM8yVKVRSjMurxU5nJf1F83uTCkyjsrF15DzmF898YFJELHaEWhsWbPR9tuYorBf53eW61uWBAQf1",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [1, 2, 3, 4]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "299c867db6c1fdd79dcefa40e4510b9837e60ebb1ce0663dbaa525df65250465"
+      }
+    },
+    {
+      "id": "poseidon.0_0",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 3) over [0, 0]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2Cf1bB5oZg9e2qbg6GNZmJaqpFGPYp7tregFVrfS2vpP2MjCKFopWw66QFCB1S4cGEhjnZcZerXVVZ4sM4rYt3Zw",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [0, 0]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2unUuWp5xX5DnFvtczZFBhNGNm1GSBD5MzKK5E8kgn6i6KrCLgxc4pnbmqSV72iT2HrXBpkDMk3pFKy1d6hmeopV",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [0, 0]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "0000000000000000000000000000000000000000000000000000000000000000",
+          "0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "2098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b64864"
+      }
+    },
+    {
+      "id": "poseidon.r_1_r_1",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 3) over [r-1, r-1]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3qPkss29gJBYyuRzdmkkWdsvwTdZWCuwve1fVhQSn7BgSg3wXeQqongP3x2KumHH8DD2dUiNFevf1fUpLQMznbgS",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [r-1, r-1]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "cAT3cdzLcmzAL1aXPUUuGzprYbJm9v8kLCEY25eiijchxkr3PJcDVs2FduZwmvStpHrYA3GiTmCotBKe1JzZdrt",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [r-1, r-1]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000",
+          "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "2c6bd813a6338781378d8706cb82fd4216ab52b752ccd41564d7b98756a6e0fb"
+      }
+    },
+    {
+      "id": "poseidon.DOMAIN_PK_1",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 3) over [DOMAIN_PK, 1]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4RN8qmghsCGQq794DojQSBB7kNutbz6eLGMQCnfHHnsqJiVq2XqwKaBrEBY1GrJgJxUubDrAycCiAuzXS5GEYQw9",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_PK, 1]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4QCmYbn83aWpbXrVeWm8w1jK471WfTZEHMQuGJJh47K5TPWX3ZSXgEN6YwTEQxVbojMYscurXzF2ENwSgCvTVnL1",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [DOMAIN_PK, 1]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6d",
+          "0000000000000000000000000000000000000000000000000000000000000001"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "3035bef2f8814e7858e52991e7e194b5fa6f3ff4621f1301ba66ffab56bea429"
+      }
+    },
+    {
+      "id": "poseidon.DOMAIN_CM_1_2_3",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 5) over [DOMAIN_CM, 1, 2, 3]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "41fdP7Xpbr9CGUdBRR81Vos1PkBv7c3PsPjtn7Dvrq66P52Lqr4CPoCiSC3V7Ye2LHpjbRw16BbuHbHhsgFmp7t9",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_CM, 1, 2, 3]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4NeN7H4ZHrNoAeuPrNrFRKV19zuCgM2wNvpyGtiDjJU3xpZJ3MegMuZP1aEjsa11tKgafgrHS3gfrVefMVNPZE8T",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [DOMAIN_CM, 1, 2, 3]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "197494764bb6f3160153a280eab1a7c17a3cf5f06e0b9a735bf161144fc3a4bf",
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "300875019e7d3ee41ed8d53de90c955508cf71ee3a6fa34dd8159d2a31534758"
+      }
+    },
+    {
+      "id": "poseidon.DOMAIN_REAL_NF_1_2_3",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 5) over [DOMAIN_REAL_NF, 1, 2, 3]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5KveLXyD4MNUq2vpefQrNQc6QbrWZQYf8JWAxPDoe1VgPkQZDiHLYQGAjQZ6NWiV2EqKvg8qyVwRP1nCTLnsm3XP",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_REAL_NF, 1, 2, 3]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5RMutiFBkaDBTz4ngTS1ZkHEj2xt4WvnW2MRZ17MKWWTpHU9h4fsfRThdKKA4JvUrxaAvhPcnUH6JiK7QfPBpX5t",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [DOMAIN_REAL_NF, 1, 2, 3]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "0caf0f897f6c46be77eb478c21a99eb44f7a91e8fe922f57bd2e56cb19c63b0d",
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "10974b6148f4e37c63be0c526d1daeed21f4de6c554c823dfa35d309a864d9c4"
+      }
+    },
+    {
+      "id": "poseidon.DOMAIN_DUMMY_NF_1",
+      "family": "poseidon",
+      "description": "Poseidon BN254 x5 (circomlib parameters, t = 3) over [DOMAIN_DUMMY_NF, 1]; inputs and output 32-byte big-endian",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4fMqSrwJxMMuLGmXh9rvAW4LhugrzqMv1tPPqoevVxN21tLoJd6PJTNpPnSxL7CgdXY7oZ2ECyDbi8LbTsQXjcWt",
+          "note": "KS1 Solana Devnet case \"B-poseidon-BE / [DOMAIN_DUMMY_NF, 1]\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5wZhxtLzXGiMfhRWQaqqzAifHLcRLzvNXvCQKQ1pLLjz4qWXAdvS8Ev8CdHoD8iq5X4CvWxAMdEZTJcjJ45Ua9FY",
+          "note": "KS1 Solana Devnet case \"B-poseidon-LE / [DOMAIN_DUMMY_NF, 1]\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "inputs_be_hex": [
+          "115667e0bcf0d5ece134783825d31c2778e99be37bf8aa19366f0caf8f0ca047",
+          "0000000000000000000000000000000000000000000000000000000000000001"
+        ]
+      },
+      "expected": {
+        "output_be_hex": "09891ce6478efe87d77ddaf6800f8f6272e45b9c06e4ffbb14db4f762de39c61"
+      }
+    },
+    {
+      "id": "bn254_canonical.zero",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expected": {
+        "canonical": true
+      }
+    },
+    {
+      "id": "bn254_canonical.one",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "0000000000000000000000000000000000000000000000000000000000000001"
+      },
+      "expected": {
+        "canonical": true
+      }
+    },
+    {
+      "id": "bn254_canonical.r_minus_1",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000"
+      },
+      "expected": {
+        "canonical": true
+      }
+    },
+    {
+      "id": "bn254_canonical.r",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+      },
+      "expected": {
+        "canonical": false
+      }
+    },
+    {
+      "id": "bn254_canonical.r_plus_1",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002"
+      },
+      "expected": {
+        "canonical": false
+      }
+    },
+    {
+      "id": "bn254_canonical.ks1_nf0_plus_r",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "BFeu13Cshh5UAKu8bWf5rGkzs5od5ardb97pAqSU5UC2w9NhyLhr94mdKs9cQTc2wA3BcfLrc92KFreWTRwh9w7",
+          "note": "KS1 Solana Devnet case \"C-groth16 / 5b nf_0 + r alias, WITH < r guard\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "61qnhVBpVcW84ATFa8RHw83dWFSHJ94NTKDJW1jgFHugd77MdrVvZQz3VpYgYPK8tdz29vkxVGnVdsczK2HEa9y4",
+          "note": "KS1 Solana Devnet case \"C-groth16 / 5a nf_0 + r alias, NO < r guard (record behaviour)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "3d0fb52f0b3e55a41c989ab2918bbdfbea2d9baa7c84496ab966dfd52c901676"
+      },
+      "expected": {
+        "canonical": false
+      }
+    },
+    {
+      "id": "bn254_canonical.two_pow_256_minus_1",
+      "family": "bn254_canonical",
+      "description": "Public-input canonicality: accept iff u256_be(x) < r_BN254. MUST run before nullifier PDA derivation, RootHistory lookup and Groth16 verification.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "x_be_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "expected": {
+        "canonical": false
+      }
+    },
+    {
+      "id": "truncate248.sha256_empty",
+      "family": "truncate248",
+      "description": "Truncate248_MSB(H) = [0x00, H[0], H[1], ..., H[30]] read as a 32-byte big-endian BN254 scalar (always < 2^248 < r)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "digest_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "expected": {
+        "truncated_be_hex": "00e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8"
+      }
+    },
+    {
+      "id": "truncate248.sha256_abc",
+      "family": "truncate248",
+      "description": "Truncate248_MSB(H) = [0x00, H[0], H[1], ..., H[30]] read as a 32-byte big-endian BN254 scalar (always < 2^248 < r)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "digest_hex": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      "expected": {
+        "truncated_be_hex": "00ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015"
+      }
+    },
+    {
+      "id": "truncate248.all_ff",
+      "family": "truncate248",
+      "description": "Truncate248_MSB(H) = [0x00, H[0], H[1], ..., H[30]] read as a 32-byte big-endian BN254 scalar (always < 2^248 < r)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "digest_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "expected": {
+        "truncated_be_hex": "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
+    },
+    {
+      "id": "truncate248.ks1_composite_ext",
+      "family": "truncate248",
+      "description": "Truncate248_MSB(H) = [0x00, H[0], H[1], ..., H[30]] read as a 32-byte big-endian BN254 scalar (always < 2^248 < r)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR",
+          "note": "KS1 Solana Devnet case \"D-composite / composite transact (pair insert, 32 Poseidon) @ CU limit 280000\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "digest_hex": "9192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af9c"
+      },
+      "expected": {
+        "truncated_be_hex": "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af"
+      }
+    },
+    {
+      "id": "packed_amounts.all_zero",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "0",
+        "public_out": "0",
+        "fee": "0"
+      },
+      "expected": {
+        "packed_be_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "0000000000000000",
+        "public_out_bytes_16_24_hex": "0000000000000000",
+        "public_in_bytes_24_32_hex": "0000000000000000",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.deposit_1_sol",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "1000000000",
+        "public_out": "0",
+        "fee": "0"
+      },
+      "expected": {
+        "packed_be_hex": "000000000000000000000000000000000000000000000000000000003b9aca00",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "0000000000000000",
+        "public_out_bytes_16_24_hex": "0000000000000000",
+        "public_in_bytes_24_32_hex": "000000003b9aca00",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.ks1_withdraw_1_sol_fee_5000",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR",
+          "note": "KS1 Solana Devnet case \"D-composite / composite transact (pair insert, 32 Poseidon) @ CU limit 280000\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "public_in": "0",
+        "public_out": "1000000000",
+        "fee": "5000"
+      },
+      "expected": {
+        "packed_be_hex": "00000000000000000000000000001388000000003b9aca000000000000000000",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "0000000000001388",
+        "public_out_bytes_16_24_hex": "000000003b9aca00",
+        "public_in_bytes_24_32_hex": "0000000000000000",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.private_transfer_fee_only",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "0",
+        "public_out": "0",
+        "fee": "7"
+      },
+      "expected": {
+        "packed_be_hex": "0000000000000000000000000000000700000000000000000000000000000000",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "0000000000000007",
+        "public_out_bytes_16_24_hex": "0000000000000000",
+        "public_in_bytes_24_32_hex": "0000000000000000",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.byte_markers",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "72623859790382856",
+        "public_out": "0",
+        "fee": "1230066625199609624"
+      },
+      "expected": {
+        "packed_be_hex": "0000000000000000111213141516171800000000000000000102030405060708",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "1112131415161718",
+        "public_out_bytes_16_24_hex": "0000000000000000",
+        "public_in_bytes_24_32_hex": "0102030405060708",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.max_in_and_fee",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "18446744073709551615",
+        "public_out": "0",
+        "fee": "18446744073709551615"
+      },
+      "expected": {
+        "packed_be_hex": "0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "ffffffffffffffff",
+        "public_out_bytes_16_24_hex": "0000000000000000",
+        "public_in_bytes_24_32_hex": "ffffffffffffffff",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.max_out_and_fee",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "0",
+        "public_out": "18446744073709551615",
+        "fee": "18446744073709551615"
+      },
+      "expected": {
+        "packed_be_hex": "0000000000000000ffffffffffffffffffffffffffffffff0000000000000000",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "ffffffffffffffff",
+        "public_out_bytes_16_24_hex": "ffffffffffffffff",
+        "public_in_bytes_24_32_hex": "0000000000000000",
+        "transact_amount_rule_ok": true,
+        "transact_valid": true
+      }
+    },
+    {
+      "id": "packed_amounts.all_max_packing_only",
+      "family": "packed_amounts",
+      "description": "packed_amounts = public_in + public_out * 2^64 + fee * 2^128 as 32-byte big-endian: bytes[0..8] = 0, bytes[8..16] = fee (BE), bytes[16..24] = public_out (BE), bytes[24..32] = public_in (BE)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "public_in": "18446744073709551615",
+        "public_out": "18446744073709551615",
+        "fee": "18446744073709551615"
+      },
+      "expected": {
+        "packed_be_hex": "0000000000000000ffffffffffffffffffffffffffffffffffffffffffffffff",
+        "bytes_0_8_hex": "0000000000000000",
+        "fee_bytes_8_16_hex": "ffffffffffffffff",
+        "public_out_bytes_16_24_hex": "ffffffffffffffff",
+        "public_in_bytes_24_32_hex": "ffffffffffffffff",
+        "transact_amount_rule_ok": false,
+        "transact_valid": false
+      }
+    },
+    {
+      "id": "ext_hash.flags00_public_withdrawal_open_bounty",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 0,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "0",
+        "public_out": "2500000000",
+        "fee": "10000",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16000000000000000000000000000000000000000000000000000000000000000000b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e63200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f902950000000010270000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "461dc6e780ed83f89e0b5b1d50a4a33c93c757ce1759bbf91ae6f5e703188995",
+        "ext_hash_be_hex": "00461dc6e780ed83f89e0b5b1d50a4a33c93c757ce1759bbf91ae6f5e7031889"
+      }
+    },
+    {
+      "id": "ext_hash.flags01_public_withdrawal_bound_fee_recipient",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 1,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "0",
+        "public_out": "2500000000",
+        "fee": "10000",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16010000000000000000000000000000000000000000000000000000000000000000b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce0000000000000000000000000000000000000000000000000000000000000000000000000000000000f902950000000010270000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "f591871f7b5c4a0d8fe510e5375cd1785a74b3903d0e2ad37e0702c2d1609528",
+        "ext_hash_be_hex": "00f591871f7b5c4a0d8fe510e5375cd1785a74b3903d0e2ad37e0702c2d16095"
+      }
+    },
+    {
+      "id": "ext_hash.flags10_deposit_with_adapter_data_hash",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 2,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "3000000000",
+        "public_out": "0",
+        "fee": "0",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a1602e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1005ed0b200000000000000000000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "b253c68953a3edeab8d189a54b09d1ff381ba01ed541050bd5f45603d1f83473",
+        "ext_hash_be_hex": "00b253c68953a3edeab8d189a54b09d1ff381ba01ed541050bd5f45603d1f834"
+      }
+    },
+    {
+      "id": "ext_hash.flags11_private_transfer_bound_fee_and_adapter",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 3,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "0",
+        "public_out": "0",
+        "fee": "15000",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a160300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e100000000000000000000000000000000983a0000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "9db9040e08124ba9081a3c27a53e0f2ae751facf12b85a44c054664db048bc75",
+        "ext_hash_be_hex": "009db9040e08124ba9081a3c27a53e0f2ae751facf12b85a44c054664db048bc"
+      }
+    },
+    {
+      "id": "ext_hash.deposit_flags00",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 0,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "1000000000",
+        "public_out": "0",
+        "fee": "0",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a1600e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ca9a3b00000000000000000000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "3ab4afb1cfb0e2e20a6c3a838633f84cdac65582050e0f8b7558382adab08b6a",
+        "ext_hash_be_hex": "003ab4afb1cfb0e2e20a6c3a838633f84cdac65582050e0f8b7558382adab08b"
+      }
+    },
+    {
+      "id": "ext_hash.private_transfer_flags00_zero_fee",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 0,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "0",
+        "public_out": "0",
+        "fee": "0",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a160000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "05f52abc641474079df1cc6e298b530d59bdb1b7acdff2500411b99097036b93",
+        "ext_hash_be_hex": "0005f52abc641474079df1cc6e298b530d59bdb1b7acdff2500411b99097036b"
+      }
+    },
+    {
+      "id": "ext_hash.ks1_devnet_flags01_public_withdrawal",
+      "family": "ext_hash",
+      "description": "KS1 composite transact: flags = 0b01 (bind_fee_recipient), public withdrawal of 1 SOL, fee 5000; ext_hash recomputed on chain by the KS1 spike and compared to Groth16 public input 7",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR",
+          "note": "KS1 Solana Devnet case \"D-composite / composite transact (pair insert, 32 Poseidon) @ CU limit 280000\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "8ddf552a6098139ea10dc7a43aaa20d54a80e475e909ef144964d4bfbea72f65",
+        "program_id_b58": "AYp17WttCZX6SKiXuY5DH91653Mt41WDNL9mmXz7xTCg",
+        "flags": 1,
+        "depositor_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "recipient_hex": "368c1216473ed8c33a62bc6d8546806c6874105106fc14fa935ac7724abb8e1c",
+        "fee_recipient_hex": "301b3c23c7d2427ce1dd520f0054c6a1c35990f98b15d0fae3cf066f9dc20151",
+        "adapter_data_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "public_in": "0",
+        "public_out": "1000000000",
+        "fee": "5000",
+        "ct_0_hex": "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3",
+        "ct_1_hex": "e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0"
+      },
+      "expected": {
+        "ct_hash_hex": "af3bd50b0228278f571faa65be96727f89fb46d7e178b63edfb6b8a4560b51a2",
+        "preimage_hex": "7061726e6f74652d6578742d76338ddf552a6098139ea10dc7a43aaa20d54a80e475e909ef144964d4bfbea72f65010000000000000000000000000000000000000000000000000000000000000000368c1216473ed8c33a62bc6d8546806c6874105106fc14fa935ac7724abb8e1c301b3c23c7d2427ce1dd520f0054c6a1c35990f98b15d0fae3cf066f9dc201510000000000000000000000000000000000000000000000000000000000000000000000000000000000ca9a3b000000008813000000000000af3bd50b0228278f571faa65be96727f89fb46d7e178b63edfb6b8a4560b51a2",
+        "preimage_len": 231,
+        "sha256_full_hex": "9192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af9c",
+        "ext_hash_be_hex": "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af"
+      }
+    },
+    {
+      "id": "merkle.zero_subtrees",
+      "family": "merkle_zeros",
+      "description": "Depth-32 tree: zero leaf zeros[0] = 32 zero bytes (field element 0); zeros[i+1] = Poseidon(zeros[i], zeros[i]); zeros[32] = empty root",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR",
+          "note": "KS1 Solana Devnet case \"D-composite / composite transact (pair insert, 32 Poseidon) @ CU limit 280000\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "depth": 32
+      },
+      "expected": {
+        "zeros_be_hex": [
+          "0000000000000000000000000000000000000000000000000000000000000000",
+          "2098f5fb9e239eab3ceac3f27b81e481dc3124d55ffed523a839ee8446b64864",
+          "1069673dcdb12263df301a6ff584a7ec261a44cb9dc68df067a4774460b1f1e1",
+          "18f43331537ee2af2e3d758d50f72106467c6eea50371dd528d57eb2b856d238",
+          "07f9d837cb17b0d36320ffe93ba52345f1b728571a568265caac97559dbc952a",
+          "2b94cf5e8746b3f5c9631f4c5df32907a699c58c94b2ad4d7b5cec1639183f55",
+          "2dee93c5a666459646ea7d22cca9e1bcfed71e6951b953611d11dda32ea09d78",
+          "078295e5a22b84e982cf601eb639597b8b0515a88cb5ac7fa8a4aabe3c87349d",
+          "2fa5e5f18f6027a6501bec864564472a616b2e274a41211a444cbe3a99f3cc61",
+          "0e884376d0d8fd21ecb780389e941f66e45e7acce3e228ab3e2156a614fcd747",
+          "1b7201da72494f1e28717ad1a52eb469f95892f957713533de6175e5da190af2",
+          "1f8d8822725e36385200c0b201249819a6e6e1e4650808b5bebc6bface7d7636",
+          "2c5d82f66c914bafb9701589ba8cfcfb6162b0a12acf88a8d0879a0471b5f85a",
+          "14c54148a0940bb820957f5adf3fa1134ef5c4aaa113f4646458f270e0bfbfd0",
+          "190d33b12f986f961e10c0ee44d8b9af11be25588cad89d416118e4bf4ebe80c",
+          "22f98aa9ce704152ac17354914ad73ed1167ae6596af510aa5b3649325e06c92",
+          "2a7c7c9b6ce5880b9f6f228d72bf6a575a526f29c66ecceef8b753d38bba7323",
+          "2e8186e558698ec1c67af9c14d463ffc470043c9c2988b954d75dd643f36b992",
+          "0f57c5571e9a4eab49e2c8cf050dae948aef6ead647392273546249d1c1ff10f",
+          "1830ee67b5fb554ad5f63d4388800e1cfe78e310697d46e43c9ce36134f72cca",
+          "2134e76ac5d21aab186c2be1dd8f84ee880a1e46eaf712f9d371b6df22191f3e",
+          "19df90ec844ebc4ffeebd866f33859b0c051d8c958ee3aa88f8f8df3db91a5b1",
+          "18cca2a66b5c0787981e69aefd84852d74af0e93ef4912b4648c05f722efe52b",
+          "2388909415230d1b4d1304d2d54f473a628338f2efad83fadf05644549d2538d",
+          "27171fb4a97b6cc0e9e8f543b5294de866a2af2c9c8d0b1d96e673e4529ed540",
+          "2ff6650540f629fd5711a0bc74fc0d28dcb230b9392583e5f8d59696dde6ae21",
+          "120c58f143d491e95902f7f5277778a2e0ad5168f6add75669932630ce611518",
+          "1f21feb70d3f21b07bf853d5e5db03071ec495a0a565a21da2d665d279483795",
+          "24be905fa71335e14c638cc0f66a8623a826e768068a9e968bb1a1dde18a72d2",
+          "0f8666b62ed17491c50ceadead57d4cd597ef3821d65c328744c74e553dac26d",
+          "0918d46bf52d98b034413f4a1a1c41594e7a7a3f6ae08cb43d1a2a230e1959ef",
+          "1bbeb01b4c479ecde76917645e404dfa2e26f90d0afc5a65128513ad375c5ff2",
+          "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9"
+        ],
+        "empty_root_be_hex": "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9"
+      }
+    },
+    {
+      "id": "merkle.child_order",
+      "family": "merkle_order",
+      "description": "parent = Poseidon(left, right) where left is the child with the even index (path bit 0) and right the odd index (path bit 1)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        }
+      ],
+      "input": {
+        "left_be_hex": "000000000000000000000000000000000000000000000000000000000000000b",
+        "right_be_hex": "0000000000000000000000000000000000000000000000000000000000000016"
+      },
+      "expected": {
+        "parent_be_hex": "040a9753d2b6067ddc2659378c9725a3fcc92191288e9d5af2a5e69a587dadd2",
+        "swapped_parent_be_hex": "2f5f6fb775d0ca04ae13186c0bfe7cf3edbf2cfa806cc90037a634746894536f"
+      }
+    },
+    {
+      "id": "merkle.pair_insert_sequence",
+      "family": "merkle_insert",
+      "description": "Each transact inserts (cm_0, cm_1) at leaves (2k, 2k + 1): node = Poseidon(cm_0, cm_1) at level 1, then 31 levels with filled subtrees / zero subtrees. Step 0 is the KS1 composite insert (new root computed on chain). return_data = u64_le(leaf_idx) || new_root.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (circomlibjs@0.1.7)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR",
+          "note": "KS1 Solana Devnet case \"D-composite / composite transact (pair insert, 32 Poseidon) @ CU limit 280000\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "initial_root_be_hex": "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9",
+        "initial_next_leaf_index": "0"
+      },
+      "expected": {
+        "steps": [
+          {
+            "cm_0_be_hex": "2ef09df84189d8c477083300f694ea34b30f975fb425ab4a43bb4ca76ffe1aa0",
+            "cm_1_be_hex": "0cc3c91b7bc6a9330b2b4f1522937aad3ac8defbbba23c7eee5e19f851a07fe8",
+            "leaf_idx": "0",
+            "new_root_be_hex": "1bcddbca9b491b6552ce1132e85db64fa98cb9e3dc0d472c6b875a37490b31a7",
+            "next_leaf_index_after": "2",
+            "return_data_hex": "00000000000000001bcddbca9b491b6552ce1132e85db64fa98cb9e3dc0d472c6b875a37490b31a7"
+          },
+          {
+            "cm_0_be_hex": "20f3ba632a8367e91584fd65065afb752f234639e699cb8c6282893c12a9fd4f",
+            "cm_1_be_hex": "2de132f4e94636bb355726c1fd1b232ca38efa9a47f5162ef07101ff303d02c1",
+            "leaf_idx": "2",
+            "new_root_be_hex": "0e1ba6f046ce45967963d1666397203e04424ef3d3cd0875908574273ffe728e",
+            "next_leaf_index_after": "4",
+            "return_data_hex": "02000000000000000e1ba6f046ce45967963d1666397203e04424ef3d3cd0875908574273ffe728e"
+          },
+          {
+            "cm_0_be_hex": "04601aaa7e8f3d63ea6cca636c2760d10961c678debd7a74ad8337dca2e21a9a",
+            "cm_1_be_hex": "25120cc13d57d1174c9f9cd5bca2e9061d4dcf2d3acdafbed6f6f9d521dea5f1",
+            "leaf_idx": "4",
+            "new_root_be_hex": "065b2a3e337d83a4b339fe051665fe0a8baa1fe36b80a5d20df87074ac10a344",
+            "next_leaf_index_after": "6",
+            "return_data_hex": "0400000000000000065b2a3e337d83a4b339fe051665fe0a8baa1fe36b80a5d20df87074ac10a344"
+          }
+        ]
+      }
+    },
+    {
+      "id": "tvl_cap.before_deploy",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1799999999"
+      },
+      "expected": {
+        "cap_lamports": "100000000000"
+      }
+    },
+    {
+      "id": "tvl_cap.at_deploy",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1800000000"
+      },
+      "expected": {
+        "cap_lamports": "100000000000"
+      }
+    },
+    {
+      "id": "tvl_cap.plus_1s",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1800000001"
+      },
+      "expected": {
+        "cap_lamports": "100001273148"
+      }
+    },
+    {
+      "id": "tvl_cap.half_ramp",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1803888000"
+      },
+      "expected": {
+        "cap_lamports": "5050000000000"
+      }
+    },
+    {
+      "id": "tvl_cap.ramp_minus_1s",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1807775999"
+      },
+      "expected": {
+        "cap_lamports": "9999998726851"
+      }
+    },
+    {
+      "id": "tvl_cap.ramp_end",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1807776000"
+      },
+      "expected": {
+        "cap_lamports": "18446744073709551615"
+      }
+    },
+    {
+      "id": "tvl_cap.ramp_plus_1s",
+      "family": "tvl_cap",
+      "description": "cap(now) = 100 SOL if now <= deploy_ts; u64::MAX if now - deploy_ts >= 7,776,000; else 100 SOL + floor(9,900 SOL * (now - deploy_ts) / 7,776,000) in u128 lamports",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1807776001"
+      },
+      "expected": {
+        "cap_lamports": "18446744073709551615"
+      }
+    },
+    {
+      "id": "tvl_cap.decision_increase_within_cap",
+      "family": "tvl_cap_decision",
+      "description": "The cap is enforced only when new_tvl > tracked_tvl: accept iff new_tvl <= tracked_tvl || new_tvl <= cap(now)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1800000000",
+        "tracked_tvl": "50000000000",
+        "new_tvl": "100000000000"
+      },
+      "expected": {
+        "cap_lamports": "100000000000",
+        "accept": true
+      }
+    },
+    {
+      "id": "tvl_cap.decision_increase_over_cap",
+      "family": "tvl_cap_decision",
+      "description": "The cap is enforced only when new_tvl > tracked_tvl: accept iff new_tvl <= tracked_tvl || new_tvl <= cap(now)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1800000000",
+        "tracked_tvl": "50000000000",
+        "new_tvl": "100000000001"
+      },
+      "expected": {
+        "cap_lamports": "100000000000",
+        "accept": false
+      }
+    },
+    {
+      "id": "tvl_cap.decision_decrease_above_cap_allowed",
+      "family": "tvl_cap_decision",
+      "description": "The cap is enforced only when new_tvl > tracked_tvl: accept iff new_tvl <= tracked_tvl || new_tvl <= cap(now)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1800000000",
+        "tracked_tvl": "500000000000",
+        "new_tvl": "400000000000"
+      },
+      "expected": {
+        "cap_lamports": "100000000000",
+        "accept": true
+      }
+    },
+    {
+      "id": "tvl_cap.decision_equal_above_cap_allowed",
+      "family": "tvl_cap_decision",
+      "description": "The cap is enforced only when new_tvl > tracked_tvl: accept iff new_tvl <= tracked_tvl || new_tvl <= cap(now)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1800000000",
+        "tracked_tvl": "500000000000",
+        "new_tvl": "500000000000"
+      },
+      "expected": {
+        "cap_lamports": "100000000000",
+        "accept": true
+      }
+    },
+    {
+      "id": "tvl_cap.decision_increase_after_ramp",
+      "family": "tvl_cap_decision",
+      "description": "The cap is enforced only when new_tvl > tracked_tvl: accept iff new_tvl <= tracked_tvl || new_tvl <= cap(now)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "deploy_ts": "1800000000",
+        "now_ts": "1807776000",
+        "tracked_tvl": "20000000000000",
+        "new_tvl": "30000000000000"
+      },
+      "expected": {
+        "cap_lamports": "18446744073709551615",
+        "accept": true
+      }
+    },
+    {
+      "id": "sync_accumulator.three_steps",
+      "family": "sync_accumulator",
+      "description": "acc_0 = 32 zero bytes; acc_{n+1} = SHA256(\"parnote-sync-v3\" || acc_n || inserted_flag || cm_0 || cm_1 || nf_0 || nf_1 || ct_0[89] || ct_1[89]); inserted_flag = 0 only for a terminal exit",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "genesis_acc_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expected": {
+        "steps": [
+          {
+            "prev_acc_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+            "inserted_flag": 1,
+            "cm_0_hex": "17fbeffddc7971da16e3223b627762003632350f3bacd22b4c8072af8eaefd75",
+            "cm_1_hex": "0adb725d6f2cb016bc151d17291ea33a20f2915ce277e728d17e65ea2ffbfd72",
+            "nf_0_hex": "199bae6dfa4ffbccc3e30079cc174a9298b407ba7e3f3ac5a8b2ff9004c5938c",
+            "nf_1_hex": "0a3818ed6710b72c7a29b578ba202590d85b86128263bf3679a0a6347c669a38",
+            "ct_0_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758",
+            "ct_1_hex": "595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1",
+            "new_acc_hex": "68f934dcf37cb7e7b5acf41f47b6957ca2bf1e8108961502d3db72cca11e7455"
+          },
+          {
+            "prev_acc_hex": "68f934dcf37cb7e7b5acf41f47b6957ca2bf1e8108961502d3db72cca11e7455",
+            "inserted_flag": 1,
+            "cm_0_hex": "01a9cbcc6a414e30d9f96f981800d3941a0cb77679d500982ef58f83b1efb5dc",
+            "cm_1_hex": "123f530d08a714b5971ab09618d9ed979279822111e94a7c0ac6f357faae11b1",
+            "nf_0_hex": "01058f925f7b6a99418d0c425efb69c192a40b72b60c31038e8d1131fd9a81e1",
+            "nf_1_hex": "1482f7613b6e45f14b19065b6d667a61c3659224dae3b26cb0ede1102e952acd",
+            "ct_0_hex": "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c0bfbebdbcbbbab9b8b7b6b5b4b3b2b1b0afaeadacabaaa9a8a7",
+            "ct_1_hex": "a6a5a4a3a2a1a09f9e9d9c9b9a999897969594939291908f8e8d8c8b8a898887868584838281807f7e7d7c7b7a797877767574737271706f6e6d6c6b6a696867666564636261605f5e5d5c5b5a595857565554535251504f4e",
+            "new_acc_hex": "039af34af07b97be67437cc9ba333692bdd3ff3439c366b591503527b4330e1a"
+          },
+          {
+            "prev_acc_hex": "039af34af07b97be67437cc9ba333692bdd3ff3439c366b591503527b4330e1a",
+            "inserted_flag": 0,
+            "cm_0_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+            "cm_1_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+            "nf_0_hex": "08ec2bc25a04d045b145109eb09f8337468d7d37a93f0641b5a3e9a2df67103a",
+            "nf_1_hex": "1e24b939fb9b65a8a3f32f295ed47badc1bb1863909c581855a01c275432bc01",
+            "ct_0_hex": "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a6168",
+            "ct_1_hex": "6f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7",
+            "new_acc_hex": "f0bdcfd6f2307de6c4e38b135a01172eaa91eadee34fbc228f9ddc14840e9503"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pda.ks1_nullifiers",
+      "family": "pda",
+      "description": "Nullifier PDA = canonical find_program_address([\"nf\", nf_i], program_id) (highest bump whose SHA256(seeds || bump || program_id || \"ProgramDerivedAddress\") is off-curve). KS1 found bumps 255 and 253 on chain.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@solana/web3.js@1.98.4)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "44UJuasmFS1pNtFnXnDcZwkBrmxBCgkK3md45YzcFGVwssXx6nkDxtNULDXHcRtjYN2AN8djA1jecjbgdAXXwLmR",
+          "note": "KS1 Solana Devnet case \"D-composite / composite transact (pair insert, 32 Poseidon) @ CU limit 280000\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "program_id_b58": "AYp17WttCZX6SKiXuY5DH91653Mt41WDNL9mmXz7xTCg",
+        "program_id_hex": "8ddf552a6098139ea10dc7a43aaa20d54a80e475e909ef144964d4bfbea72f65",
+        "seeds_hex": [
+          [
+            "6e66",
+            "0cab66bc2a0cb57a644854fc100a659ec1f9b36202cad8d97584ea413c901675"
+          ],
+          [
+            "6e66",
+            "19b4600f52b696896ba4c65ce7b79e48a990f2f8e09801e04a7fac12c001d2f0"
+          ]
+        ]
+      },
+      "expected": {
+        "pdas": [
+          {
+            "address_b58": "3EXQtqnjvGt2Pqei7RzZYZHBbTmUVnCHCy254hCTxwPQ",
+            "address_hex": "212e4fb071d694521b24ad1929abe0a00cb36836674c5ae468bb8f05078a1a43",
+            "bump": 255
+          },
+          {
+            "address_b58": "8a4PMKATVWktr22n29H1rUw7rEBXbsUvPqTkcGkZJR8b",
+            "address_hex": "7079cd920fa133cd23884c098cfa0b50aca32715d4e76009657acbb28fae59e0",
+            "bump": 253
+          }
+        ]
+      }
+    },
+    {
+      "id": "pda.pool_singletons",
+      "family": "pda",
+      "description": "PoolState PDA = find_program_address([\"pool-state\"]); pool vault PDA = find_program_address([\"pool-vault\"])",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@solana/web3.js@1.98.4)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_b58": "J2XfdzjToGDp2CWSpcR4BYpY2BM4NP4gSFbPuj9Rurzh",
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "seeds_hex": [
+          [
+            "706f6f6c2d7374617465"
+          ],
+          [
+            "706f6f6c2d7661756c74"
+          ]
+        ]
+      },
+      "expected": {
+        "pdas": [
+          {
+            "address_b58": "2FqGJeYAWgWoUq9rpGsECwCwSmiP2v42xygJXGh2NtuU",
+            "address_hex": "12a863f007e72a9385b6c403460403bdb4de1175b37d33ad68ca9b6457c8e527",
+            "bump": 254
+          },
+          {
+            "address_b58": "FLNEX2ymmCqAqcUCm1M2oNNJpP5hBaxJMuMpBZitH2ZG",
+            "address_hex": "d4f9a92012e0ac1f0cc5a3844ac8e674c701a9e888bada96e76ec26e58376fc3",
+            "bump": 255
+          }
+        ]
+      }
+    },
+    {
+      "id": "groth16.ks1_toy7_proof",
+      "family": "groth16_encoding",
+      "description": "128 B proof = -A (G1, 32 B) || B (G2, 64 B, x_c1 || x_c0) || C (G1, 32 B), big-endian; flag bit 7 (0x80) of byte 0 of each element = y is lexicographically largest; bit 6 (0x40) = infinity. G2 flag lives in byte 0 of the 64-byte G2 encoding (proof byte 32), not byte 32 of it. Toy 7-input circuit (KS1); the verifying key is a test key, never a production key.",
+      "provenance": [
+        {
+          "kind": "snarkjs-groth16",
+          "ref": "KS1 circuit/toy7.circom, snarkjs 0.7.6 prove + verify OK!, compressed by two independent paths (arkworks and plain BigInt JS)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5vQfwt8CT2YTkmjRZUEb3GqVk2PNT2PChqdVPLBCEhtRPi6jVDuFUet9YeRBEWtu4RSGncTdY4W6JkLBvoB1xN6P",
+          "note": "KS1 Solana Devnet case \"C-groth16 / 1 valid proof + 7 canonical inputs\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2Y8pPGyg6HSLPgRE6L6jRxdfJNgyLvgBCJsRZiECWXZwuAsPvG81miTqJEpJgvSkUStr9g1YjmZPmSJZMFggZUz1",
+          "note": "KS1 Solana Devnet case \"C-groth16 / 6 (A, -B, C): -B byte0 bit7 set -> must verify\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2vTTt1981XDaBmKKb3WgcbVf99YetmoQHcCbZ1X33Z5hjeZbRwhurd8AsA6uobwaaFNg1zKfXm3jN77uqbVN8Ann",
+          "note": "KS1 Solana Devnet case \"C-groth16 / 7 (A, -B, C) with byte0 bit7 cleared (= B)\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4787KiGnACDHVScswh4Xedxgev8moK5xjitgVZC9pCpxYcjeXs3ycAQF97r3nTydCw7Hw6MNNpxjFqNQQmAfrMmR",
+          "note": "KS1 Solana Devnet case \"C-groth16 / 8 (A, -B, C) with flag moved to G2 byte 32\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "vk_snarkjs": {
+          "protocol": "groth16",
+          "curve": "bn128",
+          "nPublic": 7,
+          "vk_alpha_1": [
+            "5804276218414991655649965209093590343693345150473757030348660348804716709744",
+            "13247563772516442106162224149732461930127856981613425209457375040258441725701",
+            "1"
+          ],
+          "vk_beta_2": [
+            [
+              "15904532344716131866872864153783873818056012063251013023616615635865179707088",
+              "7628637781878868463559568733042093619265736750488717351242642130900292002472"
+            ],
+            [
+              "10616528270743132349480729108953145459657563126108618219768190327648532470952",
+              "3670780411276416546822635580399215888207005930569195952018051592895549764845"
+            ],
+            [
+              "1",
+              "0"
+            ]
+          ],
+          "vk_gamma_2": [
+            [
+              "10857046999023057135944570762232829481370756359578518086990519993285655852781",
+              "11559732032986387107991004021392285783925812861821192530917403151452391805634"
+            ],
+            [
+              "8495653923123431417604973247489272438418190587263600148770280649306958101930",
+              "4082367875863433681332203403145435568316851327593401208105741076214120093531"
+            ],
+            [
+              "1",
+              "0"
+            ]
+          ],
+          "vk_delta_2": [
+            [
+              "1095197184269966481167249905826016737279583112744609479680728295688271157542",
+              "10258141751773632825826120433522627452592018561665941143790617262896581019830"
+            ],
+            [
+              "16350283209371558455322410314507435425452449257172892559814646677669861816361",
+              "9456115401901285963851669886773378390827574602564809829235146885216038804125"
+            ],
+            [
+              "1",
+              "0"
+            ]
+          ],
+          "vk_alphabeta_12": [
+            [
+              [
+                "12276603083548061072167845121711994948026690190193266453619784468050599509487",
+                "20796054341152578453405970333977612678083852799778228866833169377954789023647"
+              ],
+              [
+                "8482026975748231602098214342457884224314516643672513554511551854942724439778",
+                "12648775163183838270058910745792457652404817483029398236530244560896493941591"
+              ],
+              [
+                "9935700752652272000717928195245969099648215445431689617618631917157341479964",
+                "4308759654742025633059889200705382838155685380327072733264527122109881017532"
+              ]
+            ],
+            [
+              [
+                "3657018740963870745708627956806920785127411059263382539612196094288903863350",
+                "19896391856823564153761359623281399400576502114242109573592682225045928268973"
+              ],
+              [
+                "6043418868307527132073091904455790223800639029102778919423535364692176209148",
+                "12692215180401343024502106409737602240086263308023299322446157568859037936928"
+              ],
+              [
+                "19164435891509774638771757542064682096963448902859419530793626329280277631824",
+                "17136022664421884477073817471403373906333761885364478849983269153371562249213"
+              ]
+            ]
+          ],
+          "IC": [
+            [
+              "4294225715960116481927023435472512756009263010240197844841786698869917828847",
+              "21551418912184519599410405887802178484028319390507037386069146915585221304684",
+              "1"
+            ],
+            [
+              "9807024897242517339238180596858910180068490390916430796508072920129125168781",
+              "5681913641974330841116248909191952724678349856392054125165223321213030344008",
+              "1"
+            ],
+            [
+              "18314385022234767464133478233868370190561096317352664660850373313706353740888",
+              "9910298857222230028168326381952902606049137247695268417409100062235129408222",
+              "1"
+            ],
+            [
+              "11693968485740805492404099154895066067735520712031675501909565968726998234721",
+              "10955543627621428860465828332884990184634596635626282679331988192220628356575",
+              "1"
+            ],
+            [
+              "17566120952164406335597803547639624404412993928801246413532309482683966765963",
+              "20603002989958820370454703715058482201748421404893916744129704529419602501571",
+              "1"
+            ],
+            [
+              "2477171013627374770349145980109213494547359634521540174664655775815078698435",
+              "18899253139828638596486873891578340497259897672822529821020388679694193300880",
+              "1"
+            ],
+            [
+              "21573577366763861629478984539464033691122811854784428551684638018142372065924",
+              "15216232174586587239061668818941232920426759793841226672236615636061610075607",
+              "1"
+            ],
+            [
+              "15004755304970239693241862124738952257942439675855495649855080347154586125445",
+              "21391687105199270128030531775401675863806972240347015534758060084441473021768",
+              "1"
+            ]
+          ]
+        },
+        "publics_be_hex": [
+          "2f68a1c58e257e42a17a6c61dff5551ed560b9922ab119d5ac8e184c9734ead9",
+          "0cab66bc2a0cb57a644854fc100a659ec1f9b36202cad8d97584ea413c901675",
+          "19b4600f52b696896ba4c65ce7b79e48a990f2f8e09801e04a7fac12c001d2f0",
+          "2ef09df84189d8c477083300f694ea34b30f975fb425ab4a43bb4ca76ffe1aa0",
+          "0cc3c91b7bc6a9330b2b4f1522937aad3ac8defbbba23c7eee5e19f851a07fe8",
+          "00000000000000000000000000001388000000003b9aca000000000000000000",
+          "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af"
+        ]
+      },
+      "expected": {
+        "proof_neg_a_b_c_128_hex": "8620c663510f6b3a1dc5ad2e2c38cbac34b37734a17d8eed9691133542f0a6760faaef6934a07e234047ed1e36cdc39714fb2d25c664d3c6467570feda91980714aea9117c302b52ad76a52a141183c9e26b0a33ecf716a08bcabe63264041df28ae70173318386179b99cfbc1195b8162fbe0ca57c0ac2c11a2814c36b054f1",
+        "proof_neg_a_b_c_verifies": true,
+        "proof_a_neg_b_c_128_hex": "0620c663510f6b3a1dc5ad2e2c38cbac34b37734a17d8eed9691133542f0a6768faaef6934a07e234047ed1e36cdc39714fb2d25c664d3c6467570feda91980714aea9117c302b52ad76a52a141183c9e26b0a33ecf716a08bcabe63264041df28ae70173318386179b99cfbc1195b8162fbe0ca57c0ac2c11a2814c36b054f1",
+        "proof_a_neg_b_c_verifies_with_flipped_pairing": true,
+        "neg_a_byte0": "0x86",
+        "b_byte0": "0xf",
+        "c_byte0": "0x28",
+        "alt_neg_b_byte0": "0x8f"
+      }
+    },
+    {
+      "id": "ed25519_point_check.1-canonical.P_s_G",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5yWNqGXeQVuhzU8QgV2SWKkU6tuVjPHvgNCNNM4r6DV7bz99zXjasQioLsfYbH6SUaEUcswnYBuQTBsQ3c7ioLh8",
+          "note": "KS1 Solana Devnet case \"A-point / 1-canonical | P = s*G\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "1262b5422e47eb53c4d03d3229a82b4c33fa406c3ed5039f24e65de5d1f9cf59",
+        "category": "1-canonical"
+      },
+      "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "ed25519_point_check.1-canonical.P2_s2_G",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "53XJjq8772uJnxGamzLzrtZs7WVGMwocfk2KhcjfnmNJvDtNRHwQi1FbLWi9pcfXzg2U6K5VCsLikn2ef9MGRygV",
+          "note": "KS1 Solana Devnet case \"A-point / 1-canonical | P2 = s2*G\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "02461487e3aa891b2777b80b409477f5b29428c9b009084d67d69418736f1680",
+        "category": "1-canonical"
+      },
+      "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "ed25519_point_check.1-canonical.G_basepoint",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5Mx4zyUbtkk8otxE7EWtz3upya5VnECcTMC8YmAPZz9N6eNdTpqCVWbYxWuLBswUx4GKqhhdjUkJPTF2eZTdCHmR",
+          "note": "KS1 Solana Devnet case \"A-point / 1-canonical | G (basepoint)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "5866666666666666666666666666666666666666666666666666666666666666",
+        "category": "1-canonical"
+      },
+      "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "ed25519_point_check.2-identity.O",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "CR3iTSugY62n3WH2EGP6cc9XuPgKUShD2EzBy4jYhXxwXCUN6k677EyU66mvzahuMn17p5wnaiAXKcUxZDAqHjo",
+          "note": "KS1 Solana Devnet case \"A-point / 2-identity | O\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+        "category": "2-identity"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.1_T8_order_8",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4S6f2qMGE6jm1sYGaFXa3yoHg48JagRTxegEYPQMT52K6CuzUKDt1LbcUfZ9c34UJZtSnU2RFELpGWBS6xwXtYye",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 1*T8 (order 8)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.2_T8_order_4",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5unztKrX7sH1duHhe3bTGQisw4s6UqhWXbG4u2agbj3Ln9NzA6WymyFfMg4xioMiEjhajuLWX7oThexYyfRihSAf",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 2*T8 (order 4)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "0000000000000000000000000000000000000000000000000000000000000080",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.3_T8_order_8",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2rRBhtfJpmhKPgLQCcWQmcegVJs38yB6R6Ln1zZfsETRdaaqwVQn669DJrorQ3gXfRHpmotvLHTBTGa4BYG1ct23",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 3*T8 (order 8)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.4_T8_order_2",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "G7wW7hLBQvz8Qc7hHpk6N9TkGh1WpXrdQ8xFSgoBjw8WeN9coVUaGr5uop9GtQec1mNGqk5oCLxvyNJUr1ARCwi",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 4*T8 (order 2)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.5_T8_order_8",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3HsguhKGpRNe4sykBfnruAetW3gpz7dewMMAymHRTMwpsrt753BbcBpPUwKuDzfV7z6nLeJn33xCdhF7kknpuD9X",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 5*T8 (order 8)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.6_T8_order_4",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5jurZPo4krd9EjBg8VgxEidqMfsahv2GrVBsznqJUyzfPjwTac93NnvAD5QseHHejj3VdrQMxkycs1ZS33EZ29hC",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 6*T8 (order 4)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.3-torsion.7_T8_order_8",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5tV8RXk1fxoKRPYey5CoMwYCq1cCYugaYrVH8ph4BNkeGN1JhW28woUFZZdvMUNY1KyaoKbiK2Pfi75mNbZWUx26",
+          "note": "KS1 Solana Devnet case \"A-point / 3-torsion | 7*T8 (order 8)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "category": "3-torsion"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.4-mixed.s_G_plus_1_T8_order_8",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5TLP968ZgaB94cAFsArG8SKsadWSeRzz1KEcqbHr8K4goHqVeWEtV8mDLGnWSA1fHND3k6vZ7n5XjKivHEFxUx8B",
+          "note": "KS1 Solana Devnet case \"A-point / 4-mixed | s*G + 1*T8 (order 8)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "cec81f65c262388929b2be936801aa9752be8280732b74d7a1acc6d794dbdd8f",
+        "category": "4-mixed"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.4-mixed.s_G_plus_2_T8_order_4",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3yHx8Z454kdFarrHxyJBhAA8zqs4yoeK1dJatqpbiDRUynuJThRaYyxMwjJ74rJ1TQMmNTi1ut8PJojm7aYMdVoe",
+          "note": "KS1 Solana Devnet case \"A-point / 4-mixed | s*G + 2*T8 (order 4)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "653e644b642b4da16143e93ec7fb34855b11024f0a9aa7306537e272a626c9b7",
+        "category": "4-mixed"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.4-mixed.s_G_plus_4_T8_order_2",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4jPbJNTsq5EpHDuwkp4M86H2yqe3Br45H21QL7D9JpxSwaRnBF7vGjZXzUmd5ec3f9NPxPtkSSj7goYZ8PY9S6xR",
+          "note": "KS1 Solana Devnet case \"A-point / 4-mixed | s*G + 4*T8 (order 2)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "db9d4abdd1b814ac3b2fc2cdd657d4b3cc05bf93c12afc60db19a21a2e0630a6",
+        "category": "4-mixed"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_0_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2j8XMSYyaKr1otBgCm7JiPbLvBPrh9G7byZGJAtdG7FJQYauUPETFJzq7deU7RWRecVy2mc41xusiECGdvMnMZpk",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 0 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_0_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2S2sNfKzM8gV1vKoc8EYwsN3MFAtwqBA1cMxQLYArdpagiBbqNVy4xpPK4NS48g38JL91eHpKMDZjXGJtrMK6ge3",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 0 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_1_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3TmjqjLFFZj9uP6DYrRejUaxvPXcPhBsGdwCNajfJ2kNazkFVciPM6VfCWa1tu2w76e3LQmWCiDD3Zb5R4hHJCch",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 1 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_1_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5VkaJ7cNuW7HA9KvVZTg7YRzrtM2ZXE4KZfC7BHxEAKNY9Gy77is8bWKtbX57QJVRsP8gdtNUYpgy2MUJotAVYDj",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 1 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_3_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "u5F9VxzJVj1oZXzEAWoCbTTTQVK5mg2P43gcwuVTtu6KMFf8YRy5D8KX4hpKnH3mGAjW93QyWPT5YCJBtYDABFh",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 3 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_3_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5mAgkxLkVjoYbkoPnTVCfH8kAeTNAvwMc42qbtuoFoBXYPoDgHS768JgUBV9gzoYShJBjeGrza1ZejmiakdHMmzL",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 3 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_4_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3EWzFicP1Rpx3GsLprzLtfzfvTwgp2DKrMEPmdokyRU3PyLQgvQNCTSREHgjBZ2zwA6BDRrjKaVnC5aRhqW7hvpi",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 4 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_4_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "UXFrdL4jyo9J7zb1LjQzouv9nQDV3qSib3KrqtAVxNXTGGs6nheoQJh8G2PkY35HML6TNzhBWQzxUzCTKSpuKs1",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 4 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_5_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "249G7QMMtQwADhgzKUtDqishqNJCp4bgLLuVBkpZBz1vMKAdY8N36z4W73FbyMkW7HpW7SiYM55YvrHGHvCacoXY",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 5 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_5_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "26DVWPJJr28tgQNG7e2oizB5iSZm3ENvpGeUaS6KtyXiEv1YnPjR3rkMzpLtJeX32a2NeGuJQJG5RN4o7j3QMkao",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 5 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_6_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "CzYKQJSewfQhxHF7GRar4si5paRVRgbAbi5ku1YZ7j7GgyYkEaFwco4yV6hfnykNBF2DQBJTtmgDs8WUGdxhNMa",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 6 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_6_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2RiWvWjdMNJWjkG2DMSRVNB4u6E8EjDoR9bae2eacfKE62PBSgTPpoaU2UdZkMJH7YsAyg3zbvF5ynLdPgYryekX",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 6 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_9_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4Y4iYaTaSvmaHVUzL2H6M6siob2JKzXBDaF8u1F4NVEMqaf9b1a2gHJj9M929Pqj1yMRKEvnjxuvZoQBnGfwCEhL",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 9 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_9_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2eX65fpZyPpbyp4nnwmituuytcpdvkRtKu7kWd9VBjMuzJFQcui489yTXkr1h55nQiuNqGX1Fepxo8p3pzGUpLAm",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 9 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_10_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5VkUNZkkgaG4pdQpHUtiYZL8vKixUAxJPwGpwqBjdrnaXmZTKpgVbn6z33FEvyGMAcBy5bKwf5mz63K6GpvnzM1d",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 10 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_10_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4r8fb4w8WqdykkWUHJEWRmiM8y1bXbuS4z8SMvZnJrDdbqamYAfL6znQxqjwtvG2B3TMScZmaVxaRuVLMDraR4Yc",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 10 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_14_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5uZETXxnx1Ng7WkLdT6ENiRXLaW9HjTSK39dTtb9Q82QmUZj27VXhayZgtPtVjSBXoTJCCxLkqWHaWWMbbWNQt2L",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 14 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_14_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "517mYMSefQh2Daiop6dompa2peVEGkwaKs2gZiQMTYkuexxQUS8CSeBCWTy6V8FBRfbYRtNRrxpQn55cQWGAacdN",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 14 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_15_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "35vrVH4d5nMzwd7wsdX35FmhB5wDnZHxt8DCYRFKmELWdmW2hvDejHYXpKhqshJeK8EaLqzfQcqsJpygsu5k6smF",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 15 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_15_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4eMptwacYaUFNL6HpmK32xQnf6bkwxmp793S4nNMYQdp7sYamoMDscKYQiCMSDvqArtmBTSxgaMpR5HKnQ4beaLK",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 15 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_16_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5PfRt3gPNEDpaMJ63Ai9GV5R6TkCeRtyCdCQR27Agirp24ygX7RGcUrfMnpKtVZSVUxQNqtgiMRhjvk4h2ExSwD1",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 16 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_16_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5P5yodde9WdWHfEZxAyfXChPVVBCXxp14Y4RCYhfiBYB7eZP8z3oMw1FfitwePRxzQkVBXYVHHjNdDQbW5TLTKx3",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 16 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_18_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4mq82KRZKZeW88UM9GysRvFEokpeE3xRv86N9Aub1oaTo3WReSmxGfcET8Kqf44tdtmzkiKYqYsBfUQABz8qUmEL",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 18 sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.5-noncanonical-y.y_p_plus_18_sign_1",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5PRAT1mxX8MXzNw3dB9rFjMK1Wcu4e9xeN6TRnXMiZ8MS8fPtzjdchbD3xm7FsK2kx6knGZ4gvqNE6xJcfYXYoo7",
+          "note": "KS1 Solana Devnet case \"A-point / 5-noncanonical-y | y = p + 18 sign 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "5-noncanonical-y"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.6-negzero-x.y_1_sign_1_0_identity",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5gwjeDhB2YgepN26m3hUKqMXJmyP7aNuah98ykmpZcsSEb73ANeetWansdsbPGjmaW8jWjLifHWfH2zrEoAFSqSs",
+          "note": "KS1 Solana Devnet case \"A-point / 6-negzero-x | y = 1, sign 1 (-0 identity)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "0100000000000000000000000000000000000000000000000000000000000080",
+        "category": "6-negzero-x"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.6-negzero-x.y_p_minus_1_sign_1_0_order_2",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "egHQYWAKd7ewW3qAEJSDBDdHX5gR2QDsoeRdSmqcj7E67bZqMR2HPt8EZkAnkQXfiw2VrtiTZnr1QvvNM3zLBni",
+          "note": "KS1 Solana Devnet case \"A-point / 6-negzero-x | y = p - 1, sign 1 (-0 order 2)\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "category": "6-negzero-x"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.0-off-curve.y_2_canonical_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2fa35JHShWVCnFJxrVhKB93afsezmCizNfhbgHWfcA6Mi6ZhyWSbZp6EdEyv6Vm66P6dvyFwUbaTuDfNd5eAgbGJ",
+          "note": "KS1 Solana Devnet case \"A-point / 0-off-curve | y = 2 (canonical) sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "0200000000000000000000000000000000000000000000000000000000000000",
+        "category": "0-off-curve"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_point_check.0-off-curve.y_p_plus_2_non_canonical_sign_0",
+      "family": "ed25519_point_check",
+      "description": "escrow_point_check(P): decodes, y < p, no -0, canonical re-encoding, P != O, add(mul(l-1, P), P) == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4giCDP73JUmYzncJDrAMBpBp8YWWwYVNCKCSvgvWb52N3TpZniHhZN7z3eqfHK9trXhn6Kugf2bNnHX6VbMqk54H",
+          "note": "KS1 Solana Devnet case \"A-point / 0-off-curve | y = p + 2 (non-canonical) sign 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "point_hex": "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "category": "0-off-curve"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_canonical",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "56YNrxGZ7ef667ygs5jn16JEgXLeqng9CwqAxH2z7bKQTJYetdSGokuR2FciQ319M24c2bwykokPcLXzmSJiLnru",
+          "note": "KS1 Solana Devnet case \"A-scalar / s canonical\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "ff80c082071593a99f4b17597128c3df324e54908046fd19b5343d73f0130b0c",
+        "S_hex": "1262b5422e47eb53c4d03d3229a82b4c33fa406c3ed5039f24e65de5d1f9cf59"
+      },
+      "expected": {
+        "accept": true,
+        "scalar_canonical": true
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_1",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3x57rgWVikyrQiFjKCRguCAomjZLX1nKPZqsF5bENxF12c68Lc1D1LJg2LgCxjvTJX2xiZAn8gBZLbLJE6JYw7wm",
+          "note": "KS1 Solana Devnet case \"A-scalar / s = 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+        "S_hex": "5866666666666666666666666666666666666666666666666666666666666666"
+      },
+      "expected": {
+        "accept": true,
+        "scalar_canonical": true
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_l_minus_1",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3K4adeD2qQYCbHameXFmXywYRtpiMBAJLj3VqiJjqP5gmNxxdPjDSkZtdApfVpsrZ6io1knTDuqNYnxGVTXKMik2",
+          "note": "KS1 Solana Devnet case \"A-scalar / s = l - 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+        "S_hex": "58666666666666666666666666666666666666666666666666666666666666e6"
+      },
+      "expected": {
+        "accept": true,
+        "scalar_canonical": true
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_0",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4JVeaYZYW9vregitg39LEcEaLp8joWwqSyhkFfBqPb4A5CgM7rzbPAAmEGNEc4Na37omtKqBzs32T82bhgRMkDf4",
+          "note": "KS1 Solana Devnet case \"A-scalar / s = 0\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "S_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expected": {
+        "accept": false,
+        "scalar_canonical": false
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_l",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4DCPD21LEkTLEShW1kP8tv826655RaNKw7QyhAxVNFf6zoYYpXkvVoJgWUkUW2JK7ivTmyMjcnc7oYT8iG8sy9Fu",
+          "note": "KS1 Solana Devnet case \"A-scalar / s = l\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+        "S_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expected": {
+        "accept": false,
+        "scalar_canonical": false
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_l_plus_1",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "5PLBhTibVbutZhXAnVsu6xcWUKCtuae9BxLDiknHYzYmwQGbr1WzPwgm59H1w2xQT6BciuvhPpuG5cELysHnsGX8",
+          "note": "KS1 Solana Devnet case \"A-scalar / s = l + 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+        "S_hex": "5866666666666666666666666666666666666666666666666666666666666666"
+      },
+      "expected": {
+        "accept": false,
+        "scalar_canonical": false
+      }
+    },
+    {
+      "id": "ed25519_scalar_check.s_2_pow_256_minus_1",
+      "family": "ed25519_scalar_check",
+      "description": "Revealed scalar check: accept iff 1 <= u256_le(s) <= l - 1 AND s * G == S. The syscall itself returns O for s = 0, so s != 0 MUST be checked in program code.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2Y48WchpeiDwxX2iXSqsMomjrQcHtK568Bs8QenYWsd4dcy3NJzCBHMT2VoqDfaKV1qwgmLba73UcE5VqXWAuPop",
+          "note": "KS1 Solana Devnet case \"A-scalar / s = 2^256 - 1\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "s_le_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "S_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expected": {
+        "accept": false,
+        "scalar_canonical": false
+      }
+    },
+    {
+      "id": "ed25519_split.ks1-split-nowrap",
+      "family": "ed25519_split",
+      "description": "KS1 shared split pair (s_a + s_b < l): s * G == S for each share, S_sum = S_a + S_b = ((s_a + s_b) mod l) * G. Locked to (S_sum, V) and swept by stock wallet2 with s_sum. The view key here is KS2 test-only (KS1 pairs carry no U keys).",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3dSQTWD5B11yPdoVPvc54sjacm7nDj9qRH8D5EqNruH6EmFWXUN3DK9Z6zMGvBDX5aXn26p6ySatsYsyJwQw2Urx",
+          "note": "KS1 Solana Devnet case \"A-shared / ks1-split-nowrap s_a*G == S_a\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "JeWf3ty88b6GUj4q69vbukRfF1SWNurY4UNZVZpD2uHehAJfFKiZVcoo7sSTbnRJaTimxRmGaRtAX5MHwpDowRn",
+          "note": "KS1 Solana Devnet case \"A-shared / ks1-split-nowrap on-chain add(S_a, S_b) == S_sum\" (asserted on chain)"
+        },
+        {
+          "kind": "ks2-wallet2",
+          "ref": "stock zephyr-wallet-rpc v2.3.0-67c5f53b8 on zephyrd-devnet (KS2_ZEPHYR_REPORT.md)",
+          "note": "live lock + view-only verify + full-key claim sweep (test ks1-nowrap)"
+        }
+      ],
+      "input": {
+        "s_a_le_hex": "452c836d61d1e1b324abdf78f4f4ff54e548f0ddc75aac34a03fe42c09075100",
+        "s_b_le_hex": "b16870c46d2d11870758d1feaec4518c3a414df4f70b023051cfad80b6ba5b08",
+        "ks2_test_view_key_rule": "v = H_s(\"parnote-ks2-ks1pair-view-v3\" || S_a || S_b) (test-only; KS1 pairs carry no U keys)"
+      },
+      "expected": {
+        "S_a_hex": "7d76209800c7f89de9c7d6803523c0fe7b3ef0464f1ca0ff76b10e57e8f2e629",
+        "S_b_hex": "6b31e864bc772317ef23e7872a10983907fca47607b283ab5b9c90a7f691d7db",
+        "s_sum_le_hex": "f694f331cffef23a2c03b177a3b951e11f8a3dd2bf66ae64f10e92adbfc1ac08",
+        "S_sum_hex": "00f0c4fb06769bbdf99691c8b91729391133ed1f600e9ad778e597427f58addc",
+        "s_a_plus_s_b_ge_l": false,
+        "v_le_hex": "5b8cce4e5c96d6b3a2290df3ca2e3941667d1db37e4fe9a1fad66deddd419800",
+        "V_hex": "206830fa0b310dad40e85470ed48a1c54acf8104bb3535fe5a9369ac88aff3dd",
+        "address": "ZEPHYR2At75izG3SX2wK7naaGMDQGfa5a6FNyqQ6zVEWC87J74wbZcsipjmC9zxeYsKtXscTVh3FE1nuAQqWq9SGVro8N8FvtY43U"
+      }
+    },
+    {
+      "id": "ed25519_split.ks1-split-wrap",
+      "family": "ed25519_split",
+      "description": "KS1 shared split pair (s_a + s_b >= l): s * G == S for each share, S_sum = S_a + S_b = ((s_a + s_b) mod l) * G. Locked to (S_sum, V) and swept by stock wallet2 with s_sum. The view key here is KS2 test-only (KS1 pairs carry no U keys).",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2msCSkh68j6Xh3tcqHuCKFxzHmWgsid8vwQEmQ9S8NWWvPLdTRcTb7GUkvvsPdu49Ae6hJNFAvG4YsZcKb2qHabH",
+          "note": "KS1 Solana Devnet case \"A-shared / ks1-split-wrap s_a*G == S_a\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "3XgZTHtwmBpSnkx2eJM67JSx4L5aSt7VKtnwKQ39KpqDw97Sy1ciYoSynksauo2P89L9riexX8Edxn75ebmFYF95",
+          "note": "KS1 Solana Devnet case \"A-shared / ks1-split-wrap on-chain add(S_a, S_b) == S_sum\" (asserted on chain)"
+        },
+        {
+          "kind": "ks2-wallet2",
+          "ref": "stock zephyr-wallet-rpc v2.3.0-67c5f53b8 on zephyrd-devnet (KS2_ZEPHYR_REPORT.md)",
+          "note": "live lock + view-only verify + full-key claim sweep (test ks1-wrap)"
+        }
+      ],
+      "input": {
+        "s_a_le_hex": "6bb98fc192c6039b37e612843e39bf506d63e0722d32743f544c4bfbcf828e0b",
+        "s_b_le_hex": "dd166fcd0e3076039701de47e7a66f5bbc4a4231b05236736c95b5102dc79c08",
+        "ks2_test_view_key_rule": "v = H_s(\"parnote-ks2-ks1pair-view-v3\" || S_a || S_b) (test-only; KS1 pairs carry no U keys)"
+      },
+      "expected": {
+        "S_a_hex": "c36a6bfac8fb211968e8fad5770f0497dc86590d0727a833bf23187a1048acb8",
+        "S_b_hex": "f3f5b947a2ec83913a1380c2d384d97bc6998fa68b4d9ad409a0c73b8a6c63a7",
+        "s_sum_le_hex": "5bfc083287936746f84af92847e64f9729ae22a4dd84aab2c0e1000cfd492b04",
+        "S_sum_hex": "6709362ca19ee9204c29baa2c22b47bd5587ef28f4525bcd668d6ca37ba5c864",
+        "s_a_plus_s_b_ge_l": true,
+        "v_le_hex": "48f730e8df101d134aacabb953119ddf7b3e2212ee26a2cde7dd82c68d561609",
+        "V_hex": "2d151c068c288b04d0a6f7696b8108dee8eebd923f4cb7bc4aacffa7c787ae6d",
+        "address": "ZEPHYR2mB5w8Tyq7MDgbvRUDxk2edwmUJ7rJupMnYi4KULzQvpScuaj26X6Yfik32nJdhv8hmuVCpRTnLWUHNYjxV4ftWo4W6EZ5H"
+      }
+    },
+    {
+      "id": "ed25519_split.v3-nowrap",
+      "family": "ed25519_split",
+      "description": "v3 seed-derived split + View-ECDH (s_a + s_b < l): s_x / u_x = H_s(\"parnote-{sa,ua,sb,ub}-v3\" || seed || program_id || salt), Z_uv = u_a * U_b = u_b * U_a, v = H_s(\"parnote-view-v3\" || Z_uv || U_a || U_b), H_s = sc_reduce32(Keccak-256) (original Keccak, not NIST SHA3-256). Test seeds and program_id are public test constants.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks2-wallet2",
+          "ref": "stock zephyr-wallet-rpc v2.3.0-67c5f53b8 on zephyrd-devnet (KS2_ZEPHYR_REPORT.md)",
+          "note": "live claim sweep, refund sweep and fresh-process seed-only recovery for Alice and Bob (tests v3-nowrap-claim, v3-nowrap-refund, v3-nowrap-recover-alice, v3-nowrap-recover-bob)"
+        },
+        {
+          "kind": "ks2-wallet2",
+          "ref": "stock zephyr-wallet-rpc v2.3.0-67c5f53b8 on zephyrd-devnet (KS2_ZEPHYR_REPORT.md)",
+          "note": "H_s cross-checked against wallet2 deterministic view-key derivation sc_reduce32(Keccak256(spend_secret))"
+        }
+      ],
+      "input": {
+        "seed_a_hex": "fb1b2353bf884c4f36cdabc92f7cb1d523b853e9844dd1790ff0e1d119ba3262",
+        "seed_b_hex": "abc92e86c3626462c0ebbe431567931a4f5c39a7f036578bb0f6a29a1547fefa",
+        "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+        "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+        "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+        "seed_rule": "seed_X = Keccak256(\"parnote-ks2-test-seed-{alice,bob}-v3\")",
+        "program_id_rule": "Keccak256(\"parnote-ks2-test-escrow-program-id-v3\")"
+      },
+      "expected": {
+        "s_a_le_hex": "667338727d87d123c8567648fcc6135d7917d34599f3328b9830ae9a599fe903",
+        "u_a_le_hex": "88fcd0772649746f5ba1b9b084c6db64f66d2ca330d7db0a9b5306e53d0fac00",
+        "s_b_le_hex": "1b462e334a13579b88ad51a89b5c96cd7f2de9a36ad03fbb39b49c25ffa3ae05",
+        "u_b_le_hex": "9696b3fad15ee1690451332f469c17f6e88c1c5e51fe0e16f78cb93165dde507",
+        "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+        "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+        "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+        "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7",
+        "Z_uv_hex": "b7c3120d8901377285862e9c67c3e3feb72e9eff463579693fc1d110aedd1967",
+        "v_le_hex": "ff0816bf90975716d59846600da169e8a75a59a50ec36e1c71013086598c4601",
+        "V_hex": "46b3b653a08638ed1d54041fb2a0c136e64309b8de0bb886aae8af73c95f4f49",
+        "S_sum_hex": "2f24485ee47ba207589fc025f680fb306749aab9592e4b211aadf7ce72fad96d",
+        "s_sum_le_hex": "81b966a5c79a28bf5004c8f09723aa2af944bce903c47246d2e44ac058439809",
+        "s_a_plus_s_b_ge_l": false,
+        "view_counter": 0,
+        "address": "ZEPHYR2SQBHGsaRS7zFkgX7MHgxFFaLkyY17TProHVCAbXpHZcaWDemEzHesuWoQdZ6JWU1uuiYgpXvSp5GZUDgJLNGxeXwANfr3Q"
+      }
+    },
+    {
+      "id": "ed25519_split.v3-wrap",
+      "family": "ed25519_split",
+      "description": "v3 seed-derived split + View-ECDH (s_a + s_b >= l): s_x / u_x = H_s(\"parnote-{sa,ua,sb,ub}-v3\" || seed || program_id || salt), Z_uv = u_a * U_b = u_b * U_a, v = H_s(\"parnote-view-v3\" || Z_uv || U_a || U_b), H_s = sc_reduce32(Keccak-256) (original Keccak, not NIST SHA3-256). Test seeds and program_id are public test constants.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks2-wallet2",
+          "ref": "stock zephyr-wallet-rpc v2.3.0-67c5f53b8 on zephyrd-devnet (KS2_ZEPHYR_REPORT.md)",
+          "note": "live claim sweep, refund sweep and fresh-process seed-only recovery for Alice and Bob (tests v3-wrap-claim, v3-wrap-refund, v3-wrap-recover-alice, v3-wrap-recover-bob)"
+        },
+        {
+          "kind": "ks2-wallet2",
+          "ref": "stock zephyr-wallet-rpc v2.3.0-67c5f53b8 on zephyrd-devnet (KS2_ZEPHYR_REPORT.md)",
+          "note": "H_s cross-checked against wallet2 deterministic view-key derivation sc_reduce32(Keccak256(spend_secret))"
+        }
+      ],
+      "input": {
+        "seed_a_hex": "fb1b2353bf884c4f36cdabc92f7cb1d523b853e9844dd1790ff0e1d119ba3262",
+        "seed_b_hex": "abc92e86c3626462c0ebbe431567931a4f5c39a7f036578bb0f6a29a1547fefa",
+        "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+        "alice_salt_hex": "2dd035bfe30e3fbec4e247582fcd0946",
+        "bob_salt_hex": "da13162ecc0fd47ec98ca6449c471890",
+        "seed_rule": "seed_X = Keccak256(\"parnote-ks2-test-seed-{alice,bob}-v3\")",
+        "program_id_rule": "Keccak256(\"parnote-ks2-test-escrow-program-id-v3\")"
+      },
+      "expected": {
+        "s_a_le_hex": "60ad5c5fa16d22e467e9ada152910606cf836f129e6b3444cbc677d13fde2c0c",
+        "u_a_le_hex": "b95830276e57e2cf669bae72ffb9f6fea9af9a0390cb08d759f00eaff0394b0c",
+        "s_b_le_hex": "976dfc81b7065f700dfbcc3c3ac3084e4ce2141eba81e6b414b530954cbc910c",
+        "u_b_le_hex": "79680dafac3e81c6b0eddd47959d8241374a0eb6a8a4e4fc546491d73557ad00",
+        "S_a_hex": "b82dde8903e298ed9cf1d0c4ed1f6b96f2534d8b9c764e6f2822d89dfcb7f5ee",
+        "S_b_hex": "702ef58d6ce0aaac688ee211f9b3fd424e65ab9151156b3ca2afc19001f194c4",
+        "U_a_hex": "39eaed6359bbef699029c118267d0194ecd345bbcc1b0b61b7101f27ffa4fd22",
+        "U_b_hex": "c3c26d29e5b5d41f1a9d4ba7ce67c944aa9208fe990ac986bf140aab1ea86227",
+        "Z_uv_hex": "97d1315f9d2e7cedeeac776256288d1187c039be0776c5f61bd8d6810842887f",
+        "v_le_hex": "51d565d6f944c31c4ea7c83e99c9777ac4cd54e2945bbe716ebf03f865d9700f",
+        "V_hex": "8586138040a0e92408e2fd023e0b366a491dc81d3d608abb17d9dc9d8d4b0c89",
+        "S_sum_hex": "65a72c30a71d2c73dd683308831b4cbc56a7b6f5a326b3afbee611f0bef937cd",
+        "s_sum_le_hex": "0a4763843e116ffc9e47833bae5a303f1b66843058ed1af9df7ba8668c9abe08",
+        "s_a_plus_s_b_ge_l": true,
+        "view_counter": 0,
+        "address": "ZEPHYR2ki9H98zbShM3xp22RaYexDt4VTi5zQ1SE9aUYhGYBk66ZVgWNTD9fVug83v1NkiQRNLWrK5tfQnrVrzqqTMTAK3H2PsV4c"
+      }
+    },
+    {
+      "id": "ed25519_split.rogue_key_cancellation",
+      "family": "ed25519_rogue",
+      "description": "S_b = -S_a passes escrow_point_check but S_a + S_b == O: open_swap (on chain) and parnote-sdk MUST reject S_b == S_a, S_b == -S_a and S_a + S_b == O",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "4rnS6s9r1SFNmb8T1Gz6n7XwBYzmHkWreQiEwE4E65T6TXmKHQSWirC4t4Mpt45uXW7tkys7ZKyfZe9bmqJn9kK",
+          "note": "KS1 Solana Devnet case \"A-split / S_b == -S_a\" (asserted on chain)"
+        },
+        {
+          "kind": "ks1-devnet-tx",
+          "ref": "2ZAeJ11Kaz85Wfm9ytDZ199iMMtMihp9kPqTv9Sc4fYp3B5kQgySELz5mYyNXY6eojW2xXSroTMShXwPDon5GXeo",
+          "note": "KS1 Solana Devnet case \"A-split / S_b == S_a\" (asserted on chain)"
+        }
+      ],
+      "input": {
+        "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+        "S_b_neg_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbed7",
+        "S_b_eq_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57"
+      },
+      "expected": {
+        "neg_passes_point_check": true,
+        "sum_is_identity": true,
+        "split_accept_neg": false,
+        "split_accept_eq": false
+      }
+    },
+    {
+      "id": "pok.v3_nowrap_alice_spend",
+      "family": "pok",
+      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "role": "alice_spend",
+        "role_byte": 1,
+        "chain_id_hex": "7a65706879723a5a5048000000000000",
+        "chain_id_ascii": "zephyr:ZPH",
+        "x_le_hex": "667338727d87d123c8567648fcc6135d7917d34599f3328b9830ae9a599fe903",
+        "k_le_hex": "e854907cf718fb3e91a46278975a860ad89ceefd26481a2593a3a438caf1db04"
+      },
+      "expected": {
+        "P_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+        "K_hex": "5deee4090aa3cfca5f08ebcf18b0132c5a8c1870347c6cec00e1f98eaacd64c3",
+        "c_le_hex": "74c8069b0bfb51c538385118b7761315932199d730d25f08cdfb569ea3569501",
+        "z_le_hex": "fb6b70d076a95a9e34e93f639c8b1afedc702aa5d9c2dc8cb9abeda7bdadee02",
+        "valid": true
+      }
+    },
+    {
+      "id": "pok.v3_nowrap_alice_view_ecdh",
+      "family": "pok",
+      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "role": "alice_view_ecdh",
+        "role_byte": 2,
+        "chain_id_hex": "7a65706879723a5a5048000000000000",
+        "chain_id_ascii": "zephyr:ZPH",
+        "x_le_hex": "88fcd0772649746f5ba1b9b084c6db64f66d2ca330d7db0a9b5306e53d0fac00",
+        "k_le_hex": "7df6d02771780df3579d1eb7db6a3d128e94115a098417b07247d8b7c216080c"
+      },
+      "expected": {
+        "P_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+        "K_hex": "1980273c4bf89b4316a0ceace7d7a7b0e7a6beccbd05e4e77b7e71862d17754c",
+        "c_le_hex": "601b372bf6720331ccda3b9fbdc8c82d645493da226a739cc09b32fcc72d6d0f",
+        "z_le_hex": "f0d0186adb54b3576c76e071fb0eb8f7a6d9910039437a4d18c97534e29ace01",
+        "valid": true
+      }
+    },
+    {
+      "id": "pok.v3_nowrap_bob_spend",
+      "family": "pok",
+      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "role": "bob_spend",
+        "role_byte": 3,
+        "chain_id_hex": "7a65706879723a5a5048000000000000",
+        "chain_id_ascii": "zephyr:ZPH",
+        "x_le_hex": "1b462e334a13579b88ad51a89b5c96cd7f2de9a36ad03fbb39b49c25ffa3ae05",
+        "k_le_hex": "ffd7aa3d439deadcb6d31cbfe2a7d171a0def8e04937638f73723c53e90d9f04"
+      },
+      "expected": {
+        "P_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+        "K_hex": "03af85e36e3d9f540259247c7708a4d9f4563896e923dc5662071e26590e3f2b",
+        "c_le_hex": "f97ad3cd9eba43657cbcad312ebc5453cd8079a782f19c853eaea43c38d3470b",
+        "z_le_hex": "923fc5ef22164b5538813f1c67665733271a24b96534c29a4c3c0b9f11eba60b",
+        "valid": true
+      }
+    },
+    {
+      "id": "pok.v3_nowrap_bob_view_ecdh",
+      "family": "pok",
+      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "role": "bob_view_ecdh",
+        "role_byte": 4,
+        "chain_id_hex": "7a65706879723a5a5048000000000000",
+        "chain_id_ascii": "zephyr:ZPH",
+        "x_le_hex": "9696b3fad15ee1690451332f469c17f6e88c1c5e51fe0e16f78cb93165dde507",
+        "k_le_hex": "9ef384a2e1d81246e24c64f08b29301d9080e9b283602c59f4b59ae91e082c0a"
+      },
+      "expected": {
+        "P_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7",
+        "K_hex": "7c52433c9e1d85f4643d677f47ac74687a26a4120e71aa4cb839776d9db613d8",
+        "c_le_hex": "62616653533cb0d06623a82bfb37cdb935734f648c914a30f4bafe03b309610a",
+        "z_le_hex": "ad5b1bf06022db126b8147243c735769b64a1fd60e42658d62a878ad5dc2e906",
+        "valid": true
+      }
+    },
+    {
+      "id": "pok.negative_torsioned_P_cofactored_would_accept",
+      "family": "pok",
+      "description": "P' = s_a * G + T (T of order 8). A cofactored verifier (8z * G == 8(K + c * P')) accepts; the mandated strict verifier rejects (P' fails escrow_point_check and z * G != K + c * P').",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/curves@1.9.7, @noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "role": "alice_spend",
+        "role_byte": 1,
+        "chain_id_hex": "7a65706879723a5a5048000000000000",
+        "P_hex": "589ea065ce4389c85c9c30636714885782bc1bd7cdbaf0668748356151cb29f2",
+        "K_hex": "d9cfed1541e090e6fb067bad9dfd3726943182de5f41a3d02be173c3c91eb903",
+        "z_le_hex": "7578053db476b020a2812b3cfb66a57633872fd2f4244a50ae723ef4ea101c0f"
+      },
+      "expected": {
+        "c_le_hex": "9cde515fb58b0fee2c1e146af693c2385185ffe13402f958597f1ac29899fa08",
+        "cofactored_check_would_accept": true,
+        "strict_equation_holds": false,
+        "valid": false
+      }
+    },
+    {
+      "id": "terms_hash.maker_alice_zeph_to_sol",
+      "family": "terms_hash",
+      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash])",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0, @solana/web3.js@1.98.4)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+        "program_id_b58": "98mA9wDFmuQvaLnxU4LS6YEWNJxQyvPRLZV5am2AUh9m",
+        "terms": {
+          "asset_chain_tag": "zephyr:ZPH",
+          "alice_refund_auth_hex": "9835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49",
+          "bob_claim_auth_hex": "cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "zeph_height_hint": "481990",
+          "payout_amount": "2000000000",
+          "claim_stipend": "0",
+          "target_amount": "5000000000000",
+          "t0": "1830000900",
+          "t_ready_deadline": "1830003600",
+          "t2": "1830259200",
+          "claim_window": "7200",
+          "target_min_conf": "10"
+        },
+        "open_ts": "1830000000",
+        "set_ready_ts": "1830001800"
+      },
+      "expected": {
+        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000943577000000000000000000000000005039278c0400000499136d0000000090a3136d00000000008a176d00000000201c00000a000000",
+        "terms_len": 304,
+        "terms_hash_hex": "a3b48be1c8f48cb5b7c3f54c5b8af318fb1b2a85091cc7a3799052fe9695fc7d",
+        "escrow_state_pda": {
+          "address_b58": "8rMkhCpymq7b5AqquWT3ohCQsxZhHaMd8iyAHzEHLUCT",
+          "address_hex": "74a6bbe7151f4542995f72d3401f699c8b94c6c108de73347cf90a5f5e6261bc",
+          "bump": 254
+        },
+        "escrow_vault_pda": {
+          "address_b58": "DQn5aTYtva5Hcd721LPz5LV2okuWU4i3aeVoofUhYRgz",
+          "address_hex": "b8639296bbb97c4d3372b60552c4dc4b138d388e6ab9f89988cb459692c0b427",
+          "bump": 254
+        },
+        "timelock_encoding": {
+          "t0": "absolute i64 LE at offset 272",
+          "t_ready_deadline": "absolute i64 LE at offset 280",
+          "t2": "absolute i64 LE at offset 288",
+          "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)"
+        },
+        "open_swap_guards_pass": true,
+        "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830009000",
+        "fees_by_deployer_fee_bps": {
+          "bps_0": {
+            "deployer_fee": "0",
+            "vault_required": "2000000000"
+          },
+          "bps_5": {
+            "deployer_fee": "1000000",
+            "vault_required": "2001000000"
+          },
+          "bps_50": {
+            "deployer_fee": "10000000",
+            "vault_required": "2010000000"
+          }
+        }
+      }
+    },
+    {
+      "id": "terms_hash.mobile_taker_alice_sol_to_zeph",
+      "family": "terms_hash",
+      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash])",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0, @solana/web3.js@1.98.4)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+        "program_id_b58": "98mA9wDFmuQvaLnxU4LS6YEWNJxQyvPRLZV5am2AUh9m",
+        "terms": {
+          "asset_chain_tag": "zephyr:ZPH",
+          "alice_refund_auth_hex": "9835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49",
+          "bob_claim_auth_hex": "cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "zeph_height_hint": "481990",
+          "payout_amount": "1000000000",
+          "claim_stipend": "3000000",
+          "target_amount": "5000000000000",
+          "t0": "1830003600",
+          "t_ready_deadline": "1830010800",
+          "t2": "1830604800",
+          "claim_window": "1800",
+          "target_min_conf": "10"
+        },
+        "open_ts": "1830000000",
+        "set_ready_ts": "1830005400"
+      },
+      "expected": {
+        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000ca9a3b00000000c0c62d0000000000005039278c04000090a3136d00000000b0bf136d0000000000d01c6d00000000080700000a000000",
+        "terms_len": 304,
+        "terms_hash_hex": "78222784b55d2df07fc6167487e52395f1a9a749dac314f321af21a164385e70",
+        "escrow_state_pda": {
+          "address_b58": "3pH9NshRd5thZXG7Vj8CqaMRoDkxFUFfUDxvVwXhcGTt",
+          "address_hex": "29d3ed2bb78577b0e005d1fd631e949eeee67426855531743a65fc4384a15c6b",
+          "bump": 255
+        },
+        "escrow_vault_pda": {
+          "address_b58": "F5e6W5w2eAJebeAbQjWXwfcpsQUx7gwFnKnGDctR6Lch",
+          "address_hex": "d133e22c5726cbb9cc46b34c5eba0f4c0ea646ad60a794534c39caaff6a1d6aa",
+          "bump": 250
+        },
+        "timelock_encoding": {
+          "t0": "absolute i64 LE at offset 272",
+          "t_ready_deadline": "absolute i64 LE at offset 280",
+          "t2": "absolute i64 LE at offset 288",
+          "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)"
+        },
+        "open_swap_guards_pass": true,
+        "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830007200",
+        "fees_by_deployer_fee_bps": {
+          "bps_0": {
+            "deployer_fee": "0",
+            "vault_required": "1003000000"
+          },
+          "bps_5": {
+            "deployer_fee": "500000",
+            "vault_required": "1003500000"
+          },
+          "bps_50": {
+            "deployer_fee": "5000000",
+            "vault_required": "1008000000"
+          }
+        }
+      }
+    },
+    {
+      "id": "open_swap_guards.valid_minimum_t2",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830003600",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830013800"
+      },
+      "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "open_swap_guards.t2_one_second_short",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830003600",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830013799"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "open_swap_guards.t0_equals_open_ts",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830000000",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830604800"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "open_swap_guards.t0_after_ready_deadline",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830010801",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830604800"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "open_swap_guards.t0_equals_ready_deadline",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830010800",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830604800"
+      },
+      "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "open_swap_guards.claim_window_1199",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830003600",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1199",
+        "t2": "1830013199"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "open_swap_guards.claim_window_1200",
+      "family": "open_swap_guards",
+      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830003600",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1200",
+        "t2": "1830013200"
+      },
+      "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "deployer_fee.payout_1000000000_bps_0",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "1000000000",
+        "deployer_fee_bps": 0
+      },
+      "expected": {
+        "deployer_fee": "0"
+      }
+    },
+    {
+      "id": "deployer_fee.payout_1000000000_bps_5",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "1000000000",
+        "deployer_fee_bps": 5
+      },
+      "expected": {
+        "deployer_fee": "500000"
+      }
+    },
+    {
+      "id": "deployer_fee.payout_1000000000_bps_50",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "1000000000",
+        "deployer_fee_bps": 50
+      },
+      "expected": {
+        "deployer_fee": "5000000"
+      }
+    },
+    {
+      "id": "deployer_fee.payout_19999_bps_5",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "19999",
+        "deployer_fee_bps": 5
+      },
+      "expected": {
+        "deployer_fee": "9"
+      }
+    },
+    {
+      "id": "deployer_fee.payout_18446744073709551615_bps_50",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "18446744073709551615",
+        "deployer_fee_bps": 50
+      },
+      "expected": {
+        "deployer_fee": "92233720368547758"
+      }
+    }
+  ]
+}
