@@ -288,21 +288,51 @@ def serialize_terms(t):
     return out
 
 
+MIN_CLAIM_WINDOW = 1200
+MIN_REFUND_WINDOW = 7200
+SOL = 10**9
+
+
 def guards(open_ts, t0, trd, cw, t2):
-    return open_ts < t0 <= trd and cw >= 1200 and trd + cw + 1200 <= t2
+    return open_ts < t0 <= trd and cw >= MIN_CLAIM_WINDOW and trd + cw + MIN_REFUND_WINDOW <= t2
 
 
-def pok_challenge(role, chain, p, k):
-    return hs(b"parnote-pok-v3" + bytes([role]) + chain + p + k)
+def min_conf_tier(payout):
+    if payout * 2 <= SOL:
+        return 10
+    if payout < 2 * SOL:
+        return 15
+    if payout < 10 * SOL:
+        return 30
+    if payout <= 25 * SOL:
+        return 60
+    return 90
 
 
-def pok_verify(role, chain, p, k, z_le):
+def ready_deadline_floor(t0, conf):
+    return t0 + max(3600, conf * 240)
+
+
+POK_ROLE_KEY = {1: "S_a_hex", 2: "U_a_hex", 3: "S_b_hex", 4: "U_b_hex"}
+POK_CTX_ORDER = ("chain_id_hex", "program_id_hex", "alice_salt_hex", "bob_salt_hex", "S_a_hex", "S_b_hex", "U_a_hex", "U_b_hex")
+
+
+def pok_challenge(role, ctx, k):
+    pre = b"parnote-pok-v3" + bytes([role]) + b"".join(h2b(ctx[f]) for f in POK_CTX_ORDER) + k
+    assert len(pre) == 255
+    return hs(pre)
+
+
+def pok_verify(role, ctx, k, z_le):
     z = from_le(z_le)
     if not (1 <= z <= L - 1):
         return False
+    if role not in POK_ROLE_KEY:
+        return False
+    p = h2b(ctx[POK_ROLE_KEY[role]])
     if not (escrow_point_check(p) and escrow_point_check(k)):
         return False
-    c = pok_challenge(role, chain, p, k)
+    c = pok_challenge(role, ctx, k)
     return pequal(mul_g(z), padd(pdecode(k), pmul(c, pdecode(p))))
 
 
@@ -348,6 +378,8 @@ def f_ext(v):
     e = v["expected"]
     chk(cth.hex() == e["ct_hash_hex"] and pre.hex() == e["preimage_hex"] and len(pre) == e["preimage_len"], "pre")
     chk(full.hex() == e["sha256_full_hex"] and ext.hex() == e["ext_hash_be_hex"], "ext")
+    i = v["input"]
+    chk((int(i["public_out"]) > 0 and i["flags"] & 2 != 0) == e["recipient_signer_required"], "recipient signer rule")
 
 
 def f_tvl(v):
@@ -438,24 +470,34 @@ def f_rogue(v):
 
 def f_pok(v):
     i, e = v["input"], v["expected"]
-    chain = h2b(i["chain_id_hex"])
+    ctx = i["context"]
     role = i["role_byte"]
+    chk(e["preimage_len"] == 255, "preimage length")
     if e["valid"]:
         x, k = from_le(h2b(i["x_le_hex"])), from_le(h2b(i["k_le_hex"]))
         p, kk = pencode(mul_g(x)), pencode(mul_g(k))
-        c = pok_challenge(role, chain, p, kk)
+        chk(p.hex() == ctx[POK_ROLE_KEY[role]], "role selects the proven key")
+        c = pok_challenge(role, ctx, kk)
         z = (k + c * x) % L
         chk(p.hex() == e["P_hex"] and kk.hex() == e["K_hex"] and le32(c).hex() == e["c_le_hex"] and le32(z).hex() == e["z_le_hex"], "pok values")
-        chk(pok_verify(role, chain, p, kk, le32(z)), "pok verify")
+        chk(pok_verify(role, ctx, kk, le32(z)), "pok verify")
+        chk(not pok_verify(role ^ 7, ctx, kk, le32(z)), "role binding")
+        chk(len(i["rebind_contexts"]) == 4, "four rebind contexts")
+        for name, other in i["rebind_contexts"].items():
+            chk(other != ctx, "rebind context differs: " + name)
+            chk(pok_verify(role, other, kk, le32(z)) == e["valid_under_rebind_contexts"], "context binding: " + name)
+        chk(i["counterparty_rebind"] != ctx, "counterparty rebind differs")
+        chk(pok_verify(role, i["counterparty_rebind"], kk, le32(z)) == e["valid_under_counterparty_rebind"], "counterparty binding")
     else:
-        p, kk, z = h2b(i["P_hex"]), h2b(i["K_hex"]), h2b(i["z_le_hex"])
-        c = pok_challenge(role, chain, p, kk)
+        p, kk, z = h2b(ctx[POK_ROLE_KEY[role]]), h2b(i["K_hex"]), h2b(i["z_le_hex"])
+        chk(p.hex() == e["P_hex"], "P")
+        c = pok_challenge(role, ctx, kk)
         chk(le32(c).hex() == e["c_le_hex"], "c")
         lhs = mul_g(from_le(z))
-        rhs = padd(pdecode(kk), pmul(c, pdecode(p)))
+        rhs = padd(pdecode(kk), pmul(c, pdecode(p, strict=False)))
         chk(pequal(pmul(8, lhs), pmul(8, rhs)) == e["cofactored_check_would_accept"], "cofactored")
         chk(pequal(lhs, rhs) == e["strict_equation_holds"], "strict")
-        chk(not pok_verify(role, chain, p, kk, z), "reject")
+        chk(not pok_verify(role, ctx, kk, z), "reject")
 
 
 def f_terms(v):
@@ -469,6 +511,26 @@ def f_terms(v):
         a, bump = find_pda([seed, th], pid)
         chk(a.hex() == e[key]["address_hex"] and bump == e[key]["bump"], key)
     chk(guards(int(i["open_ts"]), int(t["t0"]), int(t["t_ready_deadline"]), int(t["claim_window"]), int(t["t2"])) == e["open_swap_guards_pass"], "guards")
+    fl = e["sdk_profile_floors"]
+    payout, conf, t0 = int(t["payout_amount"]), int(t["target_min_conf"]), int(t["t0"])
+    want = {
+        "t0_floor_ok": t0 >= int(i["open_ts"]) + 900,
+        "min_conf_tier": min_conf_tier(payout),
+        "conf_tier_ok": conf >= min_conf_tier(payout),
+        "ready_deadline_floor": str(ready_deadline_floor(t0, conf)),
+        "ready_deadline_floor_ok": int(t["t_ready_deadline"]) >= ready_deadline_floor(t0, conf),
+        "claim_window_floor_ok": int(t["claim_window"]) >= 1800,
+    }
+    want["all_ok"] = want["t0_floor_ok"] and want["conf_tier_ok"] and want["ready_deadline_floor_ok"] and want["claim_window_floor_ok"]
+    chk(fl == want, "sdk profile floors")
+    fb = e["fund_swap_from_pool_binding"]
+    chk(fb["adapter_data_hash_hex"] == th.hex() and fb["recipient_hex"] == e["escrow_vault_pda"]["address_hex"] and fb["flags"] == 2, "fund binding inputs")
+    chk(fb["public_out"] == e["fees_by_deployer_fee_bps"]["bps_5"]["vault_required"] and fb["public_in"] == "0", "fund amount")
+    r = ext_hash({"program_id_hex": fb["pool_program_id_hex"], "flags": 2, "depositor_hex": "00" * 32, "recipient_hex": fb["recipient_hex"],
+                  "fee_recipient_hex": "00" * 32, "adapter_data_hash_hex": fb["adapter_data_hash_hex"], "public_in": fb["public_in"],
+                  "public_out": fb["public_out"], "fee": fb["fee"], "ct_0_hex": fb["ct_0_hex"], "ct_1_hex": fb["ct_1_hex"]})
+    chk(r[1].hex() == fb["ext_preimage_hex"] and r[3].hex() == fb["ext_hash_be_hex"], "fund ext_hash")
+    chk(fb["recipient_signer_required"] is True and fb["escrow_instruction_data_len"] == 1 + 493 and fb["pool_cpi_data_len"] == 1 + 493 + 32, "fund sizes")
     chk(str(int(i["set_ready_ts"]) + int(t["claim_window"])) == e["t_claim_deadline_if_set_ready_at_set_ready_ts"], "tcd")
     for k, f in e["fees_by_deployer_fee_bps"].items():
         bps = int(k.split("_")[1])
@@ -481,6 +543,16 @@ def f_guards(v):
     chk(guards(int(i["open_ts"]), int(i["t0"]), int(i["t_ready_deadline"]), int(i["claim_window"]), int(i["t2"])) == v["expected"]["accept"], "guards")
 
 
+def f_tier(v):
+    chk(min_conf_tier(int(v["input"]["payout_amount"])) == v["expected"]["min_conf"], "tier")
+
+
+def f_ready(v):
+    i, e = v["input"], v["expected"]
+    floor = ready_deadline_floor(int(i["t0"]), i["target_min_conf"])
+    chk(str(floor) == e["floor"] and (int(i["t_ready_deadline"]) >= floor) == e["accept"], "ready deadline floor")
+
+
 def f_fee(v):
     chk(str(int(v["input"]["payout_amount"]) * v["input"]["deployer_fee_bps"] // 10_000) == v["expected"]["deployer_fee"], "fee")
 
@@ -490,6 +562,7 @@ FAMILIES = {
     "ext_hash": f_ext, "tvl_cap": f_tvl, "tvl_cap_decision": f_tvl_dec, "sync_accumulator": f_sync, "pda": f_pda,
     "ed25519_point_check": f_point, "ed25519_scalar_check": f_scalar, "ed25519_split": f_split,
     "ed25519_rogue": f_rogue, "pok": f_pok, "terms_hash": f_terms, "open_swap_guards": f_guards, "deployer_fee": f_fee,
+    "conf_tier": f_tier, "ready_deadline_floor": f_ready,
 }
 
 

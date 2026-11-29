@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-pool` Protocol Specification
 
-- **Status:** FROZEN (Gate 0)
+- **Status:** FROZEN (Gate 0, audit remediation revision 2)
 - **License:** CC0-1.0
 - **Program:** `parnote-pool` (Pinocchio, SBPFv3, deployed `--final` with no upgrade authority)
 - **Vectors:** [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json)
@@ -134,11 +134,18 @@ A front-runner calling `initialize` first can only bind a `RootHistory` account 
 | 4 | `nf_1` PDA | writable | always |
 | 5 | `payer` | writable, signer | always; funds nullifier rent shortfall |
 | 6 | `depositor` | writable; signer iff `public_in > 0` | `public_in > 0` |
-| 7 | `recipient` | writable | `public_out > 0` |
+| 7 | `recipient` | writable; signer iff `public_out > 0 && (flags & FLAG_HAS_ADAPTER_DATA_HASH != 0)` | `public_out > 0` |
 | 8 | `fee_recipient` | writable | `fee > 0` |
 | 9 | System program | | always |
 
-Unused positions (6 to 8) are ignored and may repeat any key (for example `payer`, to keep address lookup tables small). A used `depositor`, `recipient` or `fee_recipient` MUST NOT equal `pool_state`, `root_history`, `pool_vault`, `nf_0` or `nf_1`. Aliasing among `payer`, `depositor`, `recipient` and `fee_recipient` is permitted; lamports are conserved exactly in every aliasing case.
+Account rules (checked in Section 5.2.3 step 3):
+
+1. **Unused positions** (6 to 8) are ignored and may repeat any key (for example `payer`, to keep address lookup tables small).
+2. **Forbidden aliases:** `payer` MUST NOT equal `pool_state`, `root_history`, `pool_vault`, `nf_0` or `nf_1` (accounts #0 to #4 as passed). A used `depositor`, `recipient` or `fee_recipient` MUST NOT equal any of those five accounts either.
+3. **Permitted aliases:** aliasing among `payer`, `depositor`, `recipient` and `fee_recipient` is permitted; lamports are conserved exactly in every aliasing case, with the step order of Section 5.2.3 step 13 applied to live balances.
+4. **Adapter-bound withdrawals need the recipient's signature:** whenever `public_out > 0 && (flags & FLAG_HAS_ADAPTER_DATA_HASH != 0)`, `recipient` (account #7) MUST be a **signer**, otherwise the instruction is rejected. A program-derived `recipient` can only sign through its owning program's `invoke_signed`, so a proof that binds an `adapter_data_hash` and pays a PDA can be executed only by that adapter, inside the adapter instruction that consumes the funds.
+
+Rule 4 closes the instruction-ripping attack on any "`transact`, then adapter instruction" pair: without it, anyone could copy the `transact` instruction out of the user's transaction and land it alone. The nullifiers would be spent and the lamports would sit in an adapter vault PDA that no adapter state accounts for, permanently unrecoverable. With rule 4 the ripped instruction fails (the vault PDA is not a signer at top level), nothing is spent, and the proof stays usable through the adapter's CPI. Adapters MUST therefore set `FLAG_HAS_ADAPTER_DATA_HASH` on every withdrawal into an account they control ([`CPI_INTERFACE.md`](CPI_INTERFACE.md) Section 3). Plain withdrawals (`flags & 0x02 == 0`) to ordinary wallets are unaffected.
 
 #### 5.2.2 Instruction Data
 
@@ -168,7 +175,7 @@ The program MUST perform these steps in this order. Any failure aborts the whole
 
 1. **Parse** the fixed layout; reject a wrong length.
 2. **Flags:** reject unless `flags & !0x03 == 0`.
-3. **Amounts:** reject if `public_in > 0 && public_out > 0`.
+3. **Amounts and accounts:** reject if `public_in > 0 && public_out > 0`. Then apply the account rules of Section 5.2.1: reject a forbidden alias (`payer`, or a used `depositor` / `recipient` / `fee_recipient`, equal to one of accounts #0 to #4); require `payer` to be a signer and, if `public_in > 0`, `depositor` to be a signer; and if `public_out > 0 && (flags & FLAG_HAS_ADAPTER_DATA_HASH != 0)`, reject unless `recipient` is a signer.
 4. **Pack:** `packed_amounts = public_in + public_out * 2^64 + fee * 2^128` (Section 7.1).
 5. **ext_hash:** compute per Section 6 from the instruction data and the account keys.
 6. **Canonical inputs:** reject unless all seven public inputs `root, nf_0, nf_1, cm_0, cm_1, packed_amounts, ext_hash` satisfy `u256_be(x) < R_BN254`. This MUST happen **before** nullifier PDA derivation, before the `RootHistory` lookup and before Groth16 verification. Without it the `alt_bn128` multiplication accepts `nf + r` as the same scalar as `nf` and the pairing verifies an aliased nullifier (confirmed live on Solana Devnet in KS1).
@@ -177,8 +184,8 @@ The program MUST perform these steps in this order. Any failure aborts the whole
 9. **Root lookup, O(1):** require `root_index < 4096`, `root != [0u8; 32]` and `history[root_index] == root`. No linear scan.
 10. **Groth16:** verify the proof against the embedded verifying key and the seven inputs (Section 7). Accept only if the pairing result buffer equals `0x00..01` in full.
 11. **Nullifier PDAs:** derive both canonically (Section 4.4), require the passed accounts to match, reject if either is spent, and check `nf_0_pda != nf_1_pda`.
-12. **TVL:** `new_tvl = tracked_tvl + public_in - public_out - fee` computed in exact integers; reject on underflow. If `new_tvl > tracked_tvl`, require `new_tvl <= cap(Clock::unix_timestamp)` (Section 8). Require the post-transfer vault balance `>= new_tvl + vault_rent_floor`.
-13. **Lamport flows:** create the nullifier accounts (Section 4.4); if `public_in > 0`, System `Transfer` of `public_in` from `depositor` to `pool_vault`; if `public_out > 0`, debit `pool_vault` and credit `recipient` by `public_out`; if `fee > 0`, debit `pool_vault` and credit `fee_recipient` by `fee`. Set `tracked_tvl = new_tvl`.
+12. **TVL and solvency:** `new_tvl = tracked_tvl + public_in - public_out - fee` computed in exact integers; reject if `tracked_tvl + public_in < public_out + fee` (never wrap). If `new_tvl > tracked_tvl`, require `new_tvl <= cap(Clock::unix_timestamp)` (Section 8). Then compute `new_vault = pool_vault.lamports() + public_in - public_out - fee` in exact integers from the **live** vault balance; reject if `pool_vault.lamports() + public_in < public_out + fee` (a vault shortfall is a rejection, never an underflow) and require `new_vault >= new_tvl + vault_rent_floor`. Donations are part of the live balance but never make up for a shortfall of `tracked_tvl`.
+13. **Lamport flows**, in exactly this order, each against live balances (aliased keys share one balance): (a) create the nullifier accounts (Section 4.4), the rent shortfall coming from `payer`; (b) if `public_in > 0`, System `Transfer` of `public_in` from `depositor` to `pool_vault`; (c) if `public_out > 0`, debit `pool_vault` and credit `recipient` by `public_out`; (d) if `fee > 0`, debit `pool_vault` and credit `fee_recipient` by `fee`. Set `tracked_tvl = new_tvl`. A deposit may carry a fee (`public_in > 0 && fee > 0`): the fee leaves the vault after the deposit arrived, and `tracked_tvl` moves by `public_in - fee`. Step 12 guarantees that (c) and (d) cannot fail on the vault balance.
 14. **Tree:** unless terminal, insert the pair `(cm_0, cm_1)` (Section 9) and update the root history (Section 10).
 15. **Sync accumulator:** update per Section 11.
 16. **Return data:** `sol_set_return_data(u64_le(leaf_idx) || new_root)` (Section 12).
@@ -201,7 +208,7 @@ ext_hash = Truncate248_MSB(SHA256(
 
 - `program_id` is the `parnote-pool` program ID (32 bytes). The preimage is always 231 bytes.
 - `flags` bit 0 (`bind_fee_recipient`): `0` = open searcher bounty (any `fee_recipient` may collect `fee`); `1` = the fee recipient is bound into the proof (front-run-proof dedicated relayer).
-- `flags` bit 1 (`has_adapter_data_hash`): `1` = a 32-byte `adapter_data_hash` is appended to the instruction data and bound; `0` = zero calldata bytes and `[0u8; 32]` in the preimage.
+- `flags` bit 1 (`has_adapter_data_hash`): `1` = a 32-byte `adapter_data_hash` is appended to the instruction data and bound; `0` = zero calldata bytes and `[0u8; 32]` in the preimage. When bit 1 is set and `public_out > 0`, `recipient` MUST also be a signer (Section 5.2.1 rule 4). The signer requirement is an account check, not part of the preimage: `ext_hash` binds `recipient.key` and `adapter_data_hash`, and the signature proves that the bound recipient itself (in practice the adapter that owns the PDA) is executing the withdrawal.
 - Bits 2 to 7 are reserved and MUST be zero (Section 5.2.3 step 2).
 - Both ciphertexts are always exactly 89 bytes, so a byte cannot be shifted between `ct_0` and `ct_1` without changing `ext_hash`.
 
@@ -302,16 +309,17 @@ The circuit is verified compositionally with `Picus` (zero under-constrained sig
 | P-6 | Root lookup O(1); index `>= 4096` or zero root rejects; same-slot update vs advance | 10 | Kani `kani_root_history_4096` (2); `ref-state-machine` `root_history_ring` |
 | P-7 | `next_leaf_index` even and `<= 2^32`; `+2` leaves below capacity with non-zero commitments, `+0` at capacity with zero commitments | 9 | Kani `kani_terminal_exit_boundary` (2); `ref-state-machine` |
 | P-8 | `nf_0 != nf_1`; canonical nullifier PDAs; no double-spend | 4.4, 5.2.3 steps 7, 11 | Kani `kani_aliasing_and_scoped_borrows` (2); `LiteSVM` (2) |
-| P-9 | Account aliasing restrictions and exact lamport conservation | 5.2.1 | Kani `kani_aliasing_and_scoped_borrows` (2) |
+| P-9 | Account aliasing restrictions (`payer` and used `depositor` / `recipient` / `fee_recipient` disjoint from accounts #0 to #4) and exact lamport conservation under every permitted aliasing, with the live step order of step 13 | 5.2.1, 5.2.3 steps 3, 13 | Kani `kani_aliasing_and_scoped_borrows` (2); `ref-state-machine` `aliasing_signer_rule_and_live_step_order`, `deposit_with_fee` |
 | P-10 | 1-lamport griefing immunity on nullifier PDAs, `pool_state`, `pool_vault`; last-lamport withdrawal | 4.2, 4.4, 5.1 | `LiteSVM` (2); `ref-state-machine` |
 | P-11 | `flags & !0x03 == 0`; fixed 89 B ciphertexts | 5.2.3 step 2, 6 | vectors `ext_hash.*` |
 | P-12 | Sync accumulator parity across top-level and CPI `innerInstructions` | 11 | `LiteSVM` (2) |
 | P-13 | Pairing result buffer compared in full; `vk.ic[j] != 0`; `< 2^15` constraints | 7.3 | Phase 1 CI; `LiteSVM` (2) |
+| P-14 | `public_out > 0 && (flags & 0x02 != 0)` executes only with `recipient` as signer; a ripped top-level copy fails without spending the nullifiers | 5.2.1 rule 4, 5.2.3 step 3 | `ref-state-machine` `adapter_bound_withdrawal_requires_recipient_signer`; vectors `ext_hash.*` (`recipient_signer_required`); `LiteSVM` instruction-ripping test (2) |
 
 ## 16. Compute Budget (KS1 Reference)
 
-Measured on a mainnet-parity validator and live Devnet (identical): the composite worst case (7-input guard, packing, `ext_hash`, 128 B decompression plus 7-input Groth16, 32-hash pair insert, two canonical nullifier PDAs, return data) used **157,920 CU** within a `280,000 CU` budget. Phase 2 MUST reserve 20,000 to 30,000 CU of tail headroom for canonical bump search (1,500 CU per failed attempt, roughly geometric), leaving about 92,000 CU for nullifier creation CPIs, `PoolState` writes, root lookup and TVL logic. Transactions MUST fit `<= 920 B` as Tx v0 with a frozen address lookup table, and Tx v1 (`4,096 B`) is also supported.
+Measured on a mainnet-parity validator and live Devnet (identical): the composite worst case (7-input guard, packing, `ext_hash`, 128 B decompression plus 7-input Groth16, 32-hash pair insert, two canonical nullifier PDAs, return data) used **157,920 CU** within a `280,000 CU` budget. Phase 2 MUST reserve 20,000 to 30,000 CU of tail headroom for canonical bump search (1,500 CU per failed attempt, roughly geometric), leaving about 92,000 CU for nullifier creation CPIs, `PoolState` writes, root lookup and TVL logic. A **single-signer** transaction carrying `transact` (top-level or through an adapter CPI) MUST fit `<= 920 B` as Tx v0 with the frozen address lookup table; the KS1 composite spike transaction measured `899 B`, which is the planning budget. Each additional signer adds `96 B` (a 64-byte signature and a 32-byte static key), so the two-signer budget is `995 B`, which exceeds `920 B` by design and MUST stay below the `1,232 B` packet limit. Tx v1 (`4,096 B`) is also supported. The per-transaction table is in [`CPI_INTERFACE.md`](CPI_INTERFACE.md) Section 7.
 
 ## 17. Test Vectors
 
-`vectors/v3_test_vectors.json` families covering this document: `domain_constant`, `poseidon`, `bn254_canonical`, `truncate248`, `packed_amounts`, `ext_hash` (all four flag combinations plus deposit, public withdrawal and private transfer), `merkle_zeros`, `merkle_order`, `merkle_insert`, `tvl_cap`, `tvl_cap_decision`, `sync_accumulator`, `pda`, `groth16_encoding`.
+`vectors/v3_test_vectors.json` families covering this document: `domain_constant`, `poseidon`, `bn254_canonical`, `truncate248`, `packed_amounts`, `ext_hash` (all four flag combinations plus deposit, public withdrawal and private transfer, each with `recipient_signer_required`), `merkle_zeros`, `merkle_order`, `merkle_insert`, `tvl_cap`, `tvl_cap_decision`, `sync_accumulator`, `pda`, `groth16_encoding`.

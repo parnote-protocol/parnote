@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-escrow-ed25519` Specification
 
-- **Status:** FROZEN (Gate 0)
+- **Status:** FROZEN (Gate 0, audit remediation revision 2)
 - **License:** CC0-1.0
 - **Program:** `parnote-escrow-ed25519` (Pinocchio, SBPFv3, deployed `--final`, independently of `parnote-pool`)
 - **Vectors:** [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json); **Model:** [`model/escrow_two_chain.tla`](model/escrow_two_chain.tla); **Reference:** [`ref-state-machine/`](ref-state-machine/)
@@ -21,17 +21,24 @@ The target-chain output is locked to the standard address `(S, V)` with `S = S_a
 | Name | Value | Kind |
 | :--- | :--- | :--- |
 | `MIN_CLAIM_WINDOW` | `1_200` s | on-chain |
-| `MIN_REFUND_WINDOW` | `1_200` s | on-chain |
+| `MIN_REFUND_WINDOW` | `7_200` s | on-chain |
 | `RETENTION` | `2_592_000` s (30 days) | on-chain |
 | `DEPLOYER_FEE_BPS` | compile-time `u16` in `0..=50` (documented example `5`) | on-chain, immutable |
 | `DEPLOYER_FEE_RECIPIENT` | compile-time `Pubkey` | on-chain, immutable |
 | `POOL_PROGRAM_ID` | the pinned `parnote-pool` program ID | on-chain, immutable |
 | `rent_min_0` | `Rent::get()?.minimum_balance(0)` (currently `890,880` lamports) | runtime |
-| `SDK_CLAIM_CUTOFF` | `600` s | SDK |
+| `SDK_CLAIM_CUTOFF` | `600` s (initial `claim` broadcast only) | SDK |
 | `SDK_REFUND_START_DELAY` | `60` s | SDK |
-| `SDK_REFUND_CUTOFF` | `900` s | SDK |
+| `SDK_REFUND_CUTOFF` | `900` s (initial `refund` broadcast only) | SDK |
+| `SDK_LOCK_CUTOFF` | `300` s before `t0` | SDK |
+| `SDK_T0_FLOOR` | `900` s after signing | SDK |
+| `SDK_CLAIM_WINDOW_FLOOR` | `1_800` s | SDK |
+| `SDK_CLOCK_SKEW_MAX` | `120` s between the RPC `Clock` and device UTC | SDK |
+| `SDK_RPC_CLOCK_SPREAD_MAX` | `30` s between the `Clock` values of the queried RPC endpoints | SDK |
+| `SDK_HINT_MAX_AGE` | `30` target-chain blocks | SDK |
+| `SDK_HINT_RESCAN_MARGIN` | `10` target-chain blocks | SDK |
 
-`MIN_CLAIM_WINDOW` is strictly larger than `SDK_CLAIM_CUTOFF`. `MIN_REFUND_WINDOW` is strictly larger than `SDK_REFUND_CUTOFF + SDK_REFUND_START_DELAY = 960` s.
+`MIN_CLAIM_WINDOW` is strictly larger than `SDK_CLAIM_CUTOFF`. `MIN_REFUND_WINDOW` exceeds `SDK_REFUND_CUTOFF + SDK_REFUND_START_DELAY = 960` s by `6_240` s: that difference is the minimum length of the honest SDK refund signing window in `Ready` (Section 5.1). It is sized to absorb RPC outages, congestion and retries; the previous `1_200` s floor left only `240` s.
 
 ## 3. Vocabulary, Terms and PDAs
 
@@ -44,8 +51,10 @@ This vocabulary replaces the single `amount` of the architecture document everyw
 | `payout_amount` | Exact lamports the counterparty receives on a `Claimed` settlement (the round amount deposited into `parnote-pool` by `settle_to_pool`). The architecture document's `X SOL` / `amount`. |
 | `deployer_fee` | `((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64`. Paid only on `Claimed`, only if rent-payable (Section 7.3). |
 | `claim_stipend` | Lamports for Bob's claim fees and two nullifier PDAs (about `0.003 SOL`), disbursed to `bob_claim_auth` inside `set_ready`. `0` is allowed. |
-| `vault_required` | `payout_amount + deployer_fee + claim_stipend`, checked at `open_swap`. |
-| `griefer_dust` | Any lamports anyone sends to `escrow_vault_pda` at any time. Never owed to anyone; swept to `fee_payer` at settlement (Section 7.4). |
+| `vault_required` | `payout_amount + deployer_fee + claim_stipend`. Transferred inside `open_swap_public`, or checked after the CPI inside `fund_swap_from_pool`. |
+| `payer` | The writable signer that funds account rent (and, in `open_swap_public`, `vault_required`). It is deliberately separate from `alice_refund_auth`, so a shielded Alice whose keys hold `0 SOL` never links a funded wallet to the swap keys. |
+| `state_rent_dest` | The account that receives the `EscrowState` rent when the state is closed. It is always `alice_refund_auth` (the stored key); no extra key is stored. |
+| `griefer_dust` | Any lamports anyone sends to `escrow_vault_pda` at any time. Never owed to anyone; swept to `fee_payer` at settlement (Section 7.4), or to `alice_refund_auth` by `close_unfunded` (Section 5.4) and `close_settled_state` (Section 8.3). |
 | `winner_amount` | What the winner's chosen destination receives at settlement (Section 7.2). |
 
 ### 3.2 `SwapTermsV3` (304 bytes, little-endian)
@@ -61,7 +70,7 @@ This vocabulary replaces the single `amount` of the architecture document everyw
 | 176 | 32 | `U_b` | Ed25519 point |
 | 208 | 16 | `alice_salt` | CSPRNG bytes |
 | 224 | 16 | `bob_salt` | CSPRNG bytes |
-| 240 | 8 | `zeph_height_hint` | `u64`, target-chain height before the lock |
+| 240 | 8 | `zeph_height_hint` | `u64`, target-chain height shortly before the lock (validated per Section 6.4 item 10) |
 | 248 | 8 | `payout_amount` | `u64` lamports |
 | 256 | 8 | `claim_stipend` | `u64` lamports |
 | 264 | 8 | `target_amount` | `u64` target-chain atomic units the lock MUST carry |
@@ -82,7 +91,7 @@ escrow_vault_pda  = find_program_address(["escrow-vault", terms_hash], escrow_pr
 ```
 
 - Both PDAs use the canonical bump. A party verifies a swap by recomputing both addresses from the terms it agreed to; the addresses commit to every term.
-- `escrow_vault_pda` is a **system-owned, zero-data** account. The program moves its lamports only with System `Transfer` via `invoke_signed`. Pre-funding it is harmless (it becomes `griefer_dust`).
+- `escrow_vault_pda` is a **system-owned, zero-data** account. The program moves its lamports only with System `Transfer` via `invoke_signed`. Pre-funding it is harmless (it becomes `griefer_dust`). Swap funds reach it only from inside an escrow instruction (`open_swap_public` or `fund_swap_from_pool`), never from a separate top-level instruction, so lamports that count towards `vault_required` cannot exist without an `EscrowState` for the same terms.
 - `escrow_state_pda` is owned by the escrow program and holds `EscrowState` (Section 8).
 
 ## 4. Curve Rules
@@ -93,53 +102,79 @@ A 32-byte point is accepted iff all of the following hold (KS1 measured each sub
 
 1. `y < p` on the 255-bit `y` field (rejects all 24 non-canonical `y >= p` encodings, including the identity aliases `y = p + 1`);
 2. it decodes on the curve (`validate_point` alone is only a decompression check);
-3. its canonical re-encoding equals the input bytes (rejects the `-0` encodings `0x01, 0x00..0x80` and `y = p - 1` with sign 1);
+3. it is not a `-0` encoding. Byte-level rule, with `y` the little-endian integer of the 32 bytes after clearing bit 7 of `bytes[31]`: reject iff `(y == 1 || y == p - 1) && (bytes[31] & 0x80 != 0)`. `x = 0` holds exactly for `y = 1` (the identity) and `y = p - 1` (the order-2 point), so these are the only two encodings with a set sign bit and `x = 0`: `01 00 .. 00 80` and `ec ff .. ff ff`. Together with check 1 this is equivalent to "the canonical re-encoding equals the input bytes";
 4. `P != O`;
 5. `add(mul(l - 1, P), P) == O` (prime-order subgroup; rejects all 7 `E[8]` torsion points and every mixed-order `s * G + T`).
 
-`P != O` plus the subgroup check alone are insufficient: the non-canonical identity aliases and the `-0` identity pass both. The redundant `validate_edwards` and `add(P, O)` syscall calls are dropped (saving `2,528 CU` on `open_swap`); the canonical-encoding checks 1 and 3 are done in program code. A naive cofactor check `8 * P != O` is wrong: it accepts every `S_a + T`.
+`P != O` plus the subgroup check alone are insufficient: the non-canonical identity aliases and the `-0` identity pass both. The redundant `validate_edwards` and `add(P, O)` syscall calls are dropped (saving `2,528 CU` per opening); the canonical-encoding checks 1 and 3 are done in program code. A naive cofactor check `8 * P != O` is wrong: it accepts every `S_a + T`.
 
-`open_swap` applies `escrow_point_check` to `S_a`, `S_b`, `U_a` and `U_b`. Off chain, a torsioned spend key is accepted by `validate_address`, funded by `transfer` and "verified" by a view-only wallet, yet the output is unspendable (KS2 Neg-4), so this on-chain check is the only barrier and is mandatory.
+`create_swap` and `open_swap_public` apply `escrow_point_check` to `S_a`, `S_b`, `U_a` and `U_b`. Off chain, a torsioned spend key is accepted by `validate_address`, funded by `transfer` and "verified" by a view-only wallet, yet the output is unspendable (KS2 Neg-4), so this on-chain check is the only barrier and is mandatory.
 
 ### 4.2 Rogue-Key Cancellation
 
-`-S_a` passes `escrow_point_check`. If `S_b = -S_a` then `S = O` and everyone "knows" the spend key. `open_swap` MUST reject `S_b == S_a`, `S_b == -S_a` and `S_a + S_b == O`; `parnote-sdk` MUST apply the same rejection before locking any target-chain funds.
+`-S_a` passes `escrow_point_check`. If `S_b = -S_a` then `S = O` and everyone "knows" the spend key. `create_swap` and `open_swap_public` MUST reject `S_b == S_a`, `S_b == -S_a` and `S_a + S_b == O`; `parnote-sdk` MUST apply the same rejection before locking any target-chain funds.
 
 ### 4.3 Revealed Scalar Check
 
 `claim(s_b)` and `refund(s_a)` accept a 32-byte little-endian scalar `s` only if `s != 0`, `s < l` (so `1 <= s <= l - 1`) and `s * G == S_x` for the stored `S_x`. The curve25519 syscall returns `O` for `mul(0, G)` without error, so `s != 0` MUST be checked in program code. `s >= l` is also rejected by the syscall itself.
 
-## 5. `open_swap` Guards
+## 5. Opening a Swap
 
-`open_ts = Clock::unix_timestamp` at execution. All arithmetic is checked; any overflow rejects.
+A swap is opened either by the 2-transaction shielded flow `create_swap` then `fund_swap_from_pool` (Section 5.4), or by the single-instruction `open_swap_public` (Section 5.5). Both run the same guards (Sections 5.1 and 5.2) and the same state creation (Section 5.3). `open_ts = Clock::unix_timestamp` when `create_swap` or `open_swap_public` executes. All arithmetic is checked; any overflow rejects.
+
+The earlier 2-instruction opening (a top-level `parnote-pool` `transact` paying `escrow_vault_pda`, followed by `open_swap`) is **removed**: its `transact` could be ripped out of the transaction and landed alone, bricking the lamports in a vault with no `EscrowState`, and the pair did not fit a `1,232 B` Tx v0 packet (`PROTOCOL_POOL.md` Section 5.2.1 rule 4, `CPI_INTERFACE.md` Section 3 item 4).
 
 ### 5.1 Window Guards
 
 1. `open_ts < t0 <= t_ready_deadline`
 2. `claim_window >= MIN_CLAIM_WINDOW` (`1_200` s)
-3. `t_ready_deadline + claim_window + MIN_REFUND_WINDOW <= t2`
+3. `t_ready_deadline + claim_window + MIN_REFUND_WINDOW <= t2` (`MIN_REFUND_WINDOW = 7_200` s)
 
-Because `set_ready` requires `now <= t_ready_deadline`, every reachable `t_claim_deadline = set_ready_ts + claim_window` satisfies `t2 - t_claim_deadline >= MIN_REFUND_WINDOW > 960` s. The `Ready` refund window `[t_claim_deadline, t2)` is never empty, and the honest SDK signing window `[t_claim_deadline + 60, t2 - 900]` is never empty, so Bob can never strand Alice by skipping `claim` and waiting for `punish`.
+Because `set_ready` requires `now <= t_ready_deadline`, every reachable `t_claim_deadline = set_ready_ts + claim_window` satisfies `t2 - t_claim_deadline >= MIN_REFUND_WINDOW = 7_200` s. The `Ready` refund window `[t_claim_deadline, t2)` is never empty, and the honest SDK signing window `[t_claim_deadline + 60, t2 - 900]` is at least `6_240` s long, so Bob can never strand Alice by skipping `claim` and waiting for `punish`.
 
-The `t0 >= open_ts + 15 min` floor and the direction-aware profiles of the architecture document (Maker = Alice `ZEPH -> SOL`: `t0 = 15m`, `claim_window = 2h`, `t2 = 72h`; Mobile Taker = Alice `SOL -> ZEPH`: `t0 = 60m`, `claim_window = 30m`, `t2 = 7d`) are SDK and maker policy; the program enforces only the guards above.
+The program enforces only these guards. The profile floors (`t0` floor, `t_ready_deadline` coupling, confirmation tier, `claim_window` floor) are **normative SDK checks** (Section 6.4 item 10); the direction-aware defaults of the architecture document (Maker = Alice `ZEPH -> SOL`: `t0 = 15m`, `claim_window = 2h`, `t2 = 72h`; Mobile Taker = Alice `SOL -> ZEPH`: `t0 = 60m`, `claim_window = 30m`, `t2 = 7d`) are maker policy on top of those floors.
 
 ### 5.2 Key and Amount Guards
 
 1. `escrow_point_check` on `S_a`, `S_b`, `U_a`, `U_b` (Section 4.1) and the rogue-key rule (Section 4.2).
 2. `payout_amount >= rent_min_0`, so the vault stays rent-exempt after `set_ready` pays the stipend.
 3. `claim_stipend == 0 || claim_stipend >= rent_min_0`, so crediting `bob_claim_auth` can never fail for rent.
-4. `escrow_vault_pda.lamports() >= vault_required` (funded earlier in the same transaction, typically by a top-level `transact` with `public_out = vault_required` and `recipient = escrow_vault_pda`; any excess is `griefer_dust`).
-5. `escrow_vault_pda` is system-owned with zero data.
+4. `vault_required = payout_amount + deployer_fee + claim_stipend` does not overflow `u64`.
 
 ### 5.3 Griefing-Immune State Creation
 
-`escrow_state_pda` MUST NOT already be owned by the escrow program. The program creates it with the pattern used for pool PDAs: transfer the rent shortfall from `alice_refund_auth` (the payer), `Allocate` 384 bytes and `Assign` to itself via `invoke_signed`. Pre-funded dust is absorbed.
+`escrow_state_pda` MUST NOT already be owned by the escrow program. The program creates it with the pattern used for pool PDAs: transfer the rent shortfall for 400 bytes from `payer`, `Allocate` 400 bytes and `Assign` to itself via `invoke_signed`. Pre-funded dust is absorbed. The program derives and stores both canonical bumps (`state_bump`, `vault_bump`).
+
+### 5.4 Shielded Opening: `create_swap` then `fund_swap_from_pool` (2 transactions)
+
+**Tx 1: `create_swap`** (signer: `payer` only).
+
+1. Run Sections 5.1 and 5.2 on the supplied `SwapTermsV3` and create `EscrowState` (Section 5.3) with `status = Unfunded`.
+2. Move no swap funds and do not touch `escrow_vault_pda`.
+
+Anyone who knows the terms may submit `create_swap`; the resulting state is a pure function of the terms (plus `open_ts`), so a front-run or duplicate `create_swap` is harmless and the SDK treats an existing `Unfunded` state with the same `terms_hash` as its own.
+
+**Tx 2: `fund_swap_from_pool`** (signer: `payer` only; the spend is authorized by the Groth16 proof).
+
+1. Require `EscrowState.status == Unfunded` and `now < t0`.
+2. Require the supplied `transact` fields to have `public_in == 0` and `public_out > 0`, and the pool `fee_recipient` account to differ from `escrow_vault_pda` and `escrow_state_pda`.
+3. Invoke `parnote-pool` `transact` through `invoke_signed` with `flags | FLAG_HAS_ADAPTER_DATA_HASH (0x02)`, `adapter_data_hash = EscrowState.terms_hash` (appended by the escrow, never taken from the caller), `recipient = escrow_vault_pda` **as signer** with seeds `["escrow-vault", terms_hash, vault_bump]`, `payer = payer` and `depositor = payer` (unused).
+4. After the CPI require `escrow_vault_pda.lamports() >= vault_required` (any excess is `griefer_dust`) and that the vault is still system-owned with zero data.
+5. Set `status = Open`.
+
+The proof binds `recipient.key = escrow_vault_pda` and `adapter_data_hash = terms_hash` through `ext_hash`, and the pool executes it only with the vault PDA as signer, which only this program can provide. The withdrawal therefore cannot be executed outside `fund_swap_from_pool`, cannot be redirected to other terms, and is atomic with `Unfunded -> Open`. If the CPI fails (stale root, nullifier race) the transaction reverts, nothing is spent and Alice retries with a fresh proof; no secret is involved.
+
+**`close_unfunded`** (permissionless, no signer beyond the fee payer of the transaction). Allowed iff `status == Unfunded` and `now >= t0`. It transfers the entire `escrow_vault_pda` balance (only `griefer_dust` can be there) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the state, so the vault ends at exactly `0` lamports. `fund_swap_from_pool` (`now < t0`) and `close_unfunded` (`now >= t0`) are never enabled together, and after `t0` the same terms can never be opened again (`open_ts < t0` fails).
+
+### 5.5 Public Opening: `open_swap_public` (1 instruction)
+
+Signer: `payer` only. The instruction runs Sections 5.1 to 5.3, then performs a System `Transfer` of exactly `vault_required` from `payer` to `escrow_vault_pda` **inside the instruction**, requires the vault to be system-owned with zero data, and sets `status = Open` directly. There is no separate funding instruction, so orphaned vault lamports are impossible: either the whole instruction succeeds and the swap is `Open`, or nothing moves.
 
 ## 6. State Machine
 
 ### 6.1 States
 
-`Open = 1`, `Ready = 2`, `Claimed = 3`, `Refunded = 4`, `Punished = 5`, `Cancelled = 6`. `Claimed`, `Refunded`, `Punished` and `Cancelled` are terminal and absorbing. `revealed_scalar` is written at most once (by `claim` or `refund`) and never changes.
+`Open = 1`, `Ready = 2`, `Claimed = 3`, `Refunded = 4`, `Punished = 5`, `Cancelled = 6`, `Unfunded = 7`. `Claimed`, `Refunded`, `Punished` and `Cancelled` are terminal and absorbing. `Unfunded` holds no swap funds; its only exits are `fund_swap_from_pool` (to `Open`) and `close_unfunded` (the account is closed). No other edge is enabled in `Unfunded`: in particular `set_ready`, `refund`, `punish`, `cancel_mutual` and settlement all reject. `revealed_scalar` is written at most once (by `claim` or `refund`) and never changes.
 
 ### 6.2 Transition Edges (exact on-chain conditions)
 
@@ -147,7 +182,10 @@ The `t0 >= open_ts + 15 min` floor and the direction-aware profiles of the archi
 
 | Edge | From | Signer(s) | Condition | Effect |
 | :--- | :--- | :--- | :--- | :--- |
-| `open_swap` | (none) | `alice_refund_auth` | Section 5 (`open_ts = now`) | `Open` |
+| `create_swap` | (none) | `payer` | Sections 5.1 to 5.3 (`open_ts = now`) | `Unfunded` |
+| `fund_swap_from_pool` | `Unfunded` | `payer` (plus the proof) | `now < t0`; Section 5.4 | `Open`; vault `>= vault_required` |
+| `close_unfunded` | `Unfunded` | none | `now >= t0` | state closed; rent and vault dust to `alice_refund_auth` |
+| `open_swap_public` | (none) | `payer` | Sections 5.1 to 5.3 (`open_ts = now`); Section 5.5 | `Open`; `vault_required` transferred from `payer` |
 | `set_ready` | `Open` | `alice_refund_auth` | `now <= t_ready_deadline` | `Ready`; `tcd = now + claim_window`; `claim_stipend` to `bob_claim_auth` |
 | `claim(s_b)` | `Ready` | `bob_claim_auth` | `now < tcd`; Section 4.3 on `s_b`, `S_b` | `Claimed`; `revealed_scalar = s_b` |
 | `refund(s_a)` | `Open` | `alice_refund_auth` | `t0 <= now < t2`; Section 4.3 on `s_a`, `S_a` | `Refunded`; `revealed_scalar = s_a` |
@@ -163,6 +201,7 @@ The `t0 >= open_ts + 15 min` floor and the direction-aware profiles of the archi
 
 For every `now: i64` and every reachable state:
 
+- no swap edge is reachable in `Unfunded`, and `fund_swap_from_pool` (`now < t0`) and `close_unfunded` (`now >= t0`) are mutually exclusive;
 - `claim` is unreachable in `Open`;
 - `!(can_claim && can_refund)`: claim needs `now < tcd`, refund from `Ready` needs `now >= tcd`;
 - `!(can_refund && can_punish)`: refund needs `now < t2`, punish needs `now >= t2`;
@@ -173,14 +212,41 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 
 ### 6.4 SDK Signing Rules (normative for `parnote-sdk`)
 
-1. Every escrow transaction is signed with a standard `recent_blockhash`, **never** a durable nonce, so an unlanded transaction expires after 150 blocks (about 60 to 90 s) before it can be included late.
-2. "Now" is the latest confirmed cluster `Clock::unix_timestamp`, not the device clock.
-3. Bob signs `claim(s_b)` only while `now <= tcd - 600`.
-4. Alice signs `refund(s_a)` from `Ready` only while `tcd + 60 <= now <= t2 - 900`, and from `Open` only while `t0 <= now <= t2 - 900`.
-5. Broadcasting `refund(s_a)` or `claim(s_b)` publishes the secret even if the transaction never lands. Each party keeps at most one escrow transaction in flight and never has `set_ready` and `refund` in flight together. After a broadcast, the party retries with fresh blockhashes inside its window until the transaction lands.
-6. Bob broadcasts the target-chain lock only while the swap is `Open` on chain, the terms match, and `now <= t0 - 300` (the architecture document's "refuse to broadcast `ZPH` if `now > T_0 - 5 min`" rule, applied to every direction).
-7. Honest Bob co-signs `cancel_mutual` only if no lock output to `(S, V)` exists or can still appear (never broadcast, or provably double-spent back to himself). Alice may co-sign at any time; `cancel_mutual` carries no secret.
-8. Alice signs `set_ready` only after `check_lock_output` (Section 10.2) passes. She applies an extra `+1..4` target-chain block jitter before signing.
+1. **Blockhash only.** Every escrow transaction is signed with a standard `recent_blockhash`, **never** a durable nonce, so an unlanded transaction expires after 150 blocks (about 60 to 90 s) and can never be included late.
+2. **Chain view.** Before signing `claim(s_b)` or `refund(s_a)` the SDK MUST obtain its view of the chain as follows, and MUST abort automatic signing if any part fails:
+   - (a) `EscrowState`, `Sysvar::Clock` and the `recent_blockhash` (with its `lastValidBlockHeight`) are read at commitment `"finalized"`;
+   - (b) at least **two independent** Solana RPC endpoints (different operators) return byte-identical `EscrowState` data, and their `Clock::unix_timestamp` values differ by at most `SDK_RPC_CLOCK_SPREAD_MAX = 30` s. `now_lo` and `now_hi` are the smallest and largest of those timestamps; every "not before" condition below is evaluated on `now_lo` and every "not after" condition on `now_hi`;
+   - (c) local clock sanity: `|now - device_utc| <= SDK_CLOCK_SKEW_MAX = 120` s for both `now_lo` and `now_hi`; and, for `refund` from `Ready`, the device's monotonic clock shows at least `claim_window + 60` s elapsed since this device observed its own `set_ready` at `"finalized"`. If no such observation exists (for example after a restart or seed-only recovery), automatic signing is aborted and the user must confirm explicitly after the SDK has shown both clocks.
+
+   The same view (a) to (c) is used for `set_ready`, for Bob's lock decision (item 6) and for `cancel_mutual` (item 7). The device clock is never used alone; it only vetoes.
+3. **Initial `claim`.** Bob signs his first `claim(s_b)` only while `now_hi <= tcd - 600`.
+4. **Initial `refund`.** Alice signs her first `refund(s_a)` from `Ready` only while `tcd + 60 <= now_lo` and `now_hi <= t2 - 900`, and from `Open` only while `t0 <= now_lo` and `now_hi <= t2 - 900` (and subject to item 9).
+5. **Broadcasting a secret is irrevocable.** Broadcasting `refund(s_a)` or `claim(s_b)` publishes the secret even if the transaction never lands. The SDK MUST append and `fsync` a write-ahead-log (WAL) record `SECRET_BROADCAST(kind)` **before** the first network send, and from then on:
+   - after broadcasting `refund(s_a)`, Alice MUST NEVER sign `set_ready` for that swap, and MUST keep retrying `refund(s_a)` with fresh `recent_blockhash` values for as long as `refund` is valid on chain, that is until `t2`. The `t2 - 900` cutoff applies only to the **initial** broadcast;
+   - after broadcasting `claim(s_b)`, Bob MUST NEVER co-sign `cancel_mutual` for that swap, and MUST keep retrying `claim(s_b)` until `tcd`. The `tcd - 600` cutoff applies only to the **initial** broadcast;
+   - a transaction is **in flight** from the moment it is signed until either it is observed in a `"finalized"` block or the `"finalized"` tip's block height (item 2) exceeds its `lastValidBlockHeight`. Nothing else ends the in-flight state: not a timeout, an RPC error or a `"confirmed"` status;
+   - each party keeps at most one **kind** of escrow transaction in flight, and Alice never has `set_ready` and `refund` in flight together. Retries of the same secret-carrying instruction may overlap;
+   - a party restored by seed-only recovery (Section 11) has no WAL and MUST assume its secret may already be public: a recovered Alice never signs `set_ready`, and a recovered Bob never co-signs `cancel_mutual`.
+6. **Lock.** Bob broadcasts the target-chain lock only while the swap is `Open` (never `Unfunded`) in the view of item 2, the terms match, `now_hi <= t0 - 300`, item 10 passes, and no `LOCAL_ABORTED` record exists for the swap (item 7). This applies to every direction.
+7. **`cancel_mutual`.** It carries no secret, but a co-signed cancel that lands after Bob locked would strand his funds, so honest Bob co-signs only if all of the following hold:
+   - he inspected the **full transaction message**: it contains exactly one `cancel_mutual` instruction for this swap's accounts, optionally `ComputeBudget` instructions, and nothing else; it uses a standard `recent_blockhash` he fetched himself per item 2; it contains no `AdvanceNonceAccount` instruction and no nonce account;
+   - no lock output to `(S, V)` exists or can still appear: either he never broadcast a lock, or his lock transaction is provably dead because a conflicting spend of the same inputs back to himself has `>= max(10, target_min_conf)` confirmations according to daemon `/get_transactions` (Section 10.2 item 2 facts);
+   - he has not broadcast `claim(s_b)` (item 5);
+   - he appended and `fsync`ed `LOCAL_ABORTED` to his WAL **before** producing the signature. After `LOCAL_ABORTED` he never locks target funds for this swap, whether or not the cancel lands.
+
+   Alice may co-sign at any time (the same message inspection applies to her).
+8. **`set_ready`.** Alice signs `set_ready` only after `check_lock_output` (Section 10.2) passes, never after item 5 forbids it, and she applies an extra `+1..4` target-chain block jitter before signing.
+9. **No refund race at `t0`.** While the swap is `Open`, `now_hi <= t_ready_deadline`, and a lock output to `(S, V)` that satisfies Section 10.2 items 3 to 5 is visible in the target-chain mempool or chain with `double_spend_seen == false`, honest Alice MUST NOT automatically sign `refund`: she waits for the confirmations and signs `set_ready`, or refunds once `now_lo > t_ready_deadline`. This rule never applies after she has broadcast `refund(s_a)` (item 5 takes precedence).
+10. **Profile floors and height hint (both parties).** Before Alice signs `create_swap` or `open_swap_public`, and before Bob locks target funds, each side MUST verify on the agreed terms, with `now` from item 2:
+    - `t0 >= now + SDK_T0_FLOOR` (`900` s); a maker acting as Bob for a `SOL -> ZEPH` taker additionally requires `t0 >= now + 3_600`;
+    - `target_min_conf >= tier(payout_amount)` (Section 10.3);
+    - `t_ready_deadline >= t0 + max(3_600, target_min_conf * 240)`, so the lock can reach `target_min_conf` confirmations (120 s target block time, factor 2) before `set_ready` closes;
+    - `claim_window >= SDK_CLAIM_WINDOW_FLOOR` (`1_800` s) and the on-chain guards of Section 5.1;
+    - `tip.saturating_sub(SDK_HINT_MAX_AGE) <= zeph_height_hint <= tip`, where `tip = get_chain_tip()` of the wallet for `asset_chain_tag` (Section 10.5). A hint above the tip would hide the lock from every rescan; a hint far below it only costs scan time, and is rejected to bound that cost. Every rescan starts at `zeph_height_hint.saturating_sub(SDK_HINT_RESCAN_MARGIN)`;
+    - both of the counterparty's PoKs of Section 9.4 verify against the exact context that goes into the terms.
+
+    A party that receives terms failing any floor MUST refuse the swap; it MUST NOT "fix up" the terms.
+11. **Shielded opening.** Alice signs `fund_swap_from_pool` only against an `Unfunded` state whose `terms_hash` she recomputed, and SHOULD do so early enough that the swap is `Open` before `t0 - 300`. If it is not, Bob simply does not lock (item 6), Alice refunds from `t0`, and nothing is lost.
 
 ## 7. Settlement
 
@@ -188,8 +254,10 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 
 The winner of a terminal state is `bob_claim_auth` for `Claimed` and `Punished`, and `alice_refund_auth` for `Refunded` and `Cancelled`. The winner signs `settle_public` or `settle_to_pool` and chooses the destination at settlement time; both are deadline-free and may be retried until one succeeds.
 
-- `settle_public`: `winner_amount` goes by System `Transfer` from `escrow_vault_pda` to `destination` (any writable system account other than `escrow_state_pda` or `escrow_vault_pda`).
-- `settle_to_pool`: the escrow invokes `parnote-pool` `transact` (`CPI_INTERFACE.md` Section 3) with `depositor = escrow_vault_pda` (signed with the vault seeds), requiring `public_in == winner_amount` and `public_out == 0`. If the pool rejects (stale root, TVL cap, nullifier race), the whole transaction reverts; no secret is involved and the winner can retry or use `settle_public`.
+- `settle_public`: `winner_amount` goes by System `Transfer` from `escrow_vault_pda` to `destination`. `destination` MUST be a writable **system-owned** account and MUST NOT be `escrow_state_pda` or `escrow_vault_pda`. A program-owned destination (for example a pool vault or a token account) is rejected: shielded settlement goes through `settle_to_pool`.
+- `settle_to_pool`: the escrow invokes `parnote-pool` `transact` (`CPI_INTERFACE.md` Section 3) with `depositor = escrow_vault_pda` (signed with the vault seeds), requiring `public_in == winner_amount`, `public_out == 0` and **`has_adapter_data_hash = 0`** (`flags & 0x02 == 0`), so the instruction carries exactly 493 bytes of `transact` fields and the CPI data is 494 bytes. The pool `fee_recipient` account MUST NOT be `escrow_vault_pda` or `escrow_state_pda`. If the pool rejects (stale root, TVL cap, nullifier race), the whole transaction reverts; no secret is involved and the winner can retry or use `settle_public`.
+
+Account rules common to both: `fee_payer` is a signer (so it can never be an escrow PDA) and is passed to the pool as `payer`, which the pool forbids from aliasing its own accounts (`PROTOCOL_POOL.md` Section 5.2.1 rule 2). `deployer_fee_recipient` MUST equal `DEPLOYER_FEE_RECIPIENT`; it MUST be passed **writable when `deployer_fee > 0`**, and its writability is not required and not checked when `deployer_fee == 0` (a deployment with `DEPLOYER_FEE_BPS = 0`, or a payout too small to produce a fee, never needs it writable). Any other aliasing among `destination`, `fee_payer`, `DEPLOYER_FEE_RECIPIENT`, the pool `fee_recipient` and the auth keys is permitted and conserves lamports exactly.
 
 ### 7.2 Per-Terminal-State Payout Table
 
@@ -209,15 +277,15 @@ The winner of a terminal state is `bob_claim_auth` for `Claimed` and `Punished`,
 
 ### 7.3 Rent-Exempt Fee Condition
 
-On `Claimed` with `deployer_fee > 0`, the fee is paid to `DEPLOYER_FEE_RECIPIENT` **iff** `fee_recipient.lamports() + deployer_fee >= rent_min_0`. Otherwise crediting it could fail with `InsufficientFundsForRent`, so the unpayable fee is swept with the residue to `fee_payer` and settlement still succeeds.
+On `Claimed` with `deployer_fee > 0`, the fee is paid to `DEPLOYER_FEE_RECIPIENT` **iff** `DEPLOYER_FEE_RECIPIENT.lamports() + deployer_fee >= rent_min_0`, evaluated on the **live** balance at step 2 of Section 7.4 (after the winner was paid, which matters when `destination` is the fee recipient itself). Otherwise crediting it could fail with `InsufficientFundsForRent`, so the unpayable fee is swept with the residue to `fee_payer` and settlement still succeeds.
 
 ### 7.4 Zero-Dust Sweep and Shrink
 
-After paying the winner and the fee, the program transfers the entire remaining vault balance (`griefer_dust` plus any unpaid fee) to `fee_payer`, so `escrow_vault_pda.lamports() == 0` at the end of every settlement for every `griefer_dust >= 0`. It then sets `vault_settled`, records `settled_at = now`, and reallocates `EscrowState` down to the 168-byte settled layout (Section 8.2). Excess rent stays in the account until `close_settled_state`. A second settlement is rejected.
+Settlement executes in this order, each step on live balances: (1) pay the winner (`settle_public` transfer, or the `settle_to_pool` CPI); (2) pay the deployer fee if Section 7.3 allows; (3) transfer the **entire remaining** vault balance (`griefer_dust` plus any unpaid fee) to `fee_payer`, so `escrow_vault_pda.lamports() == 0` at the end of every settlement for every `griefer_dust >= 0`; (4) set `vault_settled`, record `settled_at = now`, and reallocate `EscrowState` down to the 216-byte settled layout (Section 8.2). Excess rent stays in the account until `close_settled_state`. A second settlement is rejected.
 
 ## 8. `EscrowState`
 
-### 8.1 Full Layout (384 bytes, `kind = 1`)
+### 8.1 Full Layout (400 bytes, `kind = 1`)
 
 | Offset | Size | Field |
 | ---: | ---: | :--- |
@@ -250,8 +318,11 @@ After paying the winner and the fee, the program transfers the entire remaining 
 | 336 | 8 | `t_claim_deadline` (`0` until `Ready`) |
 | 344 | 32 | `revealed_scalar` (zero until `Claimed` / `Refunded`) |
 | 376 | 8 | `settled_at` (`0` until settled) |
+| 384 | 16 | `asset_chain_tag` (copied from `SwapTermsV3`) |
 
-### 8.2 Settled Layout (168 bytes, `kind = 2`)
+Size check: `8 + 3 * 32 + 4 * 32 + 2 * 16 + 8 * 8 + 4 + 4 + 8 + 32 + 8 + 16 = 400`. Offsets `0..384` are unchanged from the 384-byte layout of the first Gate 0 freeze; `asset_chain_tag` is appended.
+
+### 8.2 Settled Layout (216 bytes, `kind = 2`)
 
 Retained for 30 days after settlement so seed-only recovery can read everything the target-chain sweep needs.
 
@@ -271,12 +342,16 @@ Retained for 30 days after settlement so seed-only recovery can read everything 
 | 88 | 16 | `recovery_salt`: `alice_salt` if `Claimed`, `bob_salt` if `Refunded`, zero otherwise |
 | 104 | 32 | `counterparty_U`: `U_b` if `Claimed`, `U_a` if `Refunded`, zero otherwise |
 | 136 | 32 | `revealed_scalar` |
+| 168 | 16 | `asset_chain_tag` |
+| 184 | 32 | `counterparty_S`: `S_b` if `Claimed`, `S_a` if `Refunded`, zero otherwise |
 
-The recovering party is Alice after `Claimed` (she sweeps with `s_b`) and Bob after `Refunded` (he sweeps back with `s_a`). Both authority keys are kept for `getProgramAccounts` discovery (`dataSize = 168` with `memcmp` at offset 24 or 56; `dataSize = 384` with `memcmp` at offset 40 or 72 before settlement).
+Size check: `8 + 8 + 8 + 32 + 32 + 16 + 32 + 32 + 16 + 32 = 216`. Offsets `0..168` are unchanged from the 168-byte layout of the first Gate 0 freeze; `asset_chain_tag` and `counterparty_S` are appended.
+
+The recovering party is Alice after `Claimed` (she sweeps with `s_b`) and Bob after `Refunded` (he sweeps back with `s_a`). In both cases `counterparty_S` is the public key of the revealed scalar, so recovery can check `revealed_scalar * G == counterparty_S` from the settled layout alone, and `asset_chain_tag` tells it which chain, daemon and asset the sweep belongs to. Both authority keys are kept for `getProgramAccounts` discovery (`dataSize = 216` with `memcmp` at offset 24 or 56; `dataSize = 400` with `memcmp` at offset 40 or 72 before settlement).
 
 ### 8.3 `close_settled_state`
 
-Allowed iff `vault_settled` and (`now >= settled_at + 2_592_000` or both `alice_refund_auth` and `bob_claim_auth` sign). It transfers any lamports that reached `escrow_vault_pda` after settlement (System `Transfer`, `invoke_signed`) and all `escrow_state_pda` lamports to `alice_refund_auth` (the rent payer at `open_swap`), zeroes the data and closes the account. After the retention period anyone may submit it.
+Allowed iff `vault_settled` and (`now >= settled_at + 2_592_000` or both `alice_refund_auth` and `bob_claim_auth` sign). It transfers any lamports that reached `escrow_vault_pda` after settlement (System `Transfer`, `invoke_signed`) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the account. After the retention period anyone may submit it.
 
 ## 9. Off-Chain Key Setup
 
@@ -301,24 +376,29 @@ If any of these scalars is `0` (probability `2^-252`) the SDK draws a new salt. 
 
 ```text
 Z_uv = u_a * U_b = u_b * U_a        (plain scalar multiplication, no cofactor)
-v    = H_s("parnote-view-v3" || Z_uv || U_a || U_b);  if v == 0, append counter byte 0x01, 0x02, ... and rehash
+v    = H_s("parnote-view-v3" || Z_uv || U_a || U_b)
 V    = v * G
 ```
+
+If `v == 0` (probability `2^-252`), the SDK computes `v = H_s("parnote-view-v3" || Z_uv || U_a || U_b || [ctr])` for `ctr = 0x01, 0x02, ...` and takes the first non-zero result. Each attempt appends **exactly one** counter byte to the original 110-byte preimage (the byte is replaced, never accumulated), so the retry preimage is always 111 bytes. Both parties derive the same `ctr` deterministically; it is not stored on chain.
 
 `u_a` and `u_b` are never revealed; by CDH an observer of `(S_a, S_b, U_a, U_b, s_b)` learns nothing about `v`. Neither party can force `v = 0`. Before computing `u_self * U_counterparty`, the SDK MUST run `escrow_point_check(U_counterparty)` (a torsioned `U` would leak `u mod 8` through `v`).
 
 ### 9.4 Un-Cofactored Schnorr Proof of Knowledge (`"parnote-pok-v3"`)
 
-During setup each party proves knowledge of the discrete logs of its two public keys:
+During setup the parties first exchange `(S_a, U_a, alice_salt)` and `(S_b, U_b, bob_salt)`, and then each proves knowledge of the discrete logs of its two public keys, bound to the whole swap context:
 
 ```text
-c = H_s("parnote-pok-v3" || role[1] || chain_id[16] || P[32] || K[32])
+ctx = chain_id[16] || escrow_program_id[32] || alice_salt[16] || bob_salt[16] || S_a[32] || S_b[32] || U_a[32] || U_b[32]     (208 bytes)
+c   = H_s("parnote-pok-v3" || role[1] || ctx || K[32])                                                                       (255-byte preimage)
 valid  iff  escrow_point_check(P) && escrow_point_check(K) && 1 <= z <= l - 1 && z * G == K + c * P
 ```
 
-- `role`: `0x01` Alice spend (`S_a`), `0x02` Alice view-ECDH (`U_a`), `0x03` Bob spend (`S_b`), `0x04` Bob view-ECDH (`U_b`).
-- `chain_id`: the 16-byte `asset_chain_tag` of the swap.
+- `role` selects the proven key `P` from `ctx`: `0x01` Alice spend (`P = S_a`), `0x02` Alice view-ECDH (`P = U_a`), `0x03` Bob spend (`P = S_b`), `0x04` Bob view-ECDH (`P = U_b`). Any other role byte is invalid.
+- `chain_id`: the 16-byte `asset_chain_tag` of the swap. `escrow_program_id`, both salts and all four keys are exactly the values that go into `SwapTermsV3`.
+- Binding the program ID, the salts and the counterparty's keys means a proof is valid for one swap only: it cannot be replayed into another deployment, another swap between the same parties, or a key set in which the counterparty's keys were substituted after seeing the proof.
 - The prover picks a uniformly random secret nonce `k` per proof, `K = k * G`, `z = k + c * x mod l`. The verifier MUST NOT use the cofactored equation `8z * G == 8(K + c * P)`, which accepts torsion components.
+- Each party MUST verify both of the counterparty's proofs before signing `create_swap` / `open_swap_public` or locking target funds (Section 6.4 item 10).
 
 ### 9.5 Target-Chain Address and Key Checks
 
@@ -332,24 +412,36 @@ Bob pays exactly one output of at least `target_amount` to `(S, V)` with wire as
 
 ### 10.2 `check_lock_output` (all conditions MUST hold; fail closed)
 
-1. Open a **fresh** ephemeral view-only `wallet2` (`generate_from_keys` with `viewkey = v` only, `restore_height = zeph_height_hint - 10`) after the Section 9.5 address check.
+1. Open a **fresh** ephemeral view-only `wallet2` (`generate_from_keys` with `viewkey = v` only, `restore_height = zeph_height_hint.saturating_sub(10)`) after the Section 9.5 address check.
 2. **Chain facts come from the daemon**, never from a reused view-only `wallet2` (after a reorg it keeps reporting stale `confirmations`, `unlocked` and `block_height`): query daemon `/get_transactions` for the lock `tx_hash` and require `in_pool == Some(false)`, `double_spend_seen == Some(false)`, `block_height > 0` and daemon `confirmations >= target_min_conf`. A missing field rejects.
 3. From the raw transaction: `unlock_time == 0`; exactly one `vout` whose output key equals the detected output's public key; that output's `tagged_key.asset_type == "ZPH"`; and `outputs_to_split_in_tx == 1` (exactly one output to the split address in this transaction).
-4. From `wallet2` for that output: `asset_type == "ZPH"`, `amount >= target_amount`, `subaddr_index == (0, 0)`, `frozen == false`, wallet `unlocked == true`. (`spent` is always `false` for a view-only wallet, which cannot compute key images; it carries no security meaning.)
+4. From `wallet2` for that output: `asset_type == "ZPH"`, `amount >= target_amount`, `subaddr_index == (0, 0)`, `frozen == false`, wallet `unlocked == true`. (`spent` is always `false` for a view-only wallet, which cannot compute key images; `spent == false` is therefore **not** evidence that the output is unspent and carries no security meaning. Replay protection comes from item 5, not from `spent`.)
 5. Bind the verified `tx_hash` and output key; the per-swap salts make `(S, V)` single-use, so a previously swept output to the same address cannot be replayed.
 6. Any custom `tx_extra` parsing MUST be bounds-checked and non-panicking, MUST consume `0x00` padding runs and flag padding followed by further tags, MUST check `32 * n` lengths for `0x04`, and MUST decode `varint`s as canonical LEB128 (reject overlong encodings and 10th-byte overflow). A custom Rust scanner that replaces `wallet2` in Phase 2 or 3 MUST also pass an adversarial test whose split output's ephemeral key appears only in `0x04[i]` (with a dummy `0x01`).
 
 ### 10.3 Confirmations and Reorg Exposure
 
-Consensus accepts non-zero `unlock_time`, and a shadow-mining attacker keeps the coinbase rewards, so security after `set_ready` rests on confirmation depth. `target_min_conf` MUST be at least the tier for `payout_amount`: `<= 0.5 SOL`: 10; `0.5 to 2 SOL`: 15; `2 to 10 SOL`: 30; `10 to 25 SOL`: 60; `> 25 SOL`: 90. Makers additionally enforce a global reorg-exposure cap on aggregate unconfirmed / sub-60-confirmation volume across all open swaps (example `15 SOL`), use soft `SOL` buckets (`0.5 / 1 / 2 / 5 / 10 / 25 SOL`), and add `+5..30 min` jitter before sweeping.
+Consensus accepts non-zero `unlock_time`, and a shadow-mining attacker keeps the coinbase rewards, so security after `set_ready` rests on confirmation depth. `target_min_conf` MUST be at least `tier(payout_amount)`, with these exact bands in lamports (`1 SOL = 1_000_000_000`):
+
+| `payout_amount` | `tier` (minimum `target_min_conf`) |
+| :--- | ---: |
+| `<= 0.5 SOL` | 10 |
+| `> 0.5 SOL` and `< 2 SOL` | 15 |
+| `[2 SOL, 10 SOL)` | 30 |
+| `[10 SOL, 25 SOL]` | 60 |
+| `> 25 SOL` | 90 |
+
+Both parties check the tier before committing (Section 6.4 item 10). Makers additionally enforce a global reorg-exposure cap on aggregate unconfirmed / sub-60-confirmation volume across all open swaps (example `15 SOL`) and use soft `SOL` buckets (`0.5 / 1 / 2 / 5 / 10 / 25 SOL`). Sweep jitter is in Section 10.4.
 
 ### 10.4 Sweep
 
 `sweep_split_output` opens an ephemeral full-key `wallet2` (`generate_from_keys` with `spendkey = le_hex((s_a + s_b) mod l)` and `viewkey = v`) after the Section 9.5 checks, runs `sweep_all` for the swap asset, and requires a zero remaining balance and a confirmed receipt at the destination.
 
+**Sweep jitter (Makers and Takers):** every automatic sweep, by either role and in either direction (claim sweep by Alice, sweep-back by Bob), is delayed by a uniformly random `+5..30 min` after the revealed scalar is final on Solana, so sweeps cannot be linked to the Solana transaction by timing. The jitter is skipped only when waiting would cross a safety deadline; there is none on the target chain once the scalar is revealed, so in practice it always applies. A user may sweep manually at any time.
+
 ### 10.5 Wallet Abstraction
 
-The SDK exposes the 7-method `CryptoNoteChainWallet` trait: `get_chain_tip`, `is_chain_paused`, `get_receive_address`, `estimate_fee`, `send_to_split_address`, `check_lock_output`, `sweep_split_output`.
+The SDK exposes the 7-method `CryptoNoteChainWallet` trait: `get_chain_tip`, `is_chain_paused`, `get_receive_address`, `estimate_fee`, `send_to_split_address`, `check_lock_output`, `sweep_split_output`. One implementation exists per `asset_chain_tag`; the tag stored in `EscrowState` (both layouts) selects it.
 
 ### 10.6 Verification Status
 
@@ -359,12 +451,16 @@ Live with stock `wallet2` (KS2): claim and refund sweeps for `s_a + s_b < l` and
 
 A party that lost its device recovers from its seed alone:
 
-1. Derive candidate `alice_refund_auth` / `bob_claim_auth` keys across the BIP-44 gap limit and query `getProgramAccounts` on the escrow program (Section 8.2 filters).
-2. Read `(salt, counterparty_U, zeph_height_hint, revealed_scalar, S_counterparty)` from `EscrowState` (full layout before settlement, settled layout after).
-3. Recompute `s_self`, `u_self`; run `escrow_point_check` on `U_counterparty` and `S_counterparty`; require `revealed != 0` and `revealed * G == S_counterparty`; apply the rogue-key rule.
-4. Recompute `v`, `S`, `V`, check the address (Section 9.5), scan from `zeph_height_hint - 10` and sweep (Section 10.4). `SOL` outcomes are settled with the winner auth key (deadline-free).
+1. Derive candidate `alice_refund_auth` / `bob_claim_auth` keys across the BIP-44 gap limit and query `getProgramAccounts` on the escrow program (Section 8.2 filters: `dataSize = 400` with `memcmp` at 40 or 72, `dataSize = 216` with `memcmp` at 24 or 56). The matching offset tells the party its role.
+2. Read the recovery tuple from `EscrowState`:
+   - full layout (before settlement): `asset_chain_tag`, own salt, `S_a`, `S_b`, `U_a`, `U_b`, `zeph_height_hint`, `status`, `revealed_scalar`;
+   - settled layout: `asset_chain_tag`, `recovery_salt` (own salt), `counterparty_U`, `counterparty_S`, `zeph_height_hint`, `status`, `revealed_scalar`.
+3. Select the chain: `asset_chain_tag` MUST be a tag the SDK supports, and it alone selects the daemon, the `CryptoNoteChainWallet` implementation and the asset to sweep. An unknown tag aborts; the SDK never guesses a chain.
+4. Recompute `s_self`, `u_self` (Section 9.2) and `S_self = s_self * G`. Run `escrow_point_check` on `counterparty_U` and `counterparty_S`; require `revealed != 0`, `revealed < l` and **`revealed * G == counterparty_S`**; apply the rogue-key rule to `(S_self, counterparty_S)`. In the full layout the party additionally checks that its own stored key equals `S_self`.
+5. Recompute `v` (Section 9.3), `S = S_self + counterparty_S` and `V`, check the address (Section 9.5), scan from `zeph_height_hint.saturating_sub(10)` and sweep with `s = (s_self + revealed) mod l` (Section 10.4). `SOL` outcomes are settled with the winner auth key (deadline-free).
+6. A recovered party has no WAL and follows Section 6.4 item 5 (last bullet). An `Unfunded` state needs no recovery: no funds were ever in it, and anyone can `close_unfunded` from `t0`.
 
-The 30-day retention of the settled layout is what makes step 2 possible after the counterparty has already settled; TLC shows that closing the state at settlement strands a crashed party's target-chain funds (`model/mutations/mut_no_retention.cfg`).
+The 30-day retention of the settled layout is what makes step 2 possible after the counterparty has already settled; TLC shows that closing the state at settlement strands a crashed party's target-chain funds (`model/mutations/mut_no_retention.cfg`). A party that recovers later than `settled_at + 30 days` may find the state closed (assumption A5, Section 13.1).
 
 ## 12. Instruction Encoding
 
@@ -372,31 +468,60 @@ Discriminator is the first data byte. Custom error codes are implementation-defi
 
 | Disc | Instruction | Data after the discriminator | Accounts (in order) |
 | :--- | :--- | :--- | :--- |
-| `0x00` | `open_swap` | `SwapTermsV3` (304 B) | `alice_refund_auth` (w, s), `escrow_state` (w), `escrow_vault` (r), System program |
+| `0x00` | `open_swap_public` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program |
 | `0x01` | `set_ready` | none | `escrow_state` (w), `alice_refund_auth` (s), `escrow_vault` (w), `bob_claim_auth` (w), System program |
 | `0x02` | `claim` | `s_b` (32 B LE) | `escrow_state` (w), `bob_claim_auth` (s) |
 | `0x03` | `refund` | `s_a` (32 B LE) | `escrow_state` (w), `alice_refund_auth` (s) |
 | `0x04` | `punish` | none | `escrow_state` (w), `bob_claim_auth` (s) |
 | `0x05` | `cancel_mutual` | none | `escrow_state` (w), `alice_refund_auth` (s), `bob_claim_auth` (s) |
-| `0x06` | `settle_public` | none | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `destination` (w), `deployer_fee_recipient` (w), `fee_payer` (w, s), System program |
-| `0x07` | `settle_to_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to end (493 or 525 B) | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `deployer_fee_recipient` (w), `fee_payer` (w, s), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
+| `0x06` | `settle_public` | none | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `destination` (w), `deployer_fee_recipient` (w required only when `deployer_fee > 0`), `fee_payer` (w, s), System program |
+| `0x07` | `settle_to_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; `flags & 0x02` MUST be `0`) | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `deployer_fee_recipient` (w required only when `deployer_fee > 0`), `fee_payer` (w, s), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
 | `0x08` | `close_settled_state` | none | `escrow_state` (w), `escrow_vault` (w), `alice_refund_auth` (w; signer for early close), `bob_claim_auth` (signer for early close), System program |
+| `0x09` | `create_swap` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), System program |
+| `0x0a` | `fund_swap_from_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; the escrow sets `flags \|= 0x02` and appends `terms_hash`) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
+| `0x0b` | `close_unfunded` | none | `escrow_state` (w), `escrow_vault` (w), `state_rent_dest` (w; MUST equal the stored `alice_refund_auth`), System program |
 
-`deployer_fee_recipient` MUST equal `DEPLOYER_FEE_RECIPIENT`; `bob_claim_auth` in `set_ready` and the auth accounts everywhere MUST equal the stored keys. In `settle_to_pool` the escrow passes `payer = fee_payer`, `depositor = escrow_vault` (signed), `recipient = fee_payer` (unused, `public_out == 0`) to the pool.
+Discriminators `0x01` to `0x08` are unchanged from the first Gate 0 freeze; `0x00` is now `open_swap_public` (the former `open_swap` no longer exists) and `0x09` to `0x0b` are new.
+
+`deployer_fee_recipient` MUST equal `DEPLOYER_FEE_RECIPIENT`; `bob_claim_auth` in `set_ready` and the auth accounts everywhere MUST equal the stored keys. `alice_refund_auth` and `bob_claim_auth` are not accounts of `create_swap`, `open_swap_public` or `fund_swap_from_pool`; they appear only inside the terms.
+
+- In `settle_to_pool` the escrow passes `payer = fee_payer`, `depositor = escrow_vault` (signed), `recipient = fee_payer` (unused, `public_out == 0`) to the pool; the CPI data is `0x01` followed by the 493 supplied bytes (494 B).
+- In `fund_swap_from_pool` the escrow passes `payer = payer`, `depositor = payer` (unused, `public_in == 0`), `recipient = escrow_vault` (signed) to the pool; the CPI data is `0x01`, the 493 supplied bytes with bit 1 of `flags` set, then `terms_hash` (526 B). The prover computes `ext_hash` with `flags | 0x02`, `recipient = escrow_vault_pda` and `adapter_data_hash = terms_hash`.
+- Transaction sizes are budgeted in `CPI_INTERFACE.md` Section 7.
 
 ## 13. Verification Obligations
 
 | ID | Invariant | Section | Verified by (phase) |
 | :--- | :--- | :--- | :--- |
-| E-1 | `claim` unreachable in `Open`; `!(can_claim && can_refund)`; `!(can_refund && can_punish)` for all `now: i64` | 6.3 | Kani `kani_escrow_disjoint_windows_and_monotonicity` (2); `ref-state-machine`; TLC `WindowsDisjoint` |
+| E-1 | `claim` unreachable in `Open`; `!(can_claim && can_refund)`; `!(can_refund && can_punish)` for all `now: i64`; no swap edge in `Unfunded` | 6.3 | Kani `kani_escrow_disjoint_windows_and_monotonicity` (2); `ref-state-machine`; TLC `WindowsDisjoint` |
 | E-2 | Terminal states absorbing; `revealed_scalar` write-once | 6.1 | Kani (2); `ref-state-machine`; TLC `RevealedConsistent` |
-| E-3 | Non-empty `Ready` refund window for every accepted parameter set | 5.1 | `ref-state-machine`; TLC `RefundWindowNonEmpty`, `AliceExits` |
-| E-4 | Every non-terminal state has an exit; vault `>= payout_amount >= rent_min_0` after `set_ready`; vault `== 0` after settlement for every `griefer_dust`; no double settlement; close iff `vault_settled && (now >= settled_at + 2_592_000 \|\| cosigned)` | 7, 8.3 | Kani `kani_escrow_no_deadlock_and_zero_dust_sweep` (2); `ref-state-machine` |
+| E-3 | `Ready` refund window `>= 7_200` s and SDK signing window `>= 6_240` s for every accepted parameter set | 5.1 | `ref-state-machine`; TLC `RefundWindowNonEmpty`, `AliceExits` |
+| E-4 | Every non-terminal state has an honest (non-`punish`) exit before `t2`; vault `>= payout_amount >= rent_min_0` after `set_ready`; vault `== 0` after settlement for every `griefer_dust`; no double settlement; close iff `vault_settled && (now >= settled_at + 2_592_000 \|\| cosigned)` | 7, 8.3 | Kani `kani_escrow_no_deadlock_and_zero_dust_sweep` (2); `ref-state-machine` |
 | E-5 | `check_ed25519_scalar(s)` accepts iff `1 <= u256_le(s) <= l - 1` | 4.3 | Kani `kani_ed25519_scalar_canonical` (2); vectors `ed25519_scalar_check.*` |
 | E-6 | Point check rejects identity, all 7 `E[8]` points, mixed order, `y >= p`, `-0`; `S_a == +-S_b` rejected | 4.1, 4.2 | `LiteSVM` torsion matrix (2); vectors `ed25519_point_check.*`, `ed25519_rogue` |
-| E-7 | 1-lamport pre-funding of `escrow_state_pda` and dust on `escrow_vault_pda` never block a swap; `DEPLOYER_FEE_RECIPIENT.lamports() == 0` never blocks settlement | 5.3, 7.3, 7.4 | `LiteSVM` (2); `ref-state-machine` |
-| E-8 | No double theft; no ransom deadlock; crash and seed recovery safe | 6, 11 | TLC (Gate 0); seed-only phone-loss test (2) |
+| E-7 | 1-lamport pre-funding of `escrow_state_pda` and dust on `escrow_vault_pda` never block a swap; `DEPLOYER_FEE_RECIPIENT.lamports() == 0` never blocks settlement; a non-writable `DEPLOYER_FEE_RECIPIENT` never blocks settlement when `deployer_fee == 0` | 5.3, 7.1, 7.3, 7.4 | `LiteSVM` (2); `ref-state-machine` |
+| E-8 | No double theft; no ransom deadlock; crash and seed recovery safe; safe under dropped honest broadcasts given the irrevocable-retry rule | 6, 11 | TLC (Gate 0), Section 13.1; seed-only phone-loss test (2) |
+| E-9 | Vault lamports counted towards `vault_required` never exist without an `EscrowState` for the same terms: funding happens only inside `open_swap_public` or `fund_swap_from_pool`; `fund_swap_from_pool` only in `Unfunded` and `now < t0`; `close_unfunded` only in `Unfunded` and `now >= t0`, leaving the vault at `0` | 5.4, 5.5 | `ref-state-machine` `unfunded_lifecycle`, `lamport_conservation_and_zero_vault`; TLC `FundingConsistent`; `LiteSVM` instruction-ripping test (2) |
+| E-10 | Escrow account aliasing: `destination`, `fee_payer` and the pool `fee_recipient` never equal `escrow_vault_pda` / `escrow_state_pda`; `settle_public` destination is system-owned; `settle_to_pool` has `has_adapter_data_hash = 0`; exact conservation under every permitted aliasing | 7.1, 12 | `ref-state-machine` `settlement_account_aliasing`, `lamport_conservation_and_zero_vault`; Kani (2) |
+| E-11 | `EscrowState` layouts are gap-free and exactly `400 B` / `216 B`; settled layout carries `asset_chain_tag` and `counterparty_S` with `revealed * G == counterparty_S` | 8, 11 | `ref-state-machine` `escrow_state_layouts`; seed-only phone-loss test (2) |
+
+### 13.1 Scope of the TLA+ Proof: Assumptions and Residual Risks
+
+The TLC result (E-8) holds under the following assumptions. Each one is either enforced by a normative SDK rule or is a stated residual risk; none is hidden.
+
+| ID | Assumption | Where it lives in the model | Backed by | Residual risk if violated |
+| :--- | :--- | :--- | :--- | :--- |
+| A1 | An honest broadcast transaction lands before its blockhash expires | `Tick` guard, positive configurations with `UnlandedBroadcast = FALSE` | none (network liveness) | covered by A1u |
+| A1u | Honest transactions may be dropped any number of times, but censorship is not sustained to the end of the on-chain window: the last retry of `refund(s_a)` before `t2` and of `claim(s_b)` before `tcd` lands | `Tick` guard, `escrow_two_chain_unlanded.cfg` | Section 6.4 item 5 (irrevocable retry); `MIN_REFUND_WINDOW = 7_200` s and `MIN_CLAIM_WINDOW = 1_200` s give the retries room | An adversary that censors one party's transactions on Solana for the whole remaining window (up to `t2`, or up to `tcd`) after the secret is public can take both sides. Not preventable by any protocol rule; mitigated by long windows and multiple RPC / relay paths |
+| A2 | An honest Alice who crashed is back (seed-only recovery) by `t2 - 900` | `Tick` guard | user obligation; profiles with `t2` of 72 h or 7 d | Alice offline past `t2` loses the `SOL` to `punish` (by design: this is what protects Bob from a ransom) |
+| A3 | No target-chain reorg of depth `>= target_min_conf` | guard `zConf < K` in `BobReorg` | Section 10.3 tiers and the maker global exposure cap | A deeper reorg after `set_ready` lets Bob double-spend the lock; economic bound only |
+| A4 | Honest Alice signs `refund` no later than `t2 - 900` | `Tick` guard | Section 6.4 item 4 | as A2 |
+| A5 | A party that needs seed-only recovery performs it within `RETENTION` (30 days) of settlement | `stateAlive` never expires in the model (unless `NoRetention`) | Section 8.3; `mut_no_retention.cfg` shows the failure when retention is `0` | Recovery after the state was closed cannot read the salt and revealed scalar; target-chain funds of that party are stranded |
+| A6 | Honest parties read the true chain time and `EscrowState` | honest guards use the exact `now` and `esc` | Section 6.4 item 2 (`"finalized"`, `>= 2` independent RPCs, local clock guard) | All queried RPC endpoints collude **and** the device clock is wrong by more than 120 s in the same direction; or a `"finalized"` block is rolled back |
+| A7 | The WAL survives between a secret broadcast and its landing | guard in `AliceCrash` / `BobCrash`, unlanded configuration only | Section 6.4 item 5 (`fsync` before send) | Device loss in exactly that interval, combined with dropped transactions (A1u) for the rest of the window: a recovered party cannot know its secret is public. Recovered Alice never signs `set_ready`, which removes her exposure in `Open`; the remaining exposure is the conjunction of device loss and sustained dropping |
+
+Abstractions of the model that are not assumptions about the environment: one swap and at most one crash per honest party; time in 300 s ticks with SDK cutoffs rounded up; lamport amounts, fees, dust and rent are abstracted away (they are covered by `ref-state-machine`); `create_swap` is the initial state and funding (`fund_swap_from_pool` or `open_swap_public`) is one atomic step; `cancel_mutual` is one atomic step, which is sound only because of Section 6.4 item 7 (message inspection, `LOCAL_ABORTED` before co-signing, no durable nonce); the target chain is a single lock transaction with a confirmation counter and reorgs below `K`.
 
 ## 14. Test Vectors
 
-`vectors/v3_test_vectors.json` families covering this document: `terms_hash` (absolute vs relative timelock encoding, PDAs, fees), `open_swap_guards`, `deployer_fee`, `pok` (including a torsioned negative that a cofactored verifier would accept), `ed25519_split` (`ks1-split-nowrap`, `ks1-split-wrap`, `v3-nowrap`, `v3-wrap` with `(s, S)`, `(u, U)`, `Z_uv`, `v`), `ed25519_rogue`, `ed25519_point_check`, `ed25519_scalar_check`.
+`vectors/v3_test_vectors.json` families covering this document: `terms_hash` (absolute vs relative timelock encoding, PDAs, fees, the normative SDK profile floors and the `fund_swap_from_pool` `ext_hash` binding), `open_swap_guards` (the window guards of `create_swap` / `open_swap_public`, including the `7_200` s refund floor), `conf_tier` (band edges), `ready_deadline_floor`, `deployer_fee`, `pok` (context-bound transcript, rebinding negatives, and a torsioned negative that a cofactored verifier would accept), `ed25519_split` (`ks1-split-nowrap`, `ks1-split-wrap`, `v3-nowrap`, `v3-wrap` with `(s, S)`, `(u, U)`, `Z_uv`, `v`), `ed25519_rogue`, `ed25519_point_check`, `ed25519_scalar_check`.

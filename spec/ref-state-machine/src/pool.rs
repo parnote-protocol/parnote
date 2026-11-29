@@ -63,12 +63,26 @@ pub trait PoolCrypto {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(pub u32);
 
+/// Reserved identities of the pool's own accounts in a `transact` call
+/// (accounts #0 to #4 of PROTOCOL_POOL.md Section 5.2.1). `KEY_NF_0` / `KEY_NF_1`
+/// stand for "the address passed as this call's `nf_0` / `nf_1` PDA".
+pub const KEY_POOL_STATE: Key = Key(u32::MAX);
+pub const KEY_ROOT_HISTORY: Key = Key(u32::MAX - 1);
+pub const KEY_POOL_VAULT: Key = Key(u32::MAX - 2);
+pub const KEY_NF_0: Key = Key(u32::MAX - 3);
+pub const KEY_NF_1: Key = Key(u32::MAX - 4);
+pub const POOL_OWN_ACCOUNTS: [Key; 5] = [KEY_POOL_STATE, KEY_ROOT_HISTORY, KEY_POOL_VAULT, KEY_NF_0, KEY_NF_1];
+
 #[derive(Clone, Copy, Debug)]
 pub struct AccountKeys {
     pub payer: Key,
     pub depositor: Key,
     pub recipient: Key,
     pub fee_recipient: Key,
+    /// Whether account #7 (`recipient`) carries the signer privilege. Only the program
+    /// that owns a PDA can set this for the PDA (`invoke_signed`); a keypair sets it by
+    /// signing the transaction.
+    pub recipient_is_signer: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +116,12 @@ pub enum PoolError {
     InsufficientFunds,
     Insolvent,
     TvlCapExceeded,
+    /// `payer`, or a used `depositor` / `recipient` / `fee_recipient`, equals one of the
+    /// pool's own accounts (Section 5.2.1).
     ForbiddenAlias,
+    /// `public_out > 0 && flags & FLAG_HAS_ADAPTER_DATA_HASH != 0` but `recipient` did not sign
+    /// (Section 5.2.1; closes the instruction-ripping / vault-bricking attack).
+    RecipientNotSigner,
 }
 
 /// Counters proving the mandated check order (canonical `< r` first).
@@ -224,29 +243,40 @@ impl PoolState {
         keys: &AccountKeys,
         trace: &mut Trace,
     ) -> Result<(u64, [u8; 32]), PoolError> {
-        // 1. flags
+        // 1-2. parse, flags
         if input.flags & !(FLAG_BIND_FEE_RECIPIENT | FLAG_HAS_ADAPTER_DATA_HASH) != 0 {
             return Err(PoolError::ReservedFlags);
         }
         if (input.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0) != input.adapter_data_hash.is_some() {
             return Err(PoolError::AdapterHashMismatch);
         }
-        // 2. amounts
+        // 3. amounts, then the account rules that depend on which amounts are used
         if input.public_in > 0 && input.public_out > 0 {
             return Err(PoolError::BothPublicAmounts);
         }
-        // 3-4. canonical < r on all 7 public inputs BEFORE any PDA / root / proof work
+        let own = |k: Key| POOL_OWN_ACCOUNTS.contains(&k);
+        if own(keys.payer)
+            || (input.public_in > 0 && own(keys.depositor))
+            || (input.public_out > 0 && own(keys.recipient))
+            || (input.fee > 0 && own(keys.fee_recipient))
+        {
+            return Err(PoolError::ForbiddenAlias);
+        }
+        if input.public_out > 0 && input.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0 && !keys.recipient_is_signer {
+            return Err(PoolError::RecipientNotSigner);
+        }
+        // 4-6. pack, ext_hash, canonical < r on all 7 public inputs BEFORE any PDA / root / proof work
         let packed = pack_amounts(input.public_in, input.public_out, input.fee);
         let ext = c.ext_hash(input, keys);
         let publics = [input.root, input.nf_0, input.nf_1, input.cm_0, input.cm_1, packed, ext];
         if !publics.iter().all(is_canonical_fr) {
             return Err(PoolError::NonCanonicalInput);
         }
-        // 5. distinct nullifiers
+        // 7. distinct nullifiers
         if input.nf_0 == input.nf_1 {
             return Err(PoolError::DuplicateNullifier);
         }
-        // 6. commitments vs tree capacity (terminal exit)
+        // 8. commitments vs tree capacity (terminal exit)
         let terminal = self.next_leaf_index == TREE_CAPACITY;
         let zero = [0u8; 32];
         let cm_ok = if terminal {
@@ -257,18 +287,18 @@ impl PoolState {
         if !cm_ok {
             return Err(PoolError::BadCommitments);
         }
-        // 7. O(1) root lookup
+        // 9. O(1) root lookup
         trace.root_lookups += 1;
         let idx = input.root_index as usize;
         if idx >= ROOT_HISTORY_LEN || input.root == zero || self.root_history[idx] != input.root {
             return Err(PoolError::UnknownRoot);
         }
-        // 8-9. Groth16
+        // 10. Groth16
         trace.proof_verifications += 1;
         if !c.verify_groth16(&input.proof, &publics) {
             return Err(PoolError::InvalidProof);
         }
-        // 10. canonical nullifier PDAs (find_program_address, never a caller bump)
+        // 11. canonical nullifier PDAs (find_program_address, never a caller bump)
         trace.pda_derivations += 2;
         for nf in [&input.nf_0, &input.nf_1] {
             if matches!(self.nf_accounts.get(nf), Some(NfAccount::Spent { .. })) {
@@ -281,7 +311,8 @@ impl PoolState {
         };
         let need_0 = topup(self.nf_accounts.get(&input.nf_0), self.rent_min_0);
         let need_1 = topup(self.nf_accounts.get(&input.nf_1), self.rent_min_0);
-        // 11. TVL accounting
+        // 12. TVL accounting and solvency, in exact integers, against the live vault balance.
+        //     A shortfall (`vault + public_in < public_out + fee`) is a rejection, never a wrap.
         let new_tvl = (self.tracked_tvl as u128 + input.public_in as u128)
             .checked_sub(input.public_out as u128 + input.fee as u128)
             .ok_or(PoolError::Insolvent)?;
@@ -298,8 +329,11 @@ impl PoolState {
         if new_vault < new_tvl as u128 + self.vault_rent_floor as u128 {
             return Err(PoolError::Insolvent);
         }
-        // Balance checks (payer funds nullifier rent; depositor funds public_in).
+        // 13. Lamport flows in the mandated order, each against live balances:
+        //     (a) nullifier rent shortfall from payer, (b) deposit depositor -> vault,
+        //     (c) vault -> recipient, (d) vault -> fee_recipient. Aliased keys share one balance.
         let mut bal = self.balances.clone();
+        let mut vault = self.vault_lamports as u128;
         let mut debit = |k: Key, amt: u64| -> Result<(), PoolError> {
             let b = bal.get(&k).copied().unwrap_or(0);
             if b < amt {
@@ -308,19 +342,23 @@ impl PoolState {
             bal.insert(k, b - amt);
             Ok(())
         };
-        debit(keys.payer, need_0 + need_1)?;
+        debit(keys.payer, need_0 + need_1)?; // (a)
         if input.public_in > 0 {
-            debit(keys.depositor, input.public_in)?;
+            debit(keys.depositor, input.public_in)?; // (b)
+            vault += input.public_in as u128;
         }
         let mut credit = |k: Key, amt: u64| {
             *bal.entry(k).or_insert(0) += amt;
         };
         if input.public_out > 0 {
+            vault = vault.checked_sub(input.public_out as u128).expect("step 12 guarantees (c)"); // (c)
             credit(keys.recipient, input.public_out);
         }
         if input.fee > 0 {
+            vault = vault.checked_sub(input.fee as u128).expect("step 12 guarantees (d)"); // (d)
             credit(keys.fee_recipient, input.fee);
         }
+        assert_eq!(vault, new_vault, "live step order reproduces the step-12 balance");
 
         // ---- commit (no failure past this point) ----
         self.balances = bal;

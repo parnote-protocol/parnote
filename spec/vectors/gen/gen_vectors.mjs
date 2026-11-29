@@ -320,6 +320,7 @@ const keyR = tagged('parnote-gate0-test-recipient');
 const keyF = tagged('parnote-gate0-test-fee-recipient');
 const adH = tagged('parnote-gate0-test-adapter-data');
 const ctT = fill(178, (i) => i * 13 + 5);
+const recipientSignerRequired = (flags, pout) => BigInt(pout) > 0n && (flags & 2) !== 0;
 const extCases = [
   { name: 'flags00_public_withdrawal_open_bounty', flags: 0b00, pin: 0n, pout: 2_500_000_000n, fee: 10_000n },
   { name: 'flags01_public_withdrawal_bound_fee_recipient', flags: 0b01, pin: 0n, pout: 2_500_000_000n, fee: 10_000n },
@@ -327,6 +328,8 @@ const extCases = [
   { name: 'flags11_private_transfer_bound_fee_and_adapter', flags: 0b11, pin: 0n, pout: 0n, fee: 15_000n },
   { name: 'deposit_flags00', flags: 0b00, pin: 1_000_000_000n, pout: 0n, fee: 0n },
   { name: 'private_transfer_flags00_zero_fee', flags: 0b00, pin: 0n, pout: 0n, fee: 0n },
+  { name: 'flags10_adapter_bound_withdrawal_recipient_must_sign', flags: 0b10, pin: 0n, pout: 2_500_000_000n, fee: 10_000n },
+  { name: 'flags11_adapter_bound_withdrawal_bound_fee_recipient_must_sign', flags: 0b11, pin: 0n, pout: 2_500_000_000n, fee: 10_000n },
 ];
 for (const c of extCases) {
   const inp = { programId: POOL_PID_TEST, flags: c.flags, depositor: keyD, recipient: keyR, feeRecipient: keyF, adapterDataHash: adH, publicIn: c.pin, publicOut: c.pout, fee: c.fee, ct: ctT };
@@ -334,7 +337,7 @@ for (const c of extCases) {
   push({
     id: `ext_hash.${c.name}`,
     family: 'ext_hash',
-    description: 'ext_hash = Truncate248_MSB(SHA256("parnote-ext-v3" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256("parnote-ct-v3" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.',
+    description: 'ext_hash = Truncate248_MSB(SHA256("parnote-ext-v3" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256("parnote-ct-v3" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.',
     provenance: [NODE(['@noble/hashes']), PY],
     input: {
       program_id_hex: hex(POOL_PID_TEST), flags: c.flags,
@@ -342,7 +345,7 @@ for (const c of extCases) {
       public_in: c.pin.toString(), public_out: c.pout.toString(), fee: c.fee.toString(),
       ct_0_hex: hex(ctT.slice(0, 89)), ct_1_hex: hex(ctT.slice(89)),
     },
-    expected: { ct_hash_hex: hex(r.ctHash), preimage_hex: hex(r.pre), preimage_len: r.pre.length, sha256_full_hex: hex(r.full), ext_hash_be_hex: hex(r.ext) },
+    expected: { ct_hash_hex: hex(r.ctHash), preimage_hex: hex(r.pre), preimage_len: r.pre.length, sha256_full_hex: hex(r.full), ext_hash_be_hex: hex(r.ext), recipient_signer_required: recipientSignerRequired(c.flags, c.pout) },
   });
 }
 {
@@ -366,7 +369,7 @@ for (const c of extCases) {
       public_in: String(c.public_in), public_out: String(c.public_out), fee: String(c.fee),
       ct_0_hex: c.ct_hex.slice(0, 178), ct_1_hex: c.ct_hex.slice(178),
     },
-    expected: { ct_hash_hex: hex(r.ctHash), preimage_hex: hex(r.pre), preimage_len: r.pre.length, sha256_full_hex: hex(r.full), ext_hash_be_hex: hex(r.ext) },
+    expected: { ct_hash_hex: hex(r.ctHash), preimage_hex: hex(r.pre), preimage_len: r.pre.length, sha256_full_hex: hex(r.full), ext_hash_be_hex: hex(r.ext), recipient_signer_required: recipientSignerRequired(c.flags, c.public_out) },
   });
 }
 
@@ -665,7 +668,7 @@ for (const t of KS2.torsion_E8) {
 push({
   id: 'ed25519_split.rogue_key_cancellation',
   family: 'ed25519_rogue',
-  description: 'S_b = -S_a passes escrow_point_check but S_a + S_b == O: open_swap (on chain) and parnote-sdk MUST reject S_b == S_a, S_b == -S_a and S_a + S_b == O',
+  description: 'S_b = -S_a passes escrow_point_check but S_a + S_b == O: create_swap / open_swap_public (on chain) and parnote-sdk MUST reject S_b == S_a, S_b == -S_a and S_a + S_b == O',
   provenance: [NODE(['@noble/curves']), PY, ks1Sig('A-split', 'S_b == -S_a'), ks1Sig('A-split', 'S_b == S_a')],
   input: { S_a_hex: KS2.v3_pairs[0].S_a_hex, S_b_neg_hex: ptHex(EP.fromHex(unhex(KS2.v3_pairs[0].S_a_hex)).negate()), S_b_eq_hex: KS2.v3_pairs[0].S_a_hex },
   expected: { neg_passes_point_check: escrowPointCheck(EP.fromHex(unhex(KS2.v3_pairs[0].S_a_hex)).negate().toRawBytes()).accept, sum_is_identity: true, split_accept_neg: false, split_accept_eq: false },
@@ -675,65 +678,130 @@ push({
 // 10. Un-cofactored Schnorr PoK ("parnote-pok-v3")
 // ---------------------------------------------------------------------------
 const ROLE = { alice_spend: 0x01, alice_view_ecdh: 0x02, bob_spend: 0x03, bob_view_ecdh: 0x04 };
+const ROLE_KEY = { 0x01: 'S_a', 0x02: 'U_a', 0x03: 'S_b', 0x04: 'U_b' };
 const tag16 = (s) => cat(ascii(s), zeros(16 - ascii(s).length));
-function pokChallenge(role, chainId16, P, K) {
-  return Hs(cat(ascii('parnote-pok-v3'), Uint8Array.of(role), chainId16, P, K));
+// Swap context bound into every PoK: chain, escrow program, both salts and all four public keys
+// (so a proof cannot be replayed into another deployment, swap or counterparty key set).
+const pokContextBytes = (x) => {
+  const out = cat(x.chain_id, x.program_id, x.alice_salt, x.bob_salt, x.S_a, x.S_b, x.U_a, x.U_b);
+  assert(out.length === 208, 'PoK context is 208 bytes');
+  return out;
+};
+function pokChallenge(role, ctx, K) {
+  const pre = cat(ascii('parnote-pok-v3'), Uint8Array.of(role), pokContextBytes(ctx), K);
+  assert(pre.length === 255, 'PoK preimage is 255 bytes');
+  return Hs(pre);
 }
-function pokVerify(role, chainId16, Pb, Kb, zLe) {
+function pokVerify(role, ctx, Kb, zLe) {
   const z = fromLe(zLe);
   if (!(z >= 1n && z <= L - 1n)) return false;
+  const Pb = ctx[ROLE_KEY[role]];
+  if (!Pb) return false;
   if (!escrowPointCheck(Pb).accept || !escrowPointCheck(Kb).accept) return false;
-  const c = pokChallenge(role, chainId16, Pb, Kb);
+  const c = pokChallenge(role, ctx, Kb);
   return mulG(z).equals(EP.fromHex(Kb).add(EP.fromHex(Pb).multiplyUnsafe(c)));
 }
+const ctxHex = (x) => ({
+  chain_id_hex: hex(x.chain_id), chain_id_ascii: 'zephyr:ZPH', program_id_hex: hex(x.program_id),
+  alice_salt_hex: hex(x.alice_salt), bob_salt_hex: hex(x.bob_salt),
+  S_a_hex: hex(x.S_a), S_b_hex: hex(x.S_b), U_a_hex: hex(x.U_a), U_b_hex: hex(x.U_b),
+});
 {
   const p = KS2.v3_pairs[0];
-  const chain = tag16('zephyr:ZPH');
+  const q = KS2.v3_pairs[1];
+  const ctx = {
+    chain_id: tag16('zephyr:ZPH'), program_id: unhex(p.program_id_hex), alice_salt: unhex(p.alice_salt_hex), bob_salt: unhex(p.bob_salt_hex),
+    S_a: unhex(p.S_a_hex), S_b: unhex(p.S_b_hex), U_a: unhex(p.U_a_hex), U_b: unhex(p.U_b_hex),
+  };
+  // Contexts that differ in exactly one bound item; a valid proof MUST fail under each of them.
+  const rebinds = {
+    other_program_id: { ...ctx, program_id: ESCROW_PID_TEST },
+    other_chain_id: { ...ctx, chain_id: tag16('monero:XMR') },
+    other_alice_salt: { ...ctx, alice_salt: unhex(q.alice_salt_hex) },
+    other_bob_salt: { ...ctx, bob_salt: unhex(q.bob_salt_hex) },
+  };
   for (const [roleName, xHex] of [['alice_spend', p.s_a_le_hex], ['alice_view_ecdh', p.u_a_le_hex], ['bob_spend', p.s_b_le_hex], ['bob_view_ecdh', p.u_b_le_hex]]) {
     const role = ROLE[roleName];
     const x = fromLe(unhex(xHex));
     const P = mulG(x).toRawBytes();
+    assert(eqBytes(P, ctx[ROLE_KEY[role]]), 'role selects the proven key');
     const k = Hs(cat(ascii('parnote-pok-test-nonce-v3'), Uint8Array.of(role), le32(x)));
     const K = mulG(k).toRawBytes();
-    const c = pokChallenge(role, chain, P, K);
+    const c = pokChallenge(role, ctx, K);
     const z = (k + c * x) % L;
-    assert(pokVerify(role, chain, P, K, le32(z)), 'PoK verifies');
-    assert(!pokVerify(role ^ 0x07, chain, P, K, le32(z)), 'PoK bound to role');
+    assert(pokVerify(role, ctx, K, le32(z)), 'PoK verifies');
+    assert(!pokVerify(role ^ 0x07, ctx, K, le32(z)), 'PoK bound to role');
+    for (const [name, other] of Object.entries(rebinds)) assert(!pokVerify(role, other, K, le32(z)), `PoK bound to context: ${name}`);
+    // Counterparty key binding: swap in a different (valid) counterparty key.
+    const cpField = role <= 0x02 ? 'S_b' : 'S_a';
+    const otherCp = { ...ctx, [cpField]: unhex(q[`${cpField}_hex`]) };
+    assert(!pokVerify(role, otherCp, K, le32(z)), 'PoK bound to the counterparty keys');
     push({
       id: `pok.v3_nowrap_${roleName}`,
       family: 'pok',
-      description: 'Un-cofactored Schnorr PoK: c = H_s("parnote-pok-v3" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s("parnote-pok-test-nonce-v3" || role || x_le) is for vectors only.',
+      description: 'Un-cofactored Schnorr PoK bound to the swap context: c = H_s("parnote-pok-v3" || role[1] || chain_id[16] || escrow_program_id[32] || alice_salt[16] || bob_salt[16] || S_a[32] || S_b[32] || U_a[32] || U_b[32] || K[32]) (255-byte preimage); the proven key P is S_a, U_a, S_b or U_b for role 0x01, 0x02, 0x03, 0x04; valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). The same (K, z) MUST fail under every context in rebind_contexts and under counterparty_rebind. Test nonce k = H_s("parnote-pok-test-nonce-v3" || role || x_le) is for vectors only.',
       provenance: [NODE(['@noble/curves', '@noble/hashes']), PY],
-      input: { role: roleName, role_byte: role, chain_id_hex: hex(chain), chain_id_ascii: 'zephyr:ZPH', x_le_hex: xHex, k_le_hex: hex(le32(k)) },
-      expected: { P_hex: hex(P), K_hex: hex(K), c_le_hex: hex(le32(c)), z_le_hex: hex(le32(z)), valid: true },
+      input: {
+        role: roleName, role_byte: role, context: ctxHex(ctx), x_le_hex: xHex, k_le_hex: hex(le32(k)),
+        rebind_contexts: Object.fromEntries(Object.entries(rebinds).map(([n, o]) => [n, ctxHex(o)])),
+        counterparty_rebind: ctxHex(otherCp),
+      },
+      expected: { P_hex: hex(P), K_hex: hex(K), preimage_len: 255, c_le_hex: hex(le32(c)), z_le_hex: hex(le32(z)), valid: true, valid_under_rebind_contexts: false, valid_under_counterparty_rebind: false },
     });
   }
-  // Negative: torsioned P' = P + T8 passes a cofactored check but fails the strict one.
+  // Negative: torsioned S_a' = S_a + T8 passes a cofactored check but fails the strict one.
   const x = fromLe(unhex(p.s_a_le_hex));
   const T8 = EP.fromHex(unhex(KS1.torsion[0].hex));
   const Pp = mulG(x).add(T8).toRawBytes();
+  const tctx = { ...ctx, S_a: Pp };
   const k = Hs(cat(ascii('parnote-pok-test-nonce-v3'), Uint8Array.of(0x01), le32(x), ascii('torsion')));
   const K = mulG(k).toRawBytes();
-  const c = pokChallenge(0x01, chain, Pp, K);
+  const c = pokChallenge(0x01, tctx, K);
   const z = (k + c * x) % L;
   const lhs = mulG(z), rhs = EP.fromHex(K).add(EP.fromHex(Pp).multiplyUnsafe(c));
   const cofactoredAccepts = lhs.multiplyUnsafe(8n).equals(rhs.multiplyUnsafe(8n));
   const strictEq = lhs.equals(rhs);
-  assert(cofactoredAccepts && !strictEq && !pokVerify(0x01, chain, Pp, K, le32(z)), 'torsion PoK negative');
+  assert(cofactoredAccepts && !strictEq && !pokVerify(0x01, tctx, K, le32(z)), 'torsion PoK negative');
   push({
     id: 'pok.negative_torsioned_P_cofactored_would_accept',
     family: 'pok',
-    description: "P' = s_a * G + T (T of order 8). A cofactored verifier (8z * G == 8(K + c * P')) accepts; the mandated strict verifier rejects (P' fails escrow_point_check and z * G != K + c * P').",
+    description: "S_a' = s_a * G + T (T of order 8) placed in the context as S_a. A cofactored verifier (8z * G == 8(K + c * S_a')) accepts; the mandated strict verifier rejects (S_a' fails escrow_point_check and z * G != K + c * S_a').",
     provenance: [NODE(['@noble/curves', '@noble/hashes']), PY],
-    input: { role: 'alice_spend', role_byte: 1, chain_id_hex: hex(chain), P_hex: hex(Pp), K_hex: hex(K), z_le_hex: hex(le32(z)) },
-    expected: { c_le_hex: hex(le32(c)), cofactored_check_would_accept: true, strict_equation_holds: false, valid: false },
+    input: { role: 'alice_spend', role_byte: 1, context: ctxHex(tctx), K_hex: hex(K), z_le_hex: hex(le32(z)) },
+    expected: { P_hex: hex(Pp), preimage_len: 255, c_le_hex: hex(le32(c)), cofactored_check_would_accept: true, strict_equation_holds: false, valid: false },
   });
 }
 
 // ---------------------------------------------------------------------------
-// 11. terms_hash, escrow PDAs, deployer fee, open_swap guards
+// 11. terms_hash, escrow PDAs, deployer fee, window guards, SDK floors
 // ---------------------------------------------------------------------------
-const MIN_CLAIM_WINDOW = 1_200n, MIN_REFUND_WINDOW = 1_200n;
+const MIN_CLAIM_WINDOW = 1_200n, MIN_REFUND_WINDOW = 7_200n;
+const SDK_T0_FLOOR = 900n, SDK_CLAIM_WINDOW_FLOOR = 1_800n;
+// Confirmation tier for payout_amount (lamports): unambiguous band edges.
+const HALF_SOL = 500_000_000n;
+function minConfTier(payout) {
+  const p = BigInt(payout);
+  if (p <= HALF_SOL) return 10;
+  if (p < 2n * LAMPORTS_PER_SOL) return 15;
+  if (p < 10n * LAMPORTS_PER_SOL) return 30;
+  if (p <= 25n * LAMPORTS_PER_SOL) return 60;
+  return 90;
+}
+const readyDeadlineFloor = (t0, minConf) => BigInt(t0) + (3_600n > BigInt(minConf) * 240n ? 3_600n : BigInt(minConf) * 240n);
+function sdkProfileFloors(t, openTs) {
+  const tier = minConfTier(t.payout_amount);
+  const floor = readyDeadlineFloor(t.t0, t.target_min_conf);
+  const r = {
+    t0_floor_ok: BigInt(t.t0) >= BigInt(openTs) + SDK_T0_FLOOR,
+    min_conf_tier: tier,
+    conf_tier_ok: Number(t.target_min_conf) >= tier,
+    ready_deadline_floor: floor.toString(),
+    ready_deadline_floor_ok: BigInt(t.t_ready_deadline) >= floor,
+    claim_window_floor_ok: BigInt(t.claim_window) >= SDK_CLAIM_WINDOW_FLOOR,
+  };
+  r.all_ok = r.t0_floor_ok && r.conf_tier_ok && r.ready_deadline_floor_ok && r.claim_window_floor_ok;
+  return r;
+}
 function openSwapGuards(t, openTs) {
   const o = BigInt(openTs), t0 = BigInt(t.t0), trd = BigInt(t.t_ready_deadline), cw = BigInt(t.claim_window), t2 = BigInt(t.t2);
   return o < t0 && t0 <= trd && cw >= MIN_CLAIM_WINDOW && trd + cw + MIN_REFUND_WINDOW <= t2;
@@ -746,15 +814,15 @@ function openSwapGuards(t, openTs) {
     bob_claim_auth: tagged('parnote-gate0-test-bob-claim-auth'),
     S_a: unhex(p.S_a_hex), S_b: unhex(p.S_b_hex), U_a: unhex(p.U_a_hex), U_b: unhex(p.U_b_hex),
     alice_salt: unhex(p.alice_salt_hex), bob_salt: unhex(p.bob_salt_hex),
-    zeph_height_hint: 481_990n, target_amount: 5_000_000_000_000n, target_min_conf: 10,
+    zeph_height_hint: 481_990n, target_amount: 5_000_000_000_000n,
   };
   const OPEN = 1_830_000_000n;
   const profiles = [
-    { name: 'maker_alice_zeph_to_sol', payout: 2_000_000_000n, stipend: 0n, t0: OPEN + 900n, trd: OPEN + 3_600n, cw: 7_200, t2: OPEN + 259_200n, set_ready_ts: OPEN + 1_800n },
-    { name: 'mobile_taker_alice_sol_to_zeph', payout: 1_000_000_000n, stipend: 3_000_000n, t0: OPEN + 3_600n, trd: OPEN + 10_800n, cw: 1_800, t2: OPEN + 604_800n, set_ready_ts: OPEN + 5_400n },
+    { name: 'maker_alice_zeph_to_sol', payout: 2_000_000_000n, stipend: 0n, conf: 30, t0: OPEN + 900n, trd: OPEN + 8_100n, cw: 7_200, t2: OPEN + 259_200n, set_ready_ts: OPEN + 5_400n },
+    { name: 'mobile_taker_alice_sol_to_zeph', payout: 1_000_000_000n, stipend: 3_000_000n, conf: 15, t0: OPEN + 3_600n, trd: OPEN + 10_800n, cw: 1_800, t2: OPEN + 604_800n, set_ready_ts: OPEN + 5_400n },
   ];
   for (const pr of profiles) {
-    const t = { ...base, payout_amount: pr.payout, claim_stipend: pr.stipend, t0: pr.t0, t_ready_deadline: pr.trd, claim_window: pr.cw, t2: pr.t2 };
+    const t = { ...base, target_min_conf: pr.conf, payout_amount: pr.payout, claim_stipend: pr.stipend, t0: pr.t0, t_ready_deadline: pr.trd, claim_window: pr.cw, t2: pr.t2 };
     const ser = serializeTerms(t);
     const th = sha256(cat(ascii('parnote-terms-v3'), ESCROW_PID_TEST, ser));
     const pidB58 = new PublicKey(ESCROW_PID_TEST).toBase58();
@@ -762,11 +830,18 @@ function openSwapGuards(t, openTs) {
     const vt = pda([ascii('escrow-vault'), th], pidB58);
     const fees = Object.fromEntries([0, 5, 50].map((bps) => [`bps_${bps}`, { deployer_fee: deployerFee(pr.payout, bps).toString(), vault_required: (pr.payout + deployerFee(pr.payout, bps) + pr.stipend).toString() }]));
     assert(openSwapGuards(t, OPEN), 'profile passes guards');
+    const floors = sdkProfileFloors(t, OPEN);
+    assert(floors.all_ok, 'profile passes the normative SDK floors');
+    assert(BigInt(pr.set_ready_ts) <= pr.trd, 'set_ready before the deadline');
     const tcd = BigInt(pr.set_ready_ts) + BigInt(pr.cw);
+    assert(pr.t2 - tcd >= MIN_REFUND_WINDOW, 'refund window');
+    // fund_swap_from_pool: the proof binds recipient = escrow_vault_pda and adapter_data_hash = terms_hash.
+    const fundOut = pr.payout + deployerFee(pr.payout, 5) + pr.stipend;
+    const fund = extHash({ programId: POOL_PID_TEST, flags: 0b10, depositor: zeros(32), recipient: unhex(vt.address_hex), feeRecipient: zeros(32), adapterDataHash: th, publicIn: 0n, publicOut: fundOut, fee: 0n, ct: ctT });
     push({
       id: `terms_hash.${pr.name}`,
       family: 'terms_hash',
-      description: 'terms_hash = SHA256("parnote-terms-v3" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA(["escrow-state", terms_hash]), escrow_vault = PDA(["escrow-vault", terms_hash])',
+      description: 'terms_hash = SHA256("parnote-terms-v3" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA(["escrow-state", terms_hash]), escrow_vault = PDA(["escrow-vault", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).',
       provenance: [NODE(['@noble/hashes', '@solana/web3.js']), PY],
       input: {
         program_id_hex: hex(ESCROW_PID_TEST), program_id_b58: pidB58,
@@ -783,7 +858,14 @@ function openSwapGuards(t, openTs) {
         terms_serialized_hex: hex(ser), terms_len: ser.length, terms_hash_hex: hex(th),
         escrow_state_pda: st, escrow_vault_pda: vt,
         timelock_encoding: { t0: 'absolute i64 LE at offset 272', t_ready_deadline: 'absolute i64 LE at offset 280', t2: 'absolute i64 LE at offset 288', claim_window: 'relative u32 LE at offset 296 (seconds after set_ready)' },
-        open_swap_guards_pass: true, t_claim_deadline_if_set_ready_at_set_ready_ts: tcd.toString(),
+        open_swap_guards_pass: true, sdk_profile_floors: floors,
+        fund_swap_from_pool_binding: {
+          note: 'Tx 2 of a shielded opening at DEPLOYER_FEE_BPS = 5: the escrow invokes transact with flags | 0x02, adapter_data_hash = terms_hash and recipient = escrow_vault_pda (signer via invoke_signed). Instruction data to the escrow is 0x0a || 493 B; the CPI data is 0x01 || 493 B || terms_hash = 526 B.',
+          pool_program_id_hex: hex(POOL_PID_TEST), flags: 2, recipient_hex: vt.address_hex, adapter_data_hash_hex: hex(th),
+          public_in: '0', public_out: fundOut.toString(), fee: '0', ct_0_hex: hex(ctT.slice(0, 89)), ct_1_hex: hex(ctT.slice(89)),
+          escrow_instruction_data_len: 494, pool_cpi_data_len: 526, recipient_signer_required: recipientSignerRequired(0b10, fundOut),
+          ext_preimage_hex: hex(fund.pre), ext_hash_be_hex: hex(fund.ext),
+        }, t_claim_deadline_if_set_ready_at_set_ready_ts: tcd.toString(),
         fees_by_deployer_fee_bps: fees,
       },
     });
@@ -799,6 +881,8 @@ function openSwapGuards(t, openTs) {
     ['t0_equals_ready_deadline', { t0: good.t_ready_deadline }, true],
     ['claim_window_1199', { claim_window: 1_199n, t2: good.t_ready_deadline + 1_199n + MIN_REFUND_WINDOW }, false],
     ['claim_window_1200', { claim_window: 1_200n, t2: good.t_ready_deadline + 1_200n + MIN_REFUND_WINDOW }, true],
+    ['refund_window_7199', { t2: good.t_ready_deadline + good.claim_window + 7_199n }, false],
+    ['refund_window_1200_old_floor', { t2: good.t_ready_deadline + good.claim_window + 1_200n }, false],
   ]) {
     const t = { ...good, ...patch };
     const res = openSwapGuards(t, OPEN);
@@ -806,10 +890,43 @@ function openSwapGuards(t, openTs) {
     push({
       id: `open_swap_guards.${name}`,
       family: 'open_swap_guards',
-      description: 'open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2',
+      description: 'Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2',
       provenance: [NODE([]), PY],
       input: { open_ts: OPEN.toString(), t0: t.t0.toString(), t_ready_deadline: t.t_ready_deadline.toString(), claim_window: t.claim_window.toString(), t2: t.t2.toString() },
       expected: { accept: ok },
+    });
+  }
+  // Confirmation tiers: band edges (lamports) and the t_ready_deadline coupling.
+  for (const [name, payout] of [
+    ['rent_minimum', 890_880n], ['half_sol', HALF_SOL], ['half_sol_plus_1', HALF_SOL + 1n],
+    ['two_sol_minus_1', 2n * LAMPORTS_PER_SOL - 1n], ['two_sol', 2n * LAMPORTS_PER_SOL],
+    ['ten_sol_minus_1', 10n * LAMPORTS_PER_SOL - 1n], ['ten_sol', 10n * LAMPORTS_PER_SOL],
+    ['twenty_five_sol', 25n * LAMPORTS_PER_SOL], ['twenty_five_sol_plus_1', 25n * LAMPORTS_PER_SOL + 1n], ['u64_max', U64_MAX],
+  ]) {
+    push({
+      id: `conf_tier.${name}`,
+      family: 'conf_tier',
+      description: 'Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90',
+      provenance: [NODE([]), PY],
+      input: { payout_amount: payout.toString() },
+      expected: { min_conf: minConfTier(payout) },
+    });
+  }
+  for (const [name, conf, dt, ok] of [
+    ['conf_10_floor_3600', 10, 3_600n, true], ['conf_10_one_second_short', 10, 3_599n, false],
+    ['conf_15_floor_3600', 15, 3_600n, true], ['conf_16_floor_3840', 16, 3_840n, true], ['conf_16_one_second_short', 16, 3_839n, false],
+    ['conf_30_floor_7200', 30, 7_200n, true], ['conf_30_old_maker_profile_2700', 30, 2_700n, false], ['conf_90_floor_21600', 90, 21_600n, true],
+  ]) {
+    const t0 = OPEN + 900n;
+    const floor = readyDeadlineFloor(t0, conf);
+    assert((t0 + dt >= floor) === ok, `ready floor ${name}`);
+    push({
+      id: `ready_deadline_floor.${name}`,
+      family: 'ready_deadline_floor',
+      description: 'SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)',
+      provenance: [NODE([]), PY],
+      input: { t0: t0.toString(), t_ready_deadline: (t0 + dt).toString(), target_min_conf: conf },
+      expected: { floor: floor.toString(), accept: ok },
     });
   }
   for (const [payout, bps] of [[1_000_000_000n, 0], [1_000_000_000n, 5], [1_000_000_000n, 50], [19_999n, 5], [U64_MAX, 50]]) {
@@ -848,7 +965,7 @@ const doc = {
     ed25519_l_dec: L.toString(), ed25519_l_le_hex: hex(le32(L)), ed25519_p_dec: P25519.toString(),
     tvl_start_lamports: TVL_START.toString(), tvl_end_lamports: TVL_END.toString(), tvl_ramp_seconds: TVL_RAMP_S.toString(),
     min_claim_window_s: MIN_CLAIM_WINDOW.toString(), min_refund_window_s: MIN_REFUND_WINDOW.toString(),
-    escrow_retention_s: '2592000', ct_len: 89, root_history_len: 4096, tree_depth: 32,
+    escrow_retention_s: '2592000', escrow_state_full_len: 400, escrow_state_settled_len: 216, sdk_t0_floor_s: SDK_T0_FLOOR.toString(), sdk_claim_window_floor_s: SDK_CLAIM_WINDOW_FLOOR.toString(), ct_len: 89, root_history_len: 4096, tree_depth: 32,
     test_pool_program_id_rule: 'SHA256("parnote-gate0-test-pool-program-id-v3")', test_pool_program_id_hex: hex(POOL_PID_TEST),
     test_escrow_program_id_rule: 'SHA256("parnote-gate0-test-escrow-program-id-v3")', test_escrow_program_id_hex: hex(ESCROW_PID_TEST),
     test_key_rule: 'Test account keys are SHA256(ascii(label)) for the labels "parnote-gate0-test-*"; they are test constants, not real accounts.',

@@ -9,22 +9,23 @@ Everything in `spec/` is dedicated to the public domain under [`CC0-1.0`](LICENS
 | Path | Status | Content |
 | :--- | :--- | :--- |
 | [`PROTOCOL_POOL.md`](PROTOCOL_POOL.md) | **FROZEN** (Gate 0) | `parnote-pool` accounts, `transact`, `ext_hash`, Groth16 statement and encoding, TVL cap, Merkle tree, root history, sync accumulator |
-| [`CPI_INTERFACE.md`](CPI_INTERFACE.md) | **FROZEN** (Gate 0) | `parnote-cpi` types and the rules for adapters that invoke `transact` |
-| [`ESCROW_ED25519.md`](ESCROW_ED25519.md) | **FROZEN** (Gate 0) | `parnote-escrow-ed25519` terms, curve rules, window guards, state machine, ADR-003 payouts, key derivation, target-chain lock verification, seed-only recovery |
+| [`CPI_INTERFACE.md`](CPI_INTERFACE.md) | **FROZEN** (Gate 0) | `parnote-cpi` types, the rules for adapters that invoke `transact` (CPI-only withdrawals into adapter vaults), transaction size budgets |
+| [`ESCROW_ED25519.md`](ESCROW_ED25519.md) | **FROZEN** (Gate 0) | `parnote-escrow-ed25519` terms, curve rules, the 2-transaction shielded opening and `open_swap_public`, window guards, state machine, normative SDK signing rules, ADR-003 payouts, key derivation, target-chain lock verification, seed-only recovery, scope of the TLA+ proof |
 | [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json) | **FROZEN** (Gate 0) | Independent-provenance test vectors |
 | [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) | **DRAFT** (refined in Phase 3) | Mirror transport, `MakerAnnouncementV1`, `parnote-registry.json` |
 | [`ref-state-machine/`](ref-state-machine/) | Supporting | Pure-Rust reference state machines with property tests (zero crypto dependencies) |
 | [`ref-vectors/`](ref-vectors/) | Supporting | Rust verifier for every vector (never generates them) |
 | [`vectors/gen/`](vectors/gen/) | Supporting | Independent JavaScript generator and Python cross-checker, plus the recorded KS1 / KS2 evidence they assert against |
-| [`model/`](model/) | Supporting | Two-chain TLA+ model (`escrow_two_chain.tla`) checked exhaustively with TLC |
+| [`model/`](model/) | Supporting | Two-chain TLA+ model (`escrow_two_chain.tla`) checked exhaustively with TLC (3 positive and 6 mutation configurations) |
 
 Note encryption (KDF, nonce and `view_tag` derivation inside the fixed `89 B` ciphertexts) is **DEFERRED TO PHASE 3 (SDK)**. The `89 B` wire length and its field layout are **FROZEN** (`PROTOCOL_POOL.md` Section 14).
 
 ## 2. Freeze Mechanics
 
 - The Gate 0 freeze is the GPG-signed commit in this repository that introduces this directory, together with [`SHA256SUMS`](SHA256SUMS), which pins every file under `spec/` at that commit.
+- **Revision 2 (Gate 0 audit remediation):** the blind dual cross-model audit of the first freeze commit found issues that required normative changes (recipient signer rule in `transact`, the 2-transaction shielded opening, the `400 B` / `216 B` `EscrowState` layouts, `MIN_REFUND_WINDOW = 7,200 s`, the context-bound PoK transcript and the hardened SDK signing rules). They were made under the same gate, with the maintainer's recorded decisions, in one further signed commit that regenerates `SHA256SUMS`. The headers of the three normative documents say "audit remediation revision 2". The freeze is the latest signed commit that touches `SHA256SUMS`; the audit re-check of revision 2 is tracked in the Gate 0 sign-off.
 - A `FROZEN` file MUST NOT change without a new gate review. `DRAFT` and supporting files may change in later phases; any such change regenerates `SHA256SUMS` in the same signed commit.
-- Verify a checkout with `sha256sum -c SHA256SUMS` from inside `spec/`.
+- Verify a checkout with `sha256sum -c --strict SHA256SUMS` from inside `spec/`.
 
 ## 3. Conventions
 
@@ -49,7 +50,9 @@ python3 -I vectors/gen/xcheck_vectors.py
 (cd ref-state-machine && cargo test)
 
 # Two-chain model (tla2tools.jar v1.7.4, kept outside the repository)
-(cd model && java -cp <path>/tla2tools.jar tlc2.TLC -workers auto -config escrow_two_chain.cfg escrow_two_chain.tla)
+(cd model && for c in escrow_two_chain escrow_two_chain_wide escrow_two_chain_unlanded; do
+   java -cp <path>/tla2tools.jar tlc2.TLC -workers auto -config $c.cfg escrow_two_chain.tla; done)
+# Mutation configurations (each MUST report a violation): model/mutations/*.cfg
 ```
 
 Both Rust crates are host-only, use `edition = "2024"`, and declare their own empty `[workspace]` so they are never absorbed into a `programs/*` SBPF workspace.

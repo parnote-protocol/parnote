@@ -12,7 +12,7 @@ const DEPOSITOR: Key = Key(2);
 const RECIPIENT: Key = Key(3);
 const FEE_RCPT: Key = Key(4);
 const GRIEFER: Key = Key(5);
-const KEYS: AccountKeys = AccountKeys { payer: PAYER, depositor: DEPOSITOR, recipient: RECIPIENT, fee_recipient: FEE_RCPT };
+const KEYS: AccountKeys = AccountKeys { payer: PAYER, depositor: DEPOSITOR, recipient: RECIPIENT, fee_recipient: FEE_RCPT, recipient_is_signer: false };
 
 fn fr(seed: u64) -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -56,6 +56,7 @@ fn input(p: &PoolState, seq: u64, pin: u64, pout: u64, fee: u64) -> TransactInpu
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Deposit(u64),
+    DepositFee(u64, u64),
     Withdraw(u64, u64),
     Transfer(u64),
     Donate(u64),
@@ -67,6 +68,7 @@ enum Op {
 fn any_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         (1u64..200 * LAMPORTS_PER_SOL).prop_map(Op::Deposit),
+        (1u64..200 * LAMPORTS_PER_SOL, prop_oneof![Just(1u64), 1u64..1_000_000, 1u64..400 * LAMPORTS_PER_SOL]).prop_map(|(a, f)| Op::DepositFee(a, f)),
         (1u64..200 * LAMPORTS_PER_SOL, 0u64..1_000_000).prop_map(|(a, f)| Op::Withdraw(a, f)),
         (0u64..1_000_000).prop_map(Op::Transfer),
         (1u64..1_000_000).prop_map(Op::Donate),
@@ -90,6 +92,7 @@ proptest! {
             let before = p.clone();
             let r = match op {
                 Op::Deposit(a) => Some(p.transact(&C, now, slot, &input(&p, seq, a, 0, 0), &KEYS, &mut Trace::default())),
+                Op::DepositFee(a, f) => Some(p.transact(&C, now, slot, &input(&p, seq, a, 0, f), &KEYS, &mut Trace::default())),
                 Op::Withdraw(a, f) => Some(p.transact(&C, now, slot, &input(&p, seq, 0, a, f), &KEYS, &mut Trace::default())),
                 Op::Transfer(f) => Some(p.transact(&C, now, slot, &input(&p, seq, 0, 0, f), &KEYS, &mut Trace::default())),
                 Op::Donate(a) => { p.donate_to_vault(GRIEFER, a); None }
@@ -102,12 +105,22 @@ proptest! {
                     Ok(_) => {
                         // An accepted increase never exceeds the cap at that time.
                         prop_assert!(p.tracked_tvl <= before.tracked_tvl || p.tracked_tvl <= tvl_cap(p.deploy_ts, now));
+                        // Exact TVL and vault deltas, including a deposit that also pays a fee.
+                        let (pin, pout, fee) = match op { Op::Deposit(a) => (a, 0, 0), Op::DepositFee(a, f) => (a, 0, f), Op::Withdraw(a, f) => (0, a, f), Op::Transfer(f) => (0, 0, f), _ => unreachable!() };
+                        prop_assert_eq!(p.tracked_tvl as i128, before.tracked_tvl as i128 + pin as i128 - pout as i128 - fee as i128);
+                        prop_assert_eq!(p.vault_lamports as i128, before.vault_lamports as i128 + pin as i128 - pout as i128 - fee as i128);
+                        prop_assert_eq!(p.balance(FEE_RCPT), before.balance(FEE_RCPT) + fee);
+                        prop_assert_eq!(p.balance(RECIPIENT), before.balance(RECIPIENT) + pout);
+                        prop_assert_eq!(before.balance(DEPOSITOR) - p.balance(DEPOSITOR), pin);
                     }
                     Err(e) => {
                         // The cap is never what rejects a non-increasing TVL.
-                        prop_assert!(e != PoolError::TvlCapExceeded || matches!(op, Op::Deposit(_)));
+                        prop_assert!(e != PoolError::TvlCapExceeded || matches!(op, Op::Deposit(_) | Op::DepositFee(..)));
+                        if let (PoolError::TvlCapExceeded, Op::DepositFee(a, f)) = (e, op) { prop_assert!(a > f, "cap blocks only a net increase"); }
                         prop_assert_eq!(p.tracked_tvl, before.tracked_tvl, "atomic failure");
                         prop_assert_eq!(p.vault_lamports, before.vault_lamports);
+                        prop_assert_eq!(&p.balances, &before.balances);
+                        prop_assert_eq!(&p.nf_accounts, &before.nf_accounts);
                     }
                 }
             }
@@ -303,4 +316,133 @@ fn cap_never_blocks_non_increasing() {
     let dep = input(&p, 4, LAMPORTS_PER_SOL, 0, 0);
     assert!(p.tracked_tvl + LAMPORTS_PER_SOL > tvl_cap(d, d - 10));
     assert_eq!(p.transact(&C, d - 10, 1_004, &dep, &KEYS, &mut Trace::default()), Err(PoolError::TvlCapExceeded));
+}
+
+fn any_key() -> impl Strategy<Value = Key> {
+    prop_oneof![
+        Just(PAYER), Just(DEPOSITOR), Just(RECIPIENT), Just(FEE_RCPT), Just(GRIEFER),
+        Just(KEY_POOL_STATE), Just(KEY_ROOT_HISTORY), Just(KEY_POOL_VAULT), Just(KEY_NF_0), Just(KEY_NF_1),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4096, .. ProptestConfig::default() })]
+
+    /// Account rules of Section 5.2.1 for every aliasing of the four caller-chosen accounts:
+    /// `ForbiddenAlias` iff `payer` or a USED depositor / recipient / fee_recipient is one of
+    /// the pool's own accounts; `RecipientNotSigner` iff a public withdrawal carries
+    /// FLAG_HAS_ADAPTER_DATA_HASH and the recipient did not sign; otherwise exact lamport
+    /// conservation with the live step order (payer rent, deposit, withdrawal, fee).
+    #[test]
+    fn aliasing_signer_rule_and_live_step_order(
+        payer in any_key(), depositor in any_key(), recipient in any_key(), fee_recipient in any_key(),
+        signer in any::<bool>(), flags in 0u8..4, kind in 0u8..3,
+        amount in prop_oneof![Just(1u64), 1u64..3 * LAMPORTS_PER_SOL], fee in prop_oneof![Just(0u64), 1u64..2_000_000],
+        payer_bal in prop_oneof![Just(0u64), Just(2 * RENT - 1), Just(2 * RENT), 0u64..5 * LAMPORTS_PER_SOL],
+    ) {
+        let mut p = fresh_pool();
+        // Seed the pool with 10 SOL so withdrawals and fees are payable.
+        p.transact(&C, 1_800_000_000, 1_001, &input(&p, 1, 10 * LAMPORTS_PER_SOL, 0, 0), &KEYS, &mut Trace::default()).unwrap();
+        for k in [PAYER, DEPOSITOR, RECIPIENT, FEE_RCPT, GRIEFER] { p.balances.insert(k, payer_bal); }
+        let (pin, pout) = match kind { 0 => (amount, 0), 1 => (0, amount), _ => (0, 0) };
+        let mut i = input(&p, 2, pin, pout, fee);
+        i.flags = flags;
+        i.adapter_data_hash = (flags & FLAG_HAS_ADAPTER_DATA_HASH != 0).then_some([3u8; 32]);
+        let keys = AccountKeys { payer, depositor, recipient, fee_recipient, recipient_is_signer: signer };
+        let own = |k: Key| POOL_OWN_ACCOUNTS.contains(&k);
+        let alias = own(payer) || (pin > 0 && own(depositor)) || (pout > 0 && own(recipient)) || (fee > 0 && own(fee_recipient));
+        let need_sig = pout > 0 && flags & FLAG_HAS_ADAPTER_DATA_HASH != 0;
+        let before = p.clone();
+        let total0 = p.total_lamports();
+        let r = p.transact(&C, 1_800_000_000, 1_002, &i, &keys, &mut Trace::default());
+        if alias {
+            prop_assert_eq!(r, Err(PoolError::ForbiddenAlias));
+        } else if need_sig && !signer {
+            prop_assert_eq!(r, Err(PoolError::RecipientNotSigner));
+        } else {
+            // Live step order: payer first funds two nullifier accounts, then the (possibly aliased)
+            // depositor must still hold public_in.
+            let payer_after_rent = payer_bal.checked_sub(2 * RENT);
+            let dep_ok = match payer_after_rent {
+                None => false,
+                Some(rest) => pin == 0 || (if depositor == payer { rest } else { payer_bal }) >= pin,
+            };
+            if !dep_ok {
+                prop_assert_eq!(r, Err(PoolError::InsufficientFunds));
+            } else {
+                prop_assert!(r.is_ok(), "unexpected {:?}", r);
+                prop_assert_eq!(p.tracked_tvl as i128, before.tracked_tvl as i128 + pin as i128 - pout as i128 - fee as i128);
+                // Per-key net change equals the sum of every role the key plays.
+                for k in [PAYER, DEPOSITOR, RECIPIENT, FEE_RCPT, GRIEFER] {
+                    let mut d = 0i128;
+                    if k == payer { d -= 2 * RENT as i128; }
+                    if k == depositor { d -= pin as i128; }
+                    if k == recipient { d += pout as i128; }
+                    if k == fee_recipient { d += fee as i128; }
+                    prop_assert_eq!(p.balance(k) as i128 - before.balance(k) as i128, d, "key {:?}", k);
+                }
+            }
+        }
+        if r.is_err() {
+            prop_assert_eq!(p.tracked_tvl, before.tracked_tvl);
+            prop_assert_eq!(&p.balances, &before.balances);
+            prop_assert_eq!(&p.nf_accounts, &before.nf_accounts);
+        }
+        prop_assert_eq!(p.total_lamports(), total0);
+        prop_assert!(p.vault_lamports as u128 >= p.tracked_tvl as u128 + p.vault_rent_floor as u128);
+    }
+}
+
+/// P0-1: a proof that binds an adapter data hash and withdraws to a PDA can only be executed
+/// with the PDA's signer privilege, that is through the adapter's `invoke_signed`. A ripped
+/// top-level copy of the same instruction (no signer) is rejected and moves nothing.
+#[test]
+fn adapter_bound_withdrawal_requires_recipient_signer() {
+    let mut p = fresh_pool();
+    p.transact(&C, 1_800_000_000, 1_001, &input(&p, 1, 5 * LAMPORTS_PER_SOL, 0, 0), &KEYS, &mut Trace::default()).unwrap();
+    let vault_pda = Key(77);
+    let mut i = input(&p, 2, 0, 2 * LAMPORTS_PER_SOL, 0);
+    i.flags = FLAG_HAS_ADAPTER_DATA_HASH;
+    i.adapter_data_hash = Some([0xabu8; 32]); // terms_hash
+    let ripped = AccountKeys { recipient: vault_pda, ..KEYS };
+    let before = p.clone();
+    assert_eq!(p.transact(&C, 1_800_000_000, 1_002, &i, &ripped, &mut Trace::default()), Err(PoolError::RecipientNotSigner));
+    assert_eq!(p.balance(vault_pda), 0);
+    assert_eq!(p.total_lamports(), before.total_lamports());
+    assert!(p.nf_accounts == before.nf_accounts, "the nullifiers stay unspent, so the CPI path can still use the proof");
+    let via_cpi = AccountKeys { recipient: vault_pda, recipient_is_signer: true, ..KEYS };
+    assert!(p.transact(&C, 1_800_000_000, 1_002, &i, &via_cpi, &mut Trace::default()).is_ok());
+    assert_eq!(p.balance(vault_pda), 2 * LAMPORTS_PER_SOL);
+    // Without the adapter flag the rule does not apply (plain public withdrawal).
+    let j = input(&p, 3, 0, 1, 0);
+    assert!(p.transact(&C, 1_800_000_000, 1_003, &j, &KEYS, &mut Trace::default()).is_ok());
+    // A deposit or private transfer with the adapter flag needs no recipient signature.
+    let mut d = input(&p, 4, 1, 0, 0);
+    d.flags = FLAG_HAS_ADAPTER_DATA_HASH;
+    d.adapter_data_hash = Some([1u8; 32]);
+    assert!(p.transact(&C, 1_800_000_000, 1_004, &d, &KEYS, &mut Trace::default()).is_ok());
+}
+
+/// A deposit that also pays a fee: the fee leaves the vault after the deposit arrived
+/// (live step order), `tracked_tvl` moves by `public_in - fee`, and a fee larger than
+/// `tracked_tvl + public_in` is a clean rejection.
+#[test]
+fn deposit_with_fee() {
+    let mut p = fresh_pool();
+    let i = input(&p, 1, LAMPORTS_PER_SOL, 0, 5_000);
+    assert!(p.transact(&C, 1_800_000_000, 1_001, &i, &KEYS, &mut Trace::default()).is_ok());
+    assert_eq!(p.tracked_tvl, LAMPORTS_PER_SOL - 5_000);
+    assert_eq!(p.vault_lamports, RENT + LAMPORTS_PER_SOL - 5_000);
+    assert_eq!(p.balance(FEE_RCPT), 5_000);
+    // fee == tracked_tvl + public_in drains exactly to the rent floor.
+    let all = p.tracked_tvl + 7;
+    let j = input(&p, 2, 7, 0, all);
+    assert!(p.transact(&C, 1_800_000_000, 1_002, &j, &KEYS, &mut Trace::default()).is_ok());
+    assert_eq!((p.tracked_tvl, p.vault_lamports), (0, RENT));
+    // One lamport more is a shortfall, even though the vault still holds the rent floor.
+    let k = input(&p, 3, 7, 0, 8);
+    assert_eq!(p.transact(&C, 1_800_000_000, 1_003, &k, &KEYS, &mut Trace::default()), Err(PoolError::Insolvent));
+    // Donations never cover a shortfall of tracked funds.
+    assert!(p.donate_to_vault(GRIEFER, 1_000));
+    assert_eq!(p.transact(&C, 1_800_000_000, 1_003, &k, &KEYS, &mut Trace::default()), Err(PoolError::Insolvent));
 }

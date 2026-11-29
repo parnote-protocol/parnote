@@ -62,7 +62,7 @@ const HANDLED: &[&str] = &[
     "domain_constant", "poseidon", "bn254_canonical", "truncate248", "packed_amounts", "ext_hash",
     "merkle_zeros", "merkle_order", "merkle_insert", "tvl_cap", "tvl_cap_decision", "sync_accumulator",
     "pda", "groth16_encoding", "ed25519_point_check", "ed25519_scalar_check", "ed25519_split",
-    "ed25519_rogue", "pok", "terms_hash", "open_swap_guards", "deployer_fee",
+    "ed25519_rogue", "pok", "terms_hash", "open_swap_guards", "deployer_fee", "conf_tier", "ready_deadline_floor",
 ];
 
 #[test]
@@ -83,6 +83,10 @@ fn header_and_coverage() {
         assert!(counts.contains_key(*f), "no vectors for family {f}");
     }
     assert_eq!(d["constants"]["r_bn254_be_hex"], hx(&R_BN254_BE));
+    assert_eq!(d["constants"]["min_claim_window_s"], MIN_CLAIM_WINDOW_S.to_string());
+    assert_eq!(d["constants"]["min_refund_window_s"], MIN_REFUND_WINDOW_S.to_string());
+    assert_eq!(d["constants"]["escrow_state_full_len"].as_u64().unwrap() as usize, ESCROW_STATE_FULL_LEN);
+    assert_eq!(d["constants"]["escrow_state_settled_len"].as_u64().unwrap() as usize, ESCROW_STATE_SETTLED_LEN);
 }
 
 /// Non-circularity: every vector has at least one independent source and none is Rust-generated.
@@ -163,6 +167,7 @@ fn packed_amounts_vectors() {
 #[test]
 fn ext_hash_vectors() {
     let mut flags_seen = [false; 4];
+    let mut signer_rule_seen = [false; 2];
     for v in family("ext_hash") {
         let (i, e) = (&v["input"], &v["expected"]);
         let ct_0: [u8; 89] = bytes(i, "ct_0_hex").try_into().unwrap();
@@ -189,6 +194,8 @@ fn ext_hash_vectors() {
         assert_eq!(hx(&o.full), s(e, "sha256_full_hex"));
         assert_eq!(hx(&o.ext_hash), s(e, "ext_hash_be_hex"));
         assert!(bn254_canonical(&o.ext_hash));
+        assert_eq!(recipient_signer_required(flags, u64s(i, "public_out")), boolean(e, "recipient_signer_required"), "{}", s(v, "id"));
+        signer_rule_seen[boolean(e, "recipient_signer_required") as usize] = true;
         // Reserved flag bits are rejected.
         let z = [0u8; 32];
         let mut bad = ExtInputs { program_id: &z, flags: flags | 0x04, depositor: &z, recipient: &z, fee_recipient: &z, adapter_data_hash: &z, public_in: 0, public_out: 0, fee: 0, ct_0: &ct_0, ct_1: &ct_1 };
@@ -197,6 +204,7 @@ fn ext_hash_vectors() {
         assert!(ext_hash(&bad).is_none());
     }
     assert!(flags_seen.iter().all(|x| *x), "all 4 flag combinations covered");
+    assert!(signer_rule_seen.iter().all(|x| *x), "recipient signer rule covered in both directions");
 }
 
 #[test]
@@ -424,38 +432,71 @@ fn rogue_key_vectors() {
     assert_eq!(split_ok(Sa, pt(&b32(i, "S_b_eq_hex"))), boolean(e, "split_accept_eq"));
 }
 
+fn pok_ctx(c: &Value) -> PokContext {
+    PokContext {
+        chain_id: b16(c, "chain_id_hex"),
+        program_id: b32(c, "program_id_hex"),
+        alice_salt: b16(c, "alice_salt_hex"),
+        bob_salt: b16(c, "bob_salt_hex"),
+        S_a: b32(c, "S_a_hex"),
+        S_b: b32(c, "S_b_hex"),
+        U_a: b32(c, "U_a_hex"),
+        U_b: b32(c, "U_b_hex"),
+    }
+}
+
 #[test]
 #[allow(non_snake_case)]
 fn pok_vectors() {
+    let mut roles = std::collections::BTreeSet::new();
     for v in family("pok") {
         let (i, e) = (&v["input"], &v["expected"]);
         let role = i["role_byte"].as_u64().unwrap() as u8;
-        let chain = b16(i, "chain_id_hex");
+        let ctx = pok_ctx(&i["context"]);
+        assert_eq!(e["preimage_len"].as_u64().unwrap(), 255);
         if boolean(e, "valid") {
+            roles.insert(role);
             let x = sc(&b32(i, "x_le_hex"));
             let k = sc(&b32(i, "k_le_hex"));
             let P = EdwardsPoint::mul_base(&x).compress().to_bytes();
             let K = EdwardsPoint::mul_base(&k).compress().to_bytes();
-            let c = pok_challenge(role, &chain, &P, &K);
+            assert_eq!(ctx.proven_key(role), Some(&P), "role selects the proven key");
+            assert_eq!(pok_preimage(role, &ctx, &K).len(), 255);
+            let c = pok_challenge(role, &ctx, &K);
             let z = k + c * x;
             assert_eq!(hx(&P), s(e, "P_hex"));
             assert_eq!(hx(&K), s(e, "K_hex"));
             assert_eq!(hx(&c.to_bytes()), s(e, "c_le_hex"));
             assert_eq!(hx(&z.to_bytes()), s(e, "z_le_hex"));
-            assert!(pok_verify(role, &chain, &P, &K, &z.to_bytes()));
-            assert!(!pok_verify(role ^ 0x07, &chain, &P, &K, &z.to_bytes()), "role binding");
-            assert!(!pok_verify(role, &chain, &P, &K, &[0u8; 32]), "z = 0 rejected");
+            assert!(pok_verify(role, &ctx, &K, &z.to_bytes()));
+            assert!(!pok_verify(role ^ 0x07, &ctx, &K, &z.to_bytes()), "role binding");
+            assert!(!pok_verify(role, &ctx, &K, &[0u8; 32]), "z = 0 rejected");
+            // Context binding: program_id, chain, both salts and the counterparty keys.
+            let rebinds = i["rebind_contexts"].as_object().unwrap();
+            for name in ["other_program_id", "other_chain_id", "other_alice_salt", "other_bob_salt"] {
+                let other = pok_ctx(&rebinds[name]);
+                assert_ne!(other, ctx, "{name}");
+                assert_eq!(pok_verify(role, &other, &K, &z.to_bytes()), boolean(e, "valid_under_rebind_contexts"), "{name}");
+            }
+            let cp = pok_ctx(&i["counterparty_rebind"]);
+            assert_ne!(cp, ctx);
+            assert_eq!(cp.proven_key(role), ctx.proven_key(role), "only a counterparty key differs");
+            assert_eq!(pok_verify(role, &cp, &K, &z.to_bytes()), boolean(e, "valid_under_counterparty_rebind"));
         } else {
-            let (P, K, z) = (b32(i, "P_hex"), b32(i, "K_hex"), b32(i, "z_le_hex"));
-            let c = pok_challenge(role, &chain, &P, &K);
+            let (K, z) = (b32(i, "K_hex"), b32(i, "z_le_hex"));
+            let P = *ctx.proven_key(role).unwrap();
+            assert_eq!(hx(&P), s(e, "P_hex"));
+            let c = pok_challenge(role, &ctx, &K);
             assert_eq!(hx(&c.to_bytes()), s(e, "c_le_hex"));
             let lhs = EdwardsPoint::mul_base(&sc(&z));
             let rhs = pt(&K) + c * pt(&P);
             assert_eq!(lhs.mul_by_cofactor() == rhs.mul_by_cofactor(), boolean(e, "cofactored_check_would_accept"));
             assert_eq!(lhs == rhs, boolean(e, "strict_equation_holds"));
-            assert!(!pok_verify(role, &chain, &P, &K, &z));
+            assert!(!escrow_point_check(&P));
+            assert!(!pok_verify(role, &ctx, &K, &z));
         }
     }
+    assert_eq!(roles.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4], "all four roles covered");
 }
 
 #[test]
@@ -507,7 +548,55 @@ fn terms_hash_vectors() {
             assert!(escrow_point_check(&p));
         }
         assert_eq!(open_swap_guards(i64s(i, "open_ts"), terms.t0, terms.t_ready_deadline, terms.claim_window, terms.t2), boolean(e, "open_swap_guards_pass"));
-        assert_eq!((i64s(i, "set_ready_ts") + terms.claim_window as i64).to_string(), s(e, "t_claim_deadline_if_set_ready_at_set_ready_ts"));
+        let tcd = i64s(i, "set_ready_ts") + terms.claim_window as i64;
+        assert_eq!(tcd.to_string(), s(e, "t_claim_deadline_if_set_ready_at_set_ready_ts"));
+        assert!(i64s(i, "set_ready_ts") <= terms.t_ready_deadline && terms.t2 - tcd >= MIN_REFUND_WINDOW_S);
+        // Normative SDK profile floors (ESCROW_ED25519.md Section 6.4).
+        let fl = &e["sdk_profile_floors"];
+        let tier = min_conf_tier(terms.payout_amount);
+        let floor = ready_deadline_floor(terms.t0, terms.target_min_conf).unwrap();
+        let checks = [
+            ("t0_floor_ok", terms.t0 >= i64s(i, "open_ts") + SDK_T0_FLOOR_S),
+            ("conf_tier_ok", terms.target_min_conf >= tier),
+            ("ready_deadline_floor_ok", terms.t_ready_deadline >= floor),
+            ("claim_window_floor_ok", terms.claim_window >= SDK_CLAIM_WINDOW_FLOOR_S),
+        ];
+        for (k, ok) in checks {
+            assert_eq!(boolean(fl, k), ok, "{} {k}", s(v, "id"));
+        }
+        assert_eq!(fl["min_conf_tier"].as_u64().unwrap() as u32, tier);
+        assert_eq!(s(fl, "ready_deadline_floor"), floor.to_string());
+        assert_eq!(boolean(fl, "all_ok"), checks.iter().all(|c| c.1));
+        assert!(boolean(fl, "all_ok"), "frozen profiles satisfy the floors");
+        // fund_swap_from_pool binding: recipient = escrow_vault_pda, adapter_data_hash = terms_hash.
+        let fb = &e["fund_swap_from_pool_binding"];
+        assert_eq!(s(fb, "adapter_data_hash_hex"), hx(&th));
+        assert_eq!(s(fb, "recipient_hex"), s(&e["escrow_vault_pda"], "address_hex"));
+        assert_eq!(s(fb, "public_out"), s(&e["fees_by_deployer_fee_bps"]["bps_5"], "vault_required"));
+        let ct_0: [u8; 89] = bytes(fb, "ct_0_hex").try_into().unwrap();
+        let ct_1: [u8; 89] = bytes(fb, "ct_1_hex").try_into().unwrap();
+        let z32 = [0u8; 32];
+        let flags = fb["flags"].as_u64().unwrap() as u8;
+        assert_eq!(flags, 0x02);
+        let o = ext_hash(&ExtInputs {
+            program_id: &b32(fb, "pool_program_id_hex"),
+            flags,
+            depositor: &z32,
+            recipient: &b32(fb, "recipient_hex"),
+            fee_recipient: &z32,
+            adapter_data_hash: &th,
+            public_in: u64s(fb, "public_in"),
+            public_out: u64s(fb, "public_out"),
+            fee: u64s(fb, "fee"),
+            ct_0: &ct_0,
+            ct_1: &ct_1,
+        })
+        .unwrap();
+        assert_eq!(hx(&o.preimage), s(fb, "ext_preimage_hex"));
+        assert_eq!(hx(&o.ext_hash), s(fb, "ext_hash_be_hex"));
+        assert!(recipient_signer_required(flags, u64s(fb, "public_out")) && boolean(fb, "recipient_signer_required"));
+        assert_eq!(fb["escrow_instruction_data_len"].as_u64().unwrap(), 1 + 493);
+        assert_eq!(fb["pool_cpi_data_len"].as_u64().unwrap(), 1 + 493 + 32);
         for (k, f) in e["fees_by_deployer_fee_bps"].as_object().unwrap() {
             let bps: u16 = k.trim_start_matches("bps_").parse().unwrap();
             assert!(bps <= 50);
@@ -527,6 +616,24 @@ fn open_swap_guard_vectors() {
     }
     // Overflow never panics and never accepts.
     assert!(!open_swap_guards(0, 1, i64::MAX, u32::MAX, i64::MAX));
+}
+
+#[test]
+fn conf_tier_and_ready_deadline_vectors() {
+    let mut tiers = std::collections::BTreeSet::new();
+    for v in family("conf_tier") {
+        let t = min_conf_tier(u64s(&v["input"], "payout_amount"));
+        assert_eq!(t as u64, v["expected"]["min_conf"].as_u64().unwrap(), "{}", s(v, "id"));
+        tiers.insert(t);
+    }
+    assert_eq!(tiers.into_iter().collect::<Vec<_>>(), vec![10, 15, 30, 60, 90]);
+    for v in family("ready_deadline_floor") {
+        let (i, e) = (&v["input"], &v["expected"]);
+        let floor = ready_deadline_floor(i64s(i, "t0"), i["target_min_conf"].as_u64().unwrap() as u32).unwrap();
+        assert_eq!(floor.to_string(), s(e, "floor"), "{}", s(v, "id"));
+        assert_eq!(i64s(i, "t_ready_deadline") >= floor, boolean(e, "accept"), "{}", s(v, "id"));
+    }
+    assert_eq!(ready_deadline_floor(i64::MAX, 10), None);
 }
 
 #[test]

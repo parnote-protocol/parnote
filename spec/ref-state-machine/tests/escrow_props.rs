@@ -7,6 +7,11 @@ use proptest::prelude::*;
 
 type E = Escrow<ToyPoint, u64>;
 
+const RENT: u64 = 890_880;
+/// Rent-exempt minimum of a 400-byte account at the current rent parameters.
+const STATE_RENT: u64 = 3_674_880;
+const TAG: [u8; 16] = *b"zephyr:ZPH\0\0\0\0\0\0";
+
 #[derive(Clone, Copy, Debug)]
 struct Win {
     open_ts: i64,
@@ -16,7 +21,8 @@ struct Win {
     t2: i64,
 }
 
-/// Every parameter set accepted by `open_swap` (guards hold by construction).
+/// Every parameter set accepted by the window guards (guards hold by construction),
+/// biased towards the boundaries.
 fn valid_windows() -> impl Strategy<Value = Win> {
     (
         1_600_000_000i64..2_000_000_000,
@@ -37,8 +43,20 @@ fn keys(sa: u64, sb: u64) -> (u64, u64, ToyPoint, ToyPoint, ToyPoint, ToyPoint) 
 }
 
 fn terms(w: Win, sa: ToyPoint, sb: ToyPoint, ua: ToyPoint, ub: ToyPoint, payout: u64, stipend: u64) -> Terms<ToyPoint> {
-    Terms { s_a: sa, s_b: sb, u_a: ua, u_b: ub, payout_amount: payout, claim_stipend: stipend, t0: w.t0, t_ready_deadline: w.trd, claim_window: w.cw, t2: w.t2 }
+    Terms { asset_chain_tag: TAG, s_a: sa, s_b: sb, u_a: ua, u_b: ub, payout_amount: payout, claim_stipend: stipend, t0: w.t0, t_ready_deadline: w.trd, claim_window: w.cw, t2: w.t2 }
 }
+
+fn rich() -> Ledger {
+    Ledger::default().with(Acct::Payer, 100_000_000_000_000).with(Acct::PoolVault, 100_000_000_000_000)
+}
+
+/// A swap opened with `open_swap_public` (payout 1 SOL, no stipend, 5 bps).
+fn open_public(w: Win, sa: ToyPoint, sb: ToyPoint, ua: ToyPoint, ub: ToyPoint, l: &mut Ledger) -> E {
+    E::open_swap_public(&ToyGroup, terms(w, sa, sb, ua, ub, 1_000_000_000, 0), w.open_ts, 5, RENT, STATE_RENT, l).unwrap()
+}
+
+const PUBLIC: Settlement = Settlement::Public { destination: Acct::Wallet };
+const ACC: SettleAccounts = SettleAccounts { fee_payer: Acct::FeePayer, deployer_fee_recipient_writable: true };
 
 fn boundary_times(w: &Win, tcd: Option<i64>) -> Vec<i64> {
     let mut v = vec![i64::MIN, i64::MAX, 0];
@@ -60,7 +78,7 @@ fn boundary_times(w: &Win, tcd: Option<i64>) -> Vec<i64> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 2048, .. ProptestConfig::default() })]
 
-    /// open_swap accepts exactly the guarded windows; the generated ones always pass.
+    /// The guards accept exactly the guarded windows; the generated ones always pass.
     #[test]
     fn generated_windows_pass_guards(w in valid_windows()) {
         prop_assert!(window_guards(w.open_ts, w.t0, w.trd, w.cw, w.t2));
@@ -74,49 +92,81 @@ proptest! {
             0 => o = t0 + d - 1,                              // open_ts >= t0
             1 => t0 = trd + d,                                // t0 > t_ready_deadline
             2 => cw = (MIN_CLAIM_WINDOW_S - d).max(0),        // claim_window < 1200
-            _ => t2 = trd + cw + MIN_REFUND_WINDOW_S - d,     // refund window too short
+            _ => t2 = trd + cw + MIN_REFUND_WINDOW_S - d,     // refund window shorter than 7200
         }
         prop_assert!(!window_guards(o, t0, trd, cw as u32, t2));
     }
 
     /// Strict window disjointness for ALL `now` and every reachable non-terminal state,
-    /// plus a non-empty Ready refund window and non-empty SDK signing windows.
+    /// a non-empty Ready refund window, non-empty SDK signing windows, and a real
+    /// (non-punish) honest exit from every non-terminal state.
     #[test]
     fn windows_disjoint_and_refund_window_nonempty(w in valid_windows(), sr_off in prop_oneof![Just(i64::MAX / 4), 0i64..400_000], nows in proptest::collection::vec(any::<i64>(), 64)) {
         let g = ToyGroup;
         let (_, _, sa, sb, ua, ub) = keys(5, 9);
-        let l0 = Ledger { vault: 10_000_000_000, ..Ledger::default() };
-        let mut e = E::open_swap(&g, terms(w, sa, sb, ua, ub, 1_000_000_000, 0), w.open_ts, 5, 890_880, &l0).unwrap();
+        let mut l = rich();
+        // Unfunded: no swap edge is enabled; exactly one of fund / close_unfunded is, at every `now`.
+        let mut u = E::create_swap(&g, terms(w, sa, sb, ua, ub, 1_000_000_000, 0), w.open_ts, 5, RENT, STATE_RENT, &mut l).unwrap();
+        for now in nows.iter().copied().chain(boundary_times(&w, None)) {
+            prop_assert!(!u.can_set_ready(now) && !u.can_claim(now) && !u.can_refund(now) && !u.can_punish(now) && !u.can_cancel(now));
+            prop_assert!(u.can_fund(now) != u.can_close_unfunded(now));
+            prop_assert_eq!(u.can_fund(now), now < w.t0);
+        }
+        prop_assert_eq!(u.set_ready(w.open_ts, RENT, &mut l), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(u.punish(i64::MAX), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(u.cancel_mutual(w.open_ts), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(u.settle(w.open_ts, PUBLIC, ACC, RENT, &mut l), Err(EscrowError::WrongStatus));
+
+        let mut e = open_public(w, sa, sb, ua, ub, &mut rich());
         // Open: claim unreachable; refund and punish disjoint.
         for now in nows.iter().copied().chain(boundary_times(&w, None)) {
             prop_assert!(!e.can_claim(now));
+            prop_assert!(!e.can_fund(now) && !e.can_close_unfunded(now));
             prop_assert!(!(e.can_refund(now) && e.can_punish(now)));
             prop_assert!(!(e.can_cancel(now) && e.can_punish(now)));
+            // Honest (non-punish) exit from Open: for every now < t2 Alice can refund at
+            // max(now, t0) < t2. From t2 on the only exit is punish (explicit liveness condition:
+            // Alice must act before t2).
+            if now < w.t2 {
+                prop_assert!(e.can_refund(now.max(w.t0)), "Open: no honest exit at {now}");
+            } else {
+                prop_assert!(e.can_punish(now) && !e.can_refund(now) && !e.can_cancel(now));
+            }
         }
+        // The SDK refund signing window from Open, [t0, t2 - 900], is non-empty.
+        prop_assert!(w.t0 <= w.t2 - SDK_REFUND_CUTOFF_S && e.can_refund(w.t2 - SDK_REFUND_CUTOFF_S));
         // Ready, at an arbitrary valid set_ready time.
         let sr = (w.open_ts + 1).saturating_add(sr_off).min(w.trd);
-        let mut l = l0;
-        e.set_ready(sr, 890_880, &mut l).unwrap();
+        let mut l = rich().with(Acct::Vault, 10_000_000_000);
+        e.set_ready(sr, RENT, &mut l).unwrap();
         let tcd = e.t_claim_deadline;
         for now in nows.iter().copied().chain(boundary_times(&w, Some(tcd))) {
             prop_assert!(!(e.can_claim(now) && e.can_refund(now)), "claim/refund overlap at {now}");
             prop_assert!(!(e.can_refund(now) && e.can_punish(now)), "refund/punish overlap at {now}");
             prop_assert!(!(e.can_claim(now) && e.can_punish(now)), "claim/punish overlap at {now}");
             prop_assert!(!(e.can_cancel(now) && e.can_punish(now)));
+            // Honest (non-punish) exit from Ready: for every now < t2 either Bob can claim now, or
+            // Alice can refund at max(now, tcd) < t2. From t2 on the only exit is punish.
+            if now < w.t2 {
+                prop_assert!(e.can_claim(now) || e.can_refund(now), "Ready: neither claim nor refund at {now}");
+                prop_assert!(e.can_refund(now.max(tcd)), "Ready: no honest refund exit at or after {now}");
+                // SDK liveness: any Alice online at some now <= t2 - 900 has a signable refund time.
+                if now <= w.t2 - SDK_REFUND_CUTOFF_S {
+                    let sign_at = now.max(tcd + SDK_REFUND_START_DELAY_S);
+                    prop_assert!(sign_at <= w.t2 - SDK_REFUND_CUTOFF_S && e.can_refund(sign_at));
+                }
+            } else {
+                prop_assert!(e.can_punish(now) && !e.can_refund(now) && !e.can_claim(now) && !e.can_cancel(now));
+            }
         }
-        // Non-empty Ready refund window, strictly longer than the 15 min SDK cutoff + drift.
+        // Non-empty Ready refund window of at least 7,200 s; SDK signing window at least 6,240 s.
         prop_assert!(w.t2 - tcd >= MIN_REFUND_WINDOW_S);
-        prop_assert!(w.t2 - tcd > 960);
         prop_assert!(e.can_refund(tcd) && e.can_refund(w.t2 - 1) && !e.can_refund(w.t2));
         let (lo, hi) = e.sdk_refund_window_ready();
-        prop_assert!(lo <= hi, "SDK refund signing window empty");
+        prop_assert!(hi - lo >= MIN_REFUND_WINDOW_S - SDK_REFUND_CUTOFF_S - SDK_REFUND_START_DELAY_S, "SDK refund signing window too short");
+        prop_assert!(hi - lo >= 6_240);
         // SDK claim signing window [set_ready, tcd - 600] is non-empty and inside the claim window.
         prop_assert!(sr <= tcd - SDK_CLAIM_CUTOFF_S && e.can_claim(tcd - SDK_CLAIM_CUTOFF_S));
-        // Every non-terminal state retains an exit at some time >= now.
-        for now in boundary_times(&w, Some(tcd)) {
-            let later = now.max(w.t2);
-            prop_assert!(e.can_claim(now) || e.can_refund(now.max(tcd).min(w.t2 - 1)) || e.can_punish(later));
-        }
     }
 }
 
@@ -143,6 +193,18 @@ fn any_path() -> impl Strategy<Value = Path> {
     ]
 }
 
+/// Caller-chosen accounts that the rules allow (any aliasing among them and the fixed accounts).
+fn any_free_acct() -> impl Strategy<Value = Acct> {
+    prop_oneof![
+        Just(Acct::Wallet), Just(Acct::FeePayer), Just(Acct::DeployerFeeRecipient), Just(Acct::Relayer),
+        Just(Acct::AliceRefundAuth), Just(Acct::BobClaimAuth), Just(Acct::Payer), Just(Acct::Griefer),
+    ]
+}
+
+fn any_acct() -> impl Strategy<Value = Acct> {
+    proptest::sample::select(Acct::ALL.to_vec())
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Money {
     rent: u64,
@@ -155,8 +217,10 @@ struct Money {
     dust_post: u64,
     fee_rcpt0: u64,
     bob0: u64,
+    shielded: bool,
     to_pool: bool,
     pool_reject_first: bool,
+    pool_fee: u64,
 }
 
 fn any_money() -> impl Strategy<Value = Money> {
@@ -165,19 +229,19 @@ fn any_money() -> impl Strategy<Value = Money> {
         0u16..=MAX_DEPLOYER_FEE_BPS,
         0u64..20_000_000_000_000,
         prop_oneof![Just(0u64), 0u64..100_000_000],
-        prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000],
-        prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000],
-        prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000],
-        prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000],
+        (prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000], prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000]),
+        (prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000], prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000]),
         prop_oneof![Just(0u64), 0u64..2_000_000],
         prop_oneof![Just(0u64), 0u64..2_000_000],
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
+        prop_oneof![Just(0u64), 0u64..20_000],
     )
-        .prop_map(|(rent, bps, payout, stipend, pre_dust, dust_mid, dust_late, dust_post, fee_rcpt0, bob0, to_pool, pool_reject_first)| Money {
+        .prop_map(|(rent, bps, payout, stipend, (pre_dust, dust_mid), (dust_late, dust_post), fee_rcpt0, bob0, shielded, to_pool, pool_reject_first, pool_fee)| Money {
             rent,
             bps,
-            payout: payout.max(rent),
+            payout: payout.max(rent).max(20_000),
             stipend: if stipend == 0 { 0 } else { stipend.max(rent) },
             pre_dust,
             dust_mid,
@@ -185,50 +249,81 @@ fn any_money() -> impl Strategy<Value = Money> {
             dust_post,
             fee_rcpt0,
             bob0,
+            shielded,
             to_pool,
             pool_reject_first,
+            pool_fee,
         })
 }
 
 fn donate(l: &mut Ledger, amt: u64) {
-    l.griefer -= amt;
-    l.vault += amt;
+    assert!(l.transfer(Acct::Griefer, Acct::Vault, amt));
 }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 4096, .. ProptestConfig::default() })]
 
     /// Exact lamport conservation, exact ADR-003 payout table, and a 0-lamport final
-    /// escrow_vault_pda across every terminal state, DEPLOYER_FEE_BPS in 0..=50 and
-    /// arbitrary griefer dust (before open, mid-swap, before settle and after settle).
+    /// escrow_vault_pda across every terminal state, both opening flows (2-transaction
+    /// shielded and single-instruction public), DEPLOYER_FEE_BPS in 0..=50, arbitrary griefer
+    /// dust (before open, mid-swap, before settle and after settle), and EVERY permitted
+    /// aliasing of `destination`, `fee_payer` and the pool `fee_recipient`.
     #[test]
-    fn lamport_conservation_and_zero_vault(w in valid_windows(), path in any_path(), m in any_money(), sa in 1u64..Q, sb in 1u64..Q) {
+    fn lamport_conservation_and_zero_vault(
+        w in valid_windows(), path in any_path(), m in any_money(), sa in 1u64..Q, sb in 1u64..Q,
+        destination in any_free_acct(), fee_payer in any_free_acct(), relayer in any_free_acct(),
+    ) {
         prop_assume!(sa != sb && (sa + sb) % Q != 0);
         let g = ToyGroup;
         let (sa_s, sb_s, sa_p, sb_p, ua, ub) = keys(sa, sb);
         let fee = deployer_fee(m.payout, m.bps);
         let required = m.payout + fee + m.stipend;
-        let mut l = Ledger {
-            alice_funder: required, griefer: 40_000_000_000, fee_recipient: m.fee_rcpt0, bob_claim_auth: m.bob0,
-            fee_payer: 5_000_000, state_rent: 3_563_520, ..Ledger::default()
-        };
+        let mut l = Ledger::default()
+            .with(Acct::Payer, required + STATE_RENT + 1_000_000)
+            .with(Acct::PoolVault, required + 50_000_000)
+            .with(Acct::Griefer, 40_000_000_000)
+            .with(Acct::DeployerFeeRecipient, m.fee_rcpt0)
+            .with(Acct::BobClaimAuth, m.bob0)
+            .with(Acct::FeePayer, 5_000_000);
         donate(&mut l, m.pre_dust);
-        l.alice_funder -= required; // transact public_out -> escrow_vault_pda, same transaction as open_swap
-        l.vault += required;
         let total0 = l.total();
-        let mut e = E::open_swap(&g, terms(w, sa_p, sb_p, ua, ub, m.payout, m.stipend), w.open_ts, m.bps, m.rent, &l).unwrap();
+        let t = terms(w, sa_p, sb_p, ua, ub, m.payout, m.stipend);
+        let mut e = if m.shielded {
+            // Tx 1 create_swap, then Tx 2 fund_swap_from_pool (CPI withdrawal into the vault).
+            let mut e = E::create_swap(&g, t, w.open_ts, m.bps, m.rent, STATE_RENT, &mut l).unwrap();
+            prop_assert_eq!(e.status, Status::Unfunded);
+            prop_assert_eq!(l.get(Acct::Vault), m.pre_dust, "create_swap moves no swap funds");
+            let wd = PoolWithdrawal { accepted: true, public_out: required, pool_fee: m.pool_fee, pool_fee_recipient: relayer };
+            // A rejected pool withdrawal and a late funding are atomic no-ops.
+            let snap = l;
+            prop_assert_eq!(e.fund_swap_from_pool(w.open_ts, PoolWithdrawal { accepted: false, ..wd }, &mut l), Err(EscrowError::WithdrawalRejected));
+            prop_assert_eq!(e.fund_swap_from_pool(w.t0, wd, &mut l), Err(EscrowError::WindowClosed));
+            if required > m.pre_dust {
+                let short = PoolWithdrawal { public_out: required - m.pre_dust - 1, ..wd };
+                prop_assert!(e.fund_swap_from_pool(w.open_ts, short, &mut l).is_err(), "vault below vault_required");
+            }
+            prop_assert_eq!(l, snap);
+            prop_assert_eq!(e.status, Status::Unfunded);
+            e.fund_swap_from_pool(w.t0 - 1, wd, &mut l).unwrap();
+            prop_assert_eq!(e.fund_swap_from_pool(w.t0 - 1, wd, &mut l), Err(EscrowError::WrongStatus));
+            prop_assert_eq!(e.close_unfunded(w.t0, &mut l), Err(EscrowError::WrongStatus));
+            e
+        } else {
+            E::open_swap_public(&g, t, w.open_ts, m.bps, m.rent, STATE_RENT, &mut l).unwrap()
+        };
+        prop_assert_eq!(e.status, Status::Open);
         prop_assert_eq!(e.deployer_fee, fee);
+        prop_assert_eq!(l.get(Acct::Vault), required + m.pre_dust);
+        prop_assert_eq!(l.get(Acct::State), STATE_RENT);
         donate(&mut l, m.dust_mid);
         prop_assert_eq!(l.total(), total0);
 
         let ready = matches!(path, Path::Claim | Path::RefundReady | Path::PunishReady | Path::CancelReady);
-        let mut stipend_paid = 0;
         if ready {
-            let bob_before = l.bob_claim_auth;
+            let bob_before = l.get(Acct::BobClaimAuth);
             e.set_ready(w.t0.min(w.trd), m.rent, &mut l).unwrap();
-            stipend_paid = l.bob_claim_auth - bob_before;
-            prop_assert_eq!(stipend_paid, m.stipend);
-            prop_assert!(l.vault >= m.payout && l.vault >= m.rent);
+            prop_assert_eq!(l.get(Acct::BobClaimAuth) - bob_before, m.stipend);
+            prop_assert!(l.get(Acct::Vault) >= m.payout && l.get(Acct::Vault) >= m.rent);
         }
         let tcd = e.t_claim_deadline;
         match path {
@@ -245,71 +340,180 @@ proptest! {
         prop_assert!(e.refund(&g, w.t2 - 1, sa_s).is_err());
         prop_assert!(e.punish(w.t2).is_err() && e.cancel_mutual(w.t0).is_err());
         prop_assert!(e.set_ready(w.t0, m.rent, &mut l).is_err());
+        prop_assert!(e.close_unfunded(w.t2, &mut l).is_err());
         prop_assert_eq!(e.revealed, revealed);
         prop_assert_eq!(e.status, st);
 
         donate(&mut l, m.dust_late);
         let before = l;
+        let acc = SettleAccounts { fee_payer, deployer_fee_recipient_writable: true };
+        let win = e.winner_amount();
+        let pool_fee = m.pool_fee.min(win);
+        let to_pool = Settlement::ToPool { deposit_accepted: true, pool_fee, pool_fee_recipient: relayer, has_adapter_data_hash: false };
         // A rejected pool deposit reverts atomically and leaves everything unchanged.
         if m.to_pool && m.pool_reject_first {
-            prop_assert_eq!(e.settle(w.t2 + 10, Settlement::ToPool { deposit_accepted: false }, m.rent, &mut l), Err(EscrowError::DepositRejected));
+            let rej = Settlement::ToPool { deposit_accepted: false, pool_fee, pool_fee_recipient: relayer, has_adapter_data_hash: false };
+            prop_assert_eq!(e.settle(w.t2 + 10, rej, acc, m.rent, &mut l), Err(EscrowError::DepositRejected));
             prop_assert_eq!(l, before);
             prop_assert!(!e.vault_settled);
         }
-        let how = if m.to_pool { Settlement::ToPool { deposit_accepted: true } } else { Settlement::Public };
-        e.settle(w.t2 + 10, how, m.rent, &mut l).unwrap();
-        prop_assert_eq!(l.vault, 0, "escrow_vault_pda must end at exactly 0 lamports");
-        prop_assert_eq!(l.total(), total0 + m.dust_late as u128 - m.dust_late as u128);
+        // DEPLOYER_FEE_RECIPIENT must be writable iff deployer_fee > 0.
+        let ro = SettleAccounts { deployer_fee_recipient_writable: false, ..acc };
+        if fee > 0 {
+            prop_assert_eq!(e.settle(w.t2 + 10, Settlement::Public { destination }, ro, m.rent, &mut l), Err(EscrowError::FeeRecipientNotWritable));
+            prop_assert_eq!(l, before);
+        }
+        let how = if m.to_pool { to_pool } else { Settlement::Public { destination } };
+        e.settle(w.t2 + 10, how, if fee > 0 { acc } else { ro }, m.rent, &mut l).unwrap();
+        prop_assert_eq!(l.get(Acct::Vault), 0, "escrow_vault_pda must end at exactly 0 lamports");
+        prop_assert_eq!(l.total(), total0);
 
-        // Exact payout table (ESCROW_ED25519.md Section 7.2).
-        let received = (l.destination - before.destination) + (l.pool_vault - before.pool_vault);
-        let fee_got = l.fee_recipient - before.fee_recipient;
-        let payer_got = l.fee_payer - before.fee_payer;
+        // Exact payout table (ESCROW_ED25519.md Section 7.2), as per-account net changes so that
+        // every aliasing is covered. The fee condition uses the LIVE balance after the winner
+        // payment (Section 7.4 step order).
         let dust = m.pre_dust + m.dust_mid + m.dust_late;
-        let payable = fee > 0 && m.fee_rcpt0 as u128 + fee as u128 >= m.rent as u128;
+        let expect_win = match path {
+            Path::Claim => m.payout,
+            Path::RefundOpen | Path::PunishOpen | Path::CancelOpen => m.payout + fee + m.stipend,
+            Path::RefundReady | Path::PunishReady | Path::CancelReady => m.payout + fee,
+        };
+        prop_assert_eq!(win, expect_win);
+        let mut exp = before;
+        *exp.at(Acct::Vault) = 0;
+        if m.to_pool {
+            *exp.at(Acct::PoolVault) += win - pool_fee;
+            *exp.at(relayer) += pool_fee;
+        } else {
+            *exp.at(destination) += win;
+        }
+        let payable = matches!(path, Path::Claim) && fee > 0 && exp.get(Acct::DeployerFeeRecipient) as u128 + fee as u128 >= m.rent as u128;
+        if payable {
+            *exp.at(Acct::DeployerFeeRecipient) += fee;
+        }
+        let residue = before.get(Acct::Vault) - win - if payable { fee } else { 0 };
+        prop_assert_eq!(residue, dust + if matches!(path, Path::Claim) && !payable { fee } else { 0 });
+        *exp.at(fee_payer) += residue;
+        prop_assert_eq!(l, exp);
+        // No double settlement.
+        prop_assert_eq!(e.settle(w.t2 + 20, PUBLIC, acc, m.rent, &mut l), Err(EscrowError::AlreadySettled));
+
+        // Settled layout (216 B): counterparty_S matches the revealed scalar, chain tag retained.
+        let rec = e.settled_record().unwrap();
+        prop_assert_eq!(rec.asset_chain_tag, TAG);
         match path {
             Path::Claim => {
-                prop_assert_eq!(received, m.payout);
-                prop_assert_eq!(fee_got, if payable { fee } else { 0 });
-                prop_assert_eq!(payer_got, dust + if payable { 0 } else { fee });
+                prop_assert_eq!(rec.counterparty_s, Some(sb_p));
+                prop_assert_eq!(rec.counterparty_u, Some(ub));
+                prop_assert_eq!(rec.revealed.map(ToyPoint::new), rec.counterparty_s);
             }
-            Path::RefundOpen | Path::PunishOpen | Path::CancelOpen => {
-                prop_assert_eq!(received, m.payout + fee + m.stipend);
-                prop_assert_eq!(fee_got, 0);
-                prop_assert_eq!(payer_got, dust);
+            Path::RefundOpen | Path::RefundReady => {
+                prop_assert_eq!(rec.counterparty_s, Some(sa_p));
+                prop_assert_eq!(rec.counterparty_u, Some(ua));
+                prop_assert_eq!(rec.revealed.map(ToyPoint::new), rec.counterparty_s);
             }
-            Path::RefundReady | Path::PunishReady | Path::CancelReady => {
-                prop_assert_eq!(received, m.payout + fee);
-                prop_assert_eq!(stipend_paid, m.stipend);
-                prop_assert_eq!(fee_got, 0);
-                prop_assert_eq!(payer_got, dust);
-            }
+            _ => prop_assert!(rec.counterparty_s.is_none() && rec.counterparty_u.is_none() && rec.revealed.is_none()),
         }
-        // No double settlement.
-        prop_assert_eq!(e.settle(w.t2 + 20, Settlement::Public, m.rent, &mut l), Err(EscrowError::AlreadySettled));
 
         // Post-settle griefing dust is swept by close_settled_state; close is gated by retention.
         donate(&mut l, m.dust_post);
         let settled_at = e.settled_at;
         prop_assert_eq!(e.close(settled_at + RETENTION_S - 1, false, &mut l), Err(EscrowError::RetentionActive));
-        let alice_before = l.alice_refund_auth;
+        let alice_before = l.get(Acct::AliceRefundAuth);
         e.close(settled_at + RETENTION_S, false, &mut l).unwrap();
-        prop_assert_eq!(l.vault, 0);
-        prop_assert_eq!(l.state_rent, 0);
-        prop_assert_eq!(l.alice_refund_auth - alice_before, 3_563_520 + m.dust_post);
+        prop_assert_eq!(l.get(Acct::Vault), 0);
+        prop_assert_eq!(l.get(Acct::State), 0);
+        prop_assert_eq!(l.get(Acct::AliceRefundAuth) - alice_before, STATE_RENT + m.dust_post);
         prop_assert_eq!(l.total(), total0);
+    }
+
+    /// Escrow account aliasing rules: `destination`, `fee_payer` and the pool `fee_recipient`
+    /// may never be `escrow_vault_pda` or `escrow_state_pda`; a `settle_public` destination
+    /// must be system-owned; `settle_to_pool` must carry `has_adapter_data_hash = 0`. Every
+    /// rejection is atomic and every accepted combination ends with a 0-lamport vault.
+    #[test]
+    fn settlement_account_aliasing(
+        w in valid_windows(), destination in any_acct(), fee_payer in any_acct(), relayer in any_acct(),
+        to_pool in any::<bool>(), adapter_flag in any::<bool>(), dust in prop_oneof![Just(0u64), 0u64..1_000_000],
+    ) {
+        let (_, _, sa, sb, ua, ub) = keys(3, 4);
+        let mut l = rich().with(Acct::Griefer, 1_000_000);
+        let mut e = open_public(w, sa, sb, ua, ub, &mut l);
+        e.punish(w.t2).unwrap();
+        donate(&mut l, dust);
+        let before = l;
+        let how = if to_pool {
+            Settlement::ToPool { deposit_accepted: true, pool_fee: 5_000, pool_fee_recipient: relayer, has_adapter_data_hash: adapter_flag }
+        } else {
+            Settlement::Public { destination }
+        };
+        let acc = SettleAccounts { fee_payer, deployer_fee_recipient_writable: true };
+        let expect = if fee_payer.is_escrow_pda() {
+            Err(EscrowError::ForbiddenAlias)
+        } else if to_pool {
+            if adapter_flag { Err(EscrowError::AdapterFlagForbidden) } else if relayer.is_escrow_pda() { Err(EscrowError::ForbiddenAlias) } else { Ok(()) }
+        } else if destination.is_escrow_pda() {
+            Err(EscrowError::ForbiddenAlias)
+        } else if !destination.is_system_owned() {
+            Err(EscrowError::DestinationNotSystemOwned)
+        } else {
+            Ok(())
+        };
+        let r = e.settle(w.t2, how, acc, RENT, &mut l);
+        prop_assert_eq!(r, expect);
+        if r.is_err() {
+            prop_assert_eq!(l, before);
+            prop_assert!(!e.vault_settled);
+        } else {
+            prop_assert_eq!(l.get(Acct::Vault), 0);
+            prop_assert_eq!(l.get(Acct::State), before.get(Acct::State), "settlement never moves state rent");
+            prop_assert_eq!(l.total(), before.total());
+        }
+    }
+
+    /// Unfunded swaps: `fund_swap_from_pool` only before t0, `close_unfunded` only from t0,
+    /// the pool fee recipient may not be an escrow PDA, and `close_unfunded` returns the state
+    /// rent plus any griefer dust to `state_rent_dest = alice_refund_auth` (vault ends at 0).
+    #[test]
+    fn unfunded_lifecycle(w in valid_windows(), dust in prop_oneof![Just(0u64), Just(1u64), 0u64..5_000_000_000], pre_state in prop_oneof![Just(0u64), Just(1u64), 0u64..5_000_000], late in 0i64..10_000_000, relayer in any_acct()) {
+        let g = ToyGroup;
+        let (_, _, sa, sb, ua, ub) = keys(5, 6);
+        let mut l = rich().with(Acct::Griefer, 20_000_000_000).with(Acct::State, pre_state);
+        let payer0 = l.get(Acct::Payer);
+        let mut e = E::create_swap(&g, terms(w, sa, sb, ua, ub, 1_000_000_000, 0), w.open_ts, 5, RENT, STATE_RENT, &mut l).unwrap();
+        // Griefing-immune state creation: payer funds only the shortfall; pre-funded dust is absorbed.
+        prop_assert_eq!(payer0 - l.get(Acct::Payer), STATE_RENT.saturating_sub(pre_state));
+        prop_assert_eq!(l.get(Acct::State), STATE_RENT.max(pre_state));
+        donate(&mut l, dust);
+        let total0 = l.total();
+        let snap = l;
+        prop_assert_eq!(e.close_unfunded(w.t0 - 1, &mut l), Err(EscrowError::WindowClosed));
+        let wd = PoolWithdrawal { accepted: true, public_out: e.vault_required(), pool_fee: 5_000, pool_fee_recipient: relayer };
+        if relayer.is_escrow_pda() {
+            prop_assert_eq!(e.fund_swap_from_pool(w.open_ts, wd, &mut l), Err(EscrowError::ForbiddenAlias));
+        }
+        prop_assert_eq!(e.fund_swap_from_pool(w.t0 + late, wd, &mut l), Err(EscrowError::WindowClosed));
+        prop_assert_eq!(l, snap);
+        let alice0 = l.get(Acct::AliceRefundAuth);
+        e.close_unfunded(w.t0 + late, &mut l).unwrap();
+        prop_assert_eq!(l.get(Acct::Vault), 0, "no orphaned vault lamports");
+        prop_assert_eq!(l.get(Acct::State), 0);
+        prop_assert_eq!(l.get(Acct::AliceRefundAuth) - alice0, STATE_RENT.max(pre_state) + dust);
+        prop_assert_eq!(l.total(), total0);
+        // Closed is final: nothing is enabled afterwards.
+        prop_assert!(e.closed && !e.can_fund(w.open_ts) && !e.can_close_unfunded(w.t0 + late));
+        prop_assert_eq!(e.fund_swap_from_pool(w.open_ts, wd, &mut l), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(e.close_unfunded(w.t0 + late, &mut l), Err(EscrowError::WrongStatus));
     }
 
     /// Early close is possible only with both signatures.
     #[test]
     fn close_requires_retention_or_cosign(w in valid_windows(), dt in 0i64..RETENTION_S) {
-        let g = ToyGroup;
         let (_, _, sa, sb, ua, ub) = keys(3, 4);
-        let mut l = Ledger { vault: 2_000_000_000, state_rent: 1, ..Ledger::default() };
-        let mut e = E::open_swap(&g, terms(w, sa, sb, ua, ub, 1_000_000_000, 0), w.open_ts, 0, 890_880, &l).unwrap();
+        let mut l = rich();
+        let mut e = open_public(w, sa, sb, ua, ub, &mut l);
         prop_assert_eq!(e.close(w.t2, true, &mut l), Err(EscrowError::NotSettled));
         e.punish(w.t2).unwrap();
-        e.settle(w.t2, Settlement::Public, 890_880, &mut l).unwrap();
+        e.settle(w.t2, PUBLIC, ACC, RENT, &mut l).unwrap();
         prop_assert_eq!(e.close(w.t2 + dt, false, &mut l), Err(EscrowError::RetentionActive));
         let mut e2 = e;
         let mut l2 = l;
@@ -317,28 +521,32 @@ proptest! {
         prop_assert!(e.close(w.t2 + RETENTION_S, false, &mut l).is_ok());
     }
 
-    /// open_swap rejects torsion / non-canonical points and rogue-key cancellation.
+    /// create_swap and open_swap_public reject torsion / non-canonical points and rogue-key
+    /// cancellation, atomically.
     #[test]
-    fn open_swap_rejects_bad_keys(w in valid_windows(), a in 1u64..Q, t in 1u8..8, which in 0usize..4) {
+    fn opening_rejects_bad_keys(w in valid_windows(), a in 1u64..Q, t in 1u8..8, which in 0usize..4, public in any::<bool>()) {
         let g = ToyGroup;
-        let l = Ledger { vault: 10_000_000_000, ..Ledger::default() };
         let good = |x: u64| ToyPoint::new(x % (Q - 1) + 1);
         let mut pts = [good(a), good(a.wrapping_add(17)), good(a.wrapping_add(29)), good(a.wrapping_add(41))];
         prop_assume!(pts[0] != pts[1] && g.neg(&pts[0]) != pts[1]);
+        let open = |p: [ToyPoint; 4]| {
+            let mut l = rich();
+            let te = terms(w, p[0], p[1], p[2], p[3], 1_000_000_000, 0);
+            let r = if public { E::open_swap_public(&g, te, w.open_ts, 0, RENT, STATE_RENT, &mut l) } else { E::create_swap(&g, te, w.open_ts, 0, RENT, STATE_RENT, &mut l) };
+            assert!(r.is_ok() || l == rich(), "failed opening must not move lamports");
+            r.err()
+        };
+        prop_assert_eq!(open(pts), None);
         let mut torsioned = pts;
         torsioned[which].torsion = t;
-        let te = terms(w, torsioned[0], torsioned[1], torsioned[2], torsioned[3], 1_000_000_000, 0);
-        prop_assert_eq!(E::open_swap(&g, te, w.open_ts, 0, 890_880, &l).err(), Some(EscrowError::BadPoint));
+        prop_assert_eq!(open(torsioned), Some(EscrowError::BadPoint));
         let mut nc = pts;
         nc[which].noncanonical = true;
-        let te = terms(w, nc[0], nc[1], nc[2], nc[3], 1_000_000_000, 0);
-        prop_assert_eq!(E::open_swap(&g, te, w.open_ts, 0, 890_880, &l).err(), Some(EscrowError::BadPoint));
+        prop_assert_eq!(open(nc), Some(EscrowError::BadPoint));
         pts[1] = g.neg(&pts[0]);
-        let te = terms(w, pts[0], pts[1], pts[2], pts[3], 1_000_000_000, 0);
-        prop_assert_eq!(E::open_swap(&g, te, w.open_ts, 0, 890_880, &l).err(), Some(EscrowError::RogueKey));
+        prop_assert_eq!(open(pts), Some(EscrowError::RogueKey));
         pts[1] = pts[0];
-        let te = terms(w, pts[0], pts[1], pts[2], pts[3], 1_000_000_000, 0);
-        prop_assert_eq!(E::open_swap(&g, te, w.open_ts, 0, 890_880, &l).err(), Some(EscrowError::RogueKey));
+        prop_assert_eq!(open(pts), Some(EscrowError::RogueKey));
     }
 
     /// Revealed scalars must be canonical, non-zero and match the stored key.
@@ -347,12 +555,12 @@ proptest! {
         prop_assume!(sa != sb && (sa + sb) % Q != 0);
         let g = ToyGroup;
         let (_, _, sa_p, sb_p, ua, ub) = keys(sa, sb);
-        let mut l = Ledger { vault: 10_000_000_000, ..Ledger::default() };
-        let mut e = E::open_swap(&g, terms(w, sa_p, sb_p, ua, ub, 1_000_000_000, 0), w.open_ts, 0, 890_880, &l).unwrap();
+        let mut l = rich();
+        let mut e = open_public(w, sa_p, sb_p, ua, ub, &mut l);
         prop_assert_eq!(e.refund(&g, w.t0, 0), Err(EscrowError::BadScalar));
         prop_assert_eq!(e.refund(&g, w.t0, Q), Err(EscrowError::BadScalar));
         prop_assert_eq!(e.refund(&g, w.t0, sb), Err(EscrowError::ScalarMismatch));
-        e.set_ready(w.t0, 890_880, &mut l).unwrap();
+        e.set_ready(w.t0, RENT, &mut l).unwrap();
         prop_assert_eq!(e.claim(&g, w.t0, 0), Err(EscrowError::BadScalar));
         prop_assert_eq!(e.claim(&g, w.t0, sa), Err(EscrowError::ScalarMismatch));
         prop_assert!(e.revealed.is_none());
@@ -363,32 +571,69 @@ proptest! {
 
 #[test]
 fn spec_constants() {
-    // ESCROW_ED25519.md Section 5: windows strictly larger than the SDK cutoffs plus drift.
+    // ESCROW_ED25519.md Section 2.
     assert_eq!(MIN_CLAIM_WINDOW_S, 1_200);
-    assert_eq!(MIN_REFUND_WINDOW_S, 1_200);
+    assert_eq!(MIN_REFUND_WINDOW_S, 7_200);
     assert!(MIN_CLAIM_WINDOW_S > SDK_CLAIM_CUTOFF_S);
     assert!(MIN_REFUND_WINDOW_S > SDK_REFUND_CUTOFF_S + SDK_REFUND_START_DELAY_S);
+    assert_eq!(MIN_REFUND_WINDOW_S - SDK_REFUND_CUTOFF_S - SDK_REFUND_START_DELAY_S, 6_240);
     assert_eq!(RETENTION_S, 30 * 86_400);
+    assert_eq!(Status::Unfunded as u8, 7);
+}
+
+/// ESCROW_ED25519.md Section 8: both layouts are gap-free, non-overlapping and sum to
+/// exactly 400 B (full) and 216 B (settled); discovery offsets are stable.
+#[test]
+fn escrow_state_layouts() {
+    fn check(layout: &[(&str, usize, usize)], total: usize) {
+        let mut off = 0;
+        for (name, o, size) in layout {
+            assert_eq!(*o, off, "field {name} offset");
+            assert!(*size > 0);
+            off += size;
+        }
+        assert_eq!(off, total);
+    }
+    check(&FULL_LAYOUT, ESCROW_STATE_FULL_LEN);
+    check(&SETTLED_LAYOUT, ESCROW_STATE_SETTLED_LEN);
+    assert_eq!((ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN), (400, 216));
+    let at = |l: &[(&str, usize, usize)], n: &str| l.iter().find(|f| f.0 == n).map(|f| (f.1, f.2)).unwrap();
+    assert_eq!(at(&FULL_LAYOUT, "alice_refund_auth"), (40, 32));
+    assert_eq!(at(&FULL_LAYOUT, "bob_claim_auth"), (72, 32));
+    assert_eq!(at(&FULL_LAYOUT, "asset_chain_tag"), (384, 16));
+    assert_eq!(at(&SETTLED_LAYOUT, "alice_refund_auth"), (24, 32));
+    assert_eq!(at(&SETTLED_LAYOUT, "bob_claim_auth"), (56, 32));
+    assert_eq!(at(&SETTLED_LAYOUT, "asset_chain_tag"), (168, 16));
+    assert_eq!(at(&SETTLED_LAYOUT, "counterparty_S"), (184, 32));
+    // The settled layout is the previous 168 B layout plus the two new fields.
+    assert_eq!(216, 168 + 16 + 32);
+    assert_eq!(400, 384 + 16);
 }
 
 #[test]
 fn amounts_guards() {
     let g = ToyGroup;
-    let w = Win { open_ts: 100, t0: 200, trd: 300, cw: 1_200, t2: 300 + 1_200 + 1_200 };
+    let w = Win { open_ts: 100, t0: 200, trd: 300, cw: 1_200, t2: 300 + 1_200 + 7_200 };
     let (_, _, sa, sb, ua, ub) = keys(5, 6);
-    let l = Ledger { vault: 10_000_000_000, ..Ledger::default() };
-    assert_eq!(E::open_swap(&g, terms(w, sa, sb, ua, ub, 890_879, 0), 100, 0, 890_880, &l).err(), Some(EscrowError::PayoutBelowRent));
-    assert_eq!(E::open_swap(&g, terms(w, sa, sb, ua, ub, 890_880, 1), 100, 0, 890_880, &l).err(), Some(EscrowError::StipendBelowRent));
-    assert!(E::open_swap(&g, terms(w, sa, sb, ua, ub, 890_880, 890_880), 100, 0, 890_880, &l).is_ok());
-    let l2 = Ledger { vault: 890_880 + 890_880 - 1, ..Ledger::default() };
-    assert_eq!(E::open_swap(&g, terms(w, sa, sb, ua, ub, 890_880, 890_880), 100, 0, 890_880, &l2).err(), Some(EscrowError::Underfunded));
-    assert_eq!(E::open_swap(&g, terms(w, sa, sb, ua, ub, u64::MAX, 890_880), 100, 50, 890_880, &l).err(), Some(EscrowError::Overflow));
+    let open = |payout: u64, stipend: u64, bps: u16, l: &mut Ledger| E::open_swap_public(&g, terms(w, sa, sb, ua, ub, payout, stipend), 100, bps, RENT, STATE_RENT, l);
+    assert_eq!(open(890_879, 0, 0, &mut rich()).err(), Some(EscrowError::PayoutBelowRent));
+    assert_eq!(open(890_880, 1, 0, &mut rich()).err(), Some(EscrowError::StipendBelowRent));
+    assert!(open(890_880, 890_880, 0, &mut rich()).is_ok());
+    // The payer must hold the state rent plus exactly vault_required; one lamport short is atomic.
+    let mut poor = Ledger::default().with(Acct::Payer, STATE_RENT + 890_880 + 890_880 - 1);
+    let snap = poor;
+    assert_eq!(open(890_880, 890_880, 0, &mut poor).err(), Some(EscrowError::PayerFunds));
+    assert_eq!(poor, snap);
+    assert_eq!(open(u64::MAX, 890_880, 50, &mut rich()).err(), Some(EscrowError::Overflow));
+    // The refund floor is 7,200 s: 7,199 s is rejected.
+    let short = Win { t2: w.t2 - 1, ..w };
+    assert_eq!(E::open_swap_public(&g, terms(short, sa, sb, ua, ub, 890_880, 0), 100, 0, RENT, STATE_RENT, &mut rich()).err(), Some(EscrowError::WindowGuard));
     // set_ready after the deadline is rejected; Open never exposes claim.
-    let mut e = E::open_swap(&g, terms(w, sa, sb, ua, ub, 890_880, 0), 100, 0, 890_880, &l).unwrap();
-    let mut lg = l;
-    assert_eq!(e.set_ready(301, 890_880, &mut lg), Err(EscrowError::WindowClosed));
+    let mut lg = rich();
+    let mut e = open(890_880, 0, 0, &mut lg).unwrap();
+    assert_eq!(e.set_ready(301, RENT, &mut lg), Err(EscrowError::WindowClosed));
     assert_eq!(e.claim(&g, 150, 6), Err(EscrowError::WrongStatus));
     assert_eq!(e.refund(&g, 199, 5), Err(EscrowError::WindowClosed));
-    assert!(e.set_ready(300, 890_880, &mut lg).is_ok());
+    assert!(e.set_ready(300, RENT, &mut lg).is_ok());
     assert_eq!(e.t_claim_deadline, 1_500);
 }

@@ -26,8 +26,12 @@
     "tvl_end_lamports": "10000000000000",
     "tvl_ramp_seconds": "7776000",
     "min_claim_window_s": "1200",
-    "min_refund_window_s": "1200",
+    "min_refund_window_s": "7200",
     "escrow_retention_s": "2592000",
+    "escrow_state_full_len": 400,
+    "escrow_state_settled_len": 216,
+    "sdk_t0_floor_s": "900",
+    "sdk_claim_window_floor_s": "1800",
     "ct_len": 89,
     "root_history_len": 4096,
     "tree_depth": 32,
@@ -886,7 +890,7 @@
     {
       "id": "ext_hash.flags00_public_withdrawal_open_bounty",
       "family": "ext_hash",
-      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
       "provenance": [
         {
           "kind": "node-script",
@@ -915,13 +919,14 @@
         "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16000000000000000000000000000000000000000000000000000000000000000000b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e63200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f902950000000010270000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
         "preimage_len": 231,
         "sha256_full_hex": "461dc6e780ed83f89e0b5b1d50a4a33c93c757ce1759bbf91ae6f5e703188995",
-        "ext_hash_be_hex": "00461dc6e780ed83f89e0b5b1d50a4a33c93c757ce1759bbf91ae6f5e7031889"
+        "ext_hash_be_hex": "00461dc6e780ed83f89e0b5b1d50a4a33c93c757ce1759bbf91ae6f5e7031889",
+        "recipient_signer_required": false
       }
     },
     {
       "id": "ext_hash.flags01_public_withdrawal_bound_fee_recipient",
       "family": "ext_hash",
-      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
       "provenance": [
         {
           "kind": "node-script",
@@ -950,13 +955,14 @@
         "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16010000000000000000000000000000000000000000000000000000000000000000b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce0000000000000000000000000000000000000000000000000000000000000000000000000000000000f902950000000010270000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
         "preimage_len": 231,
         "sha256_full_hex": "f591871f7b5c4a0d8fe510e5375cd1785a74b3903d0e2ad37e0702c2d1609528",
-        "ext_hash_be_hex": "00f591871f7b5c4a0d8fe510e5375cd1785a74b3903d0e2ad37e0702c2d16095"
+        "ext_hash_be_hex": "00f591871f7b5c4a0d8fe510e5375cd1785a74b3903d0e2ad37e0702c2d16095",
+        "recipient_signer_required": false
       }
     },
     {
       "id": "ext_hash.flags10_deposit_with_adapter_data_hash",
       "family": "ext_hash",
-      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
       "provenance": [
         {
           "kind": "node-script",
@@ -985,13 +991,14 @@
         "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a1602e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1005ed0b200000000000000000000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
         "preimage_len": 231,
         "sha256_full_hex": "b253c68953a3edeab8d189a54b09d1ff381ba01ed541050bd5f45603d1f83473",
-        "ext_hash_be_hex": "00b253c68953a3edeab8d189a54b09d1ff381ba01ed541050bd5f45603d1f834"
+        "ext_hash_be_hex": "00b253c68953a3edeab8d189a54b09d1ff381ba01ed541050bd5f45603d1f834",
+        "recipient_signer_required": false
       }
     },
     {
       "id": "ext_hash.flags11_private_transfer_bound_fee_and_adapter",
       "family": "ext_hash",
-      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
       "provenance": [
         {
           "kind": "node-script",
@@ -1020,13 +1027,14 @@
         "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a160300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e100000000000000000000000000000000983a0000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
         "preimage_len": 231,
         "sha256_full_hex": "9db9040e08124ba9081a3c27a53e0f2ae751facf12b85a44c054664db048bc75",
-        "ext_hash_be_hex": "009db9040e08124ba9081a3c27a53e0f2ae751facf12b85a44c054664db048bc"
+        "ext_hash_be_hex": "009db9040e08124ba9081a3c27a53e0f2ae751facf12b85a44c054664db048bc",
+        "recipient_signer_required": false
       }
     },
     {
       "id": "ext_hash.deposit_flags00",
       "family": "ext_hash",
-      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
       "provenance": [
         {
           "kind": "node-script",
@@ -1055,13 +1063,14 @@
         "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a1600e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ca9a3b00000000000000000000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
         "preimage_len": 231,
         "sha256_full_hex": "3ab4afb1cfb0e2e20a6c3a838633f84cdac65582050e0f8b7558382adab08b6a",
-        "ext_hash_be_hex": "003ab4afb1cfb0e2e20a6c3a838633f84cdac65582050e0f8b7558382adab08b"
+        "ext_hash_be_hex": "003ab4afb1cfb0e2e20a6c3a838633f84cdac65582050e0f8b7558382adab08b",
+        "recipient_signer_required": false
       }
     },
     {
       "id": "ext_hash.private_transfer_flags00_zero_fee",
       "family": "ext_hash",
-      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule.",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
       "provenance": [
         {
           "kind": "node-script",
@@ -1090,7 +1099,80 @@
         "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a160000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
         "preimage_len": 231,
         "sha256_full_hex": "05f52abc641474079df1cc6e298b530d59bdb1b7acdff2500411b99097036b93",
-        "ext_hash_be_hex": "0005f52abc641474079df1cc6e298b530d59bdb1b7acdff2500411b99097036b"
+        "ext_hash_be_hex": "0005f52abc641474079df1cc6e298b530d59bdb1b7acdff2500411b99097036b",
+        "recipient_signer_required": false
+      }
+    },
+    {
+      "id": "ext_hash.flags10_adapter_bound_withdrawal_recipient_must_sign",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 2,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "0",
+        "public_out": "2500000000",
+        "fee": "10000",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16020000000000000000000000000000000000000000000000000000000000000000b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e63200000000000000000000000000000000000000000000000000000000000000004d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1000000000000000000f902950000000010270000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "6394eb856f19524213cd96cf283fe5cc07371ca91e1a412d9f48e0189b99cd8d",
+        "ext_hash_be_hex": "006394eb856f19524213cd96cf283fe5cc07371ca91e1a412d9f48e0189b99cd",
+        "recipient_signer_required": true
+      }
+    },
+    {
+      "id": "ext_hash.flags11_adapter_bound_withdrawal_bound_fee_recipient_must_sign",
+      "family": "ext_hash",
+      "description": "ext_hash = Truncate248_MSB(SHA256(\"parnote-ext-v3\" || program_id || flags || dep|0 || rcpt|0 || fee_rcpt|0 || adapter|0 || u64_le(public_in) || u64_le(public_out) || u64_le(fee) || SHA256(\"parnote-ct-v3\" || ct_0[89] || ct_1[89]))). Raw keys are given; the verifier MUST apply the conditional zeroing rule. recipient_signer_required = (public_out > 0 && flags & 0x02 != 0): transact MUST reject such a call unless the recipient account is a signer.",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (@noble/hashes@1.8.0)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+        "flags": 3,
+        "depositor_hex": "e42903570e994b5da37a976c591c59650f514f184cbf8e358cabca285ecd665f",
+        "recipient_hex": "b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632",
+        "fee_recipient_hex": "ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce",
+        "adapter_data_hash_hex": "4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1",
+        "public_in": "0",
+        "public_out": "2500000000",
+        "fee": "10000",
+        "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+        "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502"
+      },
+      "expected": {
+        "ct_hash_hex": "0cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16030000000000000000000000000000000000000000000000000000000000000000b35a138a4516ab2b84636f75128dfe9b5b96913ea8e7bf6b80f54f7621f3e632ae593f137af1d0eda1f615db36e78f15cba59c4823481e68caebb6798bbdb2ce4d65aab5da84f8d2cec36a6eeb760b4602157812fd0b2dde92616cf3939c73e1000000000000000000f902950000000010270000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+        "preimage_len": 231,
+        "sha256_full_hex": "34a5e4b698305a25bdf75a4e9b3f83e822eb65cfdf994a6d075fc98fc53d6fe6",
+        "ext_hash_be_hex": "0034a5e4b698305a25bdf75a4e9b3f83e822eb65cfdf994a6d075fc98fc53d6f",
+        "recipient_signer_required": true
       }
     },
     {
@@ -1131,7 +1213,8 @@
         "preimage_hex": "7061726e6f74652d6578742d76338ddf552a6098139ea10dc7a43aaa20d54a80e475e909ef144964d4bfbea72f65010000000000000000000000000000000000000000000000000000000000000000368c1216473ed8c33a62bc6d8546806c6874105106fc14fa935ac7724abb8e1c301b3c23c7d2427ce1dd520f0054c6a1c35990f98b15d0fae3cf066f9dc201510000000000000000000000000000000000000000000000000000000000000000000000000000000000ca9a3b000000008813000000000000af3bd50b0228278f571faa65be96727f89fb46d7e178b63edfb6b8a4560b51a2",
         "preimage_len": 231,
         "sha256_full_hex": "9192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af9c",
-        "ext_hash_be_hex": "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af"
+        "ext_hash_be_hex": "009192a0358cb688e281ffdf33a626e2a37c7fdad6bd2fd589ea716aec9cd2af",
+        "recipient_signer_required": false
       }
     },
     {
@@ -3384,7 +3467,7 @@
     {
       "id": "ed25519_split.rogue_key_cancellation",
       "family": "ed25519_rogue",
-      "description": "S_b = -S_a passes escrow_point_check but S_a + S_b == O: open_swap (on chain) and parnote-sdk MUST reject S_b == S_a, S_b == -S_a and S_a + S_b == O",
+      "description": "S_b = -S_a passes escrow_point_check but S_a + S_b == O: create_swap / open_swap_public (on chain) and parnote-sdk MUST reject S_b == S_a, S_b == -S_a and S_a + S_b == O",
       "provenance": [
         {
           "kind": "node-script",
@@ -3420,7 +3503,7 @@
     {
       "id": "pok.v3_nowrap_alice_spend",
       "family": "pok",
-      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "description": "Un-cofactored Schnorr PoK bound to the swap context: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || escrow_program_id[32] || alice_salt[16] || bob_salt[16] || S_a[32] || S_b[32] || U_a[32] || U_b[32] || K[32]) (255-byte preimage); the proven key P is S_a, U_a, S_b or U_b for role 0x01, 0x02, 0x03, 0x04; valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). The same (K, z) MUST fail under every context in rebind_contexts and under counterparty_rebind. Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
       "provenance": [
         {
           "kind": "node-script",
@@ -3434,23 +3517,92 @@
       "input": {
         "role": "alice_spend",
         "role_byte": 1,
-        "chain_id_hex": "7a65706879723a5a5048000000000000",
-        "chain_id_ascii": "zephyr:ZPH",
+        "context": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        },
         "x_le_hex": "667338727d87d123c8567648fcc6135d7917d34599f3328b9830ae9a599fe903",
-        "k_le_hex": "e854907cf718fb3e91a46278975a860ad89ceefd26481a2593a3a438caf1db04"
+        "k_le_hex": "e854907cf718fb3e91a46278975a860ad89ceefd26481a2593a3a438caf1db04",
+        "rebind_contexts": {
+          "other_program_id": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_chain_id": {
+            "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_alice_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "2dd035bfe30e3fbec4e247582fcd0946",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_bob_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "da13162ecc0fd47ec98ca6449c471890",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          }
+        },
+        "counterparty_rebind": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "702ef58d6ce0aaac688ee211f9b3fd424e65ab9151156b3ca2afc19001f194c4",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        }
       },
       "expected": {
         "P_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
         "K_hex": "5deee4090aa3cfca5f08ebcf18b0132c5a8c1870347c6cec00e1f98eaacd64c3",
-        "c_le_hex": "74c8069b0bfb51c538385118b7761315932199d730d25f08cdfb569ea3569501",
-        "z_le_hex": "fb6b70d076a95a9e34e93f639c8b1afedc702aa5d9c2dc8cb9abeda7bdadee02",
-        "valid": true
+        "preimage_len": 255,
+        "c_le_hex": "8fad769ef50fbe9de30b9d63a5cf492465e8e39cd8779eae3f24dd37bc87d50d",
+        "z_le_hex": "d3f8bb12c6615ebc4df92dd3a4b3ba5b86180ae0d38fc2f05eb64712d7c17b04",
+        "valid": true,
+        "valid_under_rebind_contexts": false,
+        "valid_under_counterparty_rebind": false
       }
     },
     {
       "id": "pok.v3_nowrap_alice_view_ecdh",
       "family": "pok",
-      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "description": "Un-cofactored Schnorr PoK bound to the swap context: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || escrow_program_id[32] || alice_salt[16] || bob_salt[16] || S_a[32] || S_b[32] || U_a[32] || U_b[32] || K[32]) (255-byte preimage); the proven key P is S_a, U_a, S_b or U_b for role 0x01, 0x02, 0x03, 0x04; valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). The same (K, z) MUST fail under every context in rebind_contexts and under counterparty_rebind. Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
       "provenance": [
         {
           "kind": "node-script",
@@ -3464,23 +3616,92 @@
       "input": {
         "role": "alice_view_ecdh",
         "role_byte": 2,
-        "chain_id_hex": "7a65706879723a5a5048000000000000",
-        "chain_id_ascii": "zephyr:ZPH",
+        "context": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        },
         "x_le_hex": "88fcd0772649746f5ba1b9b084c6db64f66d2ca330d7db0a9b5306e53d0fac00",
-        "k_le_hex": "7df6d02771780df3579d1eb7db6a3d128e94115a098417b07247d8b7c216080c"
+        "k_le_hex": "7df6d02771780df3579d1eb7db6a3d128e94115a098417b07247d8b7c216080c",
+        "rebind_contexts": {
+          "other_program_id": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_chain_id": {
+            "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_alice_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "2dd035bfe30e3fbec4e247582fcd0946",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_bob_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "da13162ecc0fd47ec98ca6449c471890",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          }
+        },
+        "counterparty_rebind": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "702ef58d6ce0aaac688ee211f9b3fd424e65ab9151156b3ca2afc19001f194c4",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        }
       },
       "expected": {
         "P_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
         "K_hex": "1980273c4bf89b4316a0ceace7d7a7b0e7a6beccbd05e4e77b7e71862d17754c",
-        "c_le_hex": "601b372bf6720331ccda3b9fbdc8c82d645493da226a739cc09b32fcc72d6d0f",
-        "z_le_hex": "f0d0186adb54b3576c76e071fb0eb8f7a6d9910039437a4d18c97534e29ace01",
-        "valid": true
+        "preimage_len": 255,
+        "c_le_hex": "cafe07aa02536c2ec0780255ca795bad083033f6dd504ea7d799e9c042c6350f",
+        "z_le_hex": "3376865aa9928996d9d098d76da648d63fba4456354a4abee96df8090ce34303",
+        "valid": true,
+        "valid_under_rebind_contexts": false,
+        "valid_under_counterparty_rebind": false
       }
     },
     {
       "id": "pok.v3_nowrap_bob_spend",
       "family": "pok",
-      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "description": "Un-cofactored Schnorr PoK bound to the swap context: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || escrow_program_id[32] || alice_salt[16] || bob_salt[16] || S_a[32] || S_b[32] || U_a[32] || U_b[32] || K[32]) (255-byte preimage); the proven key P is S_a, U_a, S_b or U_b for role 0x01, 0x02, 0x03, 0x04; valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). The same (K, z) MUST fail under every context in rebind_contexts and under counterparty_rebind. Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
       "provenance": [
         {
           "kind": "node-script",
@@ -3494,23 +3715,92 @@
       "input": {
         "role": "bob_spend",
         "role_byte": 3,
-        "chain_id_hex": "7a65706879723a5a5048000000000000",
-        "chain_id_ascii": "zephyr:ZPH",
+        "context": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        },
         "x_le_hex": "1b462e334a13579b88ad51a89b5c96cd7f2de9a36ad03fbb39b49c25ffa3ae05",
-        "k_le_hex": "ffd7aa3d439deadcb6d31cbfe2a7d171a0def8e04937638f73723c53e90d9f04"
+        "k_le_hex": "ffd7aa3d439deadcb6d31cbfe2a7d171a0def8e04937638f73723c53e90d9f04",
+        "rebind_contexts": {
+          "other_program_id": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_chain_id": {
+            "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_alice_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "2dd035bfe30e3fbec4e247582fcd0946",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_bob_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "da13162ecc0fd47ec98ca6449c471890",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          }
+        },
+        "counterparty_rebind": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "b82dde8903e298ed9cf1d0c4ed1f6b96f2534d8b9c764e6f2822d89dfcb7f5ee",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        }
       },
       "expected": {
         "P_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
         "K_hex": "03af85e36e3d9f540259247c7708a4d9f4563896e923dc5662071e26590e3f2b",
-        "c_le_hex": "f97ad3cd9eba43657cbcad312ebc5453cd8079a782f19c853eaea43c38d3470b",
-        "z_le_hex": "923fc5ef22164b5538813f1c67665733271a24b96534c29a4c3c0b9f11eba60b",
-        "valid": true
+        "preimage_len": 255,
+        "c_le_hex": "0b77149941a69908075a00a83f32e4b6eee1fcdba9db3e4aa19456e36aa7d10b",
+        "z_le_hex": "468f3602a0ee228f156333b8af54721953af33ae46fc0ea4b34d6397547c3b01",
+        "valid": true,
+        "valid_under_rebind_contexts": false,
+        "valid_under_counterparty_rebind": false
       }
     },
     {
       "id": "pok.v3_nowrap_bob_view_ecdh",
       "family": "pok",
-      "description": "Un-cofactored Schnorr PoK: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || P[32] || K[32]); valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
+      "description": "Un-cofactored Schnorr PoK bound to the swap context: c = H_s(\"parnote-pok-v3\" || role[1] || chain_id[16] || escrow_program_id[32] || alice_salt[16] || bob_salt[16] || S_a[32] || S_b[32] || U_a[32] || U_b[32] || K[32]) (255-byte preimage); the proven key P is S_a, U_a, S_b or U_b for role 0x01, 0x02, 0x03, 0x04; valid iff P, K pass escrow_point_check, 1 <= z <= l - 1 and z * G == K + c * P (never 8z * G == 8(K + c * P)). The same (K, z) MUST fail under every context in rebind_contexts and under counterparty_rebind. Test nonce k = H_s(\"parnote-pok-test-nonce-v3\" || role || x_le) is for vectors only.",
       "provenance": [
         {
           "kind": "node-script",
@@ -3524,23 +3814,92 @@
       "input": {
         "role": "bob_view_ecdh",
         "role_byte": 4,
-        "chain_id_hex": "7a65706879723a5a5048000000000000",
-        "chain_id_ascii": "zephyr:ZPH",
+        "context": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        },
         "x_le_hex": "9696b3fad15ee1690451332f469c17f6e88c1c5e51fe0e16f78cb93165dde507",
-        "k_le_hex": "9ef384a2e1d81246e24c64f08b29301d9080e9b283602c59f4b59ae91e082c0a"
+        "k_le_hex": "9ef384a2e1d81246e24c64f08b29301d9080e9b283602c59f4b59ae91e082c0a",
+        "rebind_contexts": {
+          "other_program_id": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "78da7d90c1e8c574dc9b9f4a1ac33c9e60b0879bf19b10b5f3b1e684eed21e84",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_chain_id": {
+            "chain_id_hex": "6d6f6e65726f3a584d52000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_alice_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "2dd035bfe30e3fbec4e247582fcd0946",
+            "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          },
+          "other_bob_salt": {
+            "chain_id_hex": "7a65706879723a5a5048000000000000",
+            "chain_id_ascii": "zephyr:ZPH",
+            "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+            "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+            "bob_salt_hex": "da13162ecc0fd47ec98ca6449c471890",
+            "S_a_hex": "54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe57",
+            "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+            "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+            "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+          }
+        },
+        "counterparty_rebind": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "b82dde8903e298ed9cf1d0c4ed1f6b96f2534d8b9c764e6f2822d89dfcb7f5ee",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        }
       },
       "expected": {
         "P_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7",
         "K_hex": "7c52433c9e1d85f4643d677f47ac74687a26a4120e71aa4cb839776d9db613d8",
-        "c_le_hex": "62616653533cb0d06623a82bfb37cdb935734f648c914a30f4bafe03b309610a",
-        "z_le_hex": "ad5b1bf06022db126b8147243c735769b64a1fd60e42658d62a878ad5dc2e906",
-        "valid": true
+        "preimage_len": 255,
+        "c_le_hex": "973f0753b9f32a97297148809ac30046f28d86b2e2b4823ca48839b9b1c4b505",
+        "z_le_hex": "ffee8a82adf51b30221b057f8c364b05a66632bb1ed7ebc21a5a27be2255f10c",
+        "valid": true,
+        "valid_under_rebind_contexts": false,
+        "valid_under_counterparty_rebind": false
       }
     },
     {
       "id": "pok.negative_torsioned_P_cofactored_would_accept",
       "family": "pok",
-      "description": "P' = s_a * G + T (T of order 8). A cofactored verifier (8z * G == 8(K + c * P')) accepts; the mandated strict verifier rejects (P' fails escrow_point_check and z * G != K + c * P').",
+      "description": "S_a' = s_a * G + T (T of order 8) placed in the context as S_a. A cofactored verifier (8z * G == 8(K + c * S_a')) accepts; the mandated strict verifier rejects (S_a' fails escrow_point_check and z * G != K + c * S_a').",
       "provenance": [
         {
           "kind": "node-script",
@@ -3554,13 +3913,24 @@
       "input": {
         "role": "alice_spend",
         "role_byte": 1,
-        "chain_id_hex": "7a65706879723a5a5048000000000000",
-        "P_hex": "589ea065ce4389c85c9c30636714885782bc1bd7cdbaf0668748356151cb29f2",
+        "context": {
+          "chain_id_hex": "7a65706879723a5a5048000000000000",
+          "chain_id_ascii": "zephyr:ZPH",
+          "program_id_hex": "f89da4e9970a37b0b6d91acc4f386a7b69e8ed568dc7349d01e640ff5d251688",
+          "alice_salt_hex": "65a3417ff12850571697c810f9ad7aa9",
+          "bob_salt_hex": "bea4ebd523fc2ea453f18828f11f0708",
+          "S_a_hex": "589ea065ce4389c85c9c30636714885782bc1bd7cdbaf0668748356151cb29f2",
+          "S_b_hex": "05b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ce",
+          "U_a_hex": "ac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea056",
+          "U_b_hex": "2eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d7"
+        },
         "K_hex": "d9cfed1541e090e6fb067bad9dfd3726943182de5f41a3d02be173c3c91eb903",
-        "z_le_hex": "7578053db476b020a2812b3cfb66a57633872fd2f4244a50ae723ef4ea101c0f"
+        "z_le_hex": "78a4256e983100d24388f7a707b1f6da8779e917cf4ff5d80ba8a86b75071d0c"
       },
       "expected": {
-        "c_le_hex": "9cde515fb58b0fee2c1e146af693c2385185ffe13402f958597f1ac29899fa08",
+        "P_hex": "589ea065ce4389c85c9c30636714885782bc1bd7cdbaf0668748356151cb29f2",
+        "preimage_len": 255,
+        "c_le_hex": "4bd2ee73f809631f82819c91946013680d85a4c9f06b288442bdb382ca97a208",
         "cofactored_check_would_accept": true,
         "strict_equation_holds": false,
         "valid": false
@@ -3569,7 +3939,7 @@
     {
       "id": "terms_hash.maker_alice_zeph_to_sol",
       "family": "terms_hash",
-      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash])",
+      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).",
       "provenance": [
         {
           "kind": "node-script",
@@ -3598,26 +3968,26 @@
           "claim_stipend": "0",
           "target_amount": "5000000000000",
           "t0": "1830000900",
-          "t_ready_deadline": "1830003600",
+          "t_ready_deadline": "1830008100",
           "t2": "1830259200",
           "claim_window": "7200",
-          "target_min_conf": "10"
+          "target_min_conf": "30"
         },
         "open_ts": "1830000000",
-        "set_ready_ts": "1830001800"
+        "set_ready_ts": "1830005400"
       },
       "expected": {
-        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000943577000000000000000000000000005039278c0400000499136d0000000090a3136d00000000008a176d00000000201c00000a000000",
+        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000943577000000000000000000000000005039278c0400000499136d0000000024b5136d00000000008a176d00000000201c00001e000000",
         "terms_len": 304,
-        "terms_hash_hex": "a3b48be1c8f48cb5b7c3f54c5b8af318fb1b2a85091cc7a3799052fe9695fc7d",
+        "terms_hash_hex": "b87b32c4c472b9fc63f98bf9a4bcbff708c44519bb2ee74c0ab467f7f1e0a3fd",
         "escrow_state_pda": {
-          "address_b58": "8rMkhCpymq7b5AqquWT3ohCQsxZhHaMd8iyAHzEHLUCT",
-          "address_hex": "74a6bbe7151f4542995f72d3401f699c8b94c6c108de73347cf90a5f5e6261bc",
-          "bump": 254
+          "address_b58": "AyCf7ZdJSFGEEiz2svuG5rMNta7p3bmM2Sw9Erpea5Uz",
+          "address_hex": "941ee36df5feb616a9e7dc4ada65edea13937a345921a94406141853a84a807f",
+          "bump": 255
         },
         "escrow_vault_pda": {
-          "address_b58": "DQn5aTYtva5Hcd721LPz5LV2okuWU4i3aeVoofUhYRgz",
-          "address_hex": "b8639296bbb97c4d3372b60552c4dc4b138d388e6ab9f89988cb459692c0b427",
+          "address_b58": "4rBCFqxcBKS1psjB9LPk2RTYb28HbFLm9SWnctq6PUdm",
+          "address_hex": "392c0c012d3c0bb7ea59f52c33440623618d62c60118c38e59c7011c9645cb20",
           "bump": 254
         },
         "timelock_encoding": {
@@ -3627,7 +3997,33 @@
           "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)"
         },
         "open_swap_guards_pass": true,
-        "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830009000",
+        "sdk_profile_floors": {
+          "t0_floor_ok": true,
+          "min_conf_tier": 30,
+          "conf_tier_ok": true,
+          "ready_deadline_floor": "1830008100",
+          "ready_deadline_floor_ok": true,
+          "claim_window_floor_ok": true,
+          "all_ok": true
+        },
+        "fund_swap_from_pool_binding": {
+          "note": "Tx 2 of a shielded opening at DEPLOYER_FEE_BPS = 5: the escrow invokes transact with flags | 0x02, adapter_data_hash = terms_hash and recipient = escrow_vault_pda (signer via invoke_signed). Instruction data to the escrow is 0x0a || 493 B; the CPI data is 0x01 || 493 B || terms_hash = 526 B.",
+          "pool_program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+          "flags": 2,
+          "recipient_hex": "392c0c012d3c0bb7ea59f52c33440623618d62c60118c38e59c7011c9645cb20",
+          "adapter_data_hash_hex": "b87b32c4c472b9fc63f98bf9a4bcbff708c44519bb2ee74c0ab467f7f1e0a3fd",
+          "public_in": "0",
+          "public_out": "2001000000",
+          "fee": "0",
+          "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+          "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502",
+          "escrow_instruction_data_len": 494,
+          "pool_cpi_data_len": 526,
+          "recipient_signer_required": true,
+          "ext_preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16020000000000000000000000000000000000000000000000000000000000000000392c0c012d3c0bb7ea59f52c33440623618d62c60118c38e59c7011c9645cb200000000000000000000000000000000000000000000000000000000000000000b87b32c4c472b9fc63f98bf9a4bcbff708c44519bb2ee74c0ab467f7f1e0a3fd000000000000000040d644770000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+          "ext_hash_be_hex": "006ec6160a1157528a60d5ec4f68f374bdb838ac780e58b2db3a73f208c7253a"
+        },
+        "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830012600",
         "fees_by_deployer_fee_bps": {
           "bps_0": {
             "deployer_fee": "0",
@@ -3647,7 +4043,7 @@
     {
       "id": "terms_hash.mobile_taker_alice_sol_to_zeph",
       "family": "terms_hash",
-      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash])",
+      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).",
       "provenance": [
         {
           "kind": "node-script",
@@ -3679,24 +4075,24 @@
           "t_ready_deadline": "1830010800",
           "t2": "1830604800",
           "claim_window": "1800",
-          "target_min_conf": "10"
+          "target_min_conf": "15"
         },
         "open_ts": "1830000000",
         "set_ready_ts": "1830005400"
       },
       "expected": {
-        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000ca9a3b00000000c0c62d0000000000005039278c04000090a3136d00000000b0bf136d0000000000d01c6d00000000080700000a000000",
+        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000ca9a3b00000000c0c62d0000000000005039278c04000090a3136d00000000b0bf136d0000000000d01c6d00000000080700000f000000",
         "terms_len": 304,
-        "terms_hash_hex": "78222784b55d2df07fc6167487e52395f1a9a749dac314f321af21a164385e70",
+        "terms_hash_hex": "f193166bb55055a4b39cbc2c74c74788e456fee07be570691965f730df777c9c",
         "escrow_state_pda": {
-          "address_b58": "3pH9NshRd5thZXG7Vj8CqaMRoDkxFUFfUDxvVwXhcGTt",
-          "address_hex": "29d3ed2bb78577b0e005d1fd631e949eeee67426855531743a65fc4384a15c6b",
-          "bump": 255
+          "address_b58": "8jiHLf4WZRVNM3JYvHbsBgQVzoAVzgswsG56gvGdBLgb",
+          "address_hex": "72f2e13d1816ea5e72f8d64019d580f01330d2028e67e480fd4a584812e98094",
+          "bump": 254
         },
         "escrow_vault_pda": {
-          "address_b58": "F5e6W5w2eAJebeAbQjWXwfcpsQUx7gwFnKnGDctR6Lch",
-          "address_hex": "d133e22c5726cbb9cc46b34c5eba0f4c0ea646ad60a794534c39caaff6a1d6aa",
-          "bump": 250
+          "address_b58": "7jDtBJ6Vgbis1d7sJigABEdZycf1FswHtRy5TjRNweAZ",
+          "address_hex": "63f714e91f23c0dbaaa51965ad9e659637abbd4b56fd549b1359934fec87499e",
+          "bump": 254
         },
         "timelock_encoding": {
           "t0": "absolute i64 LE at offset 272",
@@ -3705,6 +4101,32 @@
           "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)"
         },
         "open_swap_guards_pass": true,
+        "sdk_profile_floors": {
+          "t0_floor_ok": true,
+          "min_conf_tier": 15,
+          "conf_tier_ok": true,
+          "ready_deadline_floor": "1830007200",
+          "ready_deadline_floor_ok": true,
+          "claim_window_floor_ok": true,
+          "all_ok": true
+        },
+        "fund_swap_from_pool_binding": {
+          "note": "Tx 2 of a shielded opening at DEPLOYER_FEE_BPS = 5: the escrow invokes transact with flags | 0x02, adapter_data_hash = terms_hash and recipient = escrow_vault_pda (signer via invoke_signed). Instruction data to the escrow is 0x0a || 493 B; the CPI data is 0x01 || 493 B || terms_hash = 526 B.",
+          "pool_program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
+          "flags": 2,
+          "recipient_hex": "63f714e91f23c0dbaaa51965ad9e659637abbd4b56fd549b1359934fec87499e",
+          "adapter_data_hash_hex": "f193166bb55055a4b39cbc2c74c74788e456fee07be570691965f730df777c9c",
+          "public_in": "0",
+          "public_out": "1003500000",
+          "fee": "0",
+          "ct_0_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d",
+          "ct_1_hex": "8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f502",
+          "escrow_instruction_data_len": 494,
+          "pool_cpi_data_len": 526,
+          "recipient_signer_required": true,
+          "ext_preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a1602000000000000000000000000000000000000000000000000000000000000000063f714e91f23c0dbaaa51965ad9e659637abbd4b56fd549b1359934fec87499e0000000000000000000000000000000000000000000000000000000000000000f193166bb55055a4b39cbc2c74c74788e456fee07be570691965f730df777c9c0000000000000000e031d03b0000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+          "ext_hash_be_hex": "00aa1716dd16675d224af80d5eb84f92e0ced0fc9fb825d05453ef18ab70a583"
+        },
         "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830007200",
         "fees_by_deployer_fee_bps": {
           "bps_0": {
@@ -3725,7 +4147,7 @@
     {
       "id": "open_swap_guards.valid_minimum_t2",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3741,7 +4163,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1800",
-        "t2": "1830013800"
+        "t2": "1830019800"
       },
       "expected": {
         "accept": true
@@ -3750,7 +4172,7 @@
     {
       "id": "open_swap_guards.t2_one_second_short",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3766,7 +4188,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1800",
-        "t2": "1830013799"
+        "t2": "1830019799"
       },
       "expected": {
         "accept": false
@@ -3775,7 +4197,7 @@
     {
       "id": "open_swap_guards.t0_equals_open_ts",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3800,7 +4222,7 @@
     {
       "id": "open_swap_guards.t0_after_ready_deadline",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3825,7 +4247,7 @@
     {
       "id": "open_swap_guards.t0_equals_ready_deadline",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3850,7 +4272,7 @@
     {
       "id": "open_swap_guards.claim_window_1199",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3866,7 +4288,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1199",
-        "t2": "1830013199"
+        "t2": "1830019199"
       },
       "expected": {
         "accept": false
@@ -3875,7 +4297,7 @@
     {
       "id": "open_swap_guards.claim_window_1200",
       "family": "open_swap_guards",
-      "description": "open_swap window guards: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (1,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -3891,9 +4313,461 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1200",
-        "t2": "1830013200"
+        "t2": "1830019200"
       },
       "expected": {
+        "accept": true
+      }
+    },
+    {
+      "id": "open_swap_guards.refund_window_7199",
+      "family": "open_swap_guards",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830003600",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830019799"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "open_swap_guards.refund_window_1200_old_floor",
+      "family": "open_swap_guards",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "open_ts": "1830000000",
+        "t0": "1830003600",
+        "t_ready_deadline": "1830010800",
+        "claim_window": "1800",
+        "t2": "1830013800"
+      },
+      "expected": {
+        "accept": false
+      }
+    },
+    {
+      "id": "conf_tier.rent_minimum",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "890880"
+      },
+      "expected": {
+        "min_conf": 10
+      }
+    },
+    {
+      "id": "conf_tier.half_sol",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "500000000"
+      },
+      "expected": {
+        "min_conf": 10
+      }
+    },
+    {
+      "id": "conf_tier.half_sol_plus_1",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "500000001"
+      },
+      "expected": {
+        "min_conf": 15
+      }
+    },
+    {
+      "id": "conf_tier.two_sol_minus_1",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "1999999999"
+      },
+      "expected": {
+        "min_conf": 15
+      }
+    },
+    {
+      "id": "conf_tier.two_sol",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "2000000000"
+      },
+      "expected": {
+        "min_conf": 30
+      }
+    },
+    {
+      "id": "conf_tier.ten_sol_minus_1",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "9999999999"
+      },
+      "expected": {
+        "min_conf": 30
+      }
+    },
+    {
+      "id": "conf_tier.ten_sol",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "10000000000"
+      },
+      "expected": {
+        "min_conf": 60
+      }
+    },
+    {
+      "id": "conf_tier.twenty_five_sol",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "25000000000"
+      },
+      "expected": {
+        "min_conf": 60
+      }
+    },
+    {
+      "id": "conf_tier.twenty_five_sol_plus_1",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "25000000001"
+      },
+      "expected": {
+        "min_conf": 90
+      }
+    },
+    {
+      "id": "conf_tier.u64_max",
+      "family": "conf_tier",
+      "description": "Minimum target_min_conf for payout_amount (lamports): <= 0.5 SOL: 10; (0.5, 2) SOL: 15; [2, 10) SOL: 30; [10, 25] SOL: 60; > 25 SOL: 90",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "18446744073709551615"
+      },
+      "expected": {
+        "min_conf": 90
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_10_floor_3600",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830004500",
+        "target_min_conf": 10
+      },
+      "expected": {
+        "floor": "1830004500",
+        "accept": true
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_10_one_second_short",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830004499",
+        "target_min_conf": 10
+      },
+      "expected": {
+        "floor": "1830004500",
+        "accept": false
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_15_floor_3600",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830004500",
+        "target_min_conf": 15
+      },
+      "expected": {
+        "floor": "1830004500",
+        "accept": true
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_16_floor_3840",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830004740",
+        "target_min_conf": 16
+      },
+      "expected": {
+        "floor": "1830004740",
+        "accept": true
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_16_one_second_short",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830004739",
+        "target_min_conf": 16
+      },
+      "expected": {
+        "floor": "1830004740",
+        "accept": false
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_30_floor_7200",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830008100",
+        "target_min_conf": 30
+      },
+      "expected": {
+        "floor": "1830008100",
+        "accept": true
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_30_old_maker_profile_2700",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830003600",
+        "target_min_conf": 30
+      },
+      "expected": {
+        "floor": "1830008100",
+        "accept": false
+      }
+    },
+    {
+      "id": "ready_deadline_floor.conf_90_floor_21600",
+      "family": "ready_deadline_floor",
+      "description": "SDK coupling (ESCROW_ED25519.md Section 6.4): t_ready_deadline >= t0 + max(3600, target_min_conf * 240)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "t0": "1830000900",
+        "t_ready_deadline": "1830022500",
+        "target_min_conf": 90
+      },
+      "expected": {
+        "floor": "1830022500",
         "accept": true
       }
     },

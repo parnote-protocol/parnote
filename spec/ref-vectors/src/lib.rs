@@ -25,7 +25,14 @@ pub const R_BN254_BE: [u8; 32] = [
 /// `MIN_CLAIM_WINDOW` (seconds), ESCROW_ED25519.md Section 5.
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
 /// `MIN_REFUND_WINDOW` (seconds), ESCROW_ED25519.md Section 5.
-pub const MIN_REFUND_WINDOW_S: i64 = 1_200;
+pub const MIN_REFUND_WINDOW_S: i64 = 7_200;
+/// SDK profile floors (ESCROW_ED25519.md Section 6.4).
+pub const SDK_T0_FLOOR_S: i64 = 900;
+pub const SDK_CLAIM_WINDOW_FLOOR_S: u32 = 1_800;
+pub const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+/// `EscrowState` layout lengths (ESCROW_ED25519.md Section 8).
+pub const ESCROW_STATE_FULL_LEN: usize = 400;
+pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
 /// TVL ramp, PROTOCOL_POOL.md Section 8.
 pub const TVL_START: u64 = 100 * 1_000_000_000;
 pub const TVL_END: u64 = 10_000 * 1_000_000_000;
@@ -142,7 +149,30 @@ pub fn deployer_fee(payout_amount: u64, bps: u16) -> u64 {
     ((payout_amount as u128 * bps as u128) / 10_000) as u64
 }
 
-/// open_swap window guards (ESCROW_ED25519.md Section 5.1), checked arithmetic.
+/// `transact` MUST reject unless `recipient` is a signer when this returns true
+/// (PROTOCOL_POOL.md Section 5.2.1).
+pub fn recipient_signer_required(flags: u8, public_out: u64) -> bool {
+    public_out > 0 && flags & 0x02 != 0
+}
+
+/// Minimum `target_min_conf` for a `payout_amount` (ESCROW_ED25519.md Section 10.3):
+/// `<= 0.5 SOL`: 10; `(0.5, 2) SOL`: 15; `[2, 10) SOL`: 30; `[10, 25] SOL`: 60; `> 25 SOL`: 90.
+pub fn min_conf_tier(payout_amount: u64) -> u32 {
+    match payout_amount {
+        p if p <= LAMPORTS_PER_SOL / 2 => 10,
+        p if p < 2 * LAMPORTS_PER_SOL => 15,
+        p if p < 10 * LAMPORTS_PER_SOL => 30,
+        p if p <= 25 * LAMPORTS_PER_SOL => 60,
+        _ => 90,
+    }
+}
+
+/// `t0 + max(3_600, target_min_conf * 240)` (ESCROW_ED25519.md Section 6.4), `None` on overflow.
+pub fn ready_deadline_floor(t0: i64, target_min_conf: u32) -> Option<i64> {
+    t0.checked_add((target_min_conf as i64 * 240).max(3_600))
+}
+
+/// Window guards of `create_swap` / `open_swap_public` (ESCROW_ED25519.md Section 5.1), checked arithmetic.
 pub fn open_swap_guards(open_ts: i64, t0: i64, t_ready_deadline: i64, claim_window: u32, t2: i64) -> bool {
     let cw = claim_window as i64;
     let Some(end) = t_ready_deadline.checked_add(cw).and_then(|x| x.checked_add(MIN_REFUND_WINDOW_S)) else {
@@ -221,16 +251,49 @@ pub fn scalar_check(s_le: &[u8; 32], big_s: &[u8; 32]) -> (bool, bool) {
 
 pub const POK_TAG: &[u8] = b"parnote-pok-v3";
 
-pub fn pok_challenge(role: u8, chain_id: &[u8; 16], p: &[u8; 32], k: &[u8; 32]) -> Scalar {
-    hs(&[POK_TAG, &[role], chain_id, p, k])
+/// Swap context bound into every PoK (ESCROW_ED25519.md Section 9.4).
+#[allow(non_snake_case)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PokContext {
+    pub chain_id: [u8; 16],
+    pub program_id: [u8; 32],
+    pub alice_salt: [u8; 16],
+    pub bob_salt: [u8; 16],
+    pub S_a: [u8; 32],
+    pub S_b: [u8; 32],
+    pub U_a: [u8; 32],
+    pub U_b: [u8; 32],
 }
 
-/// Strict (un-cofactored) PoK verification (ESCROW_ED25519.md Section 9).
-pub fn pok_verify(role: u8, chain_id: &[u8; 16], p: &[u8; 32], k: &[u8; 32], z_le: &[u8; 32]) -> bool {
+impl PokContext {
+    /// The key proven by `role`: `0x01` `S_a`, `0x02` `U_a`, `0x03` `S_b`, `0x04` `U_b`.
+    pub fn proven_key(&self, role: u8) -> Option<&[u8; 32]> {
+        match role {
+            0x01 => Some(&self.S_a),
+            0x02 => Some(&self.U_a),
+            0x03 => Some(&self.S_b),
+            0x04 => Some(&self.U_b),
+            _ => None,
+        }
+    }
+}
+
+/// The 255-byte PoK preimage.
+pub fn pok_preimage(role: u8, ctx: &PokContext, k: &[u8; 32]) -> Vec<u8> {
+    [POK_TAG, &[role], &ctx.chain_id, &ctx.program_id, &ctx.alice_salt, &ctx.bob_salt, &ctx.S_a, &ctx.S_b, &ctx.U_a, &ctx.U_b, k].concat()
+}
+
+pub fn pok_challenge(role: u8, ctx: &PokContext, k: &[u8; 32]) -> Scalar {
+    hs(&[&pok_preimage(role, ctx, k)])
+}
+
+/// Strict (un-cofactored) PoK verification (ESCROW_ED25519.md Section 9.4).
+pub fn pok_verify(role: u8, ctx: &PokContext, k: &[u8; 32], z_le: &[u8; 32]) -> bool {
     let z: Option<Scalar> = Scalar::from_canonical_bytes(*z_le).into();
     let Some(z) = z.filter(|z| *z != Scalar::ZERO) else { return false };
+    let Some(p) = ctx.proven_key(role) else { return false };
     let (Some(pp), Some(kk)) = (decode_prime_order(p), decode_prime_order(k)) else { return false };
-    let c = pok_challenge(role, chain_id, p, k);
+    let c = pok_challenge(role, ctx, k);
     EdwardsPoint::mul_base(&z) == kk + c * pp
 }
 
