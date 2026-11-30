@@ -23,7 +23,7 @@ The target-chain output is locked to the standard address `(S, V)` with `S = S_a
 | `MIN_CLAIM_WINDOW` | `1_200` s | on-chain |
 | `MIN_REFUND_WINDOW` | `7_200` s | on-chain |
 | `RETENTION` | `2_592_000` s (30 days) | on-chain |
-| `DEPLOYER_FEE_BPS` | compile-time `u16` in `0..=50` (documented example `5`) | on-chain, immutable |
+| `DEPLOYER_FEE_BPS` | compile-time `u16` in `0..=200` (max `2.00%`; documented example `5`) | on-chain, immutable |
 | `DEPLOYER_FEE_RECIPIENT` | compile-time `Pubkey` | on-chain, immutable |
 | `POOL_PROGRAM_ID` | the pinned `parnote-pool` program ID | on-chain, immutable |
 | `rent_min_0` | `Rent::get()?.minimum_balance(0)` (currently `890,880` lamports) | runtime |

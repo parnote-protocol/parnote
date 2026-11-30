@@ -13,7 +13,7 @@ pub const SDK_CLAIM_CUTOFF_S: i64 = 600;
 pub const SDK_REFUND_CUTOFF_S: i64 = 900;
 pub const SDK_REFUND_START_DELAY_S: i64 = 60;
 pub const RETENTION_S: i64 = 2_592_000;
-pub const MAX_DEPLOYER_FEE_BPS: u16 = 50;
+pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 
 /// Abstract prime-order group interface (curve25519 syscalls in production).
 pub trait EscrowGroup {

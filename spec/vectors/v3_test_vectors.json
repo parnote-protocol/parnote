@@ -4036,6 +4036,10 @@
           "bps_50": {
             "deployer_fee": "10000000",
             "vault_required": "2010000000"
+          },
+          "bps_200": {
+            "deployer_fee": "40000000",
+            "vault_required": "2040000000"
           }
         }
       }
@@ -4140,6 +4144,10 @@
           "bps_50": {
             "deployer_fee": "5000000",
             "vault_required": "1008000000"
+          },
+          "bps_200": {
+            "deployer_fee": "20000000",
+            "vault_required": "1023000000"
           }
         }
       }
@@ -4774,7 +4782,7 @@
     {
       "id": "deployer_fee.payout_1000000000_bps_0",
       "family": "deployer_fee",
-      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
       "provenance": [
         {
           "kind": "node-script",
@@ -4796,7 +4804,7 @@
     {
       "id": "deployer_fee.payout_1000000000_bps_5",
       "family": "deployer_fee",
-      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
       "provenance": [
         {
           "kind": "node-script",
@@ -4818,7 +4826,7 @@
     {
       "id": "deployer_fee.payout_1000000000_bps_50",
       "family": "deployer_fee",
-      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
       "provenance": [
         {
           "kind": "node-script",
@@ -4838,9 +4846,31 @@
       }
     },
     {
+      "id": "deployer_fee.payout_1000000000_bps_200",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "1000000000",
+        "deployer_fee_bps": 200
+      },
+      "expected": {
+        "deployer_fee": "20000000"
+      }
+    },
+    {
       "id": "deployer_fee.payout_19999_bps_5",
       "family": "deployer_fee",
-      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
       "provenance": [
         {
           "kind": "node-script",
@@ -4862,7 +4892,7 @@
     {
       "id": "deployer_fee.payout_18446744073709551615_bps_50",
       "family": "deployer_fee",
-      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
       "provenance": [
         {
           "kind": "node-script",
@@ -4879,6 +4909,28 @@
       },
       "expected": {
         "deployer_fee": "92233720368547758"
+      }
+    },
+    {
+      "id": "deployer_fee.payout_18446744073709551615_bps_200",
+      "family": "deployer_fee",
+      "description": "deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)",
+      "provenance": [
+        {
+          "kind": "node-script",
+          "ref": "spec/vectors/gen/gen_vectors.mjs (BigInt arithmetic only)"
+        },
+        {
+          "kind": "python-script",
+          "ref": "spec/vectors/gen/xcheck_vectors.py (CPython standard library only)"
+        }
+      ],
+      "input": {
+        "payout_amount": "18446744073709551615",
+        "deployer_fee_bps": 200
+      },
+      "expected": {
+        "deployer_fee": "368934881474191032"
       }
     }
   ]

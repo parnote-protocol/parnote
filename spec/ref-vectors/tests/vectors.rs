@@ -599,7 +599,7 @@ fn terms_hash_vectors() {
         assert_eq!(fb["pool_cpi_data_len"].as_u64().unwrap(), 1 + 493 + 32);
         for (k, f) in e["fees_by_deployer_fee_bps"].as_object().unwrap() {
             let bps: u16 = k.trim_start_matches("bps_").parse().unwrap();
-            assert!(bps <= 50);
+            assert!(bps <= 200);
             let fee = deployer_fee(terms.payout_amount, bps);
             assert_eq!(fee.to_string(), s(f, "deployer_fee"));
             assert_eq!((terms.payout_amount + fee + terms.claim_stipend).to_string(), s(f, "vault_required"));
@@ -641,7 +641,7 @@ fn deployer_fee_vectors() {
     for v in family("deployer_fee") {
         let i = &v["input"];
         let bps = i["deployer_fee_bps"].as_u64().unwrap() as u16;
-        assert!(bps <= 50);
+        assert!(bps <= 200);
         assert_eq!(deployer_fee(u64s(i, "payout_amount"), bps).to_string(), s(&v["expected"], "deployer_fee"));
     }
 }

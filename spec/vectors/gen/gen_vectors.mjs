@@ -828,7 +828,7 @@ function openSwapGuards(t, openTs) {
     const pidB58 = new PublicKey(ESCROW_PID_TEST).toBase58();
     const st = pda([ascii('escrow-state'), th], pidB58);
     const vt = pda([ascii('escrow-vault'), th], pidB58);
-    const fees = Object.fromEntries([0, 5, 50].map((bps) => [`bps_${bps}`, { deployer_fee: deployerFee(pr.payout, bps).toString(), vault_required: (pr.payout + deployerFee(pr.payout, bps) + pr.stipend).toString() }]));
+    const fees = Object.fromEntries([0, 5, 50, 200].map((bps) => [`bps_${bps}`, { deployer_fee: deployerFee(pr.payout, bps).toString(), vault_required: (pr.payout + deployerFee(pr.payout, bps) + pr.stipend).toString() }]));
     assert(openSwapGuards(t, OPEN), 'profile passes guards');
     const floors = sdkProfileFloors(t, OPEN);
     assert(floors.all_ok, 'profile passes the normative SDK floors');
@@ -929,12 +929,12 @@ function openSwapGuards(t, openTs) {
       expected: { floor: floor.toString(), accept: ok },
     });
   }
-  for (const [payout, bps] of [[1_000_000_000n, 0], [1_000_000_000n, 5], [1_000_000_000n, 50], [19_999n, 5], [U64_MAX, 50]]) {
+  for (const [payout, bps] of [[1_000_000_000n, 0], [1_000_000_000n, 5], [1_000_000_000n, 50], [1_000_000_000n, 200], [19_999n, 5], [U64_MAX, 50], [U64_MAX, 200]]) {
     const f = deployerFee(payout, bps);
     push({
       id: `deployer_fee.payout_${payout}_bps_${bps}`,
       family: 'deployer_fee',
-      description: 'deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=50 (floor division; never overflows)',
+      description: 'deployer_fee = ((payout_amount as u128 * DEPLOYER_FEE_BPS as u128) / 10_000) as u64, DEPLOYER_FEE_BPS in 0..=200 (floor division; never overflows)',
       provenance: [NODE([]), PY],
       input: { payout_amount: payout.toString(), deployer_fee_bps: bps },
       expected: { deployer_fee: f.toString() },

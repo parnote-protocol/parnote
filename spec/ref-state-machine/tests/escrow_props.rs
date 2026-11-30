@@ -265,7 +265,7 @@ proptest! {
 
     /// Exact lamport conservation, exact ADR-003 payout table, and a 0-lamport final
     /// escrow_vault_pda across every terminal state, both opening flows (2-transaction
-    /// shielded and single-instruction public), DEPLOYER_FEE_BPS in 0..=50, arbitrary griefer
+    /// shielded and single-instruction public), DEPLOYER_FEE_BPS in 0..=200, arbitrary griefer
     /// dust (before open, mid-swap, before settle and after settle), and EVERY permitted
     /// aliasing of `destination`, `fee_payer` and the pool `fee_recipient`.
     #[test]
@@ -627,7 +627,7 @@ fn amounts_guards() {
     let snap = poor;
     assert_eq!(open(890_880, 890_880, 0, &mut poor).err(), Some(EscrowError::PayerFunds));
     assert_eq!(poor, snap);
-    assert_eq!(open(u64::MAX, 890_880, 50, &mut rich()).err(), Some(EscrowError::Overflow));
+    assert_eq!(open(u64::MAX, 890_880, 200, &mut rich()).err(), Some(EscrowError::Overflow));
     // The refund floor is 7,200 s: 7,199 s is rejected.
     let short = Win { t2: w.t2 - 1, ..w };
     assert_eq!(E::open_swap_public(&g, terms(short, sa, sb, ua, ub, 890_880, 0), 100, 0, RENT, STATE_RENT, &mut rich()).err(), Some(EscrowError::WindowGuard));
