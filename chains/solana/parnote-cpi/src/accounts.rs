@@ -112,6 +112,7 @@ fn invoke_transact_on(
     accounts: &TransactAccounts<'_>,
     signers: &[Signer<'_, '_>],
 ) -> ProgramResult {
+    crate::program_id::retain_devnet_sentinel();
     let data = args.encode()?;
     let metas = accounts.instruction_accounts(args);
     let ix = InstructionView { program_id, data: data.as_slice(), accounts: &metas };

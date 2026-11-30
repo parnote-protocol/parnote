@@ -17,6 +17,8 @@
 //! | [`pool_args`] | the `transact` arguments of the two `parnote-pool` CPIs | none |
 //! | [`processor`] | account checks, System and `parnote-pool` CPIs, instruction dispatch | yes |
 //!
+//! The whole crate is `forbid(unsafe_code)` (the only `unsafe` of the deployed
+//! program is inside Pinocchio's entrypoint macros in the program crate).
 //! The adapter has no admin key, no pause switch and no upgrade hook. Its only
 //! fee is the optional compile-time, success-only `deployer_fee` of ADR-003
 //! (reference build: `0` bps). It uses no heap (`no_allocator!` in the program
@@ -35,6 +37,7 @@
 //! Phase 5 pins the mainnet pool program ID in `parnote-cpi`.
 
 #![cfg_attr(target_os = "solana", no_std)]
+#![forbid(unsafe_code)]
 
 pub mod config;
 pub mod constants;

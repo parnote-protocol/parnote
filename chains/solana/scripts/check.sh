@@ -11,7 +11,7 @@
 #   5. the devnet ELFs are recognised by the deploy-tooling blocklist scan
 #   6. the compile-time mainnet guards (verifying key and program ID)
 #   7. the compile-time escrow guards (DEPLOYER_FEE_BPS in 0..=200, recipient,
-#      program ID) and the 0, 5 and 200 bps builds
+#      program ID), the 0, 5 and 200 bps builds, and the Devnet sentinel
 #
 # Set CARGO_TOOLCHAIN (for example `1.97.1`) to run cargo through a rustup
 # toolchain that has clippy and rustfmt installed.

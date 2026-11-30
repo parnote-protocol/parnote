@@ -12,8 +12,6 @@
 //! `kind`, `version`, status, undefined flag bits or non-zero reserved bytes
 //! are rejected, so only layouts this program wrote are ever accepted.
 
-#![forbid(unsafe_code)]
-
 use crate::{
     constants::{
         ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN, FLAG_STIPEND_DISBURSED, FLAG_VAULT_SETTLED, KIND_FULL,

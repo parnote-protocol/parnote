@@ -2,8 +2,6 @@
 //! `SwapTermsV3` (304 bytes, little-endian) and `terms_hash`
 //! (`ESCROW_ED25519.md` Sections 3.2 and 3.3).
 
-#![forbid(unsafe_code)]
-
 use parnote_cpi::hash::sha256v;
 
 use crate::constants::{SWAP_TERMS_LEN, TERMS_TAG};

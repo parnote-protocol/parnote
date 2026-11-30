@@ -43,6 +43,26 @@ pub const POOL_PROGRAM_ID: Address = Address::new_from_array(match option_env!("
     None => PLACEHOLDER_POOL_PROGRAM_ID,
 });
 
+/// Devnet sentinel (Gate 2.2 audit P1-2): every `devnet-test-id` binary
+/// carries the placeholder bytes, even when `PARNOTE_POOL_PROGRAM_ID` replaces
+/// the placeholder as [`POOL_PROGRAM_ID`]. Deploy tooling
+/// (`scripts/check_elf_no_devnet_vk.py`) therefore refuses every Devnet build
+/// for mainnet. [`retain_devnet_sentinel`] keeps it through fat LTO and linker
+/// garbage collection.
+#[cfg(feature = "devnet-test-id")]
+#[used]
+pub static DEVNET_ID_SENTINEL: [u8; 32] = PLACEHOLDER_POOL_PROGRAM_ID;
+
+/// Makes [`DEVNET_ID_SENTINEL`] reachable from code (`#[used]` alone does not
+/// survive the SBF linker's section garbage collection). A no-op without
+/// `devnet-test-id`. Called by `invoke_transact_signed`, so every adapter that
+/// can reach the pool embeds the sentinel.
+#[inline(always)]
+pub fn retain_devnet_sentinel() {
+    #[cfg(feature = "devnet-test-id")]
+    core::hint::black_box(&DEVNET_ID_SENTINEL);
+}
+
 /// `true` iff this build uses [`PLACEHOLDER_POOL_PROGRAM_ID`].
 pub const POOL_PROGRAM_ID_IS_PLACEHOLDER: bool = {
     let a = POOL_PROGRAM_ID.as_array();

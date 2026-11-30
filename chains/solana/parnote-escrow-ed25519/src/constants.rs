@@ -36,7 +36,7 @@ pub const IX_ACCOUNTS: [usize; 12] = [
     3,  // 0x05 cancel_mutual
     7,  // 0x06 settle_public
     13, // 0x07 settle_to_pool
-    5,  // 0x08 close_settled_state
+    3,  // 0x08 close_settled_state
     3,  // 0x09 create_swap
     11, // 0x0a fund_swap_from_pool
     4,  // 0x0b close_unfunded

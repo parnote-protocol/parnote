@@ -6,7 +6,7 @@
 //! This module has no syscall, never touches an `AccountView`, and reaches the
 //! runtime only through [`Ed25519Group`] (curve operations) and
 //! [`SettleLedger`] (the settlement lamport flows), so the Phase 2.3 Kani
-//! harnesses can model both. The module is `forbid(unsafe_code)`.
+//! harnesses can model both. The crate is `forbid(unsafe_code)`.
 //!
 //! | Reference model (`escrow.rs`) | This module |
 //! | :--- | :--- |
@@ -29,8 +29,6 @@
 //! Checks that the reference model abstracts (account identity, signers,
 //! writability, PDA derivation, program IDs) are done by the `processor`
 //! before the corresponding function here is called.
-
-#![forbid(unsafe_code)]
 
 use crate::{
     constants::{MAX_DEPLOYER_FEE_BPS, MIN_CLAIM_WINDOW_S, MIN_REFUND_WINDOW_S, RETENTION_S},

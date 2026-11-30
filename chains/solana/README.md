@@ -49,7 +49,7 @@ The program crate is a separate `cdylib` because a package with both `cdylib` an
 
 `state::validate_open` runs the window, key and amount guards of `ESCROW_ED25519.md` Sections 5.1 and 5.2; `state::EscrowState::settle_flows` performs the three settlement steps (winner, rent-payable deployer fee, sweep of the entire remaining vault balance to `fee_payer`) through a `SettleLedger` trait in exactly the mandated order. The processor implements the traits with real accounts; the tests implement them with models.
 
-`close_settled_state` (`0x08`) accepts the frozen data form (discriminator only) and an extended form `0x08 || terms_hash[32]`. The 216-byte settled layout does not store `terms_hash`, so only the extended form can authenticate the vault PDA and sweep lamports donated to the vault after settlement (Phase 2.2 build report, finding F-1).
+`close_settled_state` (`0x08`) takes exactly 3 accounts and 1 byte of data, makes no CPI and never touches the vault: settlement already leaves the vault at `0` lamports, and lamports sent to it afterwards are burned (`ESCROW_ED25519.md` Section 8.3 as amended by the Gate 2.2 F-1 decision, option (c)).
 
 ## 2. Verifying Key
 
@@ -69,6 +69,8 @@ The deploy-tooling half of the blocklist is `scripts/check_elf_no_devnet_vk.py`,
 | `--features parnote-cpi/devnet-test-id` | `PARNOTE_POOL_PROGRAM_ID` (base58 or 64 hex characters, read at compile time) if set, otherwise the placeholder ASCII `parnote-pool-UNSET-PHASE5-DEPLOY` |
 | default (mainnet) | the Phase 5 `--final` program ID; until it is committed in `parnote-cpi/src/program_id.rs`, the build stops with a `compile_error!` |
 
+Every `devnet-test-id` binary that can reach `invoke_transact_signed` also carries `parnote_cpi::DEVNET_ID_SENTINEL` (the placeholder bytes, in `.rodata`), even when `PARNOTE_POOL_PROGRAM_ID` is set, so `scripts/check_elf_no_devnet_vk.py` refuses every Devnet adapter build for mainnet (Gate 2.2 audit P1-2; regression case in `scripts/check_escrow_fee_config.sh`).
+
 `parnote-pool`'s `devnet-test-vk` feature enables `parnote-cpi/devnet-test-id`, so a mainnet pool build needs both the Phase 5 key and the Phase 5 program ID. Devnet adapters need no source patch:
 
 ```bash
@@ -84,7 +86,7 @@ The pool itself never reads `POOL_PROGRAM_ID`; it always uses the runtime progra
 | `PARNOTE_DEPLOYER_FEE_BPS` (decimal) | `parnote_escrow_ed25519::config::DEPLOYER_FEE_BPS` | `0` |
 | `PARNOTE_DEPLOYER_FEE_RECIPIENT` (base58 or 64 hex characters) | `parnote_escrow_ed25519::config::DEPLOYER_FEE_RECIPIENT` | the System program |
 
-The build fails at compile time for `DEPLOYER_FEE_BPS > 200`, for a non-zero fee whose recipient is the System program, and for malformed values. Both variables are part of the build inputs and MUST be recorded with any verifiable build of a `--final` adapter deployment. With `0` bps the `deployer_fee_recipient` account of `settle_public` / `settle_to_pool` is the System program, passed read-only.
+The build fails at compile time for `DEPLOYER_FEE_BPS > 200`, unless a recipient other than the System program is set exactly when the fee is non-zero (a fee without a recipient, or a recipient with a zero fee), and for malformed values. A non-zero fee recipient MUST be a wallet (system-owned or a not-yet-existing address), never an executable program account: credits to it would fail and block `Claimed` settlements whenever the fee is rent-payable. Both variables are part of the build inputs and MUST be recorded with any verifiable build of a `--final` adapter deployment. With `0` bps the `deployer_fee_recipient` account of `settle_public` / `settle_to_pool` is the System program, passed read-only.
 
 ```bash
 PARNOTE_DEPLOYER_FEE_BPS=5 PARNOTE_DEPLOYER_FEE_RECIPIENT=<recipient> \

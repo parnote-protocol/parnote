@@ -20,8 +20,6 @@
 //! The redundant `validate_edwards` and `add(P, O)` calls are not made (KS1:
 //! `2,528 CU` per opening).
 
-#![forbid(unsafe_code)]
-
 use solana_curve25519::{
     edwards::{PodEdwardsPoint, add_edwards, multiply_edwards},
     scalar::PodScalar,

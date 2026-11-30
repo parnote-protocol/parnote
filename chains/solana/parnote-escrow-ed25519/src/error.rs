@@ -83,8 +83,6 @@ pub enum EscrowError {
     StateAlreadyExists,
     /// `escrow_state_pda` is neither empty nor a system-owned zero-data account.
     InvalidAccountState,
-    /// `close_settled_state`: the supplied `terms_hash` does not match `escrow_state`.
-    TermsHashMismatch,
     /// The vault did not change by exactly the expected amount, or is not empty after settlement.
     VaultBalanceMismatch,
     /// The build's `DEPLOYER_FEE_BPS` exceeds `200` (unreachable: also rejected at compile time).

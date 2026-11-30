@@ -316,9 +316,7 @@ impl World {
                     Ours::None | Ours::Closed => return Err(EscrowError::InvalidEscrowState),
                 };
                 st.close_check(now, both_signed)?;
-                // The extended data form (with `terms_hash`) also sweeps post-settlement vault dust.
-                let v = self.lo.get(Acct::Vault);
-                assert!(self.lo.transfer(Acct::Vault, Acct::AliceRefundAuth, v));
+                // No CPI and no vault access: post-settlement vault dust is burned (Section 8.3).
                 let sl = self.lo.get(Acct::State);
                 assert!(self.lo.transfer(Acct::State, Acct::AliceRefundAuth, sl));
                 self.ours = Ours::Closed;
@@ -783,6 +781,8 @@ fn constants_match_reference() {
     assert_eq!(parnote_escrow_ed25519::state::SDK_REFUND_START_DELAY_S, r::SDK_REFUND_START_DELAY_S);
     assert_eq!(c::ESCROW_STATE_FULL_LEN, r::ESCROW_STATE_FULL_LEN);
     assert_eq!(c::ESCROW_STATE_SETTLED_LEN, r::ESCROW_STATE_SETTLED_LEN);
+    // Section 12 as amended (F-1 option (c)): close_settled_state takes exactly 3 accounts.
+    assert_eq!(c::IX_ACCOUNTS[c::IX_CLOSE_SETTLED_STATE as usize], 3);
     // Layout tables, field for field.
     assert_eq!(parnote_escrow_ed25519::layout::full::FIELDS, r::FULL_LAYOUT);
     assert_eq!(parnote_escrow_ed25519::layout::settled::FIELDS, r::SETTLED_LAYOUT);

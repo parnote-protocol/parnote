@@ -12,14 +12,15 @@
 //!
 //! - `DEPLOYER_FEE_BPS > 200` (`MAX_DEPLOYER_FEE_BPS`, `2.00%`);
 //! - `DEPLOYER_FEE_BPS > 0` while `DEPLOYER_FEE_RECIPIENT` is the System program
-//!   (a fee needs a real recipient);
+//!   (a fee needs a real recipient), or `DEPLOYER_FEE_BPS == 0` while a
+//!   recipient is set (a forgotten fee);
 //! - either variable is not a valid encoding.
 //!
 //! With `DEPLOYER_FEE_BPS = 0` the reference build never pays a fee and accepts
 //! the System program (read-only) in the `deployer_fee_recipient` position of
-//! `settle_public` and `settle_to_pool`.
-
-#![forbid(unsafe_code)]
+//! `settle_public` and `settle_to_pool`. A non-zero fee recipient MUST be a
+//! wallet (system-owned or a not-yet-existing address), never an executable
+//! program account, or credits to it would fail.
 
 use pinocchio::Address;
 
@@ -45,9 +46,12 @@ const _: () = assert!(
     "PARNOTE_DEPLOYER_FEE_BPS: DEPLOYER_FEE_BPS must be in 0..=200 (ADR-003, max 2.00%)"
 );
 
+// A recipient is set iff the fee is non-zero: a recipient with a zero fee is a
+// misconfigured build (the fee was probably forgotten), and a fee without one
+// would pay the System program.
 const _: () = assert!(
-    DEPLOYER_FEE_BPS == 0 || !is_zero(DEPLOYER_FEE_RECIPIENT.as_array()),
-    "PARNOTE_DEPLOYER_FEE_RECIPIENT: a non-zero DEPLOYER_FEE_BPS requires a recipient other than the System program"
+    (DEPLOYER_FEE_BPS == 0) == is_zero(DEPLOYER_FEE_RECIPIENT.as_array()),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: set a recipient (other than the System program) iff DEPLOYER_FEE_BPS is non-zero"
 );
 
 /// Parses a decimal `u16` at compile time; panics (a compile error in `const`

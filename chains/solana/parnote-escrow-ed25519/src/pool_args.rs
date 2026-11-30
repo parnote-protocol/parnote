@@ -9,8 +9,6 @@
 //!
 //! Pure byte handling, no syscall, so host tests check the exact CPI bytes.
 
-#![forbid(unsafe_code)]
-
 use parnote_cpi::{
     FLAG_HAS_ADAPTER_DATA_HASH, FLAGS_DEFINED, IX_TRANSACT, TRANSACT_DATA_LEN, TransactArgs, TransactView,
 };

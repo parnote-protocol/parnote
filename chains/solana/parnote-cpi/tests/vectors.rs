@@ -409,3 +409,12 @@ fn pool_program_id_for_this_build() {
     }
     assert_ne!(POOL_PROGRAM_ID.as_array(), &[0u8; 32]);
 }
+
+/// Gate 2.2 audit P1-2: every `devnet-test-id` build carries the placeholder
+/// bytes as a sentinel, whatever `PARNOTE_POOL_PROGRAM_ID` says.
+#[cfg(feature = "devnet-test-id")]
+#[test]
+fn devnet_sentinel_is_the_placeholder() {
+    assert_eq!(parnote_cpi::DEVNET_ID_SENTINEL, parnote_cpi::PLACEHOLDER_POOL_PROGRAM_ID);
+    parnote_cpi::retain_devnet_sentinel();
+}

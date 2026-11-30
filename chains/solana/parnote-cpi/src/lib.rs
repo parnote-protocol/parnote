@@ -43,7 +43,12 @@ pub use args::{EncodedTransact, TransactArgs, TransactView};
 pub use error::CpiError;
 pub use ext::{ExtHashInputs, ct_hash, ext_hash, ext_hash_from_inputs, ext_preimage};
 pub use pinocchio::Address;
-pub use program_id::{PLACEHOLDER_POOL_PROGRAM_ID, POOL_PROGRAM_ID, POOL_PROGRAM_ID_IS_PLACEHOLDER, parse_program_id};
+#[cfg(feature = "devnet-test-id")]
+pub use program_id::DEVNET_ID_SENTINEL;
+pub use program_id::{
+    PLACEHOLDER_POOL_PROGRAM_ID, POOL_PROGRAM_ID, POOL_PROGRAM_ID_IS_PLACEHOLDER, parse_program_id,
+    retain_devnet_sentinel,
+};
 pub use return_data::{encode_return_data, parse_return_data, read_transact_return_data};
 
 /// `initialize` discriminator (`PROTOCOL_POOL.md` Section 5.1).
