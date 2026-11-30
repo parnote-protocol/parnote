@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Reviewed Circomspect findings (picus/circomspect_gate.mjs). One finding per
+# line: rule, file (relative to circuits/), line, justification. Any warning
+# or error not listed here fails the gate, and so does any listed entry that
+# no longer occurs (re-review after every source change). INFO notes are
+# gated by rule only, see INFO_RULES in circomspect_gate.mjs.
+CS0005	src/bits.circom	16	Num2Bits hint `out[i] <-- (in >> i) & 1` is pinned by `out[i] * (out[i] - 1) === 0` and `lc === in` (n < 253, asserted). Picus proves out[] unique given in (num2bits32, num2bits64, strong mode).
+CS0005	src/distinct_nullifiers.circom	15	`inv_nf_diff <-- ...` is pinned by `(nf_0 - nf_1) * inv_nf_diff === 1`, which has exactly one solution when nf_0 != nf_1. Picus (distinct_nullifiers, strong) and SMT obligation s4 discharge it.
+CS0017	src/distinct_nullifiers.circom	12	`inv_nf_diff` occurs in a single constraint by design: that one constraint determines it uniquely. Same evidence as the CS0005 entry above.
+CS0010	src/input_note_and_nullifier.circom	52	`Num2Bits(depth)` with depth = 32: the project Num2Bits asserts n < 253 and 2^32 < r, so there is no aliasing. SMT obligation s3 proves leaf_index < 2^32 over Z.
+CS0018	src/transact.circom	110	`extHashSquare` is discarded on purpose (`_ <== pin.extHashSquare`): the constraint `extHashSquare <== ext_hash * ext_hash` is the pin itself (PROTOCOL_POOL.md Section 13 item 5); vk-check proves vk.ic[7] (ext_hash) != G1::zero().

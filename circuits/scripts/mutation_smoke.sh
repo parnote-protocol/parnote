@@ -42,10 +42,13 @@ mutate() {
     done
     budget="pass"
     node scripts/check_constraints.mjs >/dev/null 2>&1 || budget="fail"
-    out="$(node --test test/*.test.mjs 2>&1)"
-    failed="$(printf '%s\n' "${out}" | awk '/^ℹ fail/ {print $3}')"
-    if [ "${budget}" = "fail" ] || [ "${failed:-0}" -gt 0 ]; then
-        echo "KILLED ${name}: budget gate ${budget}, ${failed:-0} failing test(s)"
+    # Gate on the exit status of node --test (stable across Node 20+); the
+    # failure count is parsed only for the log line and may be absent.
+    tests="pass"
+    out="$(node --test test/*.test.mjs 2>&1)" || tests="fail"
+    failed="$(printf '%s\n' "${out}" | awk '/^(ℹ|#) fail/ {print $3}' | tail -1)"
+    if [ "${budget}" = "fail" ] || [ "${tests}" = "fail" ]; then
+        echo "KILLED ${name}: budget gate ${budget}, tests ${tests} (${failed:-?} failing)"
     else
         echo "FAIL ${name}: survived (budget gate passed, 0 failing tests)"
         survivors=$((survivors + 1))
@@ -57,7 +60,7 @@ mutate M01-no-conservation src/amounts_and_conservation.circom \
 mutate M02-range-128-bits src/amounts_and_conservation.circom \
     's/range\[i\] = Num2Bits\(64\);/range[i] = Num2Bits(128);/'
 mutate M03-packing-limbs-swapped src/amounts_and_conservation.circom \
-    's/public_out \* \(1 << 64\) \+ fee \* \(1 << 128\)/fee * (1 << 64) + public_out * (1 << 128)/'
+    's/packed \+= range\[4 \+ k\]\.out\[b\]/packed += range[4 + (k == 0 ? 0 : 3 - k)].out[b]/'
 mutate M04-no-distinct-nullifiers src/distinct_nullifiers.circom \
     's/\n    \(nf_0 - nf_1\) \* inv_nf_diff === 1;//'
 mutate M05-no-root-check src/input_note_and_nullifier.circom \

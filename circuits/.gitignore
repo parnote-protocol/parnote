@@ -9,3 +9,4 @@ build/
 *.wtns
 *_js/
 *_cpp/
+target/

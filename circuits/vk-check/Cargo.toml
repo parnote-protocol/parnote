@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Host-only CI gate for the Parnote v3 transact circuit: verifying-key
+# non-degeneracy (PROTOCOL_POOL.md Section 7.3) and the R1CS constraint
+# budget. Isolated from any other workspace on purpose.
+[package]
+name = "parnote-vk-check"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Parnote v3 Groth16 verifying-key non-degeneracy and constraint budget gate"
+publish = false
+
+[workspace]
+
+[dependencies]
+ark-bn254 = { version = "0.6", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.6", default-features = false }
+ark-ff = { version = "0.6", default-features = false }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+debug = false

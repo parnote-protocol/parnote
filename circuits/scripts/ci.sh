@@ -3,7 +3,10 @@
 #
 # Full circuits gate: constants regeneration check, warning-free build, hard
 # constraint budget (< 2^15), differential vectors, positive and negative
-# witness tests, and source hygiene.
+# witness tests, Circomspect (reviewed warnings only), verifying-key
+# non-degeneracy (vk-check), and source hygiene. The Picus / SMT formal gate
+# (picus/run_picus.sh) needs Racket, Picus and a finite-field cvc5 and is run
+# by the maintainer; its results are recorded in the Phase 1.2 report.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,14 +22,25 @@ node scripts/check_constraints.mjs
 echo "== Tests"
 node --test test/*.test.mjs
 
+echo "== Circomspect"
+node picus/circomspect_gate.mjs
+
+echo "== Verifying-key non-degeneracy and constraint budget (vk-check)"
+cargo test --locked --release --quiet --manifest-path vk-check/Cargo.toml
+cargo run --locked --release --quiet --manifest-path vk-check/Cargo.toml
+
 echo "== Hygiene"
 fail=0
-if grep -rnP '\x{2014}' --include='*.circom' --include='*.mjs' --include='*.sh' --include='*.md' --include='*.json' . \
-    --exclude-dir=node_modules --exclude-dir=build; then
+# U+2014 as raw UTF-8 bytes with a fixed-string grep (no GNU-only grep -P).
+EM_DASH="$(printf '\342\200\224')"
+if LC_ALL=C grep -rnF "${EM_DASH}" --include='*.circom' --include='*.mjs' --include='*.sh' --include='*.md' \
+    --include='*.json' --include='*.rs' --include='*.toml' . --exclude-dir=node_modules --exclude-dir=build \
+    --exclude-dir=target; then
     echo "FAIL: em-dash found" >&2
     fail=1
 fi
-for f in $(find . -name '*.circom' -o -name '*.mjs' -o -name '*.sh' | grep -vE '^\./(build|node_modules)/'); do
+for f in $(find . -name '*.circom' -o -name '*.mjs' -o -name '*.sh' -o -name '*.rs' \
+    | grep -vE '^\./(build|node_modules|vk-check/target)/'); do
     if ! head -3 "${f}" | grep -q 'SPDX-License-Identifier: MIT OR Apache-2.0'; then
         echo "FAIL: missing SPDX header in ${f}" >&2
         fail=1

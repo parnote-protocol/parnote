@@ -13,6 +13,7 @@ pragma circom 2.2.3;
 include "poseidon.circom";
 
 template MerkleRoot(depth) {
+    assert(depth > 0);
     signal input leaf;
     signal input path_elements[depth];
     signal input path_bits[depth];
