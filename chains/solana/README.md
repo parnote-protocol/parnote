@@ -3,7 +3,7 @@
 The Parnote v3 on-chain programs: an isolated SBPF Cargo workspace (`edition = "2024"`, Pinocchio `0.12.0`, SBPFv3), kept separate from the host-side `sdk/` crates (arkworks `0.6`) and the host-only `spec/` crates.
 
 - **License:** `MIT OR Apache-2.0` ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)); see [`../../LICENSING.md`](../../LICENSING.md).
-- **Normative specification:** [`spec/PROTOCOL_POOL.md`](../../spec/PROTOCOL_POOL.md) and [`spec/CPI_INTERFACE.md`](../../spec/CPI_INTERFACE.md) (frozen at Gate 0). This workspace never modifies `spec/`.
+- **Normative specification:** [`spec/PROTOCOL_POOL.md`](../../spec/PROTOCOL_POOL.md), [`spec/CPI_INTERFACE.md`](../../spec/CPI_INTERFACE.md) and [`spec/ESCROW_ED25519.md`](../../spec/ESCROW_ED25519.md) (frozen at Gate 0, ADR-003 fee cap at `7e94665`). This workspace never modifies `spec/`.
 - **Toolchain:** `cargo-build-sbf 4.5.0` (platform-tools `v1.57`, Rust `1.95.0`), host Rust `>= 1.89`.
 
 ## 1. Layout
@@ -13,6 +13,8 @@ The Parnote v3 on-chain programs: an isolated SBPF Cargo workspace (`edition = "
 | `parnote-cpi/` | `parnote-cpi` (`rlib`, `no_std`) | `transact` wire format, `ext_hash`, packed amounts, return data, `invoke_transact` / `invoke_transact_signed` (`CPI_INTERFACE.md` Section 2) |
 | `parnote-pool/` | `parnote-pool` (`rlib`) | The pool: pure state machine, account layouts, crypto, Groth16 verifier, verifying key, instruction processor |
 | `parnote-pool/program/` | `parnote-pool-program` (`cdylib`) | The deployable SBPFv3 program: only the Pinocchio entrypoint, `no_allocator!` and the `no_std` panic handler |
+| `parnote-escrow-ed25519/` | `parnote-escrow-ed25519` (`rlib`) | The `SOL` to Ed25519-chain swap adapter: pure state machine, layouts, curve rules, `SwapTermsV3`, `transact` CPI arguments, instruction processor |
+| `parnote-escrow-ed25519/program/` | `parnote-escrow-ed25519-program` (`cdylib`) | The deployable SBPFv3 adapter: entrypoint (14 accounts visible, so a trailing account after the 13 of `settle_to_pool` is rejected), `no_allocator!`, `nostd_panic_handler!` |
 | `scripts/` | | Gate runner, verifying-key generator and blocklist checks |
 
 `CPI_INTERFACE.md` (frozen) names the crate path `programs/parnote-cpi`; the Phase 2 plan places the Solana crates under `chains/solana/`, and the former `programs/` placeholders were removed. The crate name and its contents are unchanged.
@@ -31,6 +33,23 @@ The program crate is a separate `cdylib` because a package with both `cdylib` an
 | `processor` | Account identity checks, System CPIs, `initialize` and `transact` glue | yes |
 
 `state::validate_transact` performs `PROTOCOL_POOL.md` Section 5.2.3 steps 2 to 12 without side effects; `state::execute_lamport_flows` performs step 13 through a `LamportLedger` trait in exactly the mandated order; `state::commit_transact` performs the remaining state updates. The on-chain glue implements the traits with real accounts, the tests implement them with models.
+
+### 1.2 `parnote-escrow-ed25519` Modules
+
+| Module | Content | Syscalls |
+| :--- | :--- | :--- |
+| `constants` | Discriminators `0x00` to `0x0b`, exact account counts, windows, seeds, layout sizes | none |
+| `config` | Compile-time `DEPLOYER_FEE_BPS` and `DEPLOYER_FEE_RECIPIENT` (Section 3 below) | none |
+| `terms` | `SwapTermsV3` (304 B) codec and `terms_hash` | SHA-256 |
+| `curve` | `y < p`, the `-0` rule, `1 <= s <= l - 1` as pure `const fn`s; `Ed25519Group` and its syscall implementation (`P != O`, `add(mul(l - 1, P), P) == O`) | curve25519 (host: the validator's `curve25519-dalek` code) |
+| `state` | The state machine, 1-for-1 with `spec/ref-state-machine/src/escrow.rs` (mapping table in the module docs) | none (trait-abstracted) |
+| `layout` | Full (400 B) and settled (216 B) `EscrowState`, strict decoding, every offset asserted at compile time | none |
+| `pool_args` | The `transact` arguments of `fund_swap_from_pool` (`flags \| 0x02`, `terms_hash` appended, 526 B) and `settle_to_pool` (494 B) | none |
+| `processor` | Account identity, signers and writability, System and `parnote-pool` CPIs, account closing | yes |
+
+`state::validate_open` runs the window, key and amount guards of `ESCROW_ED25519.md` Sections 5.1 and 5.2; `state::EscrowState::settle_flows` performs the three settlement steps (winner, rent-payable deployer fee, sweep of the entire remaining vault balance to `fee_payer`) through a `SettleLedger` trait in exactly the mandated order. The processor implements the traits with real accounts; the tests implement them with models.
+
+`close_settled_state` (`0x08`) accepts the frozen data form (discriminator only) and an extended form `0x08 || terms_hash[32]`. The 216-byte settled layout does not store `terms_hash`, so only the extended form can authenticate the vault PDA and sweep lamports donated to the vault after settlement (Phase 2.2 build report, finding F-1).
 
 ## 2. Verifying Key
 
@@ -58,20 +77,37 @@ PARNOTE_POOL_PROGRAM_ID=<pool program id> cargo-build-sbf --features parnote-cpi
 
 The pool itself never reads `POOL_PROGRAM_ID`; it always uses the runtime program ID.
 
+### 3.1 Deployer Fee (ADR-003)
+
+| Build input (compile time) | Constant | Reference build |
+| :--- | :--- | :--- |
+| `PARNOTE_DEPLOYER_FEE_BPS` (decimal) | `parnote_escrow_ed25519::config::DEPLOYER_FEE_BPS` | `0` |
+| `PARNOTE_DEPLOYER_FEE_RECIPIENT` (base58 or 64 hex characters) | `parnote_escrow_ed25519::config::DEPLOYER_FEE_RECIPIENT` | the System program |
+
+The build fails at compile time for `DEPLOYER_FEE_BPS > 200`, for a non-zero fee whose recipient is the System program, and for malformed values. Both variables are part of the build inputs and MUST be recorded with any verifiable build of a `--final` adapter deployment. With `0` bps the `deployer_fee_recipient` account of `settle_public` / `settle_to_pool` is the System program, passed read-only.
+
+```bash
+PARNOTE_DEPLOYER_FEE_BPS=5 PARNOTE_DEPLOYER_FEE_RECIPIENT=<recipient> \
+  cargo-build-sbf --manifest-path parnote-escrow-ed25519/program/Cargo.toml --features devnet-test-id
+```
+
 ## 4. Build and Test
 
 ```bash
-# Full Phase 2.1 gate (spec integrity, rustfmt, clippy, tests, clean SBF build, blocklists)
+# Full Phase 2 gate (spec integrity, rustfmt, clippy, tests, clean SBF builds, blocklists, escrow fee guards)
 CARGO_TOOLCHAIN=1.97.1 scripts/check.sh
 
 # Individually
-cargo test -p parnote-cpi -p parnote-pool --features parnote-pool/devnet-test-vk,parnote-cpi/devnet-test-id
+cargo test -p parnote-cpi -p parnote-pool -p parnote-escrow-ed25519 \
+  --features parnote-pool/devnet-test-vk,parnote-cpi/devnet-test-id,parnote-escrow-ed25519/devnet-test-id
 cargo-build-sbf --manifest-path parnote-pool/program/Cargo.toml --features devnet-test-vk
+cargo-build-sbf --manifest-path parnote-escrow-ed25519/program/Cargo.toml --features devnet-test-id
 scripts/check_vk_blocklist.sh
+scripts/check_escrow_fee_config.sh
 python3 -I scripts/check_elf_no_devnet_vk.py --expect-devnet target/deploy/parnote_pool_program.so
 ```
 
-Never run `cargo fmt --all` in this workspace: it also reformats the frozen path dependency `spec/ref-state-machine`. Pass explicit packages (`-p parnote-cpi -p parnote-pool -p parnote-pool-program`), as `scripts/check.sh` does.
+Never run `cargo fmt --all` in this workspace: it also reformats the frozen path dependency `spec/ref-state-machine`. Pass explicit packages (`-p parnote-cpi -p parnote-pool -p parnote-pool-program -p parnote-escrow-ed25519 -p parnote-escrow-ed25519-program`), as `scripts/check.sh` does.
 
 | Test | Coverage |
 | :--- | :--- |
@@ -80,9 +116,14 @@ Never run `cargo fmt --all` in this workspace: it also reformats the frozen path
 | `parnote-pool/tests/devnet_vk.rs` | Embedded key versus JSON, blocklist entries, a real `transact` proof and its mutations |
 | `parnote-pool/tests/ref_parity.rs` | Differential test against `spec/ref-state-machine` over random operation sequences: results, every state field, all 4,096 roots, balances and nullifiers; every reference error variant is exercised |
 | `parnote-pool/tests/state_machine.rs` | Signer and writability checks, check order (step 6 first), root lookup, terminal boundary, donations versus solvency |
+| `parnote-escrow-ed25519/tests/vectors.rs` | `ed25519_point_check` (42), `ed25519_scalar_check` (7), `ed25519_split` (4, including `Z_uv` and `v`), `ed25519_rogue`, `pok` (5, with rebinding and the cofactored negative), `terms_hash` (2, PDAs, fees at `0/5/50/200` bps, the 526-byte `fund_swap_from_pool` CPI data and its `ext_hash`), `open_swap_guards` (9), `deployer_fee` (7) |
+| `parnote-escrow-ed25519/tests/ref_parity.rs` | Differential test against `spec/ref-state-machine/src/escrow.rs` over 960,000 random operations: results, every state field, the settled record, all edge predicates at every boundary, all ledger balances, layout round trips; every reference error variant and every status is exercised |
+| `parnote-escrow-ed25519/tests/state_machine.rs` | ADR-003 payout table at `0`, `5` and `200` bps, live-balance fee condition, settlement check order, `0`-lamport vault on every path under griefer dust, window disjointness, strict layouts, curve byte boundaries |
+| `parnote-escrow-ed25519/tests/fee_config.rs` | The compiled `DEPLOYER_FEE_BPS` / `DEPLOYER_FEE_RECIPIENT` (run by `check_escrow_fee_config.sh` at `0`, `5` and `200` bps) |
 
 ## 5. Deployment Notes
 
 - `RootHistory` must be created by the deployer with a top-level `SystemProgram::CreateAccount` (131,072 bytes, owner `parnote-pool`, rent-exempt) before `initialize`; `initialize` rejects a non-rent-exempt account, which the runtime would otherwise purge.
 - `initialize` takes exactly 5 accounts and `transact` exactly 10; trailing accounts are rejected (the entrypoint sees up to 11).
+- Every escrow instruction takes an exact account count (`2` to `13`); trailing accounts are rejected (the entrypoint sees up to 14). The escrow and the pool are deployed `--final` independently; the escrow pins the pool through `parnote_cpi::POOL_PROGRAM_ID`.
 - A `recipient` or `fee_recipient` that does not exist yet cannot receive less than the rent-exempt minimum (runtime rent-state rule); relayers should use an existing rent-exempt fee account.

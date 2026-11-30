@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The deployable `parnote-escrow-ed25519` SBPFv3 program.
+//!
+//! This crate only declares the Pinocchio entrypoint, the no-heap allocator
+//! (`no_allocator!`: any allocation aborts the transaction) and the `no_std`
+//! panic handler. All instruction logic lives in the `parnote-escrow-ed25519`
+//! crate (`parnote_escrow_ed25519::processor::process_instruction`). Deployed
+//! `--final`, independently of `parnote-pool`.
+
+#![cfg_attr(target_os = "solana", no_std)]
+
+#[cfg(target_os = "solana")]
+mod entrypoint {
+    // One more than the largest instruction (`settle_to_pool`, 13 accounts):
+    // Pinocchio ignores accounts beyond this maximum, so a trailing account
+    // must stay visible for the processors to reject it (they match exact
+    // account counts).
+    pinocchio::program_entrypoint!(parnote_escrow_ed25519::processor::process_instruction, {
+        parnote_escrow_ed25519::constants::MAX_IX_ACCOUNTS + 1
+    });
+    pinocchio::no_allocator!();
+    pinocchio::nostd_panic_handler!();
+}

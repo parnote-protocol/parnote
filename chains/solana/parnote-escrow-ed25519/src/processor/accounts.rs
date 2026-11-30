@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Shared account checks: `EscrowState` loading and storing, the vault PDA,
+//! signers, writability, and account closing.
+
+use pinocchio::{
+    AccountView, Address, ProgramResult,
+    cpi::Seed,
+    error::ProgramError,
+    sysvars::{Sysvar, clock::Clock, rent::Rent},
+};
+
+use super::system;
+use crate::{
+    constants::{ESCROW_STATE_SEED, ESCROW_VAULT_SEED},
+    error::EscrowError,
+    layout::{LayoutKind, decode_full, decode_settled, encode_full, layout_kind},
+    state::{EscrowState, SettledState},
+};
+
+/// An `EscrowState` account of this program.
+pub enum Loaded {
+    /// The 400-byte full layout (`kind = 1`).
+    Full(EscrowState),
+    /// The 216-byte settled layout (`kind = 2`).
+    Settled(SettledState),
+}
+
+/// Loads `escrow_state`: owned by this program, a strictly valid full or
+/// settled layout, and (full layout) at the canonical PDA of its stored
+/// `terms_hash` and `state_bump`.
+///
+/// Only this program can write an account it owns, and it assigns accounts to
+/// itself only at the canonical PDA of the terms it validated (`create_swap`,
+/// `open_swap_public`), so ownership plus a valid layout already authenticates
+/// the account; the PDA re-derivation of the full layout is defence in depth.
+/// The settled layout does not store `terms_hash` (Section 8.2), so it is
+/// authenticated by ownership and layout alone.
+#[inline(never)]
+pub fn load_state(program_id: &Address, state: &AccountView) -> Result<Loaded, ProgramError> {
+    if !state.owned_by(program_id) {
+        return Err(EscrowError::InvalidEscrowState.into());
+    }
+    let data = state.try_borrow()?;
+    match layout_kind(&data) {
+        Some(LayoutKind::Full) => {
+            let s = decode_full(&data).ok_or(EscrowError::InvalidEscrowState)?;
+            // The bump was found canonically at opening and is stored by this program.
+            let pda = Address::derive_address(&[ESCROW_STATE_SEED, &s.terms_hash], Some(s.state_bump), program_id);
+            if &pda != state.address() {
+                return Err(EscrowError::InvalidEscrowState.into());
+            }
+            Ok(Loaded::Full(s))
+        }
+        Some(LayoutKind::Settled) => Ok(Loaded::Settled(decode_settled(&data).ok_or(EscrowError::InvalidEscrowState)?)),
+        None => Err(EscrowError::InvalidEscrowState.into()),
+    }
+}
+
+/// Loads a full layout; a settled layout yields `if_settled`.
+#[inline]
+pub fn load_full(
+    program_id: &Address,
+    state: &AccountView,
+    if_settled: EscrowError,
+) -> Result<EscrowState, ProgramError> {
+    match load_state(program_id, state)? {
+        Loaded::Full(s) => Ok(s),
+        Loaded::Settled(_) => Err(if_settled.into()),
+    }
+}
+
+/// Writes the full layout back.
+#[inline(never)]
+pub fn store_full(state: &mut AccountView, s: &EscrowState) -> ProgramResult {
+    let mut data = state.try_borrow_mut()?;
+    if !encode_full(s, &mut data) {
+        return Err(EscrowError::InvalidEscrowState.into());
+    }
+    Ok(())
+}
+
+/// The vault signer seeds `["escrow-vault", terms_hash, vault_bump]`.
+#[inline]
+pub fn vault_seeds<'a>(terms_hash: &'a [u8; 32], bump: &'a [u8; 1]) -> [Seed<'a>; 3] {
+    [Seed::from(ESCROW_VAULT_SEED), Seed::from(terms_hash), Seed::from(bump)]
+}
+
+/// The state signer seeds `["escrow-state", terms_hash, state_bump]`.
+#[inline]
+pub fn state_seeds<'a>(terms_hash: &'a [u8; 32], bump: &'a [u8; 1]) -> [Seed<'a>; 3] {
+    [Seed::from(ESCROW_STATE_SEED), Seed::from(terms_hash), Seed::from(bump)]
+}
+
+/// `escrow_vault` is the canonical vault PDA of `terms_hash` (stored bump),
+/// writable, system-owned and zero-data.
+pub fn check_vault(program_id: &Address, vault: &AccountView, terms_hash: &[u8; 32], vault_bump: u8) -> ProgramResult {
+    let pda = Address::derive_address(&[ESCROW_VAULT_SEED, terms_hash], Some(vault_bump), program_id);
+    if &pda != vault.address() || !system::is_empty_system_account(vault) {
+        return Err(EscrowError::InvalidEscrowVault.into());
+    }
+    require_writable(vault)
+}
+
+/// `account` is writable.
+#[inline]
+pub fn require_writable(account: &AccountView) -> ProgramResult {
+    if account.is_writable() { Ok(()) } else { Err(EscrowError::AccountNotWritable.into()) }
+}
+
+/// `account` signed.
+#[inline]
+pub fn require_signer(account: &AccountView) -> ProgramResult {
+    if account.is_signer() { Ok(()) } else { Err(EscrowError::MissingSignature.into()) }
+}
+
+/// `account` is the stored authority `key` and signed.
+#[inline]
+pub fn require_auth(account: &AccountView, key: &[u8; 32]) -> ProgramResult {
+    require_key(account, key)?;
+    require_signer(account)
+}
+
+/// `account` is the stored authority `key`.
+#[inline]
+pub fn require_key(account: &AccountView, key: &[u8; 32]) -> ProgramResult {
+    if account.address().as_array() == key { Ok(()) } else { Err(EscrowError::WrongAuthority.into()) }
+}
+
+/// Account #`system_program` is the System program.
+#[inline]
+pub fn require_system_program(account: &AccountView) -> ProgramResult {
+    if system::is_system_program(account) { Ok(()) } else { Err(EscrowError::InvalidSystemProgram.into()) }
+}
+
+/// `account` equals `escrow_vault_pda` or `escrow_state_pda`.
+#[inline]
+pub fn is_escrow_pda(account: &AccountView, vault: &AccountView, state: &AccountView) -> bool {
+    account.address() == vault.address() || account.address() == state.address()
+}
+
+/// `Clock::unix_timestamp`.
+#[inline]
+pub fn now() -> Result<i64, ProgramError> {
+    Ok(Clock::get()?.unix_timestamp)
+}
+
+/// `Rent::minimum_balance(len)`.
+#[inline]
+pub fn rent_min(len: usize) -> Result<u64, ProgramError> {
+    Rent::get()?.try_minimum_balance(len)
+}
+
+/// Closes `state` (owned by this program): moves all its lamports to `dest`,
+/// zeroes the data, and releases the account (data length 0, System owner, 0 lamports).
+#[inline(never)]
+pub fn close_state_to(state: &mut AccountView, dest: &mut AccountView) -> ProgramResult {
+    if state.address() == dest.address() {
+        return Err(EscrowError::InvalidEscrowState.into());
+    }
+    let lamports = state.lamports();
+    let credited = dest.lamports().checked_add(lamports).ok_or(EscrowError::Overflow)?;
+    state.try_borrow_mut()?.fill(0);
+    state.set_lamports(0);
+    dest.set_lamports(credited);
+    state.close()
+}

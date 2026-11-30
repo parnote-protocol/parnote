@@ -1,0 +1,23 @@
+[package]
+name = "parnote-escrow-ed25519-program"
+description = "Parnote v3 parnote-escrow-ed25519 deployable SBPFv3 program (Pinocchio entrypoint only; all logic is in the parnote-escrow-ed25519 crate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# Use the Devnet/test POOL_PROGRAM_ID. NEVER enable for a mainnet build.
+devnet-test-id = ["parnote-escrow-ed25519/devnet-test-id"]
+
+[dependencies]
+parnote-escrow-ed25519 = { workspace = true }
+pinocchio = { workspace = true }
+
+[lints]
+workspace = true
