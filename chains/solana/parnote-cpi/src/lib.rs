@@ -20,6 +20,10 @@
 //! | [`recipient_signer_required`] | `PROTOCOL_POOL.md` Section 5.2.1 rule 4 |
 //!
 //! The crate is `no_std`, never allocates, and compiles for SBPF and host targets.
+//!
+//! [`POOL_PROGRAM_ID`] requires the `devnet-test-id` feature until the Phase 5
+//! mainnet deployment; a default (mainnet) build stops with a `compile_error!`
+//! (see the `program_id` module).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -30,6 +34,7 @@ mod args;
 mod error;
 mod ext;
 pub mod hash;
+mod program_id;
 mod return_data;
 
 pub use accounts::{TransactAccounts, invoke_transact, invoke_transact_signed};
@@ -38,16 +43,8 @@ pub use args::{EncodedTransact, TransactArgs, TransactView};
 pub use error::CpiError;
 pub use ext::{ExtHashInputs, ct_hash, ext_hash, ext_hash_from_inputs, ext_preimage};
 pub use pinocchio::Address;
+pub use program_id::{PLACEHOLDER_POOL_PROGRAM_ID, POOL_PROGRAM_ID, POOL_PROGRAM_ID_IS_PLACEHOLDER, parse_program_id};
 pub use return_data::{encode_return_data, parse_return_data, read_transact_return_data};
-
-/// The pinned `parnote-pool` program ID.
-///
-/// **Placeholder until the Phase 5 `--final` deployment.** The 32 bytes are the
-/// ASCII string `parnote-pool-UNSET-PHASE5-DEPLOY`, which is neither the System
-/// program nor any deployed program. Phase 5 replaces it with the real program
-/// ID in the same signed commit that records the deployed ELF hash. The pool
-/// itself never reads this constant: it always uses the runtime `program_id`.
-pub const POOL_PROGRAM_ID: Address = Address::new_from_array(*b"parnote-pool-UNSET-PHASE5-DEPLOY");
 
 /// `initialize` discriminator (`PROTOCOL_POOL.md` Section 5.1).
 pub const IX_INITIALIZE: u8 = 0x00;

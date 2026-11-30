@@ -10,7 +10,8 @@ use pinocchio::error::ProgramError;
 /// implementation-defined (`PROTOCOL_POOL.md` Section 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpiError {
-    /// Instruction data is not exactly 494 or 526 bytes, or the discriminator is not `0x01`.
+    /// Instruction data is not exactly 494 or 526 bytes, the discriminator is not `0x01`,
+    /// or (in [`crate::TransactArgs::decode`]) reserved `flags` bits are set.
     InvalidTransactData,
     /// `flags & FLAG_HAS_ADAPTER_DATA_HASH` disagrees with the presence of `adapter_data_hash`.
     AdapterHashMismatch,

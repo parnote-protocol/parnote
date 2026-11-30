@@ -10,6 +10,13 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+default = []
+# Use the Devnet/test placeholder POOL_PROGRAM_ID, or PARNOTE_POOL_PROGRAM_ID
+# (base58 or hex) if set at compile time. NEVER enable for a mainnet build:
+# without it the build requires the Phase 5 mainnet program ID.
+devnet-test-id = []
+
 [dependencies]
 pinocchio = { workspace = true }
 solana-sha256-hasher = { workspace = true }

@@ -15,7 +15,9 @@ default = []
 # Embed the DEVNET_TEST_ONLY Groth16 verifying key (Devnet, LiteSVM, tests).
 # NEVER enable for a mainnet build: without this feature the build embeds the
 # Phase 5 ceremony key and rejects the devnet key at compile time.
-devnet-test-vk = []
+# Also enables the parnote-cpi Devnet/test program ID: a mainnet build needs
+# both the Phase 5 verifying key and the Phase 5 program ID.
+devnet-test-vk = ["parnote-cpi/devnet-test-id"]
 
 [dependencies]
 parnote-cpi = { workspace = true }

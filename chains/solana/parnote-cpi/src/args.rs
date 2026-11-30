@@ -2,7 +2,7 @@
 //! `transact` instruction data (`PROTOCOL_POOL.md` Section 5.2.2).
 
 use crate::{
-    CT_LEN, CpiError, FLAG_HAS_ADAPTER_DATA_HASH, IX_TRANSACT, PROOF_LEN, TRANSACT_DATA_LEN,
+    CT_LEN, CpiError, FLAG_HAS_ADAPTER_DATA_HASH, FLAGS_DEFINED, IX_TRANSACT, PROOF_LEN, TRANSACT_DATA_LEN,
     TRANSACT_DATA_LEN_WITH_ADAPTER, offsets,
 };
 
@@ -93,8 +93,20 @@ impl TransactArgs {
     }
 
     /// Decodes instruction data produced by [`TransactArgs::encode`].
+    ///
+    /// Unlike the layout-only [`TransactView::parse`] used by the pool (which
+    /// checks `flags` itself, in the mandated order), this rejects reserved
+    /// flag bits and an `adapter_data_hash` whose presence disagrees with
+    /// `flags & FLAG_HAS_ADAPTER_DATA_HASH`, so a decoded value always
+    /// re-encodes to the same bytes.
     pub fn decode(data: &[u8]) -> Result<Self, CpiError> {
         let v = TransactView::parse(data)?;
+        if v.flags & !FLAGS_DEFINED != 0 {
+            return Err(CpiError::InvalidTransactData);
+        }
+        if (v.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0) != v.adapter_data_hash.is_some() {
+            return Err(CpiError::AdapterHashMismatch);
+        }
         Ok(TransactArgs {
             proof: *v.proof,
             root: *v.root,

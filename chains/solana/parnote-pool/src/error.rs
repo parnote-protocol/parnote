@@ -45,18 +45,19 @@ pub enum PoolError {
     // ---- Account and runtime checks the reference model abstracts ----
     /// Wrong instruction data length or unknown discriminator (step 1).
     InvalidInstructionData,
-    /// Fewer accounts than the instruction requires.
-    NotEnoughAccounts,
+    /// Not exactly the number of accounts the instruction takes (5 or 10);
+    /// trailing accounts are rejected.
+    WrongAccountCount,
     /// `payer` is not a signer, or `depositor` is not a signer while `public_in > 0` (step 3).
     MissingSignature,
     /// An account that is modified is not writable.
     AccountNotWritable,
     /// `pool_state` is not the canonical `["pool-state"]` PDA or is not initialized.
     InvalidPoolState,
-    /// `pool_vault` is not the canonical `["pool-vault"]` PDA owned by the pool.
+    /// `pool_vault` is not the canonical `["pool-vault"]` PDA owned by the pool with zero data.
     InvalidPoolVault,
     /// `root_history` is not the bound `RootHistory` account (or, at `initialize`,
-    /// is not a zero-filled 131,072-byte account owned by the pool).
+    /// is not a rent-exempt, zero-filled 131,072-byte account owned by the pool).
     InvalidRootHistory,
     /// Account #9 (or #4 at `initialize`) is not the System program.
     InvalidSystemProgram,

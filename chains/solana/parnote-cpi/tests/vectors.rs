@@ -4,11 +4,11 @@
 //! of `merkle_insert`, plus the wire layout of `PROTOCOL_POOL.md` Section 5.2.2.
 
 use parnote_cpi::{
-    Address, CpiError, EXT_PREIMAGE_LEN, ExtHashInputs, FLAG_HAS_ADAPTER_DATA_HASH, TRANSACT_DATA_LEN,
-    TRANSACT_DATA_LEN_WITH_ADAPTER, TransactArgs, TransactView, ct_hash, encode_return_data, ext_hash,
-    ext_hash_from_inputs, ext_preimage,
+    Address, CpiError, EXT_PREIMAGE_LEN, ExtHashInputs, FLAG_HAS_ADAPTER_DATA_HASH, PLACEHOLDER_POOL_PROGRAM_ID,
+    POOL_PROGRAM_ID, POOL_PROGRAM_ID_IS_PLACEHOLDER, TRANSACT_DATA_LEN, TRANSACT_DATA_LEN_WITH_ADAPTER, TransactArgs,
+    TransactView, ct_hash, encode_return_data, ext_hash, ext_hash_from_inputs, ext_preimage,
     hash::{sha256v, truncate248_msb},
-    offsets, pack_amounts, parse_return_data, recipient_signer_required, unpack_amounts,
+    offsets, pack_amounts, parse_program_id, parse_return_data, recipient_signer_required, unpack_amounts,
 };
 use serde_json::Value;
 
@@ -290,7 +290,122 @@ fn recipient_signer_rule_truth_table() {
 }
 
 #[test]
-fn pool_program_id_placeholder_is_not_system_program() {
-    assert_ne!(parnote_cpi::POOL_PROGRAM_ID.as_array(), &[0u8; 32]);
-    assert_eq!(parnote_cpi::POOL_PROGRAM_ID.as_array(), b"parnote-pool-UNSET-PHASE5-DEPLOY");
+fn decode_rejects_reserved_flags_and_adapter_mismatch() {
+    // Reserved flag bits: layout parsing accepts them (the pool checks flags in
+    // order), but TransactArgs::decode must not.
+    for bit in 2..8 {
+        let mut d = sample_args(false).encode().unwrap().as_slice().to_vec();
+        d[offsets::FLAGS] |= 1 << bit;
+        assert!(TransactView::parse(&d).is_ok());
+        assert_eq!(TransactArgs::decode(&d), Err(CpiError::InvalidTransactData), "bit {bit}");
+    }
+    // flags & 0x02 with no appended hash (494 bytes).
+    let mut d = sample_args(false).encode().unwrap().as_slice().to_vec();
+    d[offsets::FLAGS] |= FLAG_HAS_ADAPTER_DATA_HASH;
+    assert_eq!(TransactArgs::decode(&d), Err(CpiError::AdapterHashMismatch));
+    // An appended hash (526 bytes) without flags & 0x02.
+    let mut d = sample_args(true).encode().unwrap().as_slice().to_vec();
+    d[offsets::FLAGS] &= !FLAG_HAS_ADAPTER_DATA_HASH;
+    assert_eq!(TransactArgs::decode(&d), Err(CpiError::AdapterHashMismatch));
+    // Every decoded value re-encodes byte for byte.
+    for a in [sample_args(false), sample_args(true)] {
+        let d = a.encode().unwrap();
+        assert_eq!(TransactArgs::decode(d.as_slice()).unwrap().encode().unwrap().as_slice(), d.as_slice());
+    }
+}
+
+#[test]
+fn instruction_account_privileges() {
+    use pinocchio::account::{NOT_BORROWED, RuntimeAccount};
+    // Ten distinct, zeroed runtime accounts; the metas only read the addresses.
+    let mut raw: Vec<RuntimeAccount> = (0..10u8)
+        .map(|i| {
+            let mut r: RuntimeAccount = unsafe { core::mem::zeroed() };
+            r.borrow_state = NOT_BORROWED;
+            r.address = Address::new_from_array([i + 1; 32]);
+            r
+        })
+        .collect();
+    let views: Vec<pinocchio::AccountView> =
+        raw.iter_mut().map(|r| unsafe { pinocchio::AccountView::new_unchecked(r as *mut RuntimeAccount) }).collect();
+    let accounts = parnote_cpi::TransactAccounts {
+        pool_state: &views[0],
+        root_history: &views[1],
+        pool_vault: &views[2],
+        nf_0: &views[3],
+        nf_1: &views[4],
+        payer: &views[5],
+        depositor: &views[6],
+        recipient: &views[7],
+        fee_recipient: &views[8],
+        system_program: &views[9],
+    };
+    // (name, public_in, public_out, fee, flags) -> expected (writable, signer) for #6, #7, #8.
+    type Row = (&'static str, u64, u64, u64, u8, [(bool, bool); 3]);
+    let rows: [Row; 6] = [
+        ("deposit", 5, 0, 0, 0, [(true, true), (false, false), (false, false)]),
+        ("deposit with fee", 5, 0, 1, 0, [(true, true), (false, false), (true, false)]),
+        ("plain withdrawal", 0, 5, 0, 0, [(false, false), (true, false), (false, false)]),
+        ("plain withdrawal with bound fee", 0, 5, 1, 1, [(false, false), (true, false), (true, false)]),
+        ("adapter-bound withdrawal", 0, 5, 0, 2, [(false, false), (true, true), (false, false)]),
+        ("adapter-bound private transfer", 0, 0, 1, 3, [(false, false), (false, false), (true, false)]),
+    ];
+    for (name, pin, pout, fee, flags, want) in rows {
+        let mut a = sample_args(flags & 2 != 0);
+        (a.public_in, a.public_out, a.fee, a.flags) = (pin, pout, fee, flags);
+        let metas = accounts.instruction_accounts(&a);
+        for (i, m) in metas.iter().enumerate() {
+            assert_eq!(m.address, views[i].address(), "{name}: order #{i}");
+        }
+        for (i, m) in metas.iter().take(5).enumerate() {
+            assert!(m.is_writable && !m.is_signer, "{name}: #{i}");
+        }
+        assert!(metas[5].is_writable && metas[5].is_signer, "{name}: payer");
+        for (k, (w, sg)) in want.iter().enumerate() {
+            assert_eq!((metas[6 + k].is_writable, metas[6 + k].is_signer), (*w, *sg), "{name}: #{}", 6 + k);
+        }
+        assert!(!metas[9].is_writable && !metas[9].is_signer, "{name}: system program");
+    }
+}
+
+#[test]
+fn program_id_parsing_matches_vector_pairs() {
+    // base58 and hex spellings of the same IDs from the frozen vectors.
+    for v in family("pda").iter().chain(family("terms_hash").iter()) {
+        let (b58, hx) = (&v["input"]["program_id_b58"], &v["input"]["program_id_hex"]);
+        let want = h32(hx);
+        assert_eq!(parse_program_id(b58.as_str().unwrap()), want, "{}", v["id"]);
+        assert_eq!(parse_program_id(hx.as_str().unwrap()), want, "{}", v["id"]);
+        assert_eq!(parse_program_id(&hx.as_str().unwrap().to_uppercase()), want, "{}", v["id"]);
+    }
+    // Invalid spellings panic (a compile error when used for POOL_PROGRAM_ID).
+    for bad in [
+        "",
+        "0OIl",                                                            // not base58
+        "11111111111111111111111111111111",                                // the System program
+        "1AYp17WttCZX6SKiXuY5DH91653Mt41WDNL9mmXz7xTCg",                   // non-canonical leading 1
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",                    // exceeds 32 bytes
+        "8ddf552a6098139ea10dc7a43aaa20d54a80e475e909ef144964d4bfbea72f6", // 63 hex digits
+    ] {
+        assert!(std::panic::catch_unwind(|| parse_program_id(bad)).is_err(), "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn pool_program_id_for_this_build() {
+    // scripts/check_vk_blocklist.sh sets PARNOTE_EXPECT_POOL_ID_HEX together
+    // with PARNOTE_POOL_PROGRAM_ID to check the compile-time override.
+    match std::env::var("PARNOTE_EXPECT_POOL_ID_HEX") {
+        Ok(hx) => {
+            assert_eq!(POOL_PROGRAM_ID.as_array()[..], hex(&Value::String(hx))[..]);
+            assert!(!std::hint::black_box(POOL_PROGRAM_ID_IS_PLACEHOLDER));
+        }
+        Err(_) => {
+            assert!(option_env!("PARNOTE_POOL_PROGRAM_ID").is_none());
+            assert_eq!(POOL_PROGRAM_ID.as_array(), b"parnote-pool-UNSET-PHASE5-DEPLOY");
+            assert_eq!(POOL_PROGRAM_ID.as_array(), &PLACEHOLDER_POOL_PROGRAM_ID);
+            assert!(std::hint::black_box(POOL_PROGRAM_ID_IS_PLACEHOLDER));
+        }
+    }
+    assert_ne!(POOL_PROGRAM_ID.as_array(), &[0u8; 32]);
 }

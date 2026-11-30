@@ -37,6 +37,11 @@ pub const NUM_PUBLIC_INPUTS: usize = 7;
 
 /// A Groth16 verifying key in the alt_bn128 syscall encoding: G1 is
 /// `x || y` and G2 is `x_c1 || x_c0 || y_c1 || y_c0`, all big-endian (EIP-197).
+///
+/// `repr(C)` with only byte-array fields: the embedded key occupies exactly
+/// its 960-byte [`VerifyingKey::canonical_bytes`] in the program image, which
+/// the deploy-tooling scan (`scripts/check_elf_no_devnet_vk.py`) relies on.
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyingKey {
     /// `alpha` (G1).
@@ -88,6 +93,9 @@ pub const EMBEDDED_VK_CONST: VerifyingKey = devnet_test_only::DEVNET_TEST_ONLY_V
 /// The verifying key selected for this build, as a `const` (compile-time checks).
 #[cfg(not(feature = "devnet-test-vk"))]
 pub const EMBEDDED_VK_CONST: VerifyingKey = mainnet::MAINNET_VK;
+
+const _: () = assert!(core::mem::size_of::<VerifyingKey>() == VerifyingKey::CANONICAL_LEN);
+const _: () = assert!(core::mem::align_of::<VerifyingKey>() == 1);
 
 /// The verifying key embedded in this build (read-only data, never copied to the stack).
 pub static EMBEDDED_VK: VerifyingKey = EMBEDDED_VK_CONST;

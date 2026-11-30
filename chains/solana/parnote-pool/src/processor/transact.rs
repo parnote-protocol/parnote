@@ -41,6 +41,8 @@ use crate::{
 pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     // Step 1: fixed layout and exact length (494 or 526 bytes).
     let input = TransactView::parse(data).map_err(|_| PoolError::InvalidInstructionData)?;
+    // Exactly 10 accounts: trailing accounts are rejected, not ignored, so the
+    // instruction mirrors parse has a single shape.
     let [
         pool_state,
         root_history_acc,
@@ -52,10 +54,9 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         recipient,
         fee_recipient,
         system_program,
-        ..,
     ] = accounts
     else {
-        return Err(PoolError::NotEnoughAccounts.into());
+        return Err(PoolError::WrongAccountCount.into());
     };
     // `AccountView` is a pointer to the runtime account; copies of a view (and
     // views of duplicated keys) share one live account, so balances are live.
@@ -173,6 +174,7 @@ fn check_pool_accounts(
         return Err(PoolError::InvalidRootHistory.into());
     }
     if !pool_vault.owned_by(program_id)
+        || !pool_vault.is_data_empty()
         || Address::derive_address(&[POOL_VAULT_SEED], Some(state.vault_bump), program_id) != *pool_vault.address()
     {
         return Err(PoolError::InvalidPoolVault.into());

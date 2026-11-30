@@ -10,8 +10,11 @@
 
 #[cfg(target_os = "solana")]
 mod entrypoint {
+    // One more than the largest instruction (10 accounts): Pinocchio ignores
+    // accounts beyond this maximum, so an 11th account must stay visible for
+    // the processors to reject it (they match exact account counts).
     pinocchio::program_entrypoint!(parnote_pool::processor::process_instruction, {
-        parnote_cpi::TRANSACT_ACCOUNTS_LEN
+        parnote_cpi::TRANSACT_ACCOUNTS_LEN + 1
     });
     pinocchio::no_allocator!();
     pinocchio::nostd_panic_handler!();

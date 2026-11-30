@@ -6,7 +6,7 @@
 //! | 0 | `payer` | writable, signer |
 //! | 1 | `pool_state` PDA | writable |
 //! | 2 | `pool_vault` PDA | writable |
-//! | 3 | `root_history` | writable; owner `parnote-pool`, 131,072 bytes, all zero |
+//! | 3 | `root_history` | writable; owner `parnote-pool`, 131,072 bytes, rent-exempt, all zero |
 //! | 4 | System program | |
 
 use pinocchio::{
@@ -31,8 +31,9 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
     if data.len() != 1 {
         return Err(PoolError::InvalidInstructionData.into());
     }
-    let [payer, pool_state, pool_vault, root_history, system_program, ..] = accounts else {
-        return Err(PoolError::NotEnoughAccounts.into());
+    // Exactly 5 accounts: trailing accounts are rejected, not ignored.
+    let [payer, pool_state, pool_vault, root_history, system_program] = accounts else {
+        return Err(PoolError::WrongAccountCount.into());
     };
 
     if !payer.is_signer() {
@@ -61,9 +62,9 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
     if !system::is_empty_system_account(pool_state) || !system::is_empty_system_account(pool_vault) {
         return Err(PoolError::InvalidAccountState.into());
     }
-    check_root_history(program_id, root_history, payer)?;
-
     let rent = Rent::get()?;
+    check_root_history(program_id, root_history, payer, rent.try_minimum_balance(ROOT_HISTORY_ACCOUNT_LEN)?)?;
+
     let rent_min_0 = rent.try_minimum_balance(0)?;
     let rent_state = rent.try_minimum_balance(POOL_STATE_LEN)?;
     let clock = Clock::get()?;
@@ -108,12 +109,23 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
     Ok(())
 }
 
-/// `root_history`: owned by the pool, exactly 131,072 bytes, all zero, and
-/// distinct from the other accounts (it is bound for the life of the pool).
+/// `root_history`: owned by the pool, exactly 131,072 bytes, rent-exempt, all
+/// zero, and distinct from the other accounts (it is bound for the life of the pool).
+///
+/// Rent exemption is essential: a 0-lamport account built in the same
+/// transaction with `Allocate` + `Assign` would otherwise pass, be purged by
+/// the runtime at commit, and leave the `--final` pool bound to an address
+/// that no longer exists (permanently bricked).
 #[inline(never)]
-fn check_root_history(program_id: &Address, root_history: &AccountView, payer: &AccountView) -> ProgramResult {
+fn check_root_history(
+    program_id: &Address,
+    root_history: &AccountView,
+    payer: &AccountView,
+    rent_exempt_min: u64,
+) -> ProgramResult {
     if !root_history.owned_by(program_id)
         || root_history.data_len() != ROOT_HISTORY_ACCOUNT_LEN
+        || root_history.lamports() < rent_exempt_min
         || root_history.address() == payer.address()
     {
         return Err(PoolError::InvalidRootHistory.into());

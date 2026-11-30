@@ -8,7 +8,7 @@
 #   3. host tests (vectors, devnet key, differential, state machine), zero warnings
 #   4. clean cargo-build-sbf: zero warnings, zero stack-frame errors, SBPFv3 ELF
 #   5. the devnet ELF is recognised by the deploy-tooling blocklist scan
-#   6. the compile-time DEVNET_TEST_ONLY blocklist self-test
+#   6. the compile-time mainnet guards (verifying key and program ID)
 #
 # Set CARGO_TOOLCHAIN (for example `1.97.1`) to run cargo through a rustup
 # toolchain that has clippy and rustfmt installed.
@@ -22,7 +22,7 @@ cd "$(dirname "$0")/.."
 TC=()
 if [[ -n "${CARGO_TOOLCHAIN:-}" ]]; then TC=("+${CARGO_TOOLCHAIN}"); fi
 PKGS=(-p parnote-cpi -p parnote-pool -p parnote-pool-program)
-FEATURES=(--features parnote-pool/devnet-test-vk)
+FEATURES=(--features parnote-pool/devnet-test-vk,parnote-cpi/devnet-test-id)
 LOGS=target/gate-logs
 mkdir -p "${LOGS}"
 
@@ -66,10 +66,10 @@ ELF=target/deploy/parnote_pool_program.so
 readelf -h "${ELF}" | grep -E 'Flags:\s+0x3' >/dev/null || { echo "FAIL: ${ELF} is not SBPFv3"; exit 1; }
 echo "${ELF}: $(stat -c %s "${ELF}") bytes, SBPFv3, sha256 $(sha256sum "${ELF}" | cut -d' ' -f1)"
 
-step "5. deploy-tooling blocklist scan (devnet ELF must be flagged)"
+step "5. deploy-tooling scan (the devnet ELF must be recognised)"
 python3 -I scripts/check_elf_no_devnet_vk.py --expect-devnet "${ELF}"
 
-step "6. compile-time DEVNET_TEST_ONLY blocklist"
+step "6. compile-time mainnet guards"
 scripts/check_vk_blocklist.sh
 
 printf '\nALL CHECKS PASSED\n'

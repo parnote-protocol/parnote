@@ -83,10 +83,18 @@ pub fn poseidon2(left: &[u8; 32], right: &[u8; 32]) -> Result<[u8; 32], PoolErro
     const PARAMETERS_BN254_X5: u64 = 0;
     /// `solana_poseidon::Endianness::BigEndian`.
     const ENDIANNESS_BIG_ENDIAN: u64 = 0;
-    let vals: [&[u8]; 2] = [left, right];
+    /// The `(addr, len)` pair the syscall ABI expects for each input, with a
+    /// guaranteed layout (a Rust `&[u8]` fat pointer has no layout guarantee).
+    #[repr(C)]
+    struct SolBytes {
+        addr: *const u8,
+        len: u64,
+    }
+    let vals = [SolBytes { addr: left.as_ptr(), len: 32 }, SolBytes { addr: right.as_ptr(), len: 32 }];
     let mut out = [0u8; 32];
-    // SAFETY: `vals` is an array of two valid slices (pointer, length) as the
-    // syscall expects, and `out` is a valid 32-byte output buffer.
+    // SAFETY: `vals` is an array of two `repr(C)` (pointer, length) pairs that
+    // point into `left` and `right`, which outlive the call, and `out` is a
+    // valid 32-byte output buffer.
     let rc = unsafe {
         pinocchio::syscalls::sol_poseidon(
             PARAMETERS_BN254_X5,
