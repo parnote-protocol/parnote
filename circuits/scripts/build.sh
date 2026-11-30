@@ -21,8 +21,11 @@ fi
 
 # Remove ANSI escape sequences (SGR colors and any other CSI sequence) so a
 # colored "warning" can never hide behind an escape code from the grep below.
+# The ESC byte comes from printf: `\x1b` inside a sed expression is a GNU
+# extension and is not portable.
+ESC="$(printf '\033')"
 strip_ansi() {
-    LC_ALL=C sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\x1b//g'
+    LC_ALL=C sed -e "s/${ESC}\\[[0-9;?]*[A-Za-z]//g" -e "s/${ESC}//g"
 }
 
 compile() {

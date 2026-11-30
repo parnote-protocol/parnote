@@ -39,13 +39,21 @@ if LC_ALL=C grep -rnF "${EM_DASH}" --include='*.circom' --include='*.mjs' --incl
     echo "FAIL: em-dash found" >&2
     fail=1
 fi
-for f in $(find . -name '*.circom' -o -name '*.mjs' -o -name '*.sh' -o -name '*.rs' \
-    | grep -vE '^\./(build|node_modules|vk-check/target)/'); do
+# NUL-delimited so that a file name with spaces or glob characters is handled
+# as one path; build outputs and dependencies are pruned.
+checked=0
+while IFS= read -r -d '' f; do
+    checked=$((checked + 1))
     if ! head -3 "${f}" | grep -q 'SPDX-License-Identifier: MIT OR Apache-2.0'; then
         echo "FAIL: missing SPDX header in ${f}" >&2
         fail=1
     fi
-done
+done < <(find . \( -path ./build -o -path ./node_modules -o -path ./vk-check/target \) -prune -o \
+    -type f \( -name '*.circom' -o -name '*.mjs' -o -name '*.sh' -o -name '*.rs' \) -print0)
+if [ "${checked}" -eq 0 ]; then
+    echo "FAIL: SPDX check found no source files" >&2
+    fail=1
+fi
 [ "${fail}" -eq 0 ] || exit 1
 echo "OK: hygiene"
 

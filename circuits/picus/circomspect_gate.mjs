@@ -57,11 +57,15 @@ for (const r of report.runs.flatMap((run) => run.results ?? [])) {
   const loc = r.locations?.[0]?.physicalLocation;
   const file = relative(root, fileURLToPath(loc.artifactLocation.uri));
   const key = `${r.ruleId} ${file}:${loc.region.startLine}`;
-  counts.set(`${r.level} ${r.ruleId}`, (counts.get(`${r.level} ${r.ruleId}`) ?? 0) + 1);
-  if (r.level === "error") {
+  // SARIF: a result without `level` is a warning (the default level).
+  const level = r.level ?? "warning";
+  counts.set(`${level} ${r.ruleId}`, (counts.get(`${level} ${r.ruleId}`) ?? 0) + 1);
+  if (level === "error") {
     failures.push(`error ${key}: ${r.message.text}`);
-  } else if (r.level === "warning") {
-    const hit = reviewed.find((x) => x.key === key);
+  } else if (level === "warning") {
+    // One review entry covers one finding: a second finding of the same rule
+    // on the same line needs its own entry.
+    const hit = reviewed.find((x) => !x.seen && x.key === key);
     if (hit) {
       hit.seen = true;
       console.log(`REVIEWED warning ${key}`);
@@ -69,7 +73,7 @@ for (const r of report.runs.flatMap((run) => run.results ?? [])) {
       failures.push(`unreviewed warning ${key}: ${r.message.text}`);
     }
   } else if (!INFO_RULES.has(r.ruleId)) {
-    failures.push(`unreviewed ${r.level} rule ${key}: ${r.message.text}`);
+    failures.push(`unreviewed ${level} rule ${key}: ${r.message.text}`);
   }
 }
 for (const x of reviewed.filter((x) => !x.seen)) failures.push(`stale review entry (finding no longer reported): ${x.key}`);

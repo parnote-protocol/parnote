@@ -10,14 +10,14 @@
 #               (constraint count, Groth16 domain, R1CS SHA-256 pin); the
 #               extra tag vk-check-public-usage marks a failed R1CS-level
 #               non-degeneracy check (a public input in no constraint, or no
-#               constraint with ext_hash on both A and B)
+#               exact quadratic-pin constraint on ext_hash)
 #   vk-regen    for mutations marked "regen": a fresh Groth16 key for the
 #               mutated R1CS (cached 2^15 PTAU); tagged vk-regen-ic-zero if
 #               some vk.ic[j] == 0. Informational: snarkjs setup appends one
 #               padding row per public input, so vk.ic[j] stays non-zero even
 #               for an unused input (see the Phase 1.2 report, T07)
 #   circomspect picus/circomspect_gate.mjs (reviewed-warning allowlist)
-#   picus, smt  picus/run_picus.sh --quick (all Picus targets except the two
+#   picus, smt  picus/run_picus.sh --quick (all Picus targets except the four
 #               transact_io runs; all SMT obligations except the Transact(32)
 #               Merkle inductive steps)
 #
@@ -35,6 +35,9 @@
 # systemd-run --user --scope; uncapped if that is unavailable). The control
 # run uses exactly the same cap. Results are written incrementally to
 # build/mutations/ (summary.log plus one directory of logs per mutation).
+# A full run starts from an empty build/mutations/. With --only ID, only
+# build/mutations/ID is cleared: every other saved log is kept and the rerun
+# is appended to summary.log.
 #
 # Usage: bash picus/test_mutations.sh [--jobs N] [--only ID]
 # Needs: circom 2.2.3, node, cargo, circomspect, Picus + cvc5 + z3 (see
@@ -48,20 +51,31 @@ only=""
 export SOLVER_MEM_MAX="${SOLVER_MEM_MAX:-8G}"
 export SOLVER_SWAP_MAX="${SOLVER_SWAP_MAX:-2G}"
 RESULTS="${SRC}/build/mutations"
-rm -rf "${RESULTS}"
-mkdir -p "${RESULTS}"
 SUMMARY="${RESULTS}/summary.log"
 note() {
     printf '%s\n' "$*" | tee -a "${SUMMARY}"
 }
+usage() {
+    echo "usage: $0 [--jobs N] [--only ID]" >&2
+    exit 2
+}
 while [ $# -gt 0 ]; do
     case "$1" in
-        --jobs) jobs="$2"; shift ;;
-        --only) only="$2"; shift ;;
-        *) echo "usage: $0 [--jobs N] [--only ID]" >&2; exit 2 ;;
+        --jobs) [ $# -ge 2 ] || usage; jobs="$2"; shift ;;
+        --only) [ $# -ge 2 ] || usage; only="$2"; shift ;;
+        *) usage ;;
     esac
     shift
 done
+[[ "${jobs}" =~ ^[1-9][0-9]*$ ]] || usage
+# Nothing is deleted before the arguments are known to be valid.
+if [ -n "${only}" ]; then
+    [[ "${only}" =~ ^T[0-9][0-9]$ ]] || usage
+    rm -rf "${RESULTS:?}/${only}"
+else
+    rm -rf "${RESULTS}"
+fi
+mkdir -p "${RESULTS}"
 
 echo "== Build vk-check"
 cargo build --locked --release --quiet --manifest-path "${SRC}/vk-check/Cargo.toml" || exit 1
@@ -76,6 +90,7 @@ note "started $(date -u +%Y-%m-%dT%H:%M:%SZ), jobs ${jobs}, solver cap ${SOLVER_
 
 FLAGS=(--r1cs --sym --O2 --prime bn128)
 failures=0
+ran=0
 
 # Runs every layer on ${WORK}/circuits and prints one "DETECTED <tag>" line
 # per failing check.
@@ -91,7 +106,7 @@ layers() {
         > build/vkcheck.log 2>&1; then
         echo "DETECTED vk-check"
         grep '^FAIL: ' build/vkcheck.log | grep -v 'vk-check gate failed' | sed 's/^FAIL: /  vk-check: /'
-        if grep -Eq '^FAIL: (public input .* occurs in the circuit constraints|ext_hash occurs on both A and B)' \
+        if grep -Eq '^FAIL: (public input .* occurs in the circuit constraints|ext_hash has an exact quadratic-pin constraint)' \
             build/vkcheck.log; then
             echo "DETECTED vk-check-public-usage"
         fi
@@ -160,6 +175,7 @@ mutate() {
     if [ -n "${only}" ] && [ "${only}" != "${id}" ]; then
         return
     fi
+    ran=$((ran + 1))
     prepare
     before="$(sha256sum "${WORK}/circuits/${file}")"
     perl -0pi -e "${expr}" "${WORK}/circuits/${file}"
@@ -261,7 +277,19 @@ mutate T14 src/input_note_and_nullifier.circom \
     's/component pathBits = Num2Bits\(depth\);/component pathBits = Num2Bits(depth + 1);/' noregen \
     "vk-check smt:s3b_input_note_leaf_index_range_u32/cvc5/goal smt:s3c_transact_leaf_index_range_u32/cvc5/goal" \
     "leaf index widened to 33 bits (2^32 nullifier aliasing)"
+mutate T15 src/input_note_and_nullifier.circom \
+    's/ownerPk\.inputs\[1\] <== sk;/ownerPk.inputs[1] <== blind_in;/' noregen \
+    "vk-check smt:s9a_input_note_opening/cvc5/goal smt:s9a_input_note_opening/z3/goal smt:s9f_transact_openings_and_domains/cvc5/goal" \
+    "owner_pk derived from blind_in instead of sk"
+mutate T16 src/transact.circom \
+    's/note1\.amount <== in_1;/note1.amount <== in_0;/' noregen \
+    "vk-check smt:s9e_transact_composition_wiring/cvc5/goal smt:s9e_transact_composition_wiring/z3/goal" \
+    "second input note opened with in_0 instead of in_1"
 
+if [ -n "${only}" ] && [ "${ran}" -eq 0 ]; then
+    note "FAIL: no mutation named ${only}"
+    exit 1
+fi
 if [ "${failures}" -ne 0 ]; then
     note "FAIL: ${failures} mutation(s) survived, did not apply, or missed an expected detector"
     exit 1

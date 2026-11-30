@@ -12,7 +12,7 @@
 // on them come from Transact(32). Strong mode covers every other wire of the
 // composed circuit (range bits, path bits, Poseidon state, inv_nf_diff,
 // extHashSquare). The reverse direction (public nf_i / cm_j -> in_i / out_j)
-// needs Poseidon injectivity and is discharged by picus/smt (cvc5 QF_UFFF).
+// needs Poseidon injectivity and is discharged by picus/smt (QF_UFLIA).
 pragma circom 2.2.3;
 
 include "../../src/transact.circom";

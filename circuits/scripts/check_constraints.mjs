@@ -13,8 +13,13 @@
 //   4. there are exactly 7 public inputs, 0 public outputs, and wires 1 to 7
 //      are main.root, main.nf_0, main.nf_1, main.cm_0, main.cm_1,
 //      main.packed_amounts, main.ext_hash in that order;
-//   5. every public input wire occurs in at least one constraint, and ext_hash
-//      occurs in both the A and the B side of one constraint (quadratic pin).
+//   5. every public input wire occurs in at least one constraint with a
+//      coefficient that is non-zero modulo r, and ext_hash has its quadratic
+//      pin: a constraint (c_a * ext_hash) * (c_b * ext_hash) = c_c * s with s
+//      a private wire and all three coefficients non-zero modulo r;
+//   6. no linear combination names the same wire twice (a cancelling pair
+//      such as (w, 1) + (w, r - 1) would otherwise count as a use of w) and
+//      every coefficient is canonical (< r).
 //
 // Prints the per-template breakdown from the harness builds and writes it to
 // build/constraints.json.
@@ -57,11 +62,24 @@ PUBLIC.forEach((name, i) => {
   check(got === `main.${name}`, `wire ${i + 1} is main.${name} (found ${got})`);
 });
 
-const usage = new Map(PUBLIC.map((_, i) => [i + 1, { any: 0, a: 0, b: 0, c: 0, quadratic: 0 }]));
+// Public inputs follow the public outputs in the wire order.
+const firstPublic = header.nPubOut + 1;
+const lastPublic = header.nPubOut + header.nPubIn;
+const usage = new Map(PUBLIC.map((_, i) => [firstPublic + i, { any: 0, a: 0, b: 0, c: 0, quadratic: 0, pin: 0 }]));
+const nonZero = (k) => k % R_BN254 !== 0n;
+// The wire of a one-term linear combination with a non-zero coefficient.
+const single = (lc) => (lc.length === 1 && nonZero(lc[0][1]) ? lc[0][0] : null);
+let duplicateWires = 0;
+let nonCanonical = 0;
 for (const [a, b, c] of r1cs.constraints) {
-  const inA = new Set(a.filter(([, k]) => k !== 0n).map(([w]) => w));
-  const inB = new Set(b.filter(([, k]) => k !== 0n).map(([w]) => w));
-  const inC = new Set(c.filter(([, k]) => k !== 0n).map(([w]) => w));
+  for (const lc of [a, b, c]) {
+    if (new Set(lc.map(([w]) => w)).size !== lc.length) duplicateWires++;
+    nonCanonical += lc.filter(([, k]) => k >= R_BN254).length;
+  }
+  const inA = new Set(a.filter(([, k]) => nonZero(k)).map(([w]) => w));
+  const inB = new Set(b.filter(([, k]) => nonZero(k)).map(([w]) => w));
+  const inC = new Set(c.filter(([, k]) => nonZero(k)).map(([w]) => w));
+  const square = single(c);
   for (const [w, u] of usage) {
     const sides = [inA.has(w), inB.has(w), inC.has(w)];
     if (sides.some(Boolean)) u.any++;
@@ -69,12 +87,19 @@ for (const [a, b, c] of r1cs.constraints) {
     if (sides[1]) u.b++;
     if (sides[2]) u.c++;
     if (sides[0] && sides[1]) u.quadratic++;
+    if (single(a) === w && single(b) === w && square !== null && square > lastPublic) u.pin++;
   }
 }
+check(duplicateWires === 0, `no linear combination names a wire twice (${duplicateWires} found)`);
+check(nonCanonical === 0, `every coefficient is canonical, below r (${nonCanonical} not)`);
 for (const [w, u] of usage) {
-  check(u.any > 0, `public input ${PUBLIC[w - 1]} occurs in ${u.any} constraint(s) (A ${u.a}, B ${u.b}, C ${u.c})`);
+  check(u.any > 0, `public input ${PUBLIC[w - firstPublic]} occurs in ${u.any} constraint(s) (A ${u.a}, B ${u.b}, C ${u.c})`);
 }
-check(usage.get(7).quadratic > 0, "ext_hash occurs on both A and B of a constraint (extHashSquare pin)");
+const ext = usage.get(lastPublic);
+check(
+  ext.pin > 0,
+  `ext_hash has an exact quadratic-pin constraint (c_a * ext_hash) * (c_b * ext_hash) = c_c * private wire (${ext.pin} found; ${ext.quadratic} with ext_hash on both A and B)`,
+);
 
 // Per-template breakdown from the harness builds.
 const harnesses = [
@@ -115,7 +140,7 @@ const report = {
   labels: header.nLabels,
   groth16_domain: domain,
   r1cs_sha256: sha256(r1csPath),
-  public_input_usage: Object.fromEntries([...usage].map(([w, u]) => [PUBLIC[w - 1], u])),
+  public_input_usage: Object.fromEntries([...usage].map(([w, u]) => [PUBLIC[w - firstPublic], u])),
   breakdown,
 };
 writeFileSync(join(root, "build", "constraints.json"), JSON.stringify(report, null, 2) + "\n");

@@ -7,9 +7,12 @@
 // show that the constraint system is not vacuous, and z3 model construction
 // for the large UF sanity files does not finish in reasonable time. Writes
 // <smt-dir>/results.tsv and exits non-zero on any unexpected or missing
-// answer.
+// answer. The number of obligations and of solver checks is pinned (EXPECTED
+// below), so a manifest that silently lost an obligation, a solver or a
+// sanity twin fails the gate.
 //
-// Usage: node run_smt.mjs <smt-dir> [--jobs N] [--timeout SECONDS]
+// Usage: node run_smt.mjs <smt-dir> [--quick] [--jobs N] [--timeout SECONDS]
+// --quick must match the flag given to gen_smt.mjs.
 // Solvers: $CVC5_BIN (default: cvc5 on PATH) and $Z3_BIN (default: z3).
 // With SOLVER_SCOPE_OK=1 and SOLVER_MEM_MAX set (run_picus.sh does both), every
 // solver call runs in its own `systemd-run --user --scope` with that
@@ -28,6 +31,12 @@ const opt = (flag, dflt) => {
 };
 const jobs = opt("--jobs", Math.max(1, Math.min(8, availableParallelism() - 1)));
 const timeout = opt("--timeout", 600);
+// Exact size of the full and the --quick gate: obligations in the manifest
+// and solver checks (one per goal and listed solver, plus one cvc5 sanity
+// check per obligation that owns a sanity twin). Keep in step with
+// EXPECTED_OBLIGATIONS in gen_smt.mjs.
+const QUICK = args.includes("--quick");
+const EXPECTED = QUICK ? { obligations: 71, checks: 176 } : { obligations: 327, checks: 688 };
 const BIN = { cvc5: process.env.CVC5_BIN ?? "cvc5", z3: process.env.Z3_BIN ?? "z3" };
 
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
@@ -98,11 +107,20 @@ writeFileSync(
   ["obligation\tkind\tsolver\texpected\tresult\tseconds", ...results.map((r) => `${r.name}\t${r.kind}\t${r.solver}\t${r.expect}\t${r.got}\t${r.secs.toFixed(3)}`)].join("\n") + "\n",
 );
 const bad = results.filter((r) => r.got !== r.expect);
+// Fail closed on a short manifest or task list. A generator self-check
+// failure already fails the run and legitimately changes the counts.
+let countFailure = false;
+if (genFailures.length === 0 && (manifest.length !== EXPECTED.obligations || results.length !== EXPECTED.checks)) {
+  countFailure = true;
+  console.log(
+    `FAIL: ran ${results.length} checks for ${manifest.length} obligations, expected exactly ${EXPECTED.checks} checks for ${EXPECTED.obligations} obligations${QUICK ? " (--quick)" : ""}`,
+  );
+}
 const steps = results.filter((r) => /_level\d\d$/.test(r.name));
 const maxStep = steps.reduce((m, r) => Math.max(m, r.secs), 0);
 console.log(`Merkle inductive steps: ${steps.length - steps.filter((r) => r.got !== r.expect).length} of ${steps.length} UNSAT (slowest ${maxStep.toFixed(2)}s)`);
 const total = results.reduce((s, r) => s + r.secs, 0);
-if (bad.length || genFailures.length) {
+if (bad.length || genFailures.length || countFailure) {
   console.log(`FAIL: ${bad.length} of ${results.length} SMT checks gave an unexpected answer; ${genFailures.length} obligation(s) failed generation`);
   process.exit(1);
 }

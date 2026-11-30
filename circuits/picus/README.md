@@ -9,12 +9,13 @@ This directory holds the under-constraint and statement-soundness gate for `tran
 | `smt/gen_smt.mjs` | Writes SMT-LIB obligations from the compiled R1CS and symbol files (dependency-free) |
 | `smt/run_smt.mjs` | Runs them: every goal must be `unsat`, every sanity twin `sat` |
 | `circomspect_gate.mjs`, `circomspect_reviewed.tsv` | Circomspect gate with a reviewed-warning allowlist (also run by `scripts/ci.sh`) |
-| `test_mutations.sh` | Anti-vacuity gate: 14 injected circuit bugs, each of which must make its expected checks fail |
+| `test_mutations.sh` | Anti-vacuity gate: 16 injected circuit bugs, each of which must make its expected checks fail |
 
 ```sh
 bash picus/run_picus.sh              # full gate
-bash picus/run_picus.sh --quick      # skip the two transact_io Picus runs and the Transact Merkle steps
-bash picus/test_mutations.sh         # control run plus 14 mutations (jobs 1, 8G cap per solver call)
+bash picus/run_picus.sh --quick      # skip the four transact_io Picus runs and the 256 Transact Merkle steps
+bash picus/test_mutations.sh         # control run plus 16 mutations (jobs 1, 8G cap per solver call)
+bash picus/test_mutations.sh --only T07   # rerun one mutation; other saved logs are kept
 node picus/circomspect_gate.mjs
 ```
 
@@ -22,7 +23,8 @@ Requirements: Racket, a Picus checkout (`PICUS_HOME`, default `/opt/dev/picus/Pi
 
 **Resource guards.**
 - `SOLVER_MEM_MAX` (for example `8G`; `test_mutations.sh` sets `8G`) runs every single Picus run and SMT solver call in its own `systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=${SOLVER_SWAP_MAX:-2G}`, so a runaway solver kills only itself. Without a working `systemd-run --user` (for example in CI), runs are uncapped, and the driver says so.
-- `PICUS_WALL_TIMEOUT` (default 600 s, `0` disables) bounds each Picus run.
+- `PICUS_WALL_TIMEOUT` (default 600 s, `0` disables) bounds each Picus run; a run that ignores the signal is killed 10 s later.
+- Counts are pinned. The driver requires exactly one result row per Picus target (28 rows, 27 gating; 24 with `--quick`), and the SMT generator and runner require exactly 327 obligations and 688 solver checks (71 and 176 with `--quick`). A missing row or obligation fails the gate.
 - Each `transact_io` Picus run executes alone, whatever `--jobs` is, because a single run can peak near 14 GiB.
 - A timeout or cap kill is never `safe`, and never counts as an expected mutation detector.
 
@@ -67,9 +69,13 @@ Every obligation is a goal file (negated property, must be `unsat`). Each obliga
 | `s5a` | `QF_UFLIA` | cvc5, z3 | `(cm_0, cm_1, is_terminal_exit)` determine `out_j` (and `pk_out_j`, `blind_out_j` when not exiting) |
 | `s5b` | `QF_UFLIA` | cvc5, z3 | `(root, nf, is_dummy)` determine `amount`, plus `dummy_nonce` (dummy) or `sk`, `blind_in`, `leaf_index` and all 32 path elements (real) |
 | `s5c` | `QF_UFLIA` | cvc5, z3 | `Transact(32)`, all 8 flag cases: the 7 public inputs determine every amount, every real-note opening and path, every dummy nonce and every non-exit output opening |
+| `s5d`, `s5e`, `s5f` | `QF_UFLIA` | cvc5, z3 | cross-flag: the public statement determines the flag case itself (`is_terminal_exit` from `cm_j`; `is_dummy` from `nf`; all three flags of `Transact(32)`), under the two ground assumptions of precondition 4 below |
 | `s6a` to `s6e` | `QF_UFLIA` | cvc5, z3 | statement rules: terminal exit zeroes outputs and commitments; otherwise `cm_j` is the Poseidon commitment of `(out_j, pk_out_j, blind_out_j)`; a dummy has `amount = 0` and the dummy nullifier; a real input is in the tree under `root` and uses the real nullifier |
 | `s7a` to `s7c` | `QF_FF` | cvc5 | the R1CS forces `is_dummy_0`, `is_dummy_1` and `is_terminal_exit` into `{0, 1}` |
 | `s8` | `QF_UFLIA` | cvc5, z3 | Merkle child order of Section 9 at every level (`bit = 0`: node left; `bit = 1`: node right) |
+| `s9a` to `s9c` | `QF_UFLIA` | cvc5, z3 | statement completeness per template: `owner_pk = Poseidon(2)([DOMAIN_PK, sk])`, `cm_in = Poseidon(4)([DOMAIN_CM, amount, owner_pk, blind_in])`, and every remaining `DOMAIN_*` first input (`nfReal`, `nfDummy`, `raw0`, `raw1`) |
+| `s9d` | `QF_UFLIA` | cvc5, z3 | `leaf_index = sum_k 2^k * merkle.path_bits[k]` exactly over Z |
+| `s9e` to `s9g` | `QF_UFLIA` | cvc5, z3 | `Transact(32)` composition: 104 wiring equalities (note amounts, `sk`, `root`, `nf_i`, output and `raw_j` amounts, `cm_j`, amounts ports, pin), both note openings and all `DOMAIN_*` inputs inside the composition, and `in_i`, `out_j` and the four commitment amount slots in `[0, 2^64)` |
 
 **Encoding.** In `QF_LIA` and `QF_UFLIA`, each wire is an integer in `[0, r)`. Each R1CS row is read modulo `r`, either as a plain equation (when the row's interval only allows a zero multiple of `r`) or as `sum = r * k` with a bounded integer `k`. A row that is affine in one boolean wire becomes a two-branch disjunction. Everything else is either dropped (only rows on the explicitly allowed signals `inv_nf_diff` and `extHashSquare`) or makes generation fail. Dropping rows is sound for every obligation here, because it only enlarges the solution set.
 
@@ -86,6 +92,13 @@ Every obligation is a goal file (negated property, must be `unsat`). Each obliga
    - `s2a` to `s2c` are on `AmountsAndConservation`.
    - In `s5c` and `s6e`, the range rows are replaced by the contract `(public_in, public_out, fee) = U_k(packed_amounts)`, which is the Picus result on `amounts_unpack_io`.
 
+4. *Cross-flag preconditions.*
+   - `s5a` to `s5c` fix the same flag values in both witness copies, so on their own they only show uniqueness within one flag case.
+   - `s5d` to `s5f` leave the flags free in both copies and prove that two witnesses of one public statement cannot disagree on a flag. They need two cryptographic assumptions beyond single-arity injectivity, asserted only on the ground Poseidon applications of the two copies:
+     - cross-arity claw-freeness: a real nullifier `Poseidon(4)(...)` never equals a dummy nullifier `Poseidon(2)(...)`;
+     - zero-preimage resistance: an output commitment `Poseidon(4)([DOMAIN_CM, ...])` is never `0`, the terminal-exit value of `cm_j`.
+   - Their sanity twins keep the assumptions, which shows that the assumptions are consistent with the system. Without the assumptions each goal is `sat`.
+
 **Merkle induction.** The real-input path obligations are split by level so they stay tractable.
 - The base case is `node[32] = root`.
 - Step `k` assumes `node[k + 1]` is equal in both copies and proves that `node[k]` and `path_elements[k]` are equal.
@@ -93,7 +106,7 @@ Every obligation is a goal file (negated property, must be `unsat`). Each obliga
 
 ## 3. Mutation Gate
 
-`test_mutations.sh` first checks that an unmutated copy passes every layer. It then injects 14 bugs:
+`test_mutations.sh` first checks that an unmutated copy passes every layer. It then injects 16 bugs:
 - booleanity removed;
 - a 64-bit range check removed;
 - the `packed_amounts` constraint removed;
@@ -107,8 +120,12 @@ Every obligation is a goal file (negated property, must be `unsat`). Each obliga
 - `sk` zeroed;
 - the Merkle selector broken;
 - the root check removed;
-- the leaf index widened to 33 bits.
+- the leaf index widened to 33 bits;
+- `owner_pk` derived from `blind_in` instead of `sk`;
+- the second input note opened with `in_0` instead of `in_1`.
 
-Each must make its listed primary detectors fail with a genuine result: a Picus `UNSAFE`, an SMT `sat`, Circomspect, or `vk-check` against the committed key. For the pin mutation, the detector is the R1CS-level check that `ext_hash` occurs on both A and B of one constraint (tag `vk-check-public-usage`).
+Each must make its listed primary detectors fail with a genuine result: a Picus `UNSAFE`, an SMT `sat`, Circomspect, or `vk-check` against the committed key. For the pin mutation, the detector is the R1CS-level check that `ext_hash` has its exact quadratic-pin constraint (tag `vk-check-public-usage`). For the last two, which no uniqueness check sees, the detectors are the statement-completeness goals `s9a`, `s9f` and `s9e`.
+
+A full run starts from an empty `build/mutations/`. `--only ID` clears only `build/mutations/ID` and appends to `summary.log`.
 
 The regenerated-key layer is informational. `snarkjs groth16 setup` appends one padding row per public input, so `vk.ic[7]` stays non-zero even when `ext_hash` occurs in no circuit constraint. Picus timeouts and memory-cap kills are tagged `picus-nonsafe:`, and SMT timeouts `smt-nonanswer:`. They fail the gate but never satisfy an expected detector. Per-mutation logs go to `build/mutations/`.

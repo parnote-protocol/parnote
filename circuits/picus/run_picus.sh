@@ -33,7 +33,8 @@
 #   SOLVER_SWAP_MAX  swap cap for the same scopes (default 2G)
 #   PICUS_WALL_TIMEOUT  wall-clock limit in seconds for one Picus run
 #               (default 600; 0 disables). A run that hits it is recorded as
-#               "timeout", which is never "safe". The slowest gating run
+#               "timeout", which is never "safe"; a run that ignores the
+#               TERM signal is killed 10 s later. The slowest gating run
 #               (transact_io) takes about 135 s.
 # The Picus solver wrappers (${PICUS_HOME}/solvers/cvc5, .../z3) call `cvc5`
 # and `z3` from PATH, so both directories are prepended to PATH.
@@ -92,7 +93,7 @@ export SOLVER_SCOPE_OK SOLVER_MEM_MAX SOLVER_SWAP_MAX
 PICUS_WALL_TIMEOUT="${PICUS_WALL_TIMEOUT:-600}"
 capped() {
     if [ "${PICUS_WALL_TIMEOUT}" != 0 ]; then
-        set -- timeout "${PICUS_WALL_TIMEOUT}" "$@"
+        set -- timeout --kill-after=10s "${PICUS_WALL_TIMEOUT}" "$@"
     fi
     if [ "${SOLVER_SCOPE_OK}" = 1 ]; then
         systemd-run --user --scope --quiet -p "MemoryMax=${SOLVER_MEM_MAX}" -p "MemorySwapMax=${SOLVER_SWAP_MAX}" -- "$@"
@@ -132,7 +133,7 @@ if [ "${do_smt}" -eq 1 ]; then
     # manifest (run_smt.mjs reports it); the remaining obligations still run.
     node picus/smt/gen_smt.mjs "${OUT}/r1cs" "${OUT}/smt" $( [ "${quick}" -eq 1 ] && echo --quick ) || status=1
     if [ -f "${OUT}/smt/manifest.json" ]; then
-        node picus/smt/run_smt.mjs "${OUT}/smt" --jobs "${jobs}" --timeout 600 || status=1
+        node picus/smt/run_smt.mjs "${OUT}/smt" $( [ "${quick}" -eq 1 ] && echo --quick ) --jobs "${jobs}" --timeout 600 || status=1
     else
         echo "FAIL: SMT generation produced no manifest"
         status=1
@@ -148,7 +149,9 @@ if [ "${do_picus}" -eq 1 ]; then
     # is unique in the composition. Picus alone cannot redo that one
     # field-inverse query inside the full 2 x 19,467-row system in time.
     inv="$(awk -F, '$4 == "main.t.distinct.inv_nf_diff" {print $2}' "${OUT}/r1cs/transact_io.sym")"
-    [ -n "${inv}" ] || { echo "FAIL: inv_nf_diff wire not found in transact_io.sym" >&2; exit 1; }
+    # Exactly one positive decimal wire index, or the precondition file would
+    # be malformed (or name wire 0, the constant).
+    [[ "${inv}" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: inv_nf_diff wire not found (or not unique) in transact_io.sym: '${inv}'" >&2; exit 1; }
     printf '[["unique", %s]]\n' "${inv}" > "${OUT}/transact_io.precondition.json"
 
     # name | r1cs | mode | solver | gating | extra Picus flags
@@ -203,14 +206,15 @@ if [ "${do_picus}" -eq 1 ]; then
             9) verdict="UNSAFE" ;;
             0) verdict="unknown" ;;
             124) verdict="timeout(${PICUS_WALL_TIMEOUT}s)" ;;
-            137 | 143) verdict="killed(signal $((code - 128)); memory cap if capped)" ;;
+            137 | 143) verdict="killed(signal $((code - 128)); memory cap, or wall-clock limit after the 10 s grace)" ;;
             *) verdict="error(${code})" ;;
         esac
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${name}" "${mode}" "${solver}" "${gating}" "${verdict}" "${secs}" \
-            >> "${OUT}/picus_results.tsv"
+            >> "${OUT}/picus_results.rows"
     }
 
-    printf 'target\tmode\tsolver\tgating\tresult\tseconds\n' > "${OUT}/picus_results.tsv"
+    # Rows are collected without the header, which is added after the sort.
+    : > "${OUT}/picus_results.rows"
     # Memory safeguard: a transact_io Picus run can peak near 14 GiB, so each
     # one runs alone (after draining the pool), whatever --jobs is.
     running=0
@@ -231,8 +235,27 @@ if [ "${do_picus}" -eq 1 ]; then
     done
     wait
 
-    { head -1 "${OUT}/picus_results.tsv"; tail -n +2 "${OUT}/picus_results.tsv" | sort; } > "${OUT}/picus_results.sorted"
-    mv "${OUT}/picus_results.sorted" "${OUT}/picus_results.tsv"
+    {
+        printf 'target\tmode\tsolver\tgating\tresult\tseconds\n'
+        LC_ALL=C sort "${OUT}/picus_results.rows"
+    } > "${OUT}/picus_results.tsv"
+    rm -f "${OUT}/picus_results.rows"
+    # Fail closed on a missing or duplicated row: exactly one result row per
+    # target (24 with --quick, 28 otherwise, 27 of them gating).
+    rows="$(tail -n +2 "${OUT}/picus_results.tsv" | wc -l | tr -d ' ')"
+    if [ "${rows}" -ne "${#targets[@]}" ]; then
+        echo "FAIL: picus_results.tsv has ${rows} result rows, expected exactly ${#targets[@]}"
+        status=1
+    fi
+    for t in "${targets[@]}"; do
+        IFS='|' read -r name r1cs mode solver gating extra <<< "${t}"
+        n="$(awk -F'\t' -v n="${name}" -v m="${mode}" -v s="${solver}" -v g="${gating}" \
+            'NR > 1 && $1 == n && $2 == m && $3 == s && $4 == g {c++} END {print c + 0}' "${OUT}/picus_results.tsv")"
+        if [ "${n}" -ne 1 ]; then
+            echo "FAIL: picus_results.tsv has ${n} rows for ${name} ${mode} ${solver} (expected 1)"
+            status=1
+        fi
+    done
     while IFS=$'\t' read -r name mode solver gating verdict secs; do
         [ "${name}" = "target" ] && continue
         if [ "${gating}" = "gate" ] && [ "${verdict}" != "safe" ]; then

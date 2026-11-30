@@ -3,7 +3,10 @@
 # Circuits gate: Poseidon constants regeneration, warning-free circom build,
 # hard < 2^15 constraint budget, differential vectors and witness tests,
 # Circomspect (reviewed warnings only) and verifying-key non-degeneracy.
-# circom is pinned to the commit of tag v2.2.3, circomspect to 0.9.0.
+# circom is pinned to the commit of tag v2.2.3, circomspect to 0.9.0. The
+# actions are pinned to the commits of their v4.4.0 tags. vk-check is a Rust
+# `edition = "2024"` crate, so the job installs the current stable toolchain
+# and fails early unless it is at least 1.85.
 name: circuits
 
 on:
@@ -28,10 +31,18 @@ jobs:
       run:
         working-directory: circuits
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - name: Rust toolchain (edition 2024 needs rustc >= 1.85)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+          minor="$(rustc --version | sed -E 's/^rustc 1\.([0-9]+)\..*/\1/')"
+          [ "${minor}" -ge 85 ] || { echo "FAIL: rustc >= 1.85 required for edition 2024"; exit 1; }
       - name: Install circom 2.2.3 (pinned commit)
         run: cargo install --locked --git https://github.com/iden3/circom --rev ad44e915a12bb047b05745c2884aad9cc8326bc6 circom
       - name: Install circomspect 0.9.0

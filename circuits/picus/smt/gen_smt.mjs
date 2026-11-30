@@ -11,13 +11,18 @@
 //
 // Theories:
 //   QF_FF   (cvc5)        algebraic facts over F_r (booleanity, nf_0 != nf_1)
-//   QF_UFFF (cvc5)        reverse (statement -> witness) uniqueness with each
-//                         Poseidon instance abstracted as an injective
-//                         uninterpreted function (handoff precondition (a))
+//   QF_UFLIA (cvc5 and z3) reverse (statement -> witness) uniqueness and
+//                         statement wiring, with each Poseidon instance
+//                         abstracted as an injective uninterpreted function
+//                         (handoff precondition (a))
 //   QF_LIA  (cvc5 and z3) integer facts: ranges, packing and conservation
 //                         over Z, with every R1CS row read modulo r
 //
-// Usage: node gen_smt.mjs <r1cs-dir> <out-dir>
+// The number of obligations is pinned (EXPECTED_OBLIGATIONS below, and again
+// in run_smt.mjs together with the number of solver checks), so an obligation
+// that silently disappears fails the gate.
+//
+// Usage: node gen_smt.mjs <r1cs-dir> <out-dir> [--quick]
 // <r1cs-dir> must contain <harness>.r1cs and <harness>.sym for the harnesses
 // named below, compiled with --O0 (the run_picus.sh driver does this).
 
@@ -30,11 +35,14 @@ const [r1csDir, outDir, ...flagArgs] = process.argv.slice(2);
 // per-level argument is still checked on InputNoteAndNullifier(32)).
 const QUICK = flagArgs.includes("--quick");
 if (!r1csDir || !outDir) {
-  console.error("usage: node gen_smt.mjs <r1cs-dir> <out-dir>");
+  console.error("usage: node gen_smt.mjs <r1cs-dir> <out-dir> [--quick]");
   process.exit(2);
 }
 mkdirSync(outDir, { recursive: true });
 const manifest = [];
+// Exact number of obligations of the full and the --quick gate. Update both
+// here and in run_smt.mjs when an obligation is added or removed on purpose.
+const EXPECTED_OBLIGATIONS = QUICK ? 71 : 327;
 
 // A failed structural self-check aborts only the obligation being built; it
 // is recorded in the manifest (run_smt.mjs reports it as a failure) and the
@@ -177,9 +185,20 @@ function liaSystem(model, prefix = "w") {
 // inductive step adds only a hypothesis x_w = y_w, which the identical-copy
 // model of the base sanity check already satisfies). `sanityBody` replaces
 // the body in the sanity file: for a two-copy query it is the single copy x,
-// which is satisfiable exactly when the two-copy system is (take y = x).
-function emit(name, solvers, prelude, body, goal, note, { hypotheses = [], sanityOf = null, sanityBody = null } = {}) {
-  const hyp = hypotheses.length ? ["; inductive hypothesis", ...hypotheses.map((h) => `(assert ${h})`)] : [];
+// which is satisfiable exactly when the two-copy system is (take y = x). A
+// caller that adds assumptions (the cross-flag obligations S5d to S5f) passes
+// a `sanityBody` that contains them, so the sanity twin also shows that the
+// assumptions are consistent with the system.
+function emit(
+  name,
+  solvers,
+  prelude,
+  body,
+  goal,
+  note,
+  { hypotheses = [], hypothesisLabel = "inductive hypothesis", sanityOf = null, sanityBody = null } = {},
+) {
+  const hyp = hypotheses.length ? [`; ${hypothesisLabel}`, ...hypotheses.map((h) => `(assert ${h})`)] : [];
   const goalText = [...prelude, ...body, ...hyp, "; goal (negated property)", `(assert ${goal})`, "(check-sat)", ""].join("\n");
   writeFileSync(join(outDir, `${name}.goal.smt2`), goalText);
   if (sanityOf === null) {
@@ -576,6 +595,27 @@ function reverseQueryImpl(spec) {
   body.push("; ---- shared public statement");
   for (const w of shared) body.push(`(assert (= x${w} y${w}))`);
 
+  if (spec.crossFn) {
+    // Cross-flag obligation: the two copies share the public statement and
+    // the flags are free in both. Under the stated ground assumptions on the
+    // Poseidon applications that occur in the two copies, the copies cannot
+    // disagree on a flag. `app(copy, prefix)` is the uninterpreted
+    // application P_n(inputs) of one Poseidon instance in one copy.
+    const v = (copy, name) => `${copy}${m.wire(name)}`;
+    const app = (copy, prefix) => {
+      const inst = posIn.find((x) => x.prefix === prefix) ?? fail(`${spec.harness}: no Poseidon instance ${prefix}`);
+      const args = range(inst.nInputs).map((k) => `${copy}${m.wire(`${prefix}.inputs[${k}]`)}`);
+      return `(P${inst.nInputs} ${args.join(" ")})`;
+    };
+    const { assumptions, goal } = spec.crossFn(v, app);
+    emit(spec.name, ["cvc5", "z3"], ["(set-logic QF_UFLIA)"], body, goal, spec.note, {
+      hypotheses: assumptions,
+      hypothesisLabel: "cryptographic assumptions on ground Poseidon applications",
+      sanityBody: [...body, ...assumptions.map((h) => `(assert ${h})`)],
+    });
+    return;
+  }
+
   const differs = (ws) => `(or ${ws.map((w) => `(not (= x${w} y${w}))`).join(" ")})`;
   const prelude = ["(set-logic QF_UFLIA)"];
   // Base obligation: every non-path target plus each Merkle root.
@@ -821,6 +861,228 @@ reverseQuery({
 });
 
 // ---------------------------------------------------------------------------
+// S5d to S5f. Cross-flag reverse uniqueness (two copies, QF_UFLIA). S5a to
+// S5c fix the same flag values in both copies, so they show that the public
+// statement determines the witness within one flag case. These obligations
+// show that it also determines the flag case: two witnesses for the same
+// public statement cannot disagree on is_dummy or is_terminal_exit. That
+// needs two cryptographic assumptions beyond single-arity injectivity, which
+// are asserted only on the ground Poseidon applications of the two copies:
+//   * cross-arity claw-freeness: a real nullifier Poseidon(4)(...) never
+//     equals a dummy nullifier Poseidon(2)(...);
+//   * zero-preimage resistance: an output commitment Poseidon(4)(...) is
+//     never 0 (the terminal-exit value of cm_j).
+// The sanity twin keeps the assumptions, so it shows they are consistent.
+const clawFree = (app, real, dummy) =>
+  ["x", "y"].flatMap((a) => ["x", "y"].filter((b) => b !== a).map((b) => `(not (= ${app(a, real)} ${app(b, dummy)}))`));
+const nonZero = (app, prefixes) => ["x", "y"].flatMap((c) => prefixes.map((q) => `(not (= ${app(c, q)} 0))`));
+const flagsDiffer = (v, flags) => `(or ${flags.map((f) => `(not (= ${v("x", f)} ${v("y", f)}))`).join(" ")})`;
+
+reverseQuery({
+  name: "s5d_outputs_exit_flag_determined",
+  harness: "outputs_or_terminal_exit",
+  poseidonRows: POSEIDON_ROWS_O0,
+  shared: ["main.cm_0", "main.cm_1"],
+  flags: {},
+  extraWires: ["main.is_terminal_exit"],
+  crossFn: (v, app) => ({
+    assumptions: nonZero(app, ["main.raw0", "main.raw1"]),
+    goal: flagsDiffer(v, ["main.is_terminal_exit"]),
+  }),
+  note: "(cm_0, cm_1) determine is_terminal_exit, assuming Poseidon(4)([DOMAIN_CM, ...]) != 0",
+});
+reverseQuery({
+  name: "s5e_input_note_dummy_flag_determined",
+  harness: "input_note_and_nullifier",
+  poseidonRows: POSEIDON_ROWS_O0,
+  shared: ["main.root", "main.nf"],
+  flags: {},
+  extraWires: ["main.is_dummy"],
+  crossFn: (v, app) => ({
+    assumptions: clawFree(app, "main.nfReal", "main.nfDummy"),
+    goal: flagsDiffer(v, ["main.is_dummy"]),
+  }),
+  note: "(root, nf) determine is_dummy, assuming Poseidon(4) real nullifier != Poseidon(2) dummy nullifier",
+});
+const TRANSACT_FLAGS = ["main.is_dummy_0", "main.is_dummy_1", "main.is_terminal_exit"];
+reverseQuery({
+  name: "s5f_transact_flags_determined",
+  harness: "transact",
+  poseidonRows: POSEIDON_ROWS_O0,
+  amountsPrefix: "main.amounts",
+  allowDrop: TRANSACT_DROP,
+  shared: PUBLIC,
+  flags: {},
+  extraWires: TRANSACT_FLAGS,
+  crossFn: (v, app) => ({
+    assumptions: [
+      ...clawFree(app, "main.note0.nfReal", "main.note0.nfDummy"),
+      ...clawFree(app, "main.note1.nfReal", "main.note1.nfDummy"),
+      ...nonZero(app, ["main.outputs.raw0", "main.outputs.raw1"]),
+    ],
+    goal: flagsDiffer(v, TRANSACT_FLAGS),
+  }),
+  note: "Transact(32): the 7 public inputs determine (is_dummy_0, is_dummy_1, is_terminal_exit), assuming cross-arity claw-freeness and non-zero commitments",
+});
+
+// ---------------------------------------------------------------------------
+// S9. Statement completeness (single copy, QF_UFLIA, cvc5 and z3): every
+// Poseidon input slot and every composition wire carries exactly the signal
+// that PROTOCOL_POOL.md Section 13 names. Each goal is a disjunction of
+// negated equalities over wiring and constant rows, so the queries are linear.
+// `pairs` lists [signal, signal-or-constant]; constants are field elements.
+function wiringQuery(spec, pairs) {
+  const names = pairs.flatMap(([a, b]) => (typeof b === "bigint" ? [a] : [a, b]));
+  reverseQuery({
+    poseidonRows: POSEIDON_ROWS_O0,
+    copies: ["x"],
+    shared: [],
+    flags: {},
+    ...spec,
+    extraWires: [...new Set(names)],
+    goalFn: (v) => `(or ${pairs.map(([a, b]) => `(not (= ${v(a)} ${typeof b === "bigint" ? b : v(b)}))`).join(" ")})`,
+  });
+}
+
+// Domain constants of src/domains.circom (PROTOCOL_POOL.md Section 2.1),
+// repeated here on purpose: the R1CS must carry exactly these values.
+const DOMAIN = {
+  PK: 0x0a26de9b0583d82a014c735ac7749ad55efd13175617104535a1d8864aa07b6dn,
+  CM: 0x197494764bb6f3160153a280eab1a7c17a3cf5f06e0b9a735bf161144fc3a4bfn,
+  REAL_NF: 0x0caf0f897f6c46be77eb478c21a99eb44f7a91e8fe922f57bd2e56cb19c63b0dn,
+  DUMMY_NF: 0x115667e0bcf0d5ece134783825d31c2778e99be37bf8aa19366f0caf8f0ca047n,
+};
+// Note opening of one InputNoteAndNullifier instance `n`.
+const openingPairs = (n) => [
+  [`${n}.ownerPk.inputs[0]`, DOMAIN.PK],
+  [`${n}.ownerPk.inputs[1]`, `${n}.sk`],
+  [`${n}.cmIn.inputs[0]`, DOMAIN.CM],
+  [`${n}.cmIn.inputs[1]`, `${n}.amount`],
+  [`${n}.cmIn.inputs[2]`, `${n}.ownerPk.out`],
+  [`${n}.cmIn.inputs[3]`, `${n}.blind_in`],
+];
+const nullifierDomainPairs = (n) => [
+  [`${n}.nfReal.inputs[0]`, DOMAIN.REAL_NF],
+  [`${n}.nfDummy.inputs[0]`, DOMAIN.DUMMY_NF],
+];
+const outputDomainPairs = (o) => [
+  [`${o}.raw0.inputs[0]`, DOMAIN.CM],
+  [`${o}.raw1.inputs[0]`, DOMAIN.CM],
+];
+
+wiringQuery(
+  {
+    name: "s9a_input_note_opening",
+    harness: "input_note_and_nullifier",
+    note: "owner_pk = Poseidon(2)([DOMAIN_PK, sk]) and cm_in = Poseidon(4)([DOMAIN_CM, amount, owner_pk, blind_in]): every input slot is wired to that signal",
+  },
+  openingPairs("main"),
+);
+wiringQuery(
+  {
+    name: "s9b_input_note_nullifier_domains",
+    harness: "input_note_and_nullifier",
+    note: "nfReal.inputs[0] = DOMAIN_REAL_NF and nfDummy.inputs[0] = DOMAIN_DUMMY_NF",
+  },
+  nullifierDomainPairs("main"),
+);
+wiringQuery(
+  {
+    name: "s9c_outputs_commitment_domains",
+    harness: "outputs_or_terminal_exit",
+    note: "raw0.inputs[0] = raw1.inputs[0] = DOMAIN_CM",
+  },
+  outputDomainPairs("main"),
+);
+// Leaf-index recomposition: the Num2Bits(32) recomposition row is kept.
+reverseQuery({
+  name: "s9d_input_note_leaf_index_recomposition",
+  harness: "input_note_and_nullifier",
+  poseidonRows: POSEIDON_ROWS_O0,
+  copies: ["x"],
+  shared: [],
+  flags: {},
+  keepRecomp: true,
+  extraWires: ["main.leaf_index", ...range(DEPTH).map((k) => `main.merkle.path_bits[${k}]`)],
+  goalFn: (v) =>
+    `(not (= ${v("main.leaf_index")} (+ ${range(DEPTH)
+      .map((k) => `(* ${1n << BigInt(k)} ${v(`main.merkle.path_bits[${k}]`)})`)
+      .join(" ")})))`,
+  note: "leaf_index = sum_k 2^k * merkle.path_bits[k] exactly over Z (the Merkle path bits are the bits of the nullifier leaf index)",
+});
+// Transact(32) composition wiring: every sub-template port carries the
+// top-level signal of the same role, and the public nullifiers and
+// commitments are the sub-template outputs.
+const compositionPairs = [
+  ...["in_0", "in_1", "out_0", "out_1", "public_in", "public_out", "fee", "packed_amounts"].map((s) => [`main.amounts.${s}`, `main.${s}`]),
+  ...[0, 1].flatMap((i) => [
+    [`main.note${i}.root`, "main.root"],
+    [`main.note${i}.amount`, `main.in_${i}`],
+    [`main.note${i}.sk`, `main.sk_${i}`],
+    [`main.note${i}.blind_in`, `main.blind_in_${i}`],
+    [`main.note${i}.leaf_index`, `main.leaf_index_${i}`],
+    [`main.note${i}.is_dummy`, `main.is_dummy_${i}`],
+    [`main.note${i}.dummy_nonce`, `main.dummy_nonce_${i}`],
+    [`main.note${i}.nf`, `main.nf_${i}`],
+    [`main.note${i}.cmIn.inputs[1]`, `main.in_${i}`],
+    [`main.distinct.nf_${i}`, `main.nf_${i}`],
+    [`main.outputs.out_${i}`, `main.out_${i}`],
+    [`main.outputs.pk_out_${i}`, `main.pk_out_${i}`],
+    [`main.outputs.blind_out_${i}`, `main.blind_out_${i}`],
+    [`main.outputs.cm_${i}`, `main.cm_${i}`],
+    [`main.outputs.raw${i}.inputs[1]`, `main.out_${i}`],
+    ...range(DEPTH).map((k) => [`main.note${i}.path_elements[${k}]`, `main.path_elements_${i}[${k}]`]),
+  ]),
+  ["main.outputs.is_terminal_exit", "main.is_terminal_exit"],
+  ["main.pin.ext_hash", "main.ext_hash"],
+];
+wiringQuery(
+  {
+    name: "s9e_transact_composition_wiring",
+    harness: "transact",
+    amountsPrefix: "main.amounts",
+    allowDrop: TRANSACT_DROP,
+    note: `Transact(32) composition: ${compositionPairs.length} wiring equalities (note_i amount, sk, root, nf_i, outputs and raw_j amounts, cm_j, amounts ports, pin)`,
+  },
+  compositionPairs,
+);
+wiringQuery(
+  {
+    name: "s9f_transact_openings_and_domains",
+    harness: "transact",
+    amountsPrefix: "main.amounts",
+    allowDrop: TRANSACT_DROP,
+    note: "Transact(32): both note openings and every DOMAIN_* first input (ownerPk, cmIn, nfReal, nfDummy, raw0, raw1) inside the composition",
+  },
+  [...[0, 1].flatMap((i) => [...openingPairs(`main.note${i}`), ...nullifierDomainPairs(`main.note${i}`)]), ...outputDomainPairs("main.outputs")],
+);
+// Note-amount ranges at composition: the AmountsAndConservation range rows
+// are kept here (no unpack contract), with their recomposition rows.
+const NOTE_AMOUNTS = [
+  "main.in_0",
+  "main.in_1",
+  "main.out_0",
+  "main.out_1",
+  "main.note0.cmIn.inputs[1]",
+  "main.note1.cmIn.inputs[1]",
+  "main.outputs.raw0.inputs[1]",
+  "main.outputs.raw1.inputs[1]",
+];
+reverseQuery({
+  name: "s9g_transact_note_amount_range_u64",
+  harness: "transact",
+  poseidonRows: POSEIDON_ROWS_O0,
+  allowDrop: TRANSACT_DROP,
+  copies: ["x"],
+  shared: [],
+  flags: {},
+  keepRecomp: true,
+  extraWires: NOTE_AMOUNTS,
+  goalFn: (v) => `(or ${NOTE_AMOUNTS.map((s) => `(>= ${v(s)} ${1n << 64n})`).join(" ")})`,
+  note: "Transact(32): in_0, in_1, out_0, out_1 and the amount slots of all four note commitments lie in [0, 2^64) at composition",
+});
+
+// ---------------------------------------------------------------------------
 // S7. Flag booleanity (QF_FF, cvc5): the R1CS alone forces each flag into
 // {0, 1}. Only the rows that touch the flag (closed under wiring equalities)
 // are kept; dropping the others is sound for an UNSAT result.
@@ -869,6 +1131,10 @@ writeFileSync(join(outDir, "manifest.json"), `${JSON.stringify(manifest, null, 2
 const sanity = manifest.filter((x) => x.sanity === x.name).length;
 if (genErrors.length) {
   console.log(`FAIL: ${genErrors.length} obligation(s) failed their structural self-check: ${genErrors.join(", ")}`);
+  process.exit(1);
+}
+if (manifest.length !== EXPECTED_OBLIGATIONS) {
+  console.log(`FAIL: generated ${manifest.length} obligations, expected exactly ${EXPECTED_OBLIGATIONS}${QUICK ? " (--quick)" : ""}`);
   process.exit(1);
 }
 console.log(`OK: wrote ${manifest.length} obligations (${manifest.length} goal + ${sanity} sanity SMT files) to ${outDir}`);

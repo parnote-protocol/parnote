@@ -25,7 +25,7 @@ The Parnote v3 `transact` circuit: a depth-32, `2-in-2-out` JoinSplit over BN254
 | `scripts/` | Build, constraint budget gate, constants generator, mutation smoke check, CI entry point |
 | `test/` | Differential vector tests, positive and negative witness tests, harness circuits |
 | `picus/` | Formal gate: Picus targets, R1CS-derived SMT obligations, Circomspect gate, mutation gate (see [`picus/README.md`](picus/README.md)) |
-| `vk-check/` | Isolated Rust crate (`edition = "2024"`): verifying-key non-degeneracy (all 8 `IC` points) and R1CS budget gate |
+| `vk-check/` | Isolated Rust crate (`edition = "2024"`, Rust `>= 1.85`): verifying-key non-degeneracy (all 8 `IC` points), R1CS-level public-input usage and exact `ext_hash` quadratic pin, and R1CS budget gate |
 | `keys/devnet_test_only/` | `DEVNET_TEST_ONLY` Groth16 verifying key and its provenance (not for mainnet) |
 
 ## 2. Statement
@@ -60,7 +60,7 @@ Bit-for-bit agreement with `sol_poseidon` (`Parameters::Bn254X5`) is established
 | `ExtHashQuadraticPin` | 1 |
 | **`Transact(32)` total** = 448 + 2 x 8,810 + 1 + 593 + 1 | **18,663** |
 
-`vk-check/` repeats the budget checks on the committed verifying key: `num_constraints = 18,663 < 32,768` and Groth16 domain `18,671 <= 32,768`. It also requires `vk.ic[j] != G1::zero()` for all 8 `IC` points.
+`vk-check/` repeats the budget checks on the committed verifying key: `num_constraints = 18,663 < 32,768` and Groth16 domain `18,671 <= 32,768`. It also requires `vk.ic[j] != G1::zero()` for all 8 `IC` points and, on the R1CS itself, that every public input occurs in a constraint and that `ext_hash` has its exact quadratic-pin constraint.
 
 `scripts/check_constraints.mjs` fails the build unless `num_constraints < 32,768`, the Groth16 setup domain (`constraints + public inputs + 1`) fits `2^15`, wires 1 to 7 are the seven public inputs in order, every public input occurs in a constraint, and `ext_hash` occurs on both the A and the B side of a constraint.
 
@@ -73,7 +73,7 @@ npm run check:constraints   # hard < 2^15 budget gate
 npm test                    # differential vectors, positive and negative witness tests
 bash scripts/mutation_smoke.sh   # 15 circuit mutations, each must be killed
 bash picus/run_picus.sh          # Picus + SMT formal gate (needs Racket, Picus, cvc5, z3)
-bash picus/test_mutations.sh     # 14 mutations, each must fail its expected formal checks
+bash picus/test_mutations.sh     # 16 mutations, each must fail its expected formal checks
 ```
 
 Build outputs go to `build/` and `vk-check/target/`, and are never committed (see [`.gitignore`](.gitignore)).

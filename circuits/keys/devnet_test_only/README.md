@@ -25,7 +25,7 @@ The public Hermez `powersOfTau28_hez_final_15.ptau` mirrors returned HTTP 403 wh
 - `alpha`, `beta`, `gamma` and `delta` are valid non-identity points;
 - `delta != gamma`, which shows that a phase-2 contribution was applied;
 - `vk_alphabeta_12 = e(alpha, beta)`;
-- every public input occurs with a non-zero coefficient in a circuit constraint, and `ext_hash` occurs on both A and B of the same constraint (the quadratic pin survived `--O2`). The `IC` check alone cannot show this, because `snarkjs groth16 setup` appends one padding row per public input, which keeps every `IC` point non-zero even for an unused input;
+- every public input occurs with a non-zero coefficient in a circuit constraint, and `ext_hash` has a constraint of the exact shape `(c_a * ext_hash) * (c_b * ext_hash) = c_c * s` with `s` a private wire (the quadratic pin survived `--O2`). Coefficients must be canonical and a linear combination may not name a wire twice. The `IC` check alone cannot show this, because `snarkjs groth16 setup` appends one padding row per public input, which keeps every `IC` point non-zero even for an unused input;
 - `num_constraints = 18,663 < 32,768`;
 - Groth16 domain `18,671 <= 32,768`;
 - the R1CS SHA-256 matches the pinned source.
