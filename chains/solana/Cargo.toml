@@ -1,0 +1,47 @@
+# Parnote v3 Solana programs: an isolated SBPF Cargo workspace.
+#
+# This workspace is intentionally separate from the host-side `sdk/` crates
+# (arkworks 0.6) and from the host-only `spec/` crates, so that SBPF dependency
+# resolution can never be influenced by them.
+
+[workspace]
+resolver = "3"
+members = ["parnote-cpi", "parnote-pool", "parnote-pool/program"]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# On-chain dependencies (SBPF and host).
+pinocchio = { version = "=0.12.0", default-features = false, features = ["cpi", "copy", "sha2"] }
+solana-sha256-hasher = { version = "=3.1.0", features = ["sha2"] }
+parnote-cpi = { path = "parnote-cpi" }
+parnote-pool = { path = "parnote-pool" }
+
+# Host-only dependencies: the validator's own reference implementations of the
+# syscalls used on chain, so the same code paths are testable off chain.
+solana-address = { version = "=2.9.1", default-features = false, features = ["curve25519"] }
+solana-bn254 = "=3.2.1"
+solana-poseidon = "=5.0.1"
+
+# Test-only dependencies.
+serde_json = "1.0.154"
+parnote-spec-ref-state-machine = { path = "../../spec/ref-state-machine" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(target_os, values("solana"))',
+    'cfg(parnote_vk_blocklist_selftest, values("exact", "delta", "generator"))',
+] }
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = 3

@@ -1,0 +1,24 @@
+[package]
+name = "parnote-pool-program"
+description = "Parnote v3 parnote-pool deployable SBPFv3 program (Pinocchio entrypoint only; all logic is in the parnote-pool crate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# Embed the DEVNET_TEST_ONLY verifying key. NEVER enable for a mainnet build.
+devnet-test-vk = ["parnote-pool/devnet-test-vk"]
+
+[dependencies]
+parnote-cpi = { workspace = true }
+parnote-pool = { workspace = true }
+pinocchio = { workspace = true }
+
+[lints]
+workspace = true

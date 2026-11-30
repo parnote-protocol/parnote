@@ -1,0 +1,35 @@
+[package]
+name = "parnote-pool"
+description = "Parnote v3 shielded native SOL pool (PROTOCOL_POOL.md): Pinocchio SBPFv3 program, deployed --final"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+# Embed the DEVNET_TEST_ONLY Groth16 verifying key (Devnet, LiteSVM, tests).
+# NEVER enable for a mainnet build: without this feature the build embeds the
+# Phase 5 ceremony key and rejects the devnet key at compile time.
+devnet-test-vk = []
+
+[dependencies]
+parnote-cpi = { workspace = true }
+pinocchio = { workspace = true }
+sha2-const-stable = "=0.1.0"
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-address = { workspace = true }
+solana-bn254 = { workspace = true }
+solana-poseidon = { workspace = true }
+
+[dev-dependencies]
+parnote-spec-ref-state-machine = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

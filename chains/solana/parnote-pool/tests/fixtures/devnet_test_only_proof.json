@@ -1,0 +1,15 @@
+{
+  "description": "A real Groth16 proof for circuits/transact.circom under the DEVNET_TEST_ONLY verifying key (circuits/keys/devnet_test_only/verification_key.json, SHA-256 cc4863c2657524e7be32e412c33565bf336ff185c36b0998e1269d7d1d428f58), in the 128-byte (-A, B, C) layout of PROTOCOL_POOL.md Section 7.2, with its seven big-endian public inputs (root, nf_0, nf_1, cm_0, cm_1, packed_amounts, ext_hash).",
+  "provenance": "Phase 1 Gate 1b pure-Rust prover benchmark (host run, last of 10 proofs, each verified with ark-groth16 before encoding). packed_amounts encodes public_in = 0, public_out = 2000000000, fee = 5000.",
+  "license": "MIT OR Apache-2.0",
+  "proof_neg_a_b_c_128_hex": "8260d2052c8f65543adad996b537b336edfbef7c627beb5b60f1f403b89cf38482ca620adbaae4b5b3219e699271d754b97b1a46edc7370dc9534f6c1adcff3a110a247c6aca1d0c2990cc00820032865ec46d4d91166d2fe10fdbac05acadaca7762fe453b9d196a167e0c145bfc4bc594bd747b887284b38b11aab305b615b",
+  "publics_be_hex": [
+    "03200e410329dab0a62c8997d6d4ad050ee9069b49c1593857381216b29273c8",
+    "1a369fc509cec59b3bb96c8c117f7a444ec2b22abedd4c70a938967b73475a70",
+    "0a06817f34c92b14d3167da089968babe256f5363af60b8a56a89e2e0fc8bfdf",
+    "1f4e5f1e4e70875b6a69e5d494200fdc846bc24bfb493bad5947af6e430920ee",
+    "2834503dd7745e37a882016f69544ae3fe56c23ca6964c6265b8a666115bad10",
+    "0000000000000000000000000000138800000000773594000000000000000000",
+    "0097ec94ee2f849843a17d6575619becb6f28113d57cb975f1de58b962b3ab2c"
+  ]
+}

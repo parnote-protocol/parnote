@@ -5,7 +5,7 @@ Parnote uses an explicit three-tier open-source license split so specifications 
 | Directory | License | Rationale |
 | :--- | :--- | :--- |
 | `spec/` | **CC0-1.0** | Public-domain protocol, CPI, escrow, mirror, and registry specifications |
-| `circuits/`, `programs/*`, `sdk/*`, `tests/` | **MIT OR Apache-2.0** | Permissive dual license compatible with Solana ecosystem tooling, MIT/Apache wallets, and iOS/Android static linking |
+| `circuits/`, `chains/*`, `programs/*`, `sdk/*`, `tests/` | **MIT OR Apache-2.0** | Permissive dual license compatible with Solana ecosystem tooling, MIT/Apache wallets, and iOS/Android static linking |
 | `maker/`, `client/` | **AGPL-3.0-or-later** | Strong copyleft for standalone CLI, maker daemon, and offline client bundles |
 
 Full license texts will be added to each directory alongside its initial package manifest in Phase 0.

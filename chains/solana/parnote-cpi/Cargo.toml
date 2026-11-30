@@ -1,0 +1,21 @@
+[package]
+name = "parnote-cpi"
+description = "Parnote v3 parnote-pool CPI interface: transact wire format, ext_hash, packed amounts and invoke helpers (CPI_INTERFACE.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+pinocchio = { workspace = true }
+solana-sha256-hasher = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

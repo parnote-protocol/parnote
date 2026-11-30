@@ -10,10 +10,11 @@
 parnote/
 ├── spec/                           # [CC0-1.0] Protocol, CPI, escrow, mirror & registry specifications
 ├── circuits/                       # [MIT OR Apache-2.0] Depth-32 transact.circom (<2^15), Picus harnesses
-├── programs/
-│   ├── parnote-cpi/                # [MIT OR Apache-2.0] Zero-dep CPI types, ext_hash builder, invoke helpers
-│   ├── parnote-pool/               # [MIT OR Apache-2.0] Pinocchio --final pool, RootHistory(4096), Kani proofs
-│   └── parnote-escrow-ed25519/     # [MIT OR Apache-2.0] Pinocchio --final ed25519 atomic escrow, Kani proofs
+├── chains/solana/                  # [MIT OR Apache-2.0] Isolated SBPF Cargo workspace (Phase 2)
+│   ├── parnote-cpi/                # Zero-dep CPI types, ext_hash builder, invoke helpers
+│   ├── parnote-pool/               # Pinocchio --final pool, RootHistory(4096), pure state machine for Kani
+│   │   └── program/                # Deployable SBPFv3 entrypoint (parnote_pool_program.so)
+│   └── parnote-escrow-ed25519/     # Pinocchio --final ed25519 atomic escrow (Phase 2.2)
 ├── sdk/
 │   ├── parnote-sdk-core/           # [MIT OR Apache-2.0] Pure-Rust prover, mirror sync, HD-ECDH swap WAL
 │   ├── parnote-ffi-uniffi/         # [MIT OR Apache-2.0] Kotlin (Android) & Swift (iOS) bindings
