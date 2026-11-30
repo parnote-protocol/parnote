@@ -54,7 +54,7 @@ This vocabulary replaces the single `amount` of the architecture document everyw
 | `vault_required` | `payout_amount + deployer_fee + claim_stipend`. Transferred inside `open_swap_public`, or checked after the CPI inside `fund_swap_from_pool`. |
 | `payer` | The writable signer that funds account rent (and, in `open_swap_public`, `vault_required`). It is deliberately separate from `alice_refund_auth`, so a shielded Alice whose keys hold `0 SOL` never links a funded wallet to the swap keys. |
 | `state_rent_dest` | The account that receives the `EscrowState` rent when the state is closed. It is always `alice_refund_auth` (the stored key); no extra key is stored. |
-| `griefer_dust` | Any lamports anyone sends to `escrow_vault_pda` at any time. Never owed to anyone; swept to `fee_payer` at settlement (Section 7.4), or to `alice_refund_auth` by `close_unfunded` (Section 5.4) and `close_settled_state` (Section 8.3). |
+| `griefer_dust` | Any lamports anyone sends to `escrow_vault_pda` at any time. Never owed to anyone; swept to `fee_payer` at settlement (Section 7.4), or to `alice_refund_auth` by `close_unfunded` (Section 5.4). Lamports sent to the vault after its settlement are never swept: `close_settled_state` does not touch the vault, and they are treated as burned (Section 8.3). |
 | `winner_amount` | What the winner's chosen destination receives at settlement (Section 7.2). |
 
 ### 3.2 `SwapTermsV3` (304 bytes, little-endian)
@@ -368,7 +368,7 @@ The recovering party is Alice after `Claimed` (she sweeps with `s_b`) and Bob af
 
 ### 8.3 `close_settled_state`
 
-Allowed iff `vault_settled` and (`now >= settled_at + 2_592_000` or both `alice_refund_auth` and `bob_claim_auth` sign). It transfers any lamports that reached `escrow_vault_pda` after settlement (System `Transfer`, `invoke_signed`) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the account. After the retention period anyone may submit it. Early closing deletes the only on-chain copy of the recovery tuple (Section 11), so the SDK co-signs it only under Section 6.4 item 12: settled at `"finalized"` on `>= 2` RPCs, the co-signer's own target-chain sweep already confirmed, and a fully inspected message.
+Allowed iff `vault_settled` and (`now >= settled_at + 2_592_000` or both `alice_refund_auth` and `bob_claim_auth` sign). It moves all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the account. It makes no CPI and does not touch `escrow_vault_pda`: settlement already leaves the vault at exactly `0` lamports (Section 7.4), and the settled layout does not store `terms_hash`, so the vault signer seeds cannot be formed from it. Lamports sent to the vault PDA after settlement are therefore not recoverable through this instruction and are treated as burned `griefer_dust`. After the retention period anyone may submit it. Early closing deletes the only on-chain copy of the recovery tuple (Section 11), so the SDK co-signs it only under Section 6.4 item 12: settled at `"finalized"` on `>= 2` RPCs, the co-signer's own target-chain sweep already confirmed, and a fully inspected message.
 
 ## 9. Off-Chain Key Setup
 
@@ -497,7 +497,7 @@ Discriminator is the first data byte. Custom error codes are implementation-defi
 | `0x05` | `cancel_mutual` | none | `escrow_state` (w), `alice_refund_auth` (s), `bob_claim_auth` (s) |
 | `0x06` | `settle_public` | none | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `destination` (w), `deployer_fee_recipient` (w required only when `deployer_fee > 0`), `fee_payer` (w, s), System program |
 | `0x07` | `settle_to_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; `flags & 0x02` MUST be `0`) | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `deployer_fee_recipient` (w required only when `deployer_fee > 0`), `fee_payer` (w, s), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
-| `0x08` | `close_settled_state` | none | `escrow_state` (w), `escrow_vault` (w), `alice_refund_auth` (w; signer for early close), `bob_claim_auth` (signer for early close), System program |
+| `0x08` | `close_settled_state` | none | `escrow_state` (w), `alice_refund_auth` (w; signer for early close), `bob_claim_auth` (signer for early close) |
 | `0x09` | `create_swap` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), System program |
 | `0x0a` | `fund_swap_from_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; the escrow sets `flags \|= 0x02` and appends `terms_hash`) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
 | `0x0b` | `close_unfunded` | none | `escrow_state` (w), `escrow_vault` (w), `state_rent_dest` (w; MUST equal the stored `alice_refund_auth`), System program |

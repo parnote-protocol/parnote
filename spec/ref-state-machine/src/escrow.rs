@@ -588,7 +588,8 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         Some(SettledRecord { status: self.status, asset_chain_tag: t.asset_chain_tag, counterparty_s: cs, counterparty_u: cu, revealed: self.revealed })
     }
 
-    /// `close_settled_state`: returns state rent and any post-settle vault donations to `alice_refund_auth`.
+    /// `close_settled_state`: returns the state rent to `alice_refund_auth`. It does not touch the
+    /// vault: settlement left it at 0, and post-settlement donations are burned (Section 8.3).
     pub fn close(&mut self, now: i64, both_signed: bool, l: &mut Ledger) -> Result<(), EscrowError> {
         if !self.vault_settled {
             return Err(EscrowError::NotSettled);
@@ -599,8 +600,7 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         if !self.can_close(now, both_signed) {
             return Err(EscrowError::RetentionActive);
         }
-        let (v, s) = (l.get(Acct::Vault), l.get(Acct::State));
-        l.transfer(Acct::Vault, Acct::AliceRefundAuth, v);
+        let s = l.get(Acct::State);
         l.transfer(Acct::State, Acct::AliceRefundAuth, s);
         self.closed = true;
         Ok(())

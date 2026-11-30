@@ -414,15 +414,16 @@ proptest! {
             _ => prop_assert!(rec.counterparty_s.is_none() && rec.counterparty_u.is_none() && rec.revealed.is_none()),
         }
 
-        // Post-settle griefing dust is swept by close_settled_state; close is gated by retention.
+        // Post-settle griefing dust is never swept: close_settled_state returns only the state
+        // rent and leaves the vault untouched (burned dust); close is gated by retention.
         donate(&mut l, m.dust_post);
         let settled_at = e.settled_at;
         prop_assert_eq!(e.close(settled_at + RETENTION_S - 1, false, &mut l), Err(EscrowError::RetentionActive));
         let alice_before = l.get(Acct::AliceRefundAuth);
         e.close(settled_at + RETENTION_S, false, &mut l).unwrap();
-        prop_assert_eq!(l.get(Acct::Vault), 0);
+        prop_assert_eq!(l.get(Acct::Vault), m.dust_post);
         prop_assert_eq!(l.get(Acct::State), 0);
-        prop_assert_eq!(l.get(Acct::AliceRefundAuth) - alice_before, STATE_RENT + m.dust_post);
+        prop_assert_eq!(l.get(Acct::AliceRefundAuth) - alice_before, STATE_RENT);
         prop_assert_eq!(l.total(), total0);
     }
 
