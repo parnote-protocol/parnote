@@ -462,7 +462,14 @@ impl EscrowState {
     /// `fund_swap_from_pool` after the CPI (Section 5.4 items 4 and 5): the live
     /// vault balance covers `vault_required` (any excess is griefer dust), then
     /// `Unfunded -> Open`.
+    ///
+    /// The status is re-checked here although [`EscrowState::fund_check`] runs
+    /// first in the same instruction (defence in depth, Phase 2.3 O-1): this
+    /// function alone can never move a state other than `Unfunded` to `Open`.
     pub fn fund_finish(&mut self, vault_lamports: u64) -> Result<(), EscrowError> {
+        if self.status != Status::Unfunded {
+            return Err(EscrowError::WrongStatus);
+        }
         if vault_lamports < self.vault_required() {
             return Err(EscrowError::Underfunded);
         }
