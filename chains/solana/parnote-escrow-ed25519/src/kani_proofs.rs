@@ -13,8 +13,8 @@
 //!
 //! | Runtime piece | Model | Why it is sound |
 //! | :--- | :--- | :--- |
-//! | [`Ed25519Group`] (harnesses 7, 8, 9 rogue key) | `point_check`: the production byte rules plus an arbitrary subgroup verdict; `add`: an arbitrary (recorded) result; `neg`, `is_identity`, `scalar_canonical`: production; `mul_base`: a toy injective map | every production verdict is reachable; the windows and the reveal logic do not depend on curve arithmetic |
-//! | `sol_curve_group_op` (harness 9, `SyscallCurve`) | `multiply_edwards` and `add_edwards` stubbed to return any result | over-approximation: proves the byte-level rules of `point_check` hold whatever the syscalls return |
+//! | [`Ed25519Group`] (harnesses 7, 8, 9 rogue key) | `point_check`: the production byte rules plus an arbitrary subgroup verdict; `add`: an arbitrary (recorded) result; `neg`, `is_identity`, `scalar_canonical`: production; `mul_base`: two symbolic witness pairs, `wit_sa -> S_a` and `wit_sb -> S_b` (any canonical scalars in `1..2^252`, any stored keys), every other scalar `s < l` to its own bytes | every production verdict is reachable; the reveal check is exercised with the honest secret of each party and with every other scalar |
+//! | `sol_curve_group_op` (harness 9, `SyscallCurve`) | `multiply_edwards` and `add_edwards` stubbed to return any result; `multiply_edwards` records its inputs and output | over-approximation: proves the byte-level rules of `point_check`, `claim` and `refund` hold whatever the syscalls return, and that a successful reveal is bound to the syscall's `s * G == S_x` |
 //! | [`SettleLedger`] (harness 8) | a balance per account identity; aliased accounts share one balance; each move panics if its source and destination alias, conserves its two balances and is logged | the System `Transfer`s and the `settle_to_pool` deposit of Section 7.4 |
 //! | `state::deployer_fee` (harness 8) | stubbed: any `u64` | settlement properties hold for every stored fee; the formula is covered by the host vectors (its 128-bit division is out of reach for CBMC, Phase 2.3 report) |
 //!
@@ -37,7 +37,10 @@
 //!
 //! No assumption constrains a value that the program does not itself check.
 
-use core::cell::{Cell, RefCell};
+use core::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
+};
 
 use solana_curve25519::{edwards::PodEdwardsPoint, scalar::PodScalar};
 
@@ -45,14 +48,14 @@ use crate::{
     config::DEPLOYER_FEE_BPS,
     constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN},
     curve::{
-        Ed25519Group, IDENTITY, L_LE, SyscallCurve, encoding_is_canonical, eq32, is_negative_zero, lt_le,
+        BASEPOINT, Ed25519Group, IDENTITY, L_LE, SyscallCurve, encoding_is_canonical, eq32, is_negative_zero, lt_le,
         negate_encoding, scalar_is_canonical, y_is_canonical,
     },
     error::EscrowError,
     layout::{LayoutKind, decode_full, decode_settled, encode_full, encode_settled, layout_kind},
     state::{
         EscrowState, FundRequest, OpenPlan, SettleChecks, SettleLedger, SettleRoute, SettledState, Status,
-        validate_open,
+        deployer_fee, validate_open,
     },
     terms::SwapTerms,
 };
@@ -135,11 +138,43 @@ fn spec_neg(p: &[u8; 32]) -> [u8; 32] {
 struct ModelGroup {
     /// The result of the last `add` call (`None`: not called).
     last_add: Cell<Option<Option<[u8; 32]>>>,
+    /// Alice's secret scalar `s_a` (symbolic, canonical by construction).
+    wit_sa: [u8; 32],
+    /// Bob's secret scalar `s_b` (symbolic, canonical by construction).
+    wit_sb: [u8; 32],
+    /// `s_a * G`: bound to the stored `S_a` by [`ModelGroup::bind`].
+    pt_sa: Cell<[u8; 32]>,
+    /// `s_b * G`: bound to the stored `S_b` by [`ModelGroup::bind`].
+    pt_sb: Cell<[u8; 32]>,
+}
+
+/// Any scalar in `1..2^252` (every canonical scalar except the `2^252..l`
+/// tail): symbolic bytes with the top four bits cleared, `0` mapped to `1`.
+fn any_canonical_scalar() -> [u8; 32] {
+    let mut s: [u8; 32] = kani::any();
+    s[31] &= 0x0f;
+    if s == [0u8; 32] {
+        s[0] = 1;
+    }
+    s
 }
 
 impl ModelGroup {
     fn new() -> Self {
-        ModelGroup { last_add: Cell::new(None) }
+        ModelGroup {
+            last_add: Cell::new(None),
+            wit_sa: any_canonical_scalar(),
+            wit_sb: any_canonical_scalar(),
+            pt_sa: Cell::new([0u8; 32]),
+            pt_sb: Cell::new([0u8; 32]),
+        }
+    }
+
+    /// Binds the witnesses to the public keys of an opened swap: `wit_sa * G
+    /// == S_a` and `wit_sb * G == S_b` (any keys that passed `validate_open`).
+    fn bind(&self, st: &EscrowState) {
+        self.pt_sa.set(st.s_a);
+        self.pt_sb.set(st.s_b);
     }
 }
 
@@ -163,8 +198,17 @@ impl Ed25519Group for ModelGroup {
         scalar_is_canonical(s)
     }
     fn mul_base(&self, s: &[u8; 32]) -> Option<[u8; 32]> {
-        // A toy injective `s -> s * G` on `s < l` (the syscall rejects `s >= l`).
-        if lt_le(s, &L_LE) { Some(*s) } else { None }
+        // Deterministic: the two witness pairs, every other `s < l` to its own
+        // bytes; the syscall rejects `s >= l`.
+        if !lt_le(s, &L_LE) {
+            None
+        } else if *s == self.wit_sa {
+            Some(self.pt_sa.get())
+        } else if *s == self.wit_sb {
+            Some(self.pt_sb.get())
+        } else {
+            Some(*s)
+        }
     }
 }
 
@@ -177,9 +221,52 @@ fn stub_deployer_fee(_payout_amount: u64, _bps: u16) -> u64 {
     kani::any()
 }
 
-/// Stub of the `multiply_edwards` syscall wrapper: any result.
-fn stub_multiply_edwards(_s: &PodScalar, _p: &PodEdwardsPoint) -> Option<PodEdwardsPoint> {
-    if kani::any() { Some(PodEdwardsPoint(kani::any())) } else { None }
+/// Inputs and output of the last stubbed `multiply_edwards` call (harness 9).
+/// Atomics give safe shared state under `forbid(unsafe_code)`.
+static MUL_SCALAR: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+static MUL_POINT: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+static MUL_OUT: [AtomicU8; 32] = [const { AtomicU8::new(0) }; 32];
+/// The last call returned `Some`.
+static MUL_SOME: AtomicBool = AtomicBool::new(false);
+/// `multiply_edwards` was called since the last [`mul_reset`].
+static MUL_CALLED: AtomicBool = AtomicBool::new(false);
+
+fn store32(dst: &[AtomicU8; 32], v: &[u8; 32]) {
+    for (d, b) in dst.iter().zip(v.iter()) {
+        d.store(*b, Relaxed);
+    }
+}
+
+fn load32(src: &[AtomicU8; 32]) -> [u8; 32] {
+    core::array::from_fn(|i| src[i].load(Relaxed))
+}
+
+fn mul_reset() {
+    MUL_CALLED.store(false, Relaxed);
+}
+
+/// After a successful reveal of `s` against the stored key `big`: the last
+/// syscall was `mul(s, G)`, it succeeded, and it returned exactly `big`.
+fn assert_reveal_bound(s: &[u8; 32], big: &[u8; 32]) {
+    assert!(MUL_CALLED.load(Relaxed) && MUL_SOME.load(Relaxed), "reveal accepted without a successful mul");
+    assert!(load32(&MUL_SCALAR) == *s && load32(&MUL_POINT) == BASEPOINT, "reveal checked another product");
+    assert!(load32(&MUL_OUT) == *big, "reveal accepted with s * G != S_x");
+}
+
+/// Stub of the `multiply_edwards` syscall wrapper: any result, recorded.
+fn stub_multiply_edwards(s: &PodScalar, p: &PodEdwardsPoint) -> Option<PodEdwardsPoint> {
+    let out = if kani::any() { Some(PodEdwardsPoint(kani::any())) } else { None };
+    store32(&MUL_SCALAR, &s.0);
+    store32(&MUL_POINT, &p.0);
+    match &out {
+        Some(q) => {
+            store32(&MUL_OUT, &q.0);
+            MUL_SOME.store(true, Relaxed);
+        }
+        None => MUL_SOME.store(false, Relaxed),
+    }
+    MUL_CALLED.store(true, Relaxed);
+    out
 }
 
 /// Stub of the `add_edwards` syscall wrapper: any result.
@@ -237,6 +324,15 @@ fn any_fund_request() -> FundRequest {
     FundRequest { pool_fee_recipient_is_escrow_pda: kani::any(), public_in: kani::any(), public_out: kani::any() }
 }
 
+/// O-1: `fund_finish` alone rejects every status but `Unfunded` with
+/// `WrongStatus` and leaves the state unchanged.
+fn assert_fund_finish_rejects(st: &EscrowState) {
+    assert!(st.status != Status::Unfunded);
+    let mut c = *st;
+    let r = c.fund_finish(kani::any());
+    assert!(r == Err(EscrowError::WrongStatus) && c == *st, "fund_finish outside Unfunded");
+}
+
 /// The window guard consequences of Section 5.1, with literal constants.
 fn assert_window_guards(st: &EscrowState) {
     assert!(st.open_ts < st.t0 && st.t0 <= st.t_ready_deadline);
@@ -257,6 +353,7 @@ fn assert_absorbing(st: &EscrowState, g: &ModelGroup) {
     assert!(c.cancel_mutual(now).is_err() && c == *st);
     assert!(fund_ix(&mut c, now, &any_fund_request(), kani::any()).is_err() && c == *st);
     assert!(c.close_unfunded_check(now).is_err());
+    assert_fund_finish_rejects(st);
 }
 
 // ---------------------------------------------------------------------------
@@ -269,13 +366,25 @@ fn assert_absorbing(st: &EscrowState, g: &ModelGroup) {
 /// `!(can_claim && can_punish)`, `!(can_cancel && can_punish)`; the `Ready`
 /// refund window is `>= 7_200 s` and non-empty, the SDK refund signing window
 /// `>= 6_240 s`, the claim window `>= 1_200 s`; every predicate is monotone in
-/// time; terminal states are absorbing and `revealed_scalar` is write-once.
+/// time; terminal states are absorbing and `revealed_scalar` is write-once;
+/// a reveal is accepted only for a canonical scalar with `s * G == S_x`, and
+/// `refund` only inside its window; `fund_finish` alone never leaves a
+/// non-`Unfunded` status (O-1). Also proves the division-free cases of
+/// `deployer_fee` (P1-3 companion of `tests/deployer_fee_exhaustive.rs`).
 #[kani::proof]
 #[kani::unwind(34)]
 fn kani_escrow_disjoint_windows_and_monotonicity() {
+    // `deployer_fee` (unstubbed): zero payout or zero bps gives zero.
+    let fee_payout: u64 = kani::any();
+    let fee_bps: u16 = kani::any();
+    if fee_payout == 0 || fee_bps == 0 {
+        assert_eq!(deployer_fee(fee_payout, fee_bps), 0);
+    }
+
     let g = ModelGroup::new();
     let rent: u64 = kani::any();
     let (mut st, _plan, _terms, _open_ts) = open(&g, rent);
+    g.bind(&st);
     assert_window_guards(&st);
     let now: i64 = kani::any();
     let later: i64 = kani::any();
@@ -299,6 +408,7 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
         st.mark_open();
     }
     assert_eq!(st.status, Status::Open);
+    assert_fund_finish_rejects(&st);
     assert!(!st.can_claim(now));
     assert!(!(st.can_refund(now) && st.can_punish(now)));
     assert!(!(st.can_cancel(now) && st.can_punish(now)));
@@ -316,6 +426,7 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
         // Assumption `ready`: set_ready succeeded.
         kani::assume(r.is_ok());
         assert_eq!(st.status, Status::Ready);
+        assert_fund_finish_rejects(&st);
         let tcd = st.t_claim_deadline;
         assert!(tcd as i128 - ready_ts as i128 >= 1_200);
         assert!(st.t2 as i128 - tcd as i128 >= 7_200);
@@ -351,10 +462,18 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
             assert_eq!(live.status, Status::Ready);
             assert!(t < live.t_claim_deadline);
             assert_eq!(st.revealed_scalar, s);
+            // P1-1: canonical and bound to the stored S_b.
+            assert!(spec_scalar_ok(&s) && g.mul_base(&s) == Some(live.s_b));
         }
         Status::Refunded => {
             assert!(t < live.t2);
             assert_eq!(st.revealed_scalar, s);
+            // P1-1: canonical, bound to the stored S_a, inside the refund window.
+            assert!(spec_scalar_ok(&s) && g.mul_base(&s) == Some(live.s_a));
+            assert!(
+                (live.status == Status::Open && t >= live.t0)
+                    || (live.status == Status::Ready && t >= live.t_claim_deadline)
+            );
         }
         Status::Punished => {
             assert!(t >= live.t2);
@@ -467,6 +586,7 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     let g = ModelGroup::new();
     let rent: u64 = kani::any();
     let (mut st, plan, terms, open_ts) = open(&g, rent);
+    g.bind(&st);
 
     // ADR-003: DEPLOYER_FEE_BPS in 0..=200 (this build and every build).
     assert!(DEPLOYER_FEE_BPS <= 200);
@@ -514,17 +634,16 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
         st.mark_open();
     }
     assert!(vault >= st.vault_required());
+    assert_fund_finish_rejects(&st);
     vault = add_dust(vault);
 
     // E-4 honest exits before t2 from Open: refund from t0, cancel any time before t2.
     let honest = |st: &EscrowState, at: i64| {
         assert!(at < st.t2 && st.can_refund(at) && !st.can_claim(at) && !st.can_punish(at));
         let mut c = *st;
-        // Alice holds s_a with s_a * G == S_a (toy map: s_a = S_a when S_a < l).
-        if scalar_is_canonical(&st.s_a) {
-            assert!(c.refund(&g, at, &st.s_a).is_ok());
-            assert_eq!(c.status, Status::Refunded);
-        }
+        // Alice holds her secret s_a (`g.wit_sa`, with s_a * G == S_a).
+        assert!(c.refund(&g, at, &g.wit_sa).is_ok());
+        assert_eq!(c.status, Status::Refunded);
         let now: i64 = kani::any();
         let mut c = *st;
         if now < st.t2 {
@@ -772,8 +891,10 @@ fn kani_ed25519_scalar_and_canonical_point_checks() {
         }
     }
 
-    // Reveal: `claim` on the production curve accepts only canonical scalars.
-    let mut st = EscrowState::new_unfunded(
+    // Reveals on the production curve: `claim` (Ready) and `refund` (Open or
+    // Ready) accept only canonical scalars, never `0`, and only when the
+    // syscall's `s * G` equals the stored key.
+    let base = EscrowState::new_unfunded(
         &terms,
         &kani::any(),
         kani::any(),
@@ -781,18 +902,37 @@ fn kani_ed25519_scalar_and_canonical_point_checks() {
         kani::any(),
         &OpenPlan { deployer_fee: kani::any(), vault_required: kani::any() },
     );
+    let mut st = base;
     st.status = Status::Ready;
     st.t_claim_deadline = kani::any();
     let reveal: [u8; 32] = kani::any();
+    mul_reset();
     let c = st.claim(&SyscallCurve, kani::any(), &reveal);
     if c.is_ok() {
         assert!(spec_scalar_ok(&reveal));
         assert_eq!(st.revealed_scalar, reveal);
+        assert_reveal_bound(&reveal, &base.s_b);
     }
     if reveal == [0u8; 32] {
         // `mul(0, G) == O` succeeds in the syscall: zero must be rejected in program code.
         assert!(c.is_err());
     }
+
+    let mut st = base;
+    st.status = if kani::any() { Status::Open } else { Status::Ready };
+    st.t_claim_deadline = kani::any();
+    let reveal: [u8; 32] = kani::any();
+    mul_reset();
+    let r = st.refund(&SyscallCurve, kani::any(), &reveal);
+    if r.is_ok() {
+        assert!(spec_scalar_ok(&reveal));
+        assert_eq!(st.revealed_scalar, reveal);
+        assert_reveal_bound(&reveal, &base.s_a);
+    }
+    if reveal == [0u8; 32] {
+        assert!(r.is_err());
+    }
+    kani::cover!(r.is_ok() && st.status == Status::Refunded, "refund on the production curve");
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +1046,8 @@ fn kani_escrow_state_layouts_and_shrink() {
     assert!(settled[3] & 0x02 != 0);
     assert_eq!(settled[3] & 0x01 != 0, t.stipend_disbursed);
     assert_eq!(i64::from_le_bytes(settled[8..16].try_into().unwrap()), t.settled_at);
+    assert_eq!((settled[4], settled[5]), (t.state_bump, t.vault_bump));
+    assert_eq!(u64::from_le_bytes(settled[16..24].try_into().unwrap()), t.zeph_height_hint);
     assert_eq!(slice32(&settled, 24), t.alice_refund_auth);
     assert_eq!(slice32(&settled, 56), t.bob_claim_auth);
     assert_eq!(slice32(&settled, 136), t.revealed_scalar);

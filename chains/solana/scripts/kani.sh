@@ -21,8 +21,15 @@
 #   - `0 of N failed` (this includes every unwinding assertion);
 #   - every `kani::cover!` is SATISFIED (none UNSATISFIABLE or UNREACHABLE),
 #     so the explored state space is not empty;
-#   - no assertion of the harness file itself is UNREACHABLE, except the
-#     `unreachable!()` sentinels after `kani::assume(r.is_ok())`.
+#   - no assertion of the harness file itself is UNREACHABLE, except the two
+#     sentinels whose exact descriptions are allowed below (`unreachable!()`
+#     after `kani::assume(r.is_ok())`, and the non-terminal-status `panic!`).
+#     Runtime checks the compiler inserts into helper code (bounds, overflow,
+#     pointer checks) are not harness assertions and are not counted.
+#
+# The two exhaustive companion tests run first (tests/tvl_cap_exhaustive.rs
+# for harness 3, tests/deployer_fee_exhaustive.rs for the deployer_fee stub
+# of harness 8); the script fails if either fails.
 #
 # Usage:
 #   scripts/kani.sh                 all 10 harnesses, sequentially
@@ -86,7 +93,7 @@ check_log() { # <name> <log> <rc>
         grep -E 'Failed Checks:|^error' "${log}" | head -20 || true
         fail=1
     fi
-    if ! grep -qE '\*\* 0 of [0-9]+ failed' "${log}"; then
+    if ! grep -qE '\*\* 0 of [1-9][0-9]* failed' "${log}"; then
         echo "FAIL: ${name}: failed checks reported"
         fail=1
     fi
@@ -111,13 +118,24 @@ check_log() { # <name> <log> <rc>
     unreachable="$(python3 -I - "${log}" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+allowed = {
+    "internal error: entered unreachable code",
+    "non-terminal status after a terminal transition",
+}
+compiler_checks = (
+    "index out of bounds",
+    "attempt to ",
+    "misaligned pointer dereference",
+    "dereference failure",
+    "pointer arithmetic",
+)
 bad = []
 for block in re.split(r"\n(?=Check \d+: )", text):
     if "Status: UNREACHABLE" not in block or "kani_proofs.rs" not in block:
         continue
     desc = re.search(r"Description: \"([^\"]*)\"", block)
     desc = desc.group(1) if desc else ""
-    if "unreachable" in desc or "non-terminal status after a terminal transition" in desc:
+    if desc in allowed or desc.startswith(compiler_checks):
         continue
     loc = re.search(r"Location: (\S+)", block)
     bad.append(f"{loc.group(1) if loc else '?'}: {desc}")
@@ -134,10 +152,24 @@ PY
         return 1
     fi
     local checks run
-    checks="$(grep -oE '\*\* 0 of [0-9]+ failed( \([0-9]+ unreachable\))?' "${log}" | head -1)"
+    checks="$(grep -oE '\*\* 0 of [1-9][0-9]* failed( \([0-9]+ unreachable\))?' "${log}" | head -1)"
     run="$(grep -oE 'WALL=[0-9.]+s MAXRSS_MIB=[0-9]+' "${log}" | tail -1)"
     printf 'PASS  %-56s %-36s covers: %-10s %s\n' "${name}" "${checks#\*\* }" "${covers:+${covers#\*\* }}" "${run}"
 }
+
+# Exhaustive companion tests.
+if [[ $# -eq 0 ]]; then
+    for t in "parnote-pool devnet-test-vk tvl_cap_exhaustive" "parnote-escrow-ed25519 devnet-test-id deployer_fee_exhaustive"; do
+        read -r pkg feat name <<<"${t}"
+        printf '\n== %s (%s, exhaustive test)\n' "${name}" "${pkg}"
+        if ! cargo test -p "${pkg}" --features "${feat}" --test "${name}" >"${LOGS}/${name}.log" 2>&1 \
+            || ! grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed' "${LOGS}/${name}.log"; then
+            echo "FAIL: ${name} (log: ${LOGS}/${name}.log)"
+            exit 1
+        fi
+        printf 'PASS  %-56s %s\n' "${name}" "$(grep -E '^test result' "${LOGS}/${name}.log" | head -1)"
+    done
+fi
 
 selected=0
 failed=0

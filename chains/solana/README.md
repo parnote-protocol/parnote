@@ -123,15 +123,17 @@ Never run `cargo fmt --all` in this workspace: it also reformats the frozen path
 | `parnote-escrow-ed25519/tests/state_machine.rs` | ADR-003 payout table at `0`, `5` and `200` bps, live-balance fee condition, settlement check order, `0`-lamport vault on every path under griefer dust, window disjointness, strict layouts, curve byte boundaries |
 | `parnote-escrow-ed25519/tests/fee_config.rs` | The compiled `DEPLOYER_FEE_BPS` / `DEPLOYER_FEE_RECIPIENT` (run by `check_escrow_fee_config.sh` at `0`, `5` and `200` bps) |
 | `parnote-pool/tests/tvl_cap_exhaustive.rs` | The TVL ramp on all 7,775,999 seconds of `0 < now - deploy_ts < 7,776,000` (exact formula, bounds, step monotonicity), completing the Kani harness `kani_tvl_ramp_unix_timestamp` |
+| `parnote-escrow-ed25519/tests/deployer_fee_exhaustive.rs` | `deployer_fee` on all 4,020,000 pairs `bps in 0..=200`, `payout in 0..20_000`, plus exact Euclidean linearity, the `2%` bound, no truncation and monotonicity at the boundary quotients up to `u64::MAX`, completing the `deployer_fee` stub of Kani harness 8 |
 
 ### 4.1 Bounded Kani Proofs (Phase 2.3)
 
 The 10 `AWS Kani` harnesses live in `parnote-pool/src/kani_proofs.rs` (6) and `parnote-escrow-ed25519/src/kani_proofs.rs` (4), compiled only under `cfg(kani)`: normal, `cargo test` and `cargo-build-sbf` builds never see them. They require `kani-verifier 0.68.0` (`cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`).
 
 ```bash
-# All 10 harnesses, one at a time (fails on any failed check, unsatisfied cover or vacuous assertion)
+# Both exhaustive tests, then all 10 harnesses one at a time (fails on any failed check, unsatisfied cover or vacuous assertion)
 scripts/kani.sh
-# Anti-vacuity gate: 21 injected bugs, each must make its harness fail; a concrete playback test is
+# Anti-vacuity gate: 26 injected bugs, each must fail its harness (or exhaustive test) on the intended check;
+# a concrete playback test is
 # printed when Kani's trace processing fits KANI_MEM_MAX (default 16G; see KANI_NO_PLAYBACK in the script)
 scripts/kani_mutation.sh
 ```

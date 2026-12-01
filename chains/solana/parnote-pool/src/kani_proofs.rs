@@ -52,8 +52,8 @@ use crate::{
         unpack_amounts,
     },
     state::{
-        LamportLedger, NfAccount, NullifierAccounts, Payee, PoolCrypto, Trace, TransactEnv, TransactKeys, TransactPlan,
-        commit_transact, execute_lamport_flows, push_root, validate_transact,
+        InitParams, LamportLedger, NfAccount, NullifierAccounts, Payee, PoolCrypto, Trace, TransactEnv, TransactKeys,
+        TransactPlan, commit_transact, execute_lamport_flows, initialize_state, push_root, validate_transact,
     },
 };
 
@@ -253,8 +253,13 @@ const HIST_SLOT: usize = 7;
 /// model; built by value, every step of a Kani trace would print all of it)
 /// viewed through the production [`root_history_mut`].
 fn any_history(account: &mut [u8]) -> &mut RootHistory {
+    history_with_root_at(account, HIST_SLOT)
+}
+
+/// A zero `RootHistory` with a symbolic root at the concrete index `slot`.
+fn history_with_root_at(account: &mut [u8], slot: usize) -> &mut RootHistory {
     let h = zero_history(account);
-    h[HIST_SLOT] = kani::any();
+    h[slot] = kani::any();
     h
 }
 
@@ -385,6 +390,10 @@ struct Validated {
     plan: Result<TransactPlan, PoolError>,
     trace: Trace,
     nullifiers_loaded: bool,
+    /// The nullifier account states the step 11 model reported.
+    nf_states: [NfAccount; 2],
+    /// The step 11 model reported a PDA derivation failure.
+    derivation_fails: bool,
 }
 
 fn run_validate(
@@ -398,7 +407,13 @@ fn run_validate(
     let mut nfs = ModelNullifiers::new(nf_lamports);
     let mut trace = Trace::default();
     let plan = validate_transact(state, history, input, keys, env, &ModelCrypto, &mut nfs, &mut trace);
-    Validated { plan, trace, nullifiers_loaded: nfs.called }
+    Validated {
+        plan,
+        trace,
+        nullifiers_loaded: nfs.called,
+        nf_states: nfs.states,
+        derivation_fails: nfs.derivation_fails,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -644,9 +659,9 @@ fn check_push_root(head: u16, last: u64, slot: u64) {
 /// One step 9 lookup inside `validate_transact` at a concrete `root_index`,
 /// against a history holding a symbolic root at [`HIST_SLOT`], with a
 /// symbolic `root` (zero, equal to the stored root, or anything else).
-fn check_lookup(root_index: u16) {
+fn check_lookup(root_index: u16, populated: usize) {
     let mut account = history_account();
-    let history = any_history(&mut account);
+    let history = history_with_root_at(&mut account, populated);
     let state = any_state();
     let bufs = Bufs::any();
     let input = bufs.view_at(root_index);
@@ -667,6 +682,53 @@ fn check_lookup(root_index: u16) {
     if root_index as usize == HIST_SLOT {
         kani::cover!(v.trace.proof_verifications > 0, "a known root passes the lookup");
     }
+    if root_index == 4095 {
+        kani::cover!(v.trace.proof_verifications > 0, "a known root at the last slot 4095 passes the lookup");
+    }
+}
+
+/// `initialize` effect 3 (Section 5.1) on a symbolic prior account content
+/// and symbolic parameters: the base case of every inductive invariant
+/// (`next_leaf_index` even and `<= 2^32`, `root_head < 4096`, the solvency
+/// invariant with `tracked_tvl = 0` and `vault = vault_rent_floor`).
+fn check_initialize() {
+    let mut state = any_state();
+    state.filled_subtrees = kani::any();
+    state.sync_accumulator = kani::any();
+    let mut account = history_account();
+    let history = zero_history(&mut account);
+    let key: [u8; 32] = kani::any();
+    let p = InitParams {
+        state_bump: kani::any(),
+        vault_bump: kani::any(),
+        deploy_ts: kani::any(),
+        slot: kani::any(),
+        rent_min_0: kani::any(),
+        root_history_key: &key,
+    };
+    initialize_state(&mut state, history, &ModelCrypto, &p);
+    assert_eq!((state.kind, state.version), (0x01, 3));
+    assert_eq!((state.state_bump, state.vault_bump), (p.state_bump, p.vault_bump));
+    assert!(state.reserved_is_zero());
+    assert_eq!(state.deploy_ts(), p.deploy_ts);
+    assert_eq!(state.next_leaf_index(), 0);
+    assert_eq!(state.tracked_tvl(), 0);
+    assert_eq!(state.vault_rent_floor(), p.rent_min_0);
+    assert_eq!(state.root_history, key);
+    assert_eq!(state.root_head(), 0);
+    assert_eq!(state.last_root_slot(), p.slot);
+    assert_eq!(state.current_root, ZEROS[32]);
+    for k in 0..TREE_DEPTH - 1 {
+        assert_eq!(state.filled_subtrees[k], ZEROS[k + 1]);
+    }
+    assert_eq!(state.sync_accumulator, [0u8; 32]);
+    // Section 5.1: `history[0] = zeros[32]` (the empty root); every other
+    // slot keeps the deployer's zero fill.
+    let first = history[0];
+    let second = history[1];
+    let last = history[4095];
+    assert_eq!(first, ZEROS[32]);
+    assert_eq!((second, last), ([0u8; 32], [0u8; 32]));
 }
 
 /// P-6: O(1) lookup; `root_index >= 4096` or a zero root always rejects;
@@ -678,10 +740,12 @@ fn check_lookup(root_index: u16) {
 /// `root_head & 4095`, and the lookup is one bounds check, one zero check and
 /// one comparison at `root_index`; both are index-independent code. Parts (b)
 /// and (c) run them on the real 131,072-byte account at concrete positions
-/// covering every case (advance, advance with wrap 4095 to 0, same-slot
-/// overwrite, an older slot, the first slot, out-of-range indices): at a
-/// symbolic offset CBMC lowers each account access to a case split over the
-/// whole account (more than 15 GiB, Phase 2.3 report Section 4).
+/// covering every case (advance, advance into and wrap from the last slot
+/// 4095, same-slot overwrite including at 4095, an older slot, the first and
+/// last slots, out-of-range indices): at a symbolic offset CBMC lowers each
+/// account access to a case split over the whole account (more than 15 GiB,
+/// Phase 2.3 report Section 4). Part (d) proves the base case written by
+/// `initialize` (Section 5.1).
 #[kani::proof]
 #[kani::unwind(33)]
 #[kani::stub(crate::math::tvl_cap, stub_tvl_cap)]
@@ -707,12 +771,18 @@ fn kani_root_history_4096() {
     check_push_root(HIST_SLOT as u16 - 1, 41, u64::MAX); // advance onto a stored root
     check_push_root(HIST_SLOT as u16, 42, 42); // same slot: overwrite in place
     check_push_root(0, u64::MAX, 0); // an older slot never advances
+    check_push_root(4094, 41, 42); // advance into the last slot 4095
+    check_push_root(4095, 42, 42); // same slot: overwrite the last slot in place
 
     // (c) The step 9 lookup inside validate_transact.
-    check_lookup(HIST_SLOT as u16); // the stored root
-    check_lookup(0); // a zero (never written) slot
-    check_lookup(4096); // first out-of-range index
-    check_lookup(u16::MAX); // largest index
+    check_lookup(HIST_SLOT as u16, HIST_SLOT); // the stored root
+    check_lookup(0, HIST_SLOT); // a zero (never written) slot
+    check_lookup(4095, 4095); // a stored root at the last slot
+    check_lookup(4096, HIST_SLOT); // first out-of-range index
+    check_lookup(u16::MAX, HIST_SLOT); // largest index
+
+    // (d) The base case written by `initialize`.
+    check_initialize();
 }
 
 // ---------------------------------------------------------------------------
@@ -788,7 +858,9 @@ fn kani_terminal_exit_boundary() {
 /// `public_out > 0 && flags & 0x02 != 0`; and under every permitted aliasing
 /// among `payer`, `depositor`, `recipient`, `fee_recipient`, step 13 conserves
 /// lamports exactly per account, with no move whose source and destination
-/// alias (no double borrow).
+/// alias (no double borrow). Step 7 rejects duplicate nullifiers before steps 9
+/// to 11, and an accepted transaction has distinct, unspent, canonically
+/// derived nullifier accounts (P-8).
 #[kani::proof]
 #[kani::unwind(33)]
 #[kani::stub(crate::math::tvl_cap, stub_tvl_cap)]
@@ -824,9 +896,21 @@ fn kani_aliasing_flags_and_adapter_signer() {
         assert_eq!(v.plan, Err(PoolError::ForbiddenAlias));
     }
 
+    // P-8 step 7: duplicate nullifiers reject before the root lookup,
+    // Groth16 and the nullifier PDA derivation.
+    if input.nf_0 == input.nf_1 {
+        assert!(v.plan.is_err());
+        assert!(v.trace == Trace::default(), "duplicate nullifiers reached step 9");
+        assert!(!v.nullifiers_loaded);
+    }
+
     let Ok(plan) = v.plan else {
         return;
     };
+    // P-8 steps 7 and 11: distinct nullifiers, canonical PDAs, neither spent.
+    assert!(input.nf_0 != input.nf_1);
+    assert!(!v.derivation_fails);
+    assert!(matches!(v.nf_states, [NfAccount::System { .. }, NfAccount::System { .. }]));
     assert!(flags_ok);
     assert!(!alias);
     assert!(keys.payer_is_signer && keys.payer_is_writable);
