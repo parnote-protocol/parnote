@@ -32,7 +32,7 @@ use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 use litesvm::{LiteSVM, types::TransactionResult};
 use parnote_litesvm_tests::{
     codes,
-    consts::{FeeBuild, NOW0, S_A, S_A_SECRET, S_B, S_B_SECRET, SYSTEM, U_A, U_B, key, kp, pool_id, seed},
+    consts::{FeeBuild, NOW0, S_A, S_A_SECRET, S_B, S_B_SECRET, SYSTEM, U_A, U_B, escrow_id, key, kp, pool_id, seed},
     curve,
     escrow::{self as esc, FullFields, Terms, fixture_swap},
     hex32,
@@ -49,7 +49,7 @@ use solana_signer::Signer;
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
 
-use crate::input::{self, Action, Config};
+use crate::input::{self, Action, Config, Fault};
 
 type P = [u8; 32];
 type REscrow = re::Escrow<P, P>;
@@ -62,6 +62,30 @@ thread_local! {
     static FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    static SIGNED_SENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SEND_LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Signs every transaction with the test keypairs (default: unsigned, see `Engine::send`).
+#[doc(hidden)]
+pub fn set_signed_sends(on: bool) {
+    SIGNED_SENDS.with(|c| c.set(on));
+}
+
+/// Starts (`true`) or stops recording a summary of every runtime result; returns the log.
+#[doc(hidden)]
+pub fn record_sends(on: bool) -> Vec<String> {
+    SEND_LOG.with(|l| {
+        let mut l = l.borrow_mut();
+        let out = l.take().unwrap_or_default();
+        if on {
+            *l = Some(Vec::new());
+        }
+        out
+    })
+}
+
 /// Injects reference fault `n` (0 = none) on this thread, to prove that the
 /// engine reports a divergence when the reference is wrong (see `tests/replay.rs`).
 #[doc(hidden)]
@@ -69,7 +93,7 @@ pub fn inject_fault(n: u8) {
     FAULT.with(|f| f.set(n));
 }
 
-fn fault(n: u8) -> bool {
+fn injected(n: u8) -> bool {
     FAULT.with(|f| f.get() == n)
 }
 
@@ -84,7 +108,7 @@ impl re::EscrowGroup for Group {
     type Point = P;
     type Scalar = P;
     fn point_check(&self, p: &P) -> bool {
-        curve::point_check(p) || (fault(7) && curve::torsion_points().contains(p))
+        curve::point_check(p) || (injected(7) && curve::torsion_points().contains(p))
     }
     fn add(&self, a: &P, b: &P) -> P {
         curve::add(a, b)
@@ -146,11 +170,11 @@ impl rp::PoolCrypto for Crypto<'_> {
         )
     }
     fn verify_groth16(&self, proof: &[u8; 128], publics: &[[u8; 32]; 7]) -> bool {
-        fault(6) || valid_proofs().get(proof) == Some(publics)
+        injected(6) || valid_proofs().get(proof) == Some(publics)
     }
     fn sync_step(&self, acc: &[u8; 32], inserted: u8, i: &rp::TransactInput) -> [u8; 32] {
         let mut h = pl::sync_step(acc, inserted == 1, &i.cm_0, &i.cm_1, &i.nf_0, &i.nf_1, &i.ct[..89], &i.ct[89..]);
-        h[31] ^= fault(5) as u8;
+        h[31] ^= injected(5) as u8;
         h
     }
 }
@@ -209,7 +233,7 @@ impl Swap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expect {
     Ok,
-    /// `InstructionError(1, Custom(code))` (index 0 is the compute budget instruction).
+    /// `InstructionError(Plan::fail_ix, Custom(code))` (index 0 is the compute budget instruction).
     Custom(u32),
     /// `InsufficientFundsForRent` from the post-transaction rent-state check.
     Rent,
@@ -224,7 +248,7 @@ fn pool_code(e: rp::PoolError) -> u32 {
 
 fn escrow_code(e: re::EscrowError) -> u32 {
     let c = 0x6000 + e as u32;
-    if fault(2) && e == re::EscrowError::WindowClosed { c + 1 } else { c }
+    if injected(2) && e == re::EscrowError::WindowClosed { c + 1 } else { c }
 }
 
 /// The composite reference state.
@@ -246,6 +270,9 @@ pub struct Model {
     /// Escrow slot (0 to 4) -> index into `swaps`.
     pub slots: [usize; 5],
     pub customs: u16,
+    /// Account metas of the other instruction of a [`Action::Batch2`] (privileges
+    /// are merged across the transaction); empty otherwise.
+    pub extra: Vec<AccountMeta>,
 }
 
 /// The actors that can sign (test keypairs).
@@ -378,7 +405,7 @@ impl Model {
 
     /// The post-transaction rent-state rule with SIMD-0392 (`litesvm::utils::rent`).
     fn rent_ok(&self, before: &Model) -> bool {
-        if fault(1) {
+        if injected(1) {
             return true;
         }
         self.reg.iter().all(|(a, _)| {
@@ -481,7 +508,7 @@ fn ref_terms(t: &Terms) -> re::Terms<P> {
 /// The `EscrowState` bytes the reference escrow implies.
 fn escrow_bytes(t: &Terms, e: &REscrow) -> Vec<u8> {
     let mut revealed = e.revealed.unwrap_or([0u8; 32]);
-    revealed[0] ^= fault(8) as u8;
+    revealed[0] ^= injected(8) as u8;
     if e.vault_settled {
         esc::encode_settled(t, e.status as u8, e.stipend_disbursed, e.settled_at, &revealed).to_vec()
     } else {
@@ -511,7 +538,7 @@ fn pool_bytes(p: &rp::PoolState) -> Vec<u8> {
         vault_bump: pl::pda(&[b"pool-vault"]).1,
         deploy_ts: p.deploy_ts,
         next_leaf_index: p.next_leaf_index,
-        tracked_tvl: p.tracked_tvl + fault(3) as u64,
+        tracked_tvl: p.tracked_tvl + injected(3) as u64,
         vault_rent_floor: p.vault_rent_floor,
         root_history: root_history().to_bytes(),
         root_head: p.root_head,
@@ -532,23 +559,26 @@ struct Plan {
     label: String,
     ixs: Vec<Instruction>,
     expect: Expect,
-    /// The model after success (`None` when the expectation is a failure).
+    /// The model after the reference accepted every instruction (`None` on a
+    /// reference error). It is committed only when `expect == Expect::Ok`: a
+    /// rent-rule failure rolls the whole transaction back.
     after: Option<Model>,
     /// Expected `transact` return data for a top-level `transact`.
     ret: Option<(u64, [u8; 32])>,
+    /// Index of the failing instruction for `Expect::Custom` (0 is the compute budget instruction).
+    fail_ix: u8,
+    /// Fault 14 only: commit `after` even though the transaction fails.
+    keep_after_failure: bool,
 }
 
 impl Plan {
     fn fail(label: String, ixs: Vec<Instruction>, code: u32) -> Plan {
-        Plan { label, ixs, expect: Expect::Custom(code), after: None, ret: None }
+        Plan { label, ixs, expect: Expect::Custom(code), after: None, ret: None, fail_ix: 1, keep_after_failure: false }
     }
     /// A successful reference step, subject to the runtime rent rule.
     fn ok(label: String, ixs: Vec<Instruction>, before: &Model, after: Model) -> Plan {
-        if after.rent_ok(before) {
-            Plan { label, ixs, expect: Expect::Ok, after: Some(after), ret: None }
-        } else {
-            Plan { label, ixs, expect: Expect::Rent, after: None, ret: None }
-        }
+        let expect = if after.rent_ok(before) { Expect::Ok } else { Expect::Rent };
+        Plan { label, ixs, expect, after: Some(after), ret: None, fail_ix: 1, keep_after_failure: false }
     }
 }
 
@@ -556,14 +586,288 @@ fn is_actor(a: &Address) -> bool {
     ACTORS.iter().any(|s| key(*s) == *a)
 }
 
-/// The runtime merges duplicate account metas: an address is a signer (writable)
-/// in an instruction iff any of its metas is.
-fn signs(ix: &Instruction, a: &Address) -> bool {
-    ix.accounts.iter().any(|m| m.pubkey == *a && m.is_signer)
+/// Address at position `i` of an instruction.
+fn at(ix: &Instruction, i: usize) -> Address {
+    ix.accounts[i].pubkey
 }
 
-fn writable(ix: &Instruction, a: &Address) -> bool {
-    ix.accounts.iter().any(|m| m.pubkey == *a && m.is_writable)
+/// Exact account counts: trailing accounts are rejected, not ignored (fault 13
+/// models a program that ignores them).
+fn bad_count(ix: &Instruction, n: usize) -> bool {
+    if injected(13) { ix.accounts.len() < n } else { ix.accounts.len() != n }
+}
+
+impl Model {
+    /// The runtime merges account metas across the whole transaction: an address
+    /// is a signer (writable) in every instruction iff any of its metas in any
+    /// instruction is. `extra` holds the metas of the other instruction of a
+    /// [`Action::Batch2`].
+    fn signs(&self, ix: &Instruction, a: &Address) -> bool {
+        ix.accounts.iter().chain(self.extra.iter()).any(|m| m.pubkey == *a && m.is_signer)
+    }
+
+    fn writable(&self, ix: &Instruction, a: &Address) -> bool {
+        ix.accounts.iter().chain(self.extra.iter()).any(|m| m.pubkey == *a && m.is_writable)
+    }
+
+    /// The account at position `i` signs.
+    fn sg(&self, ix: &Instruction, i: usize) -> bool {
+        self.signs(ix, &ix.accounts[i].pubkey)
+    }
+
+    /// The account at position `i` is not writable (fault 12 ignores read-only metas).
+    fn not_writable(&self, ix: &Instruction, i: usize) -> bool {
+        !injected(12) && !self.writable(ix, &ix.accounts[i].pubkey)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Processor-guard faults (`input::Fault`): the planner mutates the instruction,
+// then predicts the `[ext]` error in the program's documented check order.
+// ---------------------------------------------------------------------------
+
+/// Fault classes (`Fault::fault % 32`; `0` and `14..=31` mean no fault).
+pub mod fk {
+    /// Clear the writable flag of one account the program requires writable.
+    pub const READ_ONLY: u8 = 1;
+    /// Append a read-only account.
+    pub const PLUS_ONE: u8 = 2;
+    /// Drop the last account.
+    pub const MINUS_ONE: u8 = 3;
+    /// Replace the System program account.
+    pub const SYSTEM: u8 = 4;
+    /// Clear the signer flag of an authority, the payer or the fee payer (stored key, unsigned).
+    pub const UNSIGNED: u8 = 5;
+    /// Replace an authority with another actor (signed), or with the loser of a settlement.
+    pub const WRONG_SIGNER: u8 = 6;
+    /// Replace the escrow vault with the vault of the swap in slot `arg` (possibly its own).
+    pub const VAULT: u8 = 7;
+    /// Replace the `parnote-pool` program account.
+    pub const POOL_PROGRAM: u8 = 8;
+    /// Replace `pool_state`, `root_history` or `pool_vault`.
+    pub const POOL_STATE: u8 = 9;
+    pub const ROOT_HISTORY: u8 = 10;
+    pub const POOL_VAULT: u8 = 11;
+    /// Calldata length (526 B, 493 B, 495 B, 1 B) of `fund_swap_from_pool` and `settle_to_pool`.
+    pub const DATA_LEN: u8 = 12;
+    /// Nullifier PDAs: canonical, swapped, a non-canonical bump, another proof's PDA, `nf_0` twice.
+    pub const NULLIFIER: u8 = 13;
+}
+
+fn fault_kind(f: Fault) -> u8 {
+    let k = f.fault % 32;
+    if k < 14 { k } else { 0 }
+}
+
+/// Where an instruction keeps the accounts a fault can target.
+struct Shape {
+    /// Accounts a read-only flip may hit; each is checked by the program itself
+    /// before any CPI (a read-only account in a CPI tail would surface as a
+    /// runtime privilege error, not a program error, and is not generated).
+    ro: &'static [usize],
+    system: Option<usize>,
+    unsign: &'static [usize],
+    auth: &'static [usize],
+    vault: Option<usize>,
+    pool_program: Option<usize>,
+    /// Positions of `pool_state`, `root_history`, `pool_vault`.
+    pool: Option<[usize; 3]>,
+    data_len: bool,
+}
+
+const NO_SHAPE: Shape = Shape {
+    ro: &[],
+    system: None,
+    unsign: &[],
+    auth: &[],
+    vault: None,
+    pool_program: None,
+    pool: None,
+    data_len: false,
+};
+const INITIALIZE: Shape = Shape { ro: &[0, 1, 2, 3], system: Some(4), unsign: &[0], pool: Some([1, 3, 2]), ..NO_SHAPE };
+const TRANSACT: Shape =
+    Shape { ro: &[0, 1, 2, 3, 4, 5, 6, 7, 8], system: Some(9), unsign: &[5], pool: Some([0, 1, 2]), ..NO_SHAPE };
+const OPEN: Shape = Shape { ro: &[0, 1, 2], system: Some(3), unsign: &[0], vault: Some(2), ..NO_SHAPE };
+const CREATE: Shape = Shape { ro: &[0, 1], system: Some(2), unsign: &[0], ..NO_SHAPE };
+const FUND: Shape = Shape {
+    ro: &[0, 1, 2],
+    system: Some(3),
+    unsign: &[0],
+    vault: Some(2),
+    pool_program: Some(4),
+    pool: Some([5, 6, 7]),
+    data_len: true,
+    ..NO_SHAPE
+};
+const SET_READY: Shape =
+    Shape { ro: &[0, 2, 3], system: Some(4), unsign: &[1], auth: &[1, 3], vault: Some(2), ..NO_SHAPE };
+const REVEAL: Shape = Shape { ro: &[0], unsign: &[1], auth: &[1], ..NO_SHAPE };
+const CANCEL: Shape = Shape { ro: &[0], unsign: &[1, 2], auth: &[1, 2], ..NO_SHAPE };
+const SETTLE_PUBLIC: Shape =
+    Shape { ro: &[0, 2, 3, 5], system: Some(6), unsign: &[1, 5], auth: &[1], vault: Some(2), ..NO_SHAPE };
+const SETTLE_TO_POOL: Shape = Shape {
+    ro: &[0, 2, 4],
+    system: Some(5),
+    unsign: &[1, 4],
+    auth: &[1],
+    vault: Some(2),
+    pool_program: Some(6),
+    pool: Some([7, 8, 9]),
+    data_len: true,
+};
+const CLOSE_SETTLED: Shape = Shape { ro: &[0, 1], auth: &[1, 2], ..NO_SHAPE };
+const CLOSE_UNFUNDED: Shape = Shape { ro: &[0, 1, 2], system: Some(3), vault: Some(1), ..NO_SHAPE };
+
+/// An address that is never tracked (a substitute that must always be rejected).
+const OUTSIDER: u8 = 0x51;
+
+/// A non-canonical PDA of `seeds` under `parnote-pool` (a bump below the canonical one
+/// that is off the curve), or an unrelated PDA if none exists.
+fn non_canonical_pda(seeds: &[&[u8]]) -> Address {
+    let (_, canonical) = Address::find_program_address(seeds, &pool_id());
+    (0..canonical)
+        .rev()
+        .find_map(|b| {
+            let bump = [b];
+            let mut s: Vec<&[u8]> = seeds.to_vec();
+            s.push(&bump);
+            Address::create_program_address(&s, &pool_id()).ok()
+        })
+        .unwrap_or_else(|| pl::pda(&[b"parnote-fuzz-non-canonical"]).0)
+}
+
+fn non_canonical_vault() -> Address {
+    static V: OnceLock<Address> = OnceLock::new();
+    *V.get_or_init(|| non_canonical_pda(&[b"pool-vault"]))
+}
+
+/// Substitutes for the System program slot (all read-only, never the System program).
+fn system_sub(arg: u8) -> Address {
+    [key(seed::WALLET), escrow_id(), pool_id(), key(FRESH)][(arg % 4) as usize]
+}
+
+/// Substitutes for the `parnote-pool` program slot.
+fn program_sub(arg: u8) -> Address {
+    [escrow_id(), key(seed::WALLET), SYSTEM, key(FRESH)][(arg % 4) as usize]
+}
+
+/// The nullifier accounts sent for nullifiers `nf` under fault `f` (`other`
+/// supplies another proof's PDA).
+fn nf_accounts(f: Fault, nf: &[[u8; 32]; 2], other: &Proof) -> [Address; 2] {
+    let canon = [pl::nf_pda(&nf[0]), pl::nf_pda(&nf[1])];
+    if fault_kind(f) != fk::NULLIFIER {
+        return canon;
+    }
+    match f.arg % 6 {
+        1 => [canon[1], canon[0]],
+        2 => [non_canonical_pda(&[b"nf", &nf[0]]), canon[1]],
+        3 => [canon[0], non_canonical_pda(&[b"nf", &nf[1]])],
+        4 => [pl::nf_pda(other.nf0()), canon[1]],
+        5 => [canon[0], canon[0]],
+        _ => canon,
+    }
+}
+
+/// Reference errors of `transact` steps 2 to 10 (before the nullifier PDAs of step 11).
+fn before_step11(e: rp::PoolError) -> bool {
+    use rp::PoolError as E;
+    matches!(
+        e,
+        E::ReservedFlags
+            | E::AdapterHashMismatch
+            | E::BothPublicAmounts
+            | E::ForbiddenAlias
+            | E::RecipientNotSigner
+            | E::NonCanonicalInput
+            | E::DuplicateNullifier
+            | E::BadCommitments
+            | E::UnknownRoot
+            | E::InvalidProof
+    )
+}
+
+impl Model {
+    /// Substitutes for `pool_state`, `root_history` and `pool_vault` (writable
+    /// metas; never a program or reserved account, which the runtime would
+    /// demote to read-only).
+    fn pool_sub(&self, arg: u8) -> Address {
+        [
+            key(seed::WALLET),
+            pl::pool_state(),
+            root_history(),
+            pl::pool_vault(),
+            self.swaps[self.slots[0]].terms.vault(),
+            key(OUTSIDER),
+            non_canonical_vault(),
+            key(FRESH),
+        ][(arg % 8) as usize]
+    }
+
+    /// Applies fault `f` to `ix`; returns a label suffix.
+    fn apply_fault(&self, ix: &mut Instruction, f: Fault, sh: &Shape, loser: Option<Address>) -> String {
+        let a = f.arg as usize;
+        let mut set = |i: usize, addr: Address, what: &str| -> String {
+            ix.accounts[i].pubkey = addr;
+            format!(" [{what} #{i} = {addr}]")
+        };
+        match fault_kind(f) {
+            fk::READ_ONLY if !sh.ro.is_empty() => {
+                let i = sh.ro[a % sh.ro.len()];
+                ix.accounts[i].is_writable = false;
+                format!(" [read-only #{i}]")
+            }
+            fk::PLUS_ONE => {
+                ix.accounts.push(AccountMeta::new_readonly(key(seed::WALLET), false));
+                " [+1 account]".into()
+            }
+            fk::MINUS_ONE => {
+                ix.accounts.pop();
+                " [-1 account]".into()
+            }
+            fk::SYSTEM => sh.system.map(|i| set(i, system_sub(f.arg), "system")).unwrap_or_default(),
+            fk::UNSIGNED if !sh.unsign.is_empty() => {
+                let i = sh.unsign[a % sh.unsign.len()];
+                ix.accounts[i].is_signer = false;
+                format!(" [unsigned #{i}]")
+            }
+            fk::WRONG_SIGNER if !sh.auth.is_empty() => {
+                let i = sh.auth[(a & 1) % sh.auth.len()];
+                let who = match loser {
+                    Some(l) if a & 1 == 1 => l,
+                    _ => key(ACTORS[(a >> 1) % ACTORS.len()]),
+                };
+                set(i, who, "authority")
+            }
+            fk::VAULT => {
+                sh.vault.map(|i| set(i, self.swaps[self.swap_idx(f.arg)].terms.vault(), "vault")).unwrap_or_default()
+            }
+            fk::POOL_PROGRAM => sh.pool_program.map(|i| set(i, program_sub(f.arg), "pool program")).unwrap_or_default(),
+            k @ (fk::POOL_STATE | fk::ROOT_HISTORY | fk::POOL_VAULT) => match sh.pool {
+                Some(pos) => {
+                    let (i, what) = match k {
+                        fk::POOL_STATE => (pos[0], "pool_state"),
+                        fk::ROOT_HISTORY => (pos[1], "root_history"),
+                        _ => (pos[2], "pool_vault"),
+                    };
+                    set(i, self.pool_sub(f.arg), what)
+                }
+                None => String::new(),
+            },
+            fk::DATA_LEN if sh.data_len => {
+                match a % 4 {
+                    0 => ix.data.extend_from_slice(&[0xa5; 32]),
+                    1 => {
+                        ix.data.pop();
+                    }
+                    2 => ix.data.push(0),
+                    _ => ix.data.truncate(1),
+                }
+                format!(" [data length {}]", ix.data.len())
+            }
+            _ => String::new(),
+        }
+    }
 }
 
 /// Account menu for `transact` positions and pool fee recipients.
@@ -627,30 +931,44 @@ fn scalar_menu(sel: u8, raw: &[u8; 32]) -> [u8; 32] {
 impl Model {
     fn plan(&self, a: &Action) -> Option<Plan> {
         match a {
-            Action::Warp { .. } | Action::SameSlot | Action::Donate { .. } | Action::Define { .. } => None,
-            Action::Initialize { payer } => Some(self.plan_initialize(signer_menu(*payer))),
+            Action::Warp { .. }
+            | Action::SameSlot
+            | Action::Donate { .. }
+            | Action::Define { .. }
+            | Action::Batch2 { .. } => None,
+            Action::Initialize { payer, fault } => Some(self.plan_initialize(signer_menu(*payer), *fault)),
             Action::Transact { .. } => Some(self.plan_transact(a)),
-            Action::Open { slot, payer } => Some(self.plan_open(self.swap_idx(*slot), signer_menu(*payer), true)),
-            Action::Create { slot, payer } => Some(self.plan_open(self.swap_idx(*slot), signer_menu(*payer), false)),
-            Action::Fund { slot, proof, fee_recipient, variant } => {
-                Some(self.plan_fund(self.swap_idx(*slot), *proof, *fee_recipient, *variant))
+            Action::Open { slot, payer, fault } => {
+                Some(self.plan_open(self.swap_idx(*slot), signer_menu(*payer), true, *fault))
             }
-            Action::SetReady { slot } => Some(self.plan_set_ready(self.swap_idx(*slot))),
-            Action::Claim { slot, scalar, raw } => {
-                Some(self.plan_reveal(self.swap_idx(*slot), true, scalar_menu(*scalar, raw)))
+            Action::Create { slot, payer, fault } => {
+                Some(self.plan_open(self.swap_idx(*slot), signer_menu(*payer), false, *fault))
             }
-            Action::Refund { slot, scalar, raw } => {
-                Some(self.plan_reveal(self.swap_idx(*slot), false, scalar_menu(*scalar, raw)))
+            Action::Fund { slot, proof, fee_recipient, variant, payer, fault } => Some(self.plan_fund(
+                self.swap_idx(*slot),
+                *proof,
+                *fee_recipient,
+                *variant,
+                signer_menu(*payer),
+                *fault,
+            )),
+            Action::SetReady { slot, fault } => Some(self.plan_set_ready(self.swap_idx(*slot), *fault)),
+            Action::Claim { slot, scalar, raw, fault } => {
+                Some(self.plan_reveal(self.swap_idx(*slot), true, scalar_menu(*scalar, raw), *fault))
             }
-            Action::Punish { slot } => Some(self.plan_simple(self.swap_idx(*slot), true)),
-            Action::Cancel { slot } => Some(self.plan_simple(self.swap_idx(*slot), false)),
-            Action::SettlePublic { slot, dest, fee_payer, dfr_writable } => Some(self.plan_settle_public(
+            Action::Refund { slot, scalar, raw, fault } => {
+                Some(self.plan_reveal(self.swap_idx(*slot), false, scalar_menu(*scalar, raw), *fault))
+            }
+            Action::Punish { slot, fault } => Some(self.plan_simple(self.swap_idx(*slot), true, *fault)),
+            Action::Cancel { slot, fault } => Some(self.plan_simple(self.swap_idx(*slot), false, *fault)),
+            Action::SettlePublic { slot, dest, fee_payer, dfr_writable, fault } => Some(self.plan_settle_public(
                 self.swap_idx(*slot),
                 *dest,
                 signer_menu(*fee_payer),
                 dfr_writable & 1 == 1,
+                *fault,
             )),
-            Action::SettleToPool { slot, proof, fee_payer, fee_recipient, dfr_writable, variant } => {
+            Action::SettleToPool { slot, proof, fee_payer, fee_recipient, dfr_writable, variant, fault } => {
                 Some(self.plan_settle_to_pool(
                     self.swap_idx(*slot),
                     *proof,
@@ -658,20 +976,54 @@ impl Model {
                     *fee_recipient,
                     dfr_writable & 1 == 1,
                     *variant,
+                    *fault,
                 ))
             }
-            Action::CloseSettled { slot, signers, malformed } => {
-                Some(self.plan_close_settled(self.swap_idx(*slot), *signers, *malformed))
+            Action::CloseSettled { slot, signers, malformed, fault } => {
+                Some(self.plan_close_settled(self.swap_idx(*slot), *signers, *malformed, *fault))
             }
-            Action::CloseUnfunded { slot, dest } => Some(self.plan_close_unfunded(self.swap_idx(*slot), *dest)),
+            Action::CloseUnfunded { slot, dest, fault } => {
+                Some(self.plan_close_unfunded(self.swap_idx(*slot), *dest, *fault))
+            }
         }
     }
 
-    fn plan_initialize(&self, payer: Address) -> Plan {
-        let ix = pl::init_ix(&payer, &root_history());
-        let label = format!("initialize payer {payer}");
-        if self.pool.is_some() {
-            return Plan::fail(label, vec![ix], codes::pool::ALREADY_INITIALIZED);
+    fn plan_initialize(&self, payer: Address, fault: Fault) -> Plan {
+        use codes::pool as c;
+        let mut ix = pl::init_ix(&payer, &root_history());
+        let mut label = format!("initialize payer {payer}");
+        label += &self.apply_fault(&mut ix, fault, &INITIALIZE, None);
+        // initialize.rs: count, payer signer, writability, System program, PDAs,
+        // AlreadyInitialized, then the RootHistory rules (any other account fails them).
+        let ext = 'ext: {
+            if bad_count(&ix, 5) {
+                break 'ext Some(c::WRONG_ACCOUNT_COUNT);
+            }
+            if !self.sg(&ix, 0) {
+                break 'ext Some(c::MISSING_SIGNATURE);
+            }
+            if (0..4).any(|i| self.not_writable(&ix, i)) {
+                break 'ext Some(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if at(&ix, 4) != SYSTEM {
+                break 'ext Some(c::INVALID_SYSTEM_PROGRAM);
+            }
+            if at(&ix, 1) != pl::pool_state() {
+                break 'ext Some(c::INVALID_POOL_STATE);
+            }
+            if at(&ix, 2) != pl::pool_vault() {
+                break 'ext Some(c::INVALID_POOL_VAULT);
+            }
+            if self.pool.is_some() {
+                break 'ext Some(c::ALREADY_INITIALIZED);
+            }
+            if at(&ix, 3) != root_history() {
+                break 'ext Some(c::INVALID_ROOT_HISTORY);
+            }
+            None
+        };
+        if let Some(code) = ext {
+            return Plan::fail(label, vec![ix], code);
         }
         let shortfall = self.rent(pl::POOL_STATE_LEN).saturating_sub(self.pool_state_lamports);
         if self.bal(&payer) < shortfall + self.rent0 {
@@ -738,12 +1090,50 @@ impl Model {
         (r, after)
     }
 
+    /// `parnote-pool` account checks of `transact` before step 2, on the five
+    /// pool accounts at `base` (top level: `0`; inside an escrow CPI: the pool
+    /// tail): writability, then `pool_state`, `root_history`, `pool_vault`.
+    fn pool_account_checks(&self, ix: &Instruction, base: usize) -> Option<u32> {
+        use codes::pool as c;
+        if (base..base + 5).any(|i| self.not_writable(ix, i)) {
+            return Some(c::ACCOUNT_NOT_WRITABLE);
+        }
+        if at(ix, base) != pl::pool_state() || self.pool.is_none() {
+            return Some(c::INVALID_POOL_STATE);
+        }
+        if at(ix, base + 1) != root_history() {
+            return Some(c::INVALID_ROOT_HISTORY);
+        }
+        if at(ix, base + 2) != pl::pool_vault() {
+            return Some(c::INVALID_POOL_VAULT);
+        }
+        None
+    }
+
+    /// The pool verdict once its account checks passed: a reference error of
+    /// steps 2 to 10 first, then a substituted nullifier PDA (step 11), then
+    /// the remaining reference result.
+    fn pool_verdict(
+        r: &Result<(u64, [u8; 32]), rp::PoolError>,
+        nf: &[Address; 2],
+        canon: &[Address; 2],
+    ) -> Option<u32> {
+        match r {
+            Err(e) if before_step11(*e) => Some(pool_code(*e)),
+            _ if nf != canon && !injected(11) => Some(codes::pool::NULLIFIER_PDA_MISMATCH),
+            Err(e) => Some(pool_code(*e)),
+            Ok(_) => None,
+        }
+    }
+
     fn plan_transact(&self, a: &Action) -> Plan {
-        let Action::Transact { proof, payer, depositor, recipient, fee_recipient, signers, mutation, p1, p2 } = a
+        let Action::Transact { proof, payer, depositor, recipient, fee_recipient, signers, mutation, p1, p2, fault } =
+            a
         else {
             unreachable!()
         };
-        let p = proof_list()[*proof as usize % proof_list().len()];
+        let pidx = *proof as usize % proof_list().len();
+        let p = proof_list()[pidx];
         let mut d = p.data();
         let mut label = format!("transact {}", p.name);
         // Mutations of the calldata (Section 5.2.2 offsets).
@@ -768,11 +1158,24 @@ impl Model {
                 d[at..at + 8].copy_from_slice(&nv.to_le_bytes());
                 label += &format!(" amount@{at}={nv}");
             }
-            7 | 14 => {
-                let at = if mutation % 16 == 14 { 129 } else { [161, 193][(p1 % 2) as usize] };
+            7 => {
+                // `+ r` on each of root, nf_0, nf_1, cm_0, cm_1.
+                let at = [129, 161, 193, 225, 257][(p1 % 5) as usize];
                 let x: [u8; 32] = d[at..at + 32].try_into().unwrap();
                 d[at..at + 32].copy_from_slice(&pl::add_r(&x));
                 label += &format!(" +r@{at}");
+            }
+            14 => {
+                // root = root + r, 0, R_BN254 or 0xff..ff.
+                let x: [u8; 32] = d[129..161].try_into().unwrap();
+                let (v, what) = match p1 % 4 {
+                    0 => (pl::add_r(&x), "root+r"),
+                    1 => ([0u8; 32], "zero"),
+                    2 => (pl::R_BN254, "R_BN254"),
+                    _ => ([0xff; 32], "0xff..ff"),
+                };
+                d[129..161].copy_from_slice(&v);
+                label += &format!(" root={what}");
             }
             8 => {
                 let at = [225, 257][(p1 % 2) as usize];
@@ -818,16 +1221,17 @@ impl Model {
             _ => {}
         }
         let valid_len = d.len() == 494 || d.len() == 526;
-        let (nf0, nf1) = if valid_len {
-            (pl::nf_pda(d[161..193].try_into().unwrap()), pl::nf_pda(d[193..225].try_into().unwrap()))
+        let nf_vals: [[u8; 32]; 2] = if valid_len {
+            [d[161..193].try_into().unwrap(), d[193..225].try_into().unwrap()]
         } else {
-            p.nf_pdas()
+            [*p.nf0(), *p.nf1()]
         };
-        let nf = [nf0, nf1];
-        let payer = key_menu(self, *payer, &nf);
-        let depositor = key_menu(self, *depositor, &nf);
-        let recipient = key_menu(self, *recipient, &nf);
-        let fee_recipient = key_menu(self, *fee_recipient, &nf);
+        let canon = [pl::nf_pda(&nf_vals[0]), pl::nf_pda(&nf_vals[1])];
+        let nf = nf_accounts(*fault, &nf_vals, proof_list()[(pidx + 1) % proof_list().len()]);
+        let payer = key_menu(self, *payer, &canon);
+        let depositor = key_menu(self, *depositor, &canon);
+        let recipient = key_menu(self, *recipient, &canon);
+        let fee_recipient = key_menu(self, *fee_recipient, &canon);
         let k = Keys {
             payer,
             depositor,
@@ -836,48 +1240,111 @@ impl Model {
             recipient_signs: is_actor(&recipient) && signers & 2 != 0,
             fee_recipient,
         };
-        let mut ix = pl::transact_raw(d.clone(), &root_history(), nf0, nf1, &k);
+        let mut ix = pl::transact_raw(d.clone(), &root_history(), nf[0], nf[1], &k);
         ix.accounts[5].is_signer = is_actor(&payer);
+        label += &self.apply_fault(&mut ix, *fault, &TRANSACT, None);
+        if nf != canon {
+            label += &format!(" [nf accounts {} {}]", nf[0], nf[1]);
+        }
         let (payer_signs, depositor_signs, recipient_signs) =
-            (signs(&ix, &payer), signs(&ix, &depositor), signs(&ix, &recipient));
+            (self.signs(&ix, &payer), self.signs(&ix, &depositor), self.signs(&ix, &recipient));
         label += &format!(
             " payer {payer} dep {depositor}{} rcpt {recipient}{} fee {fee_recipient}",
             if depositor_signs { "(s)" } else { "" },
             if recipient_signs { "(s)" } else { "" }
         );
-        let ixs = vec![ix];
-        if !valid_len {
-            return Plan::fail(label, ixs, codes::pool::INVALID_INSTRUCTION_DATA);
-        }
-        if self.pool.is_none() {
-            return Plan::fail(label, ixs, codes::pool::INVALID_POOL_STATE);
-        }
-        let input = ref_input(&d);
-        let (r, after) = self.ref_transact(&input, &nf, payer, depositor, recipient, recipient_signs, fee_recipient);
-        use rp::PoolError as E;
-        match r {
-            Err(e @ (E::ReservedFlags | E::AdapterHashMismatch | E::BothPublicAmounts | E::ForbiddenAlias)) => {
-                Plan::fail(label, ixs, pool_code(e))
+        // transact.rs: data length, account count, System program, then the pool accounts.
+        let ext = 'ext: {
+            if !valid_len {
+                break 'ext Some(codes::pool::INVALID_INSTRUCTION_DATA);
             }
-            _ if !payer_signs || (input.public_in > 0 && !depositor_signs) => {
-                Plan::fail(label, ixs, codes::pool::MISSING_SIGNATURE)
+            if bad_count(&ix, 10) {
+                break 'ext Some(codes::pool::WRONG_ACCOUNT_COUNT);
             }
-            Err(e) => Plan::fail(label, ixs, pool_code(e)),
-            Ok(ret) => {
-                let mut plan = Plan::ok(label, ixs, self, after);
+            if at(&ix, 9) != SYSTEM {
+                break 'ext Some(codes::pool::INVALID_SYSTEM_PROGRAM);
+            }
+            self.pool_account_checks(&ix, 0)
+        };
+        let not_writable = |x: &Address| !injected(12) && !self.writable(&ix, x);
+        let input = (ext.is_none()).then(|| ref_input(&d));
+        let verdict = match (&ext, &input) {
+            (Some(code), _) => Err(*code),
+            (None, Some(input)) => {
+                let (r, after) =
+                    self.ref_transact(input, &nf, payer, depositor, recipient, recipient_signs, fee_recipient);
+                use rp::PoolError as E;
+                match r {
+                    Err(e @ (E::ReservedFlags | E::AdapterHashMismatch | E::BothPublicAmounts | E::ForbiddenAlias)) => {
+                        Err(pool_code(e))
+                    }
+                    // [ext] writability of every account whose balance can change (step 3).
+                    _ if not_writable(&payer)
+                        || (input.public_in > 0 && not_writable(&depositor))
+                        || (input.public_out > 0 && not_writable(&recipient))
+                        || (input.fee > 0 && not_writable(&fee_recipient)) =>
+                    {
+                        Err(codes::pool::ACCOUNT_NOT_WRITABLE)
+                    }
+                    _ if !payer_signs || (input.public_in > 0 && !depositor_signs) => {
+                        Err(codes::pool::MISSING_SIGNATURE)
+                    }
+                    _ => match Model::pool_verdict(&r, &nf, &canon) {
+                        Some(code) => Err(code),
+                        None => Ok((r.expect("pool verdict"), after)),
+                    },
+                }
+            }
+            (None, None) => unreachable!(),
+        };
+        match verdict {
+            Err(code) => Plan::fail(label, vec![ix], code),
+            Ok((ret, after)) => {
+                let mut plan = Plan::ok(label, vec![ix], self, after);
                 plan.ret = Some(ret);
                 plan
             }
         }
     }
 
-    fn plan_open(&self, s: usize, payer: Address, public: bool) -> Plan {
+    fn plan_open(&self, s: usize, payer: Address, public: bool, fault: Fault) -> Plan {
+        use codes::escrow as c;
         let sw = &self.swaps[s];
         let t = &sw.terms;
-        let ix = if public { esc::open_public(&payer, t) } else { esc::create(&payer, t) };
-        let label = format!("{} swap#{s} payer {payer}", if public { "open_swap_public" } else { "create_swap" });
-        if sw.live() {
-            return Plan::fail(label, vec![ix], codes::escrow::STATE_ALREADY_EXISTS);
+        let mut ix = if public { esc::open_public(&payer, t) } else { esc::create(&payer, t) };
+        let mut label = format!("{} swap#{s} payer {payer}", if public { "open_swap_public" } else { "create_swap" });
+        label += &self.apply_fault(&mut ix, fault, if public { &OPEN } else { &CREATE }, None);
+        // open.rs: count, payer signer and writable, state writable, System
+        // program, state existence, then (public) the vault.
+        let n = if public { 4 } else { 3 };
+        let ext = 'ext: {
+            if bad_count(&ix, n) {
+                break 'ext Some(c::WRONG_ACCOUNT_COUNT);
+            }
+            if !self.sg(&ix, 0) {
+                break 'ext Some(c::MISSING_SIGNATURE);
+            }
+            if self.not_writable(&ix, 0) || self.not_writable(&ix, 1) {
+                break 'ext Some(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if at(&ix, n - 1) != SYSTEM {
+                break 'ext Some(c::INVALID_SYSTEM_PROGRAM);
+            }
+            if sw.live() {
+                break 'ext Some(c::STATE_ALREADY_EXISTS);
+            }
+            if public {
+                if at(&ix, 2) != t.vault() && !injected(10) {
+                    break 'ext Some(c::INVALID_ESCROW_VAULT);
+                }
+                if self.not_writable(&ix, 2) {
+                    break 'ext Some(c::ACCOUNT_NOT_WRITABLE);
+                }
+            }
+            None
+        };
+        if let Some(code) = ext {
+            return Plan::fail(label, vec![ix], code);
         }
         let mut roles = Roles::new();
         roles.fixed(re::Acct::Payer, payer);
@@ -918,27 +1385,91 @@ impl Model {
         }
     }
 
-    fn plan_fund(&self, s: usize, proof: u8, fee_sel: u8, variant: u8) -> Plan {
+    /// `check_vault`: the canonical vault of this swap, then writable.
+    fn vault_check(&self, ix: &Instruction, i: usize, t: &Terms) -> Option<u32> {
+        if at(ix, i) != t.vault() && !injected(10) {
+            return Some(codes::escrow::INVALID_ESCROW_VAULT);
+        }
+        if self.not_writable(ix, i) {
+            return Some(codes::escrow::ACCOUNT_NOT_WRITABLE);
+        }
+        None
+    }
+
+    /// `require_auth`: the stored key, then its signature.
+    fn auth_check(&self, ix: &Instruction, i: usize, key: &Address, unsigned_ok: bool) -> Option<u32> {
+        if at(ix, i) != *key {
+            return Some(codes::escrow::WRONG_AUTHORITY);
+        }
+        if !self.sg(ix, i) && !unsigned_ok {
+            return Some(codes::escrow::MISSING_SIGNATURE);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_fund(&self, s: usize, proof: u8, fee_sel: u8, variant: u8, payer: Address, fault: Fault) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
-        let p = proof_list()[proof as usize % proof_list().len()];
-        let payer = key(seed::PAYER);
-        let nf = [p.nf_pdas().0, p.nf_pdas().1];
-        let fee_recipient = key_menu(self, fee_sel, &nf);
+        let pidx = proof as usize % proof_list().len();
+        let p = proof_list()[pidx];
+        let canon = [p.nf_pdas().0, p.nf_pdas().1];
+        let nf = nf_accounts(fault, &[*p.nf0(), *p.nf1()], proof_list()[(pidx + 1) % proof_list().len()]);
+        let fee_recipient = key_menu(self, fee_sel, &canon);
         let caller_flags = match variant % 4 {
             0 | 1 => p.flags & !0x02,
             2 => p.flags | 0x02,
             _ => p.flags | 0x04,
         };
-        let ix = esc::fund_raw(t, &payer, p.fields(caller_flags), esc::pool_tail(p, &root_history(), &fee_recipient));
-        let label =
-            format!("fund_swap_from_pool swap#{s} {} flags {caller_flags:#x} fee_recipient {fee_recipient}", p.name);
-        let e = match self.loaded(s, codes::escrow::WRONG_STATUS) {
-            Ok(e) => *e,
-            Err(c) => return Plan::fail(label, vec![ix], c),
-        };
-        if caller_flags & !0x03 != 0 {
-            return Plan::fail(label, vec![ix], codes::escrow::INVALID_INSTRUCTION_DATA);
+        let mut tail = esc::pool_tail(p, &root_history(), &fee_recipient);
+        tail[3].pubkey = nf[0];
+        tail[4].pubkey = nf[1];
+        let mut ix = esc::fund_raw(t, &payer, p.fields(caller_flags), tail);
+        let mut label = format!(
+            "fund_swap_from_pool swap#{s} {} payer {payer} flags {caller_flags:#x} fee_recipient {fee_recipient}",
+            p.name
+        );
+        label += &self.apply_fault(&mut ix, fault, &FUND, None);
+        if nf != canon {
+            label += &format!(" [nf accounts {} {}]", nf[0], nf[1]);
         }
+        // fund.rs: data length, count, payer, state, System program, pool program,
+        // state load, vault, reserved flags; then the pre-CPI checks.
+        let ext = 'ext: {
+            if ix.data.len() != 494 {
+                break 'ext Err(c::INVALID_INSTRUCTION_DATA);
+            }
+            if bad_count(&ix, 11) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            if !self.sg(&ix, 0) {
+                break 'ext Err(c::MISSING_SIGNATURE);
+            }
+            if self.not_writable(&ix, 0) || self.not_writable(&ix, 1) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if at(&ix, 3) != SYSTEM {
+                break 'ext Err(c::INVALID_SYSTEM_PROGRAM);
+            }
+            if at(&ix, 4) != pool_id() {
+                break 'ext Err(c::INVALID_POOL_PROGRAM);
+            }
+            let e = match self.loaded(s, c::WRONG_STATUS) {
+                Ok(e) => *e,
+                Err(code) => break 'ext Err(code),
+            };
+            if let Some(code) = self.vault_check(&ix, 2, t) {
+                break 'ext Err(code);
+            }
+            if caller_flags & !0x03 != 0 {
+                break 'ext Err(c::INVALID_INSTRUCTION_DATA);
+            }
+            Ok(e)
+        };
+        let e = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
+        };
         let fee_acct = if fee_recipient == t.vault() {
             re::Acct::Vault
         } else if fee_recipient == t.state() {
@@ -962,18 +1493,18 @@ impl Model {
             Ok(()) => unreachable!("a rejected withdrawal never funds"),
         }
         if p.public_in != 0 || p.public_out == 0 {
-            return Plan::fail(label, vec![ix], codes::escrow::WITHDRAWAL_REJECTED);
-        }
-        if self.pool.is_none() {
-            return Plan::fail(label, vec![ix], codes::pool::INVALID_POOL_STATE);
+            return Plan::fail(label, vec![ix], c::WITHDRAWAL_REJECTED);
         }
         // The CPI: flags | 0x02, adapter_data_hash = terms_hash, recipient = vault (signed).
+        if let Some(code) = self.pool_account_checks(&ix, 5) {
+            return Plan::fail(label, vec![ix], code);
+        }
         let mut d = vec![0x01];
         d.extend(p.fields(caller_flags | 0x02));
         d.extend_from_slice(&t.hash());
         let (r, mut after) = self.ref_transact(&ref_input(&d), &nf, payer, payer, t.vault(), true, fee_recipient);
-        if let Err(err) = r {
-            return Plan::fail(label, vec![ix], pool_code(err));
+        if let Some(code) = Model::pool_verdict(&r, &nf, &canon) {
+            return Plan::fail(label, vec![ix], code);
         }
         // Post-CPI: vault >= vault_required (reference fund on the pre-CPI ledger).
         let mut roles = Roles::new();
@@ -999,13 +1530,45 @@ impl Model {
         }
     }
 
-    fn plan_set_ready(&self, s: usize) -> Plan {
+    fn plan_set_ready(&self, s: usize, fault: Fault) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
-        let ix = esc::set_ready(t);
-        let label = format!("set_ready swap#{s}");
-        let e = match self.loaded(s, codes::escrow::WRONG_STATUS) {
-            Ok(e) => *e,
-            Err(c) => return Plan::fail(label, vec![ix], c),
+        let mut ix = esc::set_ready(t);
+        let mut label = format!("set_ready swap#{s}");
+        label += &self.apply_fault(&mut ix, fault, &SET_READY, None);
+        // transitions.rs: count, state writable, System program, load, Alice
+        // (key, signature), Bob (key, writable), vault.
+        let ext = 'ext: {
+            if bad_count(&ix, 5) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            if self.not_writable(&ix, 0) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if at(&ix, 4) != SYSTEM {
+                break 'ext Err(c::INVALID_SYSTEM_PROGRAM);
+            }
+            let e = match self.loaded(s, c::WRONG_STATUS) {
+                Ok(e) => *e,
+                Err(code) => break 'ext Err(code),
+            };
+            if let Some(code) = self.auth_check(&ix, 1, &t.alice, false) {
+                break 'ext Err(code);
+            }
+            if at(&ix, 3) != t.bob {
+                break 'ext Err(c::WRONG_AUTHORITY);
+            }
+            if self.not_writable(&ix, 3) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if let Some(code) = self.vault_check(&ix, 2, t) {
+                break 'ext Err(code);
+            }
+            Ok(e)
+        };
+        let e = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
         };
         let mut roles = Roles::new();
         roles.fixed(re::Acct::Vault, t.vault());
@@ -1024,19 +1587,37 @@ impl Model {
         }
     }
 
-    fn plan_reveal(&self, s: usize, claim: bool, scalar: [u8; 32]) -> Plan {
+    fn plan_reveal(&self, s: usize, claim: bool, scalar: [u8; 32], fault: Fault) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
-        let ix = if claim { esc::claim(t, &scalar) } else { esc::refund(t, &scalar) };
-        let label = format!(
+        let mut ix = if claim { esc::claim(t, &scalar) } else { esc::refund(t, &scalar) };
+        let mut label = format!(
             "{} swap#{s} s={}..",
             if claim { "claim" } else { "refund" },
             parnote_litesvm_tests::to_hex(&scalar[..4])
         );
-        let e = match self.loaded(s, codes::escrow::WRONG_STATUS) {
-            Ok(e) => *e,
-            Err(c) => return Plan::fail(label, vec![ix], c),
+        label += &self.apply_fault(&mut ix, fault, &REVEAL, None);
+        let auth = if claim { t.bob } else { t.alice };
+        let ext = 'ext: {
+            if bad_count(&ix, 2) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            if self.not_writable(&ix, 0) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            let e = match self.loaded(s, c::WRONG_STATUS) {
+                Ok(e) => *e,
+                Err(code) => break 'ext Err(code),
+            };
+            if let Some(code) = self.auth_check(&ix, 1, &auth, false) {
+                break 'ext Err(code);
+            }
+            Ok(e)
         };
-        let mut e2 = e;
+        let mut e2 = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
+        };
         let r = if claim { e2.claim(&Group, self.now, scalar) } else { e2.refund(&Group, self.now, scalar) };
         match r {
             Err(err) => Plan::fail(label, vec![ix], escrow_code(err)),
@@ -1048,15 +1629,35 @@ impl Model {
         }
     }
 
-    fn plan_simple(&self, s: usize, punish: bool) -> Plan {
+    fn plan_simple(&self, s: usize, punish: bool, fault: Fault) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
-        let ix = if punish { esc::punish(t) } else { esc::cancel(t) };
-        let label = format!("{} swap#{s}", if punish { "punish" } else { "cancel_mutual" });
-        let e = match self.loaded(s, codes::escrow::WRONG_STATUS) {
-            Ok(e) => *e,
-            Err(c) => return Plan::fail(label, vec![ix], c),
+        let mut ix = if punish { esc::punish(t) } else { esc::cancel(t) };
+        let mut label = format!("{} swap#{s}", if punish { "punish" } else { "cancel_mutual" });
+        label += &self.apply_fault(&mut ix, fault, if punish { &REVEAL } else { &CANCEL }, None);
+        let ext = 'ext: {
+            if bad_count(&ix, if punish { 2 } else { 3 }) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            if self.not_writable(&ix, 0) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            let e = match self.loaded(s, c::WRONG_STATUS) {
+                Ok(e) => *e,
+                Err(code) => break 'ext Err(code),
+            };
+            let auths: &[(usize, Address)] = if punish { &[(1, t.bob)] } else { &[(1, t.alice), (2, t.bob)] };
+            for (i, k) in auths {
+                if let Some(code) = self.auth_check(&ix, *i, k, false) {
+                    break 'ext Err(code);
+                }
+            }
+            Ok(e)
         };
-        let mut e2 = e;
+        let mut e2 = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
+        };
         let r = if punish { e2.punish(self.now) } else { e2.cancel_mutual(self.now) };
         match r {
             Err(err) => Plan::fail(label, vec![ix], escrow_code(err)),
@@ -1077,16 +1678,44 @@ impl Model {
         }
     }
 
+    /// The other party of [`Model::winner`].
+    fn loser(&self, s: usize) -> Address {
+        let t = &self.swaps[s].terms;
+        if self.winner(s) == t.bob { t.alice } else { t.bob }
+    }
+
     fn dfr_meta(&self, writable: bool) -> AccountMeta {
         let d = self.build.deployer_fee_recipient();
         if writable { AccountMeta::new(d, false) } else { AccountMeta::new_readonly(d, false) }
     }
 
-    /// `[ext]` part of `load_for_settlement`.
-    fn settle_loaded(&self, s: usize) -> Result<REscrow, u32> {
-        let e = *self.loaded(s, codes::escrow::ALREADY_SETTLED)?;
+    /// `load_for_settlement`: state writable, `fee_payer` (signature,
+    /// writable), System program, `deployer_fee_recipient`, state load, winner
+    /// auth (key, signature), vault. `dfr`, `fee_payer`, `system` are positions.
+    fn settle_ext(&self, ix: &Instruction, s: usize, fee_payer: usize, system: usize) -> Result<REscrow, u32> {
+        use codes::escrow as c;
+        let t = &self.swaps[s].terms;
+        if self.not_writable(ix, 0) {
+            return Err(c::ACCOUNT_NOT_WRITABLE);
+        }
+        if !self.sg(ix, fee_payer) {
+            return Err(c::MISSING_SIGNATURE);
+        }
+        if self.not_writable(ix, fee_payer) {
+            return Err(c::ACCOUNT_NOT_WRITABLE);
+        }
+        if at(ix, system) != SYSTEM {
+            return Err(c::INVALID_SYSTEM_PROGRAM);
+        }
+        let e = *self.loaded(s, c::ALREADY_SETTLED)?;
         if !e.status.is_terminal() {
-            return Err(codes::escrow::WRONG_STATUS);
+            return Err(c::WRONG_STATUS);
+        }
+        if let Some(code) = self.auth_check(ix, 1, &self.winner(s), injected(9)) {
+            return Err(code);
+        }
+        if let Some(code) = self.vault_check(ix, 2, t) {
+            return Err(code);
         }
         Ok(e)
     }
@@ -1096,7 +1725,7 @@ impl Model {
         re::SettleAccounts { fee_payer: fp, deployer_fee_recipient_writable: dfr_writable && self.build.bps() > 0 }
     }
 
-    fn plan_settle_public(&self, s: usize, dest_sel: u8, fee_payer: Address, dfr_writable: bool) -> Plan {
+    fn plan_settle_public(&self, s: usize, dest_sel: u8, fee_payer: Address, dfr_writable: bool, fault: Fault) -> Plan {
         let t = &self.swaps[s].terms;
         let dest = match dest_sel % 12 {
             0..=3 => key(seed::WALLET),
@@ -1116,10 +1745,14 @@ impl Model {
             }
         };
         let winner = self.winner(s);
-        let ix = esc::settle_public(t, &winner, &dest, &fee_payer, self.dfr_meta(dfr_writable));
-        let dfr_writable = writable(&ix, &self.build.deployer_fee_recipient());
-        let label = format!("settle_public swap#{s} dest {dest} fee_payer {fee_payer} dfr_w {dfr_writable}");
-        let e = match self.settle_loaded(s) {
+        let mut ix = esc::settle_public(t, &winner, &dest, &fee_payer, self.dfr_meta(dfr_writable));
+        let mut label = format!("settle_public swap#{s} dest {dest} fee_payer {fee_payer}");
+        label += &self.apply_fault(&mut ix, fault, &SETTLE_PUBLIC, Some(self.loser(s)));
+        let dfr_writable = self.writable(&ix, &self.build.deployer_fee_recipient());
+        label += &format!(" dfr_w {dfr_writable}");
+        let ext =
+            if bad_count(&ix, 7) { Err(codes::escrow::WRONG_ACCOUNT_COUNT) } else { self.settle_ext(&ix, s, 5, 6) };
+        let e = match ext {
             Ok(e) => e,
             Err(c) => return Plan::fail(label, vec![ix], c),
         };
@@ -1142,10 +1775,12 @@ impl Model {
         let mut e2 = e;
         match e2.settle(self.now, re::Settlement::Public { destination: dest_acct }, acc, self.rent0, &mut l) {
             Err(err) => Plan::fail(label, vec![ix], escrow_code(err)),
+            // settle.rs: the destination's writability is checked after settle_check.
+            Ok(()) if self.not_writable(&ix, 3) => Plan::fail(label, vec![ix], codes::escrow::ACCOUNT_NOT_WRITABLE),
             Ok(()) => {
                 let mut after = self.clone();
                 roles.apply(&mut after, &before, &l);
-                if fault(4) {
+                if injected(4) {
                     let v = after.bal(&fee_payer) + 1;
                     after.set_bal(&fee_payer, v);
                 }
@@ -1155,6 +1790,7 @@ impl Model {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_settle_to_pool(
         &self,
         s: usize,
@@ -1163,37 +1799,60 @@ impl Model {
         fee_sel: u8,
         dfr_writable: bool,
         variant: u8,
+        fault: Fault,
     ) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
-        let p = proof_list()[proof as usize % proof_list().len()];
-        let nf = [p.nf_pdas().0, p.nf_pdas().1];
-        let fee_recipient = key_menu(self, fee_sel, &nf);
+        let pidx = proof as usize % proof_list().len();
+        let p = proof_list()[pidx];
+        let canon = [p.nf_pdas().0, p.nf_pdas().1];
+        let nf = nf_accounts(fault, &[*p.nf0(), *p.nf1()], proof_list()[(pidx + 1) % proof_list().len()]);
+        let fee_recipient = key_menu(self, fee_sel, &canon);
         let flags = match variant % 4 {
             0 | 1 => p.flags,
             2 => p.flags | 0x02,
             _ => p.flags | 0x08,
         };
         let winner = self.winner(s);
-        let ix = esc::settle_to_pool_raw(
-            t,
-            &winner,
-            &fee_payer,
-            self.dfr_meta(dfr_writable),
-            p.fields(flags),
-            esc::pool_tail(p, &root_history(), &fee_recipient),
-        );
-        let dfr_writable = writable(&ix, &self.build.deployer_fee_recipient());
-        let label = format!(
-            "settle_to_pool swap#{s} {} flags {flags:#x} fee_payer {fee_payer} fee_recipient {fee_recipient} dfr_w {dfr_writable}",
+        let mut tail = esc::pool_tail(p, &root_history(), &fee_recipient);
+        tail[3].pubkey = nf[0];
+        tail[4].pubkey = nf[1];
+        let mut ix =
+            esc::settle_to_pool_raw(t, &winner, &fee_payer, self.dfr_meta(dfr_writable), p.fields(flags), tail);
+        let mut label = format!(
+            "settle_to_pool swap#{s} {} flags {flags:#x} fee_payer {fee_payer} fee_recipient {fee_recipient}",
             p.name
         );
-        let e = match self.settle_loaded(s) {
-            Ok(e) => e,
-            Err(c) => return Plan::fail(label, vec![ix], c),
-        };
-        if flags & !0x03 != 0 {
-            return Plan::fail(label, vec![ix], codes::escrow::INVALID_INSTRUCTION_DATA);
+        label += &self.apply_fault(&mut ix, fault, &SETTLE_TO_POOL, Some(self.loser(s)));
+        if nf != canon {
+            label += &format!(" [nf accounts {} {}]", nf[0], nf[1]);
         }
+        let dfr_writable = self.writable(&ix, &self.build.deployer_fee_recipient());
+        label += &format!(" dfr_w {dfr_writable}");
+        // settle.rs: data length, count, load_for_settlement, pool program, reserved flags.
+        let ext = 'ext: {
+            if ix.data.len() != 494 {
+                break 'ext Err(c::INVALID_INSTRUCTION_DATA);
+            }
+            if bad_count(&ix, 13) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            let e = match self.settle_ext(&ix, s, 4, 5) {
+                Ok(e) => e,
+                Err(code) => break 'ext Err(code),
+            };
+            if at(&ix, 6) != pool_id() {
+                break 'ext Err(c::INVALID_POOL_PROGRAM);
+            }
+            if flags & !0x03 != 0 {
+                break 'ext Err(c::INVALID_INSTRUCTION_DATA);
+            }
+            Ok(e)
+        };
+        let e = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
+        };
         let mut roles = Roles::new();
         roles.fixed(re::Acct::Vault, t.vault());
         roles.fixed(re::Acct::State, t.state());
@@ -1215,18 +1874,18 @@ impl Model {
             Ok(()) => unreachable!("a rejected deposit never settles"),
         }
         if p.public_in != e.winner_amount() || p.public_out != 0 {
-            return Plan::fail(label, vec![ix], codes::escrow::DEPOSIT_REJECTED);
-        }
-        if self.pool.is_none() {
-            return Plan::fail(label, vec![ix], codes::pool::INVALID_POOL_STATE);
+            return Plan::fail(label, vec![ix], c::DEPOSIT_REJECTED);
         }
         // The CPI: payer = fee_payer, depositor = vault (signed), recipient = fee_payer.
+        if let Some(code) = self.pool_account_checks(&ix, 7) {
+            return Plan::fail(label, vec![ix], code);
+        }
         let mut d = vec![0x01];
         d.extend(p.fields(flags));
         let (r, mut after) =
             self.ref_transact(&ref_input(&d), &nf, fee_payer, t.vault(), fee_payer, false, fee_recipient);
-        if let Err(err) = r {
-            return Plan::fail(label, vec![ix], pool_code(err));
+        if let Some(code) = Model::pool_verdict(&r, &nf, &canon) {
+            return Plan::fail(label, vec![ix], code);
         }
         // Escrow steps after the CPI: deployer fee and zero-dust sweep (L1 - Lmid).
         let l0 = roles.ledger(self);
@@ -1247,36 +1906,62 @@ impl Model {
         }
     }
 
-    fn plan_close_settled(&self, s: usize, signers: u8, malformed: u8) -> Plan {
+    fn plan_close_settled(&self, s: usize, signers: u8, malformed: u8, fault: Fault) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
-        let cosigned = signers & 3 == 3;
-        let mut ix = esc::close_settled(t, cosigned);
+        let mut ix = esc::close_settled(t, signers & 3 == 3);
         if signers & 3 == 1 {
             ix.accounts[1].is_signer = true;
         }
-        let label = format!("close_settled_state swap#{s} signers {} malformed {}", signers & 3, malformed % 8);
+        let mut label = format!("close_settled_state swap#{s} signers {} malformed {}", signers & 3, malformed % 8);
         match malformed % 8 {
             5 => {
                 ix.data.push(0);
-                return Plan::fail(label, vec![ix], codes::escrow::INVALID_INSTRUCTION_DATA);
+                return Plan::fail(label, vec![ix], c::INVALID_INSTRUCTION_DATA);
             }
             6 => {
                 ix.accounts.push(AccountMeta::new_readonly(SYSTEM, false));
-                return Plan::fail(label, vec![ix], codes::escrow::WRONG_ACCOUNT_COUNT);
+                return Plan::fail(label, vec![ix], c::WRONG_ACCOUNT_COUNT);
             }
             7 => {
                 ix.accounts.pop();
-                return Plan::fail(label, vec![ix], codes::escrow::WRONG_ACCOUNT_COUNT);
+                return Plan::fail(label, vec![ix], c::WRONG_ACCOUNT_COUNT);
             }
             _ => {}
         }
-        let e = match &self.swaps[s].esc {
-            Some(e) if !e.closed => *e,
-            _ => return Plan::fail(label, vec![ix], codes::escrow::INVALID_ESCROW_STATE),
+        label += &self.apply_fault(&mut ix, fault, &CLOSE_SETTLED, None);
+        // close.rs: count, state writable, load (settled layout), Alice (key,
+        // writable), Bob (key), then close_check with both signatures.
+        let ext = 'ext: {
+            if bad_count(&ix, 3) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            if self.not_writable(&ix, 0) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            let e = match &self.swaps[s].esc {
+                Some(e) if !e.closed => *e,
+                _ => break 'ext Err(c::INVALID_ESCROW_STATE),
+            };
+            if !e.vault_settled {
+                break 'ext Err(c::NOT_SETTLED);
+            }
+            if at(&ix, 1) != t.alice {
+                break 'ext Err(c::WRONG_AUTHORITY);
+            }
+            if self.not_writable(&ix, 1) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if at(&ix, 2) != t.bob {
+                break 'ext Err(c::WRONG_AUTHORITY);
+            }
+            Ok(e)
         };
-        if !e.vault_settled {
-            return Plan::fail(label, vec![ix], codes::escrow::NOT_SETTLED);
-        }
+        let e = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
+        };
+        let cosigned = self.sg(&ix, 1) && self.sg(&ix, 2);
         let mut roles = Roles::new();
         roles.fixed(re::Acct::State, t.state());
         roles.fixed(re::Acct::AliceRefundAuth, t.alice);
@@ -1294,18 +1979,44 @@ impl Model {
         }
     }
 
-    fn plan_close_unfunded(&self, s: usize, dest_sel: u8) -> Plan {
+    fn plan_close_unfunded(&self, s: usize, dest_sel: u8, fault: Fault) -> Plan {
+        use codes::escrow as c;
         let t = &self.swaps[s].terms;
         let dest = if dest_sel % 4 == 3 { t.bob } else { t.alice };
-        let ix = esc::close_unfunded(t, &dest);
-        let label = format!("close_unfunded swap#{s} dest {dest}");
-        let e = match self.loaded(s, codes::escrow::WRONG_STATUS) {
-            Ok(e) => *e,
-            Err(c) => return Plan::fail(label, vec![ix], c),
+        let mut ix = esc::close_unfunded(t, &dest);
+        let mut label = format!("close_unfunded swap#{s} dest {dest}");
+        label += &self.apply_fault(&mut ix, fault, &CLOSE_UNFUNDED, None);
+        // close.rs: count, state writable, System program, load, destination
+        // (key, writable), vault.
+        let ext = 'ext: {
+            if bad_count(&ix, 4) {
+                break 'ext Err(c::WRONG_ACCOUNT_COUNT);
+            }
+            if self.not_writable(&ix, 0) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if at(&ix, 3) != SYSTEM {
+                break 'ext Err(c::INVALID_SYSTEM_PROGRAM);
+            }
+            let e = match self.loaded(s, c::WRONG_STATUS) {
+                Ok(e) => *e,
+                Err(code) => break 'ext Err(code),
+            };
+            if at(&ix, 2) != t.alice {
+                break 'ext Err(c::WRONG_AUTHORITY);
+            }
+            if self.not_writable(&ix, 2) {
+                break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
+            }
+            if let Some(code) = self.vault_check(&ix, 1, t) {
+                break 'ext Err(code);
+            }
+            Ok(e)
         };
-        if dest != t.alice {
-            return Plan::fail(label, vec![ix], codes::escrow::WRONG_AUTHORITY);
-        }
+        let e = match ext {
+            Ok(e) => e,
+            Err(code) => return Plan::fail(label, vec![ix], code),
+        };
         let mut roles = Roles::new();
         roles.fixed(re::Acct::Vault, t.vault());
         roles.fixed(re::Acct::State, t.state());
@@ -1482,6 +2193,7 @@ fn initial_model(env: &Env) -> Model {
         swaps: Vec::new(),
         slots: [0, 1, 2, 3, 4],
         customs: 0,
+        extra: Vec::new(),
     };
     let mut plain: Vec<Address> = ACTORS.iter().map(|s| key(*s)).collect();
     plain.push(key(FRESH));
@@ -1520,7 +2232,7 @@ impl Engine {
     /// The canonical prefix, run through the engine itself (every step checked).
     fn new_prefixed(build: FeeBuild) -> Engine {
         let mut e = Engine::new_fresh(build);
-        e.step(&Action::Initialize { payer: 0 });
+        e.step(&Action::Initialize { payer: 0, fault: Fault::NONE });
         assert!(e.model.pool.is_some(), "prefix: initialize");
         let idx = |n: &str| proof_list().iter().position(|p| p.name == n).unwrap() as u8;
         for (j, name) in PREFIX.iter().enumerate() {
@@ -1535,6 +2247,7 @@ impl Engine {
                 mutation: 0,
                 p1: 0,
                 p2: 0,
+                fault: Fault::NONE,
             });
             assert_eq!(e.model.pool.as_ref().unwrap().next_leaf_index, 2 * (j as u64 + 1), "prefix: {name}");
         }
@@ -1551,26 +2264,57 @@ impl Engine {
 
     /// Runs one action on both sides and checks parity.
     pub fn step(&mut self, a: &Action) {
-        match self.model.plan_prepare(a) {
-            None => {
+        match a {
+            Action::Batch2 { first, second } if is_tx(first) && is_tx(second) => self.step_batch(first, second),
+            Action::Batch2 { first, second } => {
+                self.step(first);
+                self.step(second);
+            }
+            _ if !is_tx(a) => {
                 self.model.apply_local(&mut self.svm, a);
                 self.sync_clock();
                 self.trace.push(format!("{a:?}"));
                 self.check(&format!("{a:?}"));
             }
-            Some(()) => {
+            _ => {
                 self.model.begin_tx();
                 self.sync_clock();
                 let plan = self.model.plan(a).expect("transaction action");
-                self.trace.push(format!("{} -> expect {:?}", plan.label, plan.expect));
-                let r = self.send(&plan.ixs);
-                self.compare_outcome(&plan, &r);
-                if let Some(after) = plan.after {
-                    self.model = after;
-                }
-                self.check(&plan.label);
+                self.run_plan(plan);
             }
         }
+    }
+
+    fn run_plan(&mut self, plan: Plan) {
+        self.trace.push(format!("{} -> expect {:?} at {}", plan.label, plan.expect, plan.fail_ix));
+        let r = self.send(&plan.ixs);
+        self.compare_outcome(&plan, &r);
+        if plan.expect == Expect::Ok || plan.keep_after_failure {
+            let mut after = plan.after.expect("reference model after the transaction");
+            after.extra.clear();
+            self.model = after;
+        }
+        self.check(&plan.label);
+    }
+
+    /// Two instructions in one transaction: one slot, privileges merged across
+    /// both instructions, the rent rule on the whole transaction, and an atomic
+    /// rollback when either instruction fails. The instructions do not depend on
+    /// the merged privileges, but the second may depend on the model after the
+    /// first (for example the winner after a `claim`), so the plan iterates to a
+    /// fixed point; without one (never observed) the pair runs as two steps.
+    fn step_batch(&mut self, first: &Action, second: &Action) {
+        let mut m = self.model.clone();
+        m.begin_tx();
+        let Some(plan) = m.plan_batch(first, second) else {
+            self.trace.push("batch without a fixed point: two transactions".into());
+            self.step(first);
+            self.step(second);
+            return;
+        };
+        self.model = m;
+        self.sync_clock();
+        self.run_plan(plan);
     }
 
     #[allow(clippy::result_large_err)] // litesvm's own result type
@@ -1578,10 +2322,27 @@ impl Engine {
         let mut all = vec![cu_limit_ix(1_400_000)];
         all.extend_from_slice(ixs);
         let payer = kp(seed::GAS);
-        let signers = signers_for(&all, payer);
         let msg = Message::new(&all, Some(&payer.pubkey()));
-        let tx = Transaction::new(&signers, msg, self.svm.latest_blockhash());
-        self.svm.send_transaction(tx)
+        // Signatures are not verified (`Opts::fuzz`); the signer flags come from
+        // the message header, so an unsigned transaction with one default
+        // signature per required signer behaves identically
+        // (`unsigned_sends_match_signed_sends` in tests/replay.rs) and saves one
+        // host Ed25519 signature per signer.
+        let tx = if SIGNED_SENDS.with(|c| c.get()) {
+            Transaction::new(&signers_for(&all, payer), msg, self.svm.latest_blockhash())
+        } else {
+            Transaction::new_unsigned(msg)
+        };
+        let r = self.svm.send_transaction(tx);
+        SEND_LOG.with(|l| {
+            if let Some(log) = l.borrow_mut().as_mut() {
+                log.push(match &r {
+                    Ok(m) => format!("ok cu={} ret={:?}", m.compute_units_consumed, m.return_data),
+                    Err(f) => format!("err {:?} cu={}", f.err, f.meta.compute_units_consumed),
+                });
+            }
+        });
+        r
     }
 
     fn fail(&self, what: &str) -> ! {
@@ -1598,7 +2359,9 @@ impl Engine {
         let got = match r {
             Ok(_) => Expect::Ok,
             Err(f) => match &f.err {
-                TransactionError::InstructionError(1, InstructionError::Custom(c)) => Expect::Custom(*c),
+                TransactionError::InstructionError(i, InstructionError::Custom(c)) if *i == plan.fail_ix => {
+                    Expect::Custom(*c)
+                }
                 TransactionError::InsufficientFundsForRent { .. } => Expect::Rent,
                 other => {
                     let logs = f.meta.logs.join("\n");
@@ -1692,13 +2455,59 @@ impl Engine {
     }
 }
 
+/// `true` for the actions that send a transaction.
+fn is_tx(a: &Action) -> bool {
+    !matches!(
+        a,
+        Action::Warp { .. } | Action::SameSlot | Action::Donate { .. } | Action::Define { .. } | Action::Batch2 { .. }
+    )
+}
+
+fn metas(ixs: &[Instruction]) -> Vec<AccountMeta> {
+    ixs.iter().flat_map(|ix| ix.accounts.iter().cloned()).collect()
+}
+
 impl Model {
-    /// `None` for model-only actions, `Some(())` for transaction actions.
-    fn plan_prepare(&self, a: &Action) -> Option<()> {
-        match a {
-            Action::Warp { .. } | Action::SameSlot | Action::Donate { .. } | Action::Define { .. } => None,
-            _ => Some(()),
+    /// The plan of `[first, second]` in one transaction (see [`Engine::step_batch`]).
+    fn plan_batch(&self, first: &Action, second: &Action) -> Option<Plan> {
+        let p1 = self.plan(first).expect("transaction action");
+        let mut ixs2 = p1.after.as_ref().unwrap_or(self).plan(second).expect("transaction action").ixs;
+        for _ in 0..4 {
+            let mut m0 = self.clone();
+            m0.extra = metas(&ixs2);
+            let p1 = m0.plan(first).expect("transaction action");
+            let mut m1 = p1.after.clone().unwrap_or_else(|| self.clone());
+            m1.extra = metas(&p1.ixs);
+            let p2 = m1.plan(second).expect("transaction action");
+            if p2.ixs != ixs2 {
+                ixs2 = p2.ixs;
+                continue;
+            }
+            let label = format!("batch [{} | {}]", p1.label, p2.label);
+            let ixs = [p1.ixs, p2.ixs].concat();
+            let fail = |code: u32, at: u8, after: Option<Model>| Plan {
+                label: label.clone(),
+                ixs: ixs.clone(),
+                expect: Expect::Custom(code),
+                keep_after_failure: after.is_some(),
+                after,
+                ret: None,
+                fail_ix: at,
+            };
+            return Some(match (p1.expect, p2.expect) {
+                (Expect::Custom(code), _) => fail(code, 1, None),
+                // Atomic rollback: nothing of the first instruction survives (fault 14 keeps it).
+                (_, Expect::Custom(code)) => fail(code, 2, if injected(14) { p1.after } else { None }),
+                _ => {
+                    let mut after = p2.after.expect("reference model after the batch");
+                    after.extra.clear();
+                    let mut plan = Plan::ok(label, ixs, self, after);
+                    plan.ret = p2.ret;
+                    plan
+                }
+            });
         }
+        None
     }
 }
 

@@ -31,6 +31,10 @@ pub mod pool {
     pub const NULLIFIER_PDA_MISMATCH: u32 = 0x5016;
     pub const INVALID_NULLIFIER_ACCOUNT: u32 = 0x5017;
     pub const ALREADY_INITIALIZED: u32 = 0x5018;
+    pub const INVALID_ACCOUNT_STATE: u32 = 0x5019;
+    pub const ARITHMETIC_OVERFLOW: u32 = 0x501A;
+    pub const HASH_FAILED: u32 = 0x501B;
+    pub const VAULT_BALANCE_MISMATCH: u32 = 0x501C;
 }
 
 /// `parnote_escrow_ed25519::error::EscrowError`.
@@ -68,4 +72,7 @@ pub mod escrow {
     pub const INVALID_SYSTEM_PROGRAM: u32 = 0x601E;
     pub const INVALID_POOL_PROGRAM: u32 = 0x601F;
     pub const STATE_ALREADY_EXISTS: u32 = 0x6020;
+    pub const INVALID_ACCOUNT_STATE: u32 = 0x6021;
+    pub const VAULT_BALANCE_MISMATCH: u32 = 0x6022;
+    pub const FEE_BPS_OUT_OF_RANGE: u32 = 0x6023;
 }

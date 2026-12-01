@@ -4,16 +4,20 @@
 //! (c)): pre-funded PDAs never block creation, dust is absorbed or swept,
 //! forbidden aliases are rejected even when the fee is zero, the pool drains to
 //! `tracked_tvl == 0` and every settled escrow vault ends at exactly `0`.
+//! Multi-instruction transactions (Gate 2 audit B-P2-3) show that a closed
+//! `EscrowState` cannot be revived in the same transaction and that
+//! `[create_swap, fund_swap_from_pool]` and `[claim, settle_to_pool]` compose
+//! atomically.
 
 use parnote_litesvm_tests::{
     codes::{escrow as ee, pool as pe},
-    consts::{FeeBuild, S_B_SECRET, SYSTEM, key, pool_id, seed},
-    escrow::{self, CLAIMED, fixture_swap},
+    consts::{FeeBuild, S_B_SECRET, SYSTEM, escrow_id, key, pool_id, seed},
+    escrow::{self, CLAIMED, OPEN, Terms, fixture_swap},
     hex32,
     pool::{self, Keys},
     svm::{Env, Opts},
 };
-use solana_instruction::AccountMeta;
+use solana_instruction::{AccountMeta, Instruction};
 
 #[test]
 fn pool_one_lamport_griefing_and_final_drain_to_zero_tvl() {
@@ -311,4 +315,98 @@ fn escrow_pda_aliasing_is_rejected_even_with_zero_fee() {
     assert_eq!(env.lamports(&t.vault()), 0);
     assert!(env.lamports(&bob) >= b0 + t.payout);
     let _ = alice;
+}
+
+/// Griefer dust sent to `to` by a System `Transfer` inside the transaction.
+fn dust_ix(to: &solana_address::Address, lamports: u64) -> Instruction {
+    solana_system_interface::instruction::transfer(&key(seed::GRIEFER), to, lamports)
+}
+
+fn custom_at(env: &mut Env, ixs: &[Instruction], at: u8, code: u32, label: &str) {
+    match env.send(ixs) {
+        Ok(s) => panic!("{label}: expected Custom({code:#x}) at {at}, got success ({} CU)", s.cu),
+        Err(f) => assert_eq!(f.custom(), Some((at, code)), "{label}: {:?}\n{}", f.err, f.logs.join("\n")),
+    }
+}
+
+/// `[close, Transfer(dust -> escrow_state), close]` in one transaction: the
+/// first close releases the account, the dust makes it a plain system account,
+/// and the second close rejects it, so the whole transaction reverts and the
+/// state is unchanged. Without the second close the account stays a dusty
+/// system account that no instruction accepts as an `EscrowState` again.
+fn assert_no_revival(env: &mut Env, t: &Terms, close: &Instruction, what: &str) {
+    let st = t.state();
+    let before = env.account(&st).expect("escrow_state");
+    let dust = env.rent0 + 1;
+    custom_at(env, &[close.clone(), dust_ix(&st, dust), close.clone()], 3, ee::INVALID_ESCROW_STATE, what);
+    assert_eq!(env.account(&st), Some(before), "{what}: reverted atomically");
+    env.send(&[close.clone(), dust_ix(&st, dust)]).unwrap_or_else(|f| panic!("{what}: close then dust: {:?}", f.err));
+    let after = env.account(&st).expect("dusty account");
+    assert_eq!((after.lamports, after.owner, after.data.len()), (dust, SYSTEM, 0), "{what}: plain system account");
+    env.expect_custom(
+        std::slice::from_ref(close),
+        ee::INVALID_ESCROW_STATE,
+        &format!("{what}: closing the dusty account"),
+    );
+    assert_ne!(env.owner(&st), escrow_id());
+}
+
+#[test]
+fn same_transaction_close_revival_is_rejected() {
+    let mut env = Env::fresh(FeeBuild::Bps0, Opts::default());
+    let payer = key(seed::PAYER);
+    // close_settled_state on a settled (Cancelled) swap.
+    let mut t = fixture_swap(0);
+    t.alice_salt = [0xd1; 16];
+    env.send(&[escrow::open_public(&payer, &t)]).expect("open");
+    env.send(&[escrow::cancel(&t)]).expect("cancel_mutual");
+    let settle = escrow::settle_public(
+        &t,
+        &t.alice,
+        &key(seed::WALLET),
+        &key(seed::FEE_PAYER),
+        escrow::dfr_meta(FeeBuild::Bps0),
+    );
+    env.send(&[settle]).expect("settle_public");
+    assert_no_revival(&mut env, &t, &escrow::close_settled(&t, true), "close_settled_state");
+    // close_unfunded on an Unfunded swap at t0.
+    let mut u = fixture_swap(0);
+    u.alice_salt = [0xd2; 16];
+    env.send(&[escrow::create(&payer, &u)]).expect("create_swap");
+    env.warp(u.t0);
+    assert_no_revival(&mut env, &u, &escrow::close_unfunded(&u, &u.alice), "close_unfunded");
+}
+
+#[test]
+fn same_transaction_create_fund_and_claim_settle_to_pool() {
+    for build in FeeBuild::ALL {
+        let mut env = Env::prefixed(build, Opts::default());
+        let rh = env.root_history();
+        let (payer, relayer, fee_payer) = (key(seed::PAYER), key(seed::RELAYER), key(seed::FEE_PAYER));
+        let t = fixture_swap(0);
+        let f = pool::proof("fund0");
+        let s = pool::proof("settle0");
+        env.send(&[escrow::create(&payer, &t), escrow::fund(&t, &payer, f, &rh, &relayer)])
+            .unwrap_or_else(|e| panic!("{build:?}: [create_swap, fund_swap_from_pool]: {:?}", e.err));
+        assert_eq!(env.data(&t.state())[2], OPEN, "{build:?}");
+        assert_eq!(env.lamports(&t.vault()), f.public_out);
+        env.send(&[escrow::set_ready(&t)]).expect("set_ready");
+        let dfr = build.deployer_fee_recipient();
+        let dfr0 = env.lamports(&dfr);
+        let fp0 = env.lamports(&fee_payer);
+        let stp = escrow::settle_to_pool(&t, &t.bob, &fee_payer, escrow::dfr_meta(build), s, &rh, &relayer);
+        env.send(&[escrow::claim(&t, &hex32(S_B_SECRET)), stp])
+            .unwrap_or_else(|e| panic!("{build:?}: [claim, settle_to_pool]: {:?}", e.err));
+        let st = env.data(&t.state());
+        assert_eq!((st.len(), st[0], st[2]), (escrow::SETTLED_LEN, 2, CLAIMED), "{build:?}: settled layout");
+        assert_eq!(env.lamports(&t.vault()), 0, "{build:?}: zero-dust vault");
+        assert_eq!(env.owner(&pool::nf_pda(s.nf0())), pool_id(), "{build:?}: deposit nullifiers spent");
+        let fee = build.fee(t.payout);
+        if build != FeeBuild::Bps0 {
+            assert_eq!(env.lamports(&dfr) - dfr0, fee, "{build:?}: deployer fee");
+        }
+        // fee_payer: + vault residue (fund excess over payout + fee) - two nullifier rents.
+        let residue = f.public_out - t.payout - fee;
+        assert_eq!(env.lamports(&fee_payer) + 2 * env.rent0, fp0 + residue, "{build:?}: fee_payer");
+    }
 }

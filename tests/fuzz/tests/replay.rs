@@ -5,8 +5,8 @@
 //! also the initial corpus of the campaign (`write_seed_corpus`).
 
 use parnote_fuzz::{
-    engine::proof_index as pi,
-    input::{Action as A, Config, encode},
+    engine::{fk, proof_index as pi},
+    input::{Action as A, Config, Fault, encode},
     run,
 };
 
@@ -18,6 +18,11 @@ const KD: u8 = 1; // key menu: depositor D
 const KP: u8 = 0; // key menu: payer P
 const S_B: u8 = 0; // scalar menu: s_b
 const S_A: u8 = 3; // scalar menu: s_a
+const NF: Fault = Fault::NONE;
+
+fn f(kind: u8, arg: u8) -> Fault {
+    Fault::new(kind, arg)
+}
 
 fn warp(sel: u8) -> A {
     A::Warp { sel, raw: 0 }
@@ -35,7 +40,7 @@ fn tx(
     p1: u8,
     p2: u16,
 ) -> A {
-    A::Transact { proof: pi(proof), payer, depositor, recipient, fee_recipient, signers, mutation, p1, p2 }
+    A::Transact { proof: pi(proof), payer, depositor, recipient, fee_recipient, signers, mutation, p1, p2, fault: NF }
 }
 
 // Donation targets (engine menu) and amounts.
@@ -50,6 +55,43 @@ const DUST: u8 = 4;
 
 fn donate(target: u8, amount: u8, which: u8) -> A {
     A::Donate { target, amount, which }
+}
+
+/// `wd4` (open fee) from payer `P` to `X`, fee to `R`, with an unused depositor `W`
+/// (so no duplicate meta masks a read-only or unsigned payer).
+fn wd4(fault: Fault) -> A {
+    A::Transact {
+        proof: pi("wd4"),
+        payer: KP,
+        depositor: 7,
+        recipient: KX,
+        fee_recipient: KR,
+        signers: 0,
+        mutation: 0,
+        p1: 0,
+        p2: 0,
+        fault,
+    }
+}
+
+fn batch(first: A, second: A) -> A {
+    A::Batch2 { first: Box::new(first), second: Box::new(second) }
+}
+
+fn claim(slot: u8, fault: Fault) -> A {
+    A::Claim { slot, scalar: S_B, raw: [0; 32], fault }
+}
+
+fn settle_public(slot: u8, fault: Fault) -> A {
+    A::SettlePublic { slot, dest: 0, fee_payer: F, dfr_writable: 1, fault }
+}
+
+fn settle_to_pool(slot: u8, proof: &str, fault: Fault) -> A {
+    A::SettleToPool { slot, proof: pi(proof), fee_payer: F, fee_recipient: KR, dfr_writable: 1, variant: 0, fault }
+}
+
+fn fund(slot: u8, proof: &str, payer: u8, fault: Fault) -> A {
+    A::Fund { slot, proof: pi(proof), fee_recipient: KR, variant: 0, payer, fault }
 }
 
 /// Named seed sequences.
@@ -67,13 +109,13 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             vec![
                 donate(D_ESCROW_VAULT, ONE_LAMPORT, 0),
                 donate(D_ESCROW_STATE, ONE_LAMPORT, 0),
-                A::Create { slot: 0, payer: P },
-                A::Fund { slot: 0, proof: pi("fund0"), fee_recipient: 13, variant: 0 },
-                A::Fund { slot: 0, proof: pi("fund0"), fee_recipient: KR, variant: 0 },
+                A::Create { slot: 0, payer: P, fault: NF },
+                A::Fund { slot: 0, proof: pi("fund0"), fee_recipient: 13, variant: 0, payer: P, fault: NF },
+                A::Fund { slot: 0, proof: pi("fund0"), fee_recipient: KR, variant: 0, payer: P, fault: NF },
                 warp(10),
-                A::SetReady { slot: 0 },
-                A::Claim { slot: 0, scalar: S_A, raw: [0; 32] },
-                A::Claim { slot: 0, scalar: S_B, raw: [0; 32] },
+                A::SetReady { slot: 0, fault: NF },
+                A::Claim { slot: 0, scalar: S_A, raw: [0; 32], fault: NF },
+                A::Claim { slot: 0, scalar: S_B, raw: [0; 32], fault: NF },
                 donate(D_ESCROW_VAULT, DUST, 0),
                 A::SettleToPool {
                     slot: 0,
@@ -82,6 +124,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
                 A::SettleToPool {
                     slot: 0,
@@ -90,10 +133,11 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
                 donate(D_ESCROW_VAULT, RENT_MIN_0, 0),
-                A::CloseSettled { slot: 0, signers: 0, malformed: 0 },
-                A::CloseSettled { slot: 0, signers: 3, malformed: 0 },
+                A::CloseSettled { slot: 0, signers: 0, malformed: 0, fault: NF },
+                A::CloseSettled { slot: 0, signers: 3, malformed: 0, fault: NF },
             ],
         );
         // SW1: public open, Ready, refund from Ready, settle_public, retention close.
@@ -103,17 +147,17 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             vec![
                 donate(D_ESCROW_STATE, ONE_LAMPORT, 1),
                 donate(D_ESCROW_VAULT, ONE_LAMPORT, 1),
-                A::Open { slot: 1, payer: P },
-                A::Open { slot: 1, payer: P },
-                A::SetReady { slot: 1 },
+                A::Open { slot: 1, payer: P, fault: NF },
+                A::Open { slot: 1, payer: P, fault: NF },
+                A::SetReady { slot: 1, fault: NF },
                 warp(9),
-                A::Refund { slot: 1, scalar: S_A, raw: [0; 32] },
+                A::Refund { slot: 1, scalar: S_A, raw: [0; 32], fault: NF },
                 donate(D_ESCROW_VAULT, DUST, 1),
-                A::SettlePublic { slot: 1, dest: 0, fee_payer: F, dfr_writable: 1 },
-                A::SettlePublic { slot: 1, dest: 0, fee_payer: F, dfr_writable: 1 },
+                A::SettlePublic { slot: 1, dest: 0, fee_payer: F, dfr_writable: 1, fault: NF },
+                A::SettlePublic { slot: 1, dest: 0, fee_payer: F, dfr_writable: 1, fault: NF },
                 warp(17),
-                A::CloseSettled { slot: 1, signers: 0, malformed: 0 },
-                A::Open { slot: 1, payer: P },
+                A::CloseSettled { slot: 1, signers: 0, malformed: 0, fault: NF },
+                A::Open { slot: 1, payer: P, fault: NF },
             ],
         );
         // SW1 funded from the pool with a bound relayer fee, then cancelled and settled to the pool.
@@ -121,10 +165,10 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             "sw1-fund-fee-cancel",
             pre,
             vec![
-                A::Create { slot: 1, payer: P },
-                A::Fund { slot: 1, proof: pi("fund1_fee"), fee_recipient: 0x13 + 1, variant: 0 },
-                A::Fund { slot: 1, proof: pi("fund1_fee"), fee_recipient: KR, variant: 0 },
-                A::Cancel { slot: 1 },
+                A::Create { slot: 1, payer: P, fault: NF },
+                A::Fund { slot: 1, proof: pi("fund1_fee"), fee_recipient: 0x13 + 1, variant: 0, payer: P, fault: NF },
+                A::Fund { slot: 1, proof: pi("fund1_fee"), fee_recipient: KR, variant: 0, payer: P, fault: NF },
+                A::Cancel { slot: 1, fault: NF },
                 A::SettleToPool {
                     slot: 1,
                     proof: pi("settle1_f200_st"),
@@ -132,6 +176,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
                 A::SettleToPool {
                     slot: 1,
@@ -140,6 +185,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
                 A::SettleToPool {
                     slot: 1,
@@ -148,6 +194,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
             ],
         );
@@ -156,14 +203,14 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             "sw2-unfunded",
             pre,
             vec![
-                A::Create { slot: 2, payer: P },
+                A::Create { slot: 2, payer: P, fault: NF },
                 donate(D_ESCROW_VAULT, RENT_MIN_0, 2),
-                A::CloseUnfunded { slot: 2, dest: 0 },
+                A::CloseUnfunded { slot: 2, dest: 0, fault: NF },
                 warp(5),
-                A::Fund { slot: 2, proof: pi("fund2"), fee_recipient: KR, variant: 0 },
-                A::CloseUnfunded { slot: 2, dest: 3 },
-                A::CloseUnfunded { slot: 2, dest: 0 },
-                A::Create { slot: 2, payer: P },
+                A::Fund { slot: 2, proof: pi("fund2"), fee_recipient: KR, variant: 0, payer: P, fault: NF },
+                A::CloseUnfunded { slot: 2, dest: 3, fault: NF },
+                A::CloseUnfunded { slot: 2, dest: 0, fault: NF },
+                A::Create { slot: 2, payer: P, fault: NF },
             ],
         );
         // SW2 funded, underfunded variant, punished from Open, settled to the pool.
@@ -171,11 +218,11 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             "sw2-punish",
             pre,
             vec![
-                A::Create { slot: 2, payer: P },
-                A::Fund { slot: 2, proof: pi("fund2_short"), fee_recipient: KR, variant: 0 },
-                A::Fund { slot: 2, proof: pi("fund2"), fee_recipient: KR, variant: 2 },
+                A::Create { slot: 2, payer: P, fault: NF },
+                A::Fund { slot: 2, proof: pi("fund2_short"), fee_recipient: KR, variant: 0, payer: P, fault: NF },
+                A::Fund { slot: 2, proof: pi("fund2"), fee_recipient: KR, variant: 2, payer: P, fault: NF },
                 warp(16),
-                A::Punish { slot: 2 },
+                A::Punish { slot: 2, fault: NF },
                 A::SettleToPool {
                     slot: 2,
                     proof: pi("settle2_f200_st"),
@@ -183,6 +230,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
                 A::SettleToPool {
                     slot: 2,
@@ -191,6 +239,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
                 A::SettleToPool {
                     slot: 2,
@@ -199,6 +248,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                     fee_recipient: KR,
                     dfr_writable: 1,
                     variant: 0,
+                    fault: NF,
                 },
             ],
         );
@@ -234,6 +284,13 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
         for m in 4..16u8 {
             muts.push(tx("wd1", KP, KP, KX, KR, 0, m, m, 7 * m as u16));
         }
+        // `+ r` on root, nf_0, nf_1, cm_0, cm_1; root = root + r, 0, R_BN254, 0xff..ff.
+        for p1 in 0..5u8 {
+            muts.push(tx("wd1", KP, KP, KX, KR, 0, 7, p1, 0));
+        }
+        for p1 in 0..4u8 {
+            muts.push(tx("wd1", KP, KP, KX, KR, 0, 14, p1, 0));
+        }
         muts.push(tx("wd1", KP, KP, KX, KR, 0, 0, 0, 0));
         add("pool-mutations", pre, muts);
         // Fresh start: 1-lamport griefing of the singletons and nullifiers, then the prefix.
@@ -242,8 +299,8 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             donate(D_POOL_VAULT, ONE_LAMPORT, 0),
             donate(D_POOL_STATE, ONE_LAMPORT, 0),
             donate(D_NF0, ONE_LAMPORT, pi("pre_1")),
-            A::Initialize { payer: P },
-            A::Initialize { payer: P },
+            A::Initialize { payer: P, fault: NF },
+            A::Initialize { payer: P, fault: NF },
         ];
         for name in ["pre_1", "pre_2", "pre_3"] {
             fresh_acts.push(warp(0));
@@ -251,29 +308,197 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
         }
         fresh_acts.push(tx("wd1_full", KP, KP, KX, KP, 0, 0, 0, 0));
         add("fresh-griefing-prefix", fresh, fresh_acts);
+        // Authority and signer faults on every escrow instruction (Gate 2 audit B-P1-1).
+        add(
+            "fault-auth",
+            pre,
+            vec![
+                A::Open { slot: 0, payer: P, fault: NF },
+                A::SetReady { slot: 0, fault: f(fk::UNSIGNED, 0) },
+                A::SetReady { slot: 0, fault: f(fk::WRONG_SIGNER, 0) },
+                A::SetReady { slot: 0, fault: f(fk::WRONG_SIGNER, 1) },
+                A::SetReady { slot: 0, fault: f(fk::READ_ONLY, 2) },
+                A::SetReady { slot: 0, fault: f(fk::VAULT, 1) },
+                A::SetReady { slot: 0, fault: f(fk::SYSTEM, 0) },
+                A::SetReady { slot: 0, fault: f(fk::PLUS_ONE, 0) },
+                A::SetReady { slot: 0, fault: NF },
+                claim(0, f(fk::UNSIGNED, 0)),
+                claim(0, f(fk::WRONG_SIGNER, 2)),
+                claim(0, f(fk::READ_ONLY, 0)),
+                claim(0, f(fk::MINUS_ONE, 0)),
+                claim(0, NF),
+                settle_public(0, f(fk::UNSIGNED, 0)),
+                settle_public(0, f(fk::UNSIGNED, 1)),
+                settle_public(0, f(fk::WRONG_SIGNER, 1)),
+                settle_public(0, f(fk::WRONG_SIGNER, 0)),
+                settle_public(0, f(fk::READ_ONLY, 2)),
+                settle_public(0, f(fk::VAULT, 1)),
+                settle_public(0, f(fk::SYSTEM, 1)),
+                settle_to_pool(0, "settle0", f(fk::UNSIGNED, 0)),
+                settle_to_pool(0, "settle0", f(fk::WRONG_SIGNER, 1)),
+                settle_to_pool(0, "settle0", f(fk::POOL_PROGRAM, 0)),
+                settle_to_pool(0, "settle0", f(fk::DATA_LEN, 0)),
+                settle_public(0, NF),
+                A::CloseSettled { slot: 0, signers: 3, malformed: 0, fault: f(fk::WRONG_SIGNER, 0) },
+                A::CloseSettled { slot: 0, signers: 3, malformed: 0, fault: f(fk::WRONG_SIGNER, 1) },
+                A::CloseSettled { slot: 0, signers: 3, malformed: 0, fault: f(fk::READ_ONLY, 1) },
+                A::CloseSettled { slot: 0, signers: 1, malformed: 0, fault: NF },
+                A::CloseSettled { slot: 0, signers: 3, malformed: 0, fault: NF },
+                A::Open { slot: 1, payer: P, fault: NF },
+                A::Cancel { slot: 1, fault: f(fk::UNSIGNED, 0) },
+                A::Cancel { slot: 1, fault: f(fk::UNSIGNED, 1) },
+                A::Cancel { slot: 1, fault: f(fk::WRONG_SIGNER, 2) },
+                A::Cancel { slot: 1, fault: f(fk::WRONG_SIGNER, 3) },
+                A::Refund { slot: 1, scalar: S_A, raw: [0; 32], fault: f(fk::WRONG_SIGNER, 6) },
+                A::Cancel { slot: 1, fault: NF },
+                A::Open { slot: 2, payer: P, fault: NF },
+                warp(16),
+                A::Punish { slot: 2, fault: f(fk::UNSIGNED, 0) },
+                A::Punish { slot: 2, fault: f(fk::WRONG_SIGNER, 8) },
+                A::Punish { slot: 2, fault: NF },
+            ],
+        );
+        // Vault, program-ID, System program, writability, count, calldata and
+        // pool-account faults on the funding and settlement CPIs.
+        let settle1 = ["settle1_st", "settle1_f5_st", "settle1_f200_st"][build as usize];
+        add(
+            "fault-vault-program",
+            pre,
+            vec![
+                A::Create { slot: 0, payer: P, fault: f(fk::READ_ONLY, 1) },
+                A::Create { slot: 0, payer: P, fault: f(fk::SYSTEM, 2) },
+                A::Create { slot: 0, payer: P, fault: f(fk::MINUS_ONE, 0) },
+                A::Create { slot: 0, payer: P, fault: NF },
+                fund(0, "fund0", P, f(fk::VAULT, 1)),
+                fund(0, "fund0", P, f(fk::POOL_PROGRAM, 0)),
+                fund(0, "fund0", P, f(fk::POOL_PROGRAM, 2)),
+                fund(0, "fund0", P, f(fk::SYSTEM, 3)),
+                fund(0, "fund0", P, f(fk::UNSIGNED, 0)),
+                fund(0, "fund0", P, f(fk::READ_ONLY, 0)),
+                fund(0, "fund0", P, f(fk::PLUS_ONE, 0)),
+                fund(0, "fund0", P, f(fk::DATA_LEN, 0)),
+                fund(0, "fund0", P, f(fk::DATA_LEN, 3)),
+                fund(0, "fund0", 5, NF),
+                fund(0, "fund0", P, f(fk::POOL_STATE, 0)),
+                fund(0, "fund0", P, f(fk::ROOT_HISTORY, 1)),
+                fund(0, "fund0", P, f(fk::POOL_VAULT, 4)),
+                fund(0, "fund0", P, f(fk::NULLIFIER, 1)),
+                fund(0, "fund0", P, f(fk::NULLIFIER, 2)),
+                fund(0, "fund0", 2, f(fk::VAULT, 0)),
+                A::Open { slot: 1, payer: P, fault: f(fk::VAULT, 2) },
+                A::Open { slot: 1, payer: P, fault: f(fk::READ_ONLY, 2) },
+                A::Open { slot: 1, payer: P, fault: f(fk::UNSIGNED, 0) },
+                A::Open { slot: 1, payer: P, fault: NF },
+                A::Create { slot: 2, payer: P, fault: NF },
+                A::CloseUnfunded { slot: 2, dest: 0, fault: f(fk::VAULT, 0) },
+                A::CloseUnfunded { slot: 2, dest: 0, fault: f(fk::READ_ONLY, 2) },
+                A::CloseUnfunded { slot: 2, dest: 0, fault: f(fk::SYSTEM, 0) },
+                A::CloseUnfunded { slot: 2, dest: 0, fault: f(fk::PLUS_ONE, 0) },
+                A::Cancel { slot: 1, fault: NF },
+                settle_to_pool(1, settle1, f(fk::VAULT, 0)),
+                settle_to_pool(1, settle1, f(fk::POOL_PROGRAM, 1)),
+                settle_to_pool(1, settle1, f(fk::SYSTEM, 0)),
+                settle_to_pool(1, settle1, f(fk::READ_ONLY, 2)),
+                settle_to_pool(1, settle1, f(fk::UNSIGNED, 1)),
+                settle_to_pool(1, settle1, f(fk::PLUS_ONE, 0)),
+                settle_to_pool(1, settle1, f(fk::POOL_STATE, 0)),
+                settle_to_pool(1, settle1, f(fk::ROOT_HISTORY, 5)),
+                settle_to_pool(1, settle1, f(fk::POOL_VAULT, 6)),
+                settle_to_pool(1, settle1, f(fk::NULLIFIER, 2)),
+                settle_to_pool(1, settle1, f(fk::NULLIFIER, 5)),
+                settle_to_pool(1, settle1, NF),
+            ],
+        );
+        // Pool account faults on a top-level withdrawal.
+        let mut pool_faults: Vec<A> = (1..6).map(|a| wd4(f(fk::NULLIFIER, a))).collect();
+        pool_faults.extend([
+            wd4(f(fk::POOL_STATE, 0)),
+            wd4(f(fk::POOL_STATE, 2)),
+            wd4(f(fk::ROOT_HISTORY, 5)),
+            wd4(f(fk::ROOT_HISTORY, 7)),
+            wd4(f(fk::POOL_VAULT, 6)),
+            wd4(f(fk::POOL_VAULT, 1)),
+            wd4(f(fk::UNSIGNED, 0)),
+            wd4(f(fk::PLUS_ONE, 0)),
+            wd4(f(fk::MINUS_ONE, 0)),
+        ]);
+        pool_faults.extend((0..4).map(|a| wd4(f(fk::SYSTEM, a))));
+        pool_faults.extend([0, 1, 2, 3, 4, 5, 7, 8].map(|a| wd4(f(fk::READ_ONLY, a))));
+        pool_faults.push(wd4(f(fk::NULLIFIER, 0)));
+        add("fault-pool-accounts", pre, pool_faults);
+        // initialize faults on a fresh pool, then initialize and a deposit.
+        add(
+            "fault-initialize",
+            fresh,
+            vec![
+                A::Initialize { payer: P, fault: f(fk::UNSIGNED, 0) },
+                A::Initialize { payer: P, fault: f(fk::READ_ONLY, 0) },
+                A::Initialize { payer: P, fault: f(fk::READ_ONLY, 1) },
+                A::Initialize { payer: P, fault: f(fk::READ_ONLY, 2) },
+                A::Initialize { payer: P, fault: f(fk::READ_ONLY, 3) },
+                A::Initialize { payer: P, fault: f(fk::SYSTEM, 1) },
+                A::Initialize { payer: P, fault: f(fk::POOL_STATE, 0) },
+                A::Initialize { payer: P, fault: f(fk::POOL_VAULT, 6) },
+                A::Initialize { payer: P, fault: f(fk::ROOT_HISTORY, 5) },
+                A::Initialize { payer: P, fault: f(fk::ROOT_HISTORY, 1) },
+                A::Initialize { payer: P, fault: f(fk::PLUS_ONE, 0) },
+                A::Initialize { payer: P, fault: f(fk::MINUS_ONE, 0) },
+                A::Initialize { payer: P, fault: NF },
+                A::Initialize { payer: P, fault: NF },
+                warp(0),
+                tx("pre_1", KP, KD, KP, KP, 0, 0, 0, 0),
+            ],
+        );
+        // Two instructions per transaction (Gate 2 audit B-P2-3): successes,
+        // failures of either instruction with an atomic rollback, and merged signer privileges.
+        add(
+            "batch",
+            pre,
+            vec![
+                batch(A::Create { slot: 0, payer: P, fault: NF }, fund(0, "fund0", P, NF)),
+                batch(A::SetReady { slot: 0, fault: NF }, claim(0, NF)),
+                batch(claim(0, NF), settle_public(0, NF)),
+                batch(A::Create { slot: 1, payer: P, fault: NF }, fund(1, "fund1", P, f(fk::VAULT, 2))),
+                A::Create { slot: 1, payer: P, fault: NF },
+                batch(
+                    settle_to_pool(0, "settle0", NF),
+                    A::CloseSettled { slot: 0, signers: 3, malformed: 0, fault: NF },
+                ),
+                batch(tx("dep_a", KP, KD, KP, KP, 0, 0, 0, 0), wd4(NF)),
+                batch(tx("wd5", KP, KP, 7, KR, 0, 0, 0, 0), tx("wd5", KP, KP, 7, KR, 0, 0, 0, 0)),
+                tx("wd5", KP, KP, 7, KR, 0, 0, 0, 0),
+                fund(1, "fund1", P, NF),
+                A::Create { slot: 2, payer: P, fault: NF },
+                fund(2, "fund2", P, NF),
+                A::SetReady { slot: 1, fault: NF },
+                A::SetReady { slot: 2, fault: NF },
+                batch(claim(2, f(fk::UNSIGNED, 0)), claim(1, NF)),
+                batch(warp(1), A::Cancel { slot: 3, fault: NF }),
+            ],
+        );
         // Custom terms: guard failures and a valid custom swap through every edge.
         add(
             "custom-guards",
             pre,
             vec![
                 A::Define { slot: 0, p: [4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff] },
-                A::Open { slot: 3, payer: P },
+                A::Open { slot: 3, payer: P, fault: NF },
                 A::Define { slot: 0, p: [6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff] },
-                A::Create { slot: 3, payer: P },
+                A::Create { slot: 3, payer: P, fault: NF },
                 A::Define { slot: 0, p: [0xff, 0xff, 0xff, 0xff, 0, 0xff, 0xff, 0xff, 0xff, 0xff] },
-                A::Open { slot: 3, payer: P },
+                A::Open { slot: 3, payer: P, fault: NF },
                 A::Define { slot: 0, p: [0xff, 0xff, 0xff, 0xff, 4, 5, 0xff, 0xff, 0xff, 0xff] },
-                A::Open { slot: 3, payer: P },
+                A::Open { slot: 3, payer: P, fault: NF },
                 A::Define { slot: 0, p: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0xff, 0, 0] },
-                A::Open { slot: 3, payer: P },
+                A::Open { slot: 3, payer: P, fault: NF },
                 A::Define { slot: 1, p: [0xff, 0xff, 0xff, 0xff, 1, 3, 4, 1, 1, 1] },
-                A::Open { slot: 4, payer: P },
-                A::SetReady { slot: 4 },
-                A::Claim { slot: 4, scalar: 6, raw: [0; 32] },
-                A::Claim { slot: 4, scalar: 8, raw: [0; 32] },
-                A::Claim { slot: 4, scalar: S_B, raw: [0; 32] },
-                A::SettlePublic { slot: 4, dest: 7, fee_payer: F, dfr_writable: 0 },
-                A::SettlePublic { slot: 4, dest: 7, fee_payer: F, dfr_writable: 1 },
+                A::Open { slot: 4, payer: P, fault: NF },
+                A::SetReady { slot: 4, fault: NF },
+                A::Claim { slot: 4, scalar: 6, raw: [0; 32], fault: NF },
+                A::Claim { slot: 4, scalar: 8, raw: [0; 32], fault: NF },
+                A::Claim { slot: 4, scalar: S_B, raw: [0; 32], fault: NF },
+                A::SettlePublic { slot: 4, dest: 7, fee_payer: F, dfr_writable: 0, fault: NF },
+                A::SettlePublic { slot: 4, dest: 7, fee_payer: F, dfr_writable: 1, fault: NF },
             ],
         );
     }
@@ -334,7 +559,7 @@ fn write_seed_corpus() {
 #[ignore = "prints the traces of the seed sequences"]
 fn print_seed_traces() {
     for (name, data) in seeds() {
-        if name.starts_with("b1-") {
+        if name.starts_with(std::env::var("PARNOTE_FUZZ_TRACE").as_deref().unwrap_or("b1-")) {
             println!("== {name}");
             for l in parnote_fuzz::engine::run_traced(&data) {
                 println!("  {l}");
@@ -361,6 +586,12 @@ fn engine_detects_injected_reference_faults() {
         (6, "Groth16 oracle accepts every proof"),
         (7, "escrow_point_check accepts torsion points"),
         (8, "revealed_scalar byte flipped in the expected layout"),
+        (9, "an unsigned winner settlement is accepted"),
+        (10, "a substituted escrow vault is accepted"),
+        (11, "a non-canonical nullifier PDA is accepted"),
+        (12, "read-only account metas are ignored"),
+        (13, "trailing accounts are ignored"),
+        (14, "a failed Batch2 keeps the first instruction's effects"),
     ];
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -385,6 +616,8 @@ fn engine_detects_injected_reference_faults() {
 #[ignore = "timing probe"]
 fn timing_probe() {
     use std::time::Instant;
+    // PARNOTE_FUZZ_SIGNED=1 signs every transaction (the pre-Gate-2-remediation behaviour).
+    parnote_fuzz::engine::set_signed_sends(std::env::var("PARNOTE_FUZZ_SIGNED").is_ok_and(|v| v == "1"));
     let cfg = Config { build: 0, fresh: false };
     run(&encode(cfg, &[]));
     let n = 300;
@@ -395,7 +628,7 @@ fn timing_probe() {
     println!("snapshot clone: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
     let t = Instant::now();
     for _ in 0..n {
-        run(&encode(cfg, &[A::Punish { slot: 0 }]));
+        run(&encode(cfg, &[A::Punish { slot: 0, fault: NF }]));
     }
     println!("clone + 1 cheap escrow tx: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
     let t = Instant::now();
@@ -430,4 +663,36 @@ fn replay_input() {
             println!("  {l}");
         }
     }
+}
+
+/// `Engine::send` skips host Ed25519 signing under `sigverify: false`. The
+/// runtime results (status, error, compute units, return data) of every
+/// transaction of the seeds and of pseudo-random inputs must be identical with
+/// signed and unsigned transactions, so the message-header signer flags alone
+/// drive the programs.
+#[test]
+fn unsigned_sends_match_signed_sends() {
+    let mut inputs: Vec<Vec<u8>> = seeds().into_iter().map(|(_, d)| d).collect();
+    let mut rng = Rng(0x7369_676e_6564_0001);
+    for _ in 0..200 {
+        let len = 1 + (rng.next() % 320) as usize;
+        inputs.push((0..len).map(|_| rng.next() as u8).collect());
+    }
+    // Build the per-thread snapshots first, so both passes log the same transactions.
+    for d in &inputs {
+        run(d);
+    }
+    let mut logs = [Vec::new(), Vec::new()];
+    for (i, signed) in [false, true].into_iter().enumerate() {
+        parnote_fuzz::engine::set_signed_sends(signed);
+        parnote_fuzz::engine::record_sends(true);
+        for d in &inputs {
+            run(d);
+        }
+        logs[i] = parnote_fuzz::engine::record_sends(false);
+    }
+    parnote_fuzz::engine::set_signed_sends(false);
+    assert!(logs[0].len() > 1_000, "{} transactions", logs[0].len());
+    assert_eq!(logs[0], logs[1], "unsigned and signed transactions must behave identically");
+    println!("{} transactions identical signed and unsigned", logs[0].len());
 }

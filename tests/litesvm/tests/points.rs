@@ -86,7 +86,8 @@ fn point_vectors_and_torsion_matrix_on_open_and_create() {
                         rejected += 1;
                     }
                     None => {
-                        assert!(*accept || pos > 0, "{what}");
+                        // verdict() is None only if every key passes point_check, so the point is accepted.
+                        assert!(*accept, "{what}: accepted opening of a rejected point");
                         env.send(&[ix]).unwrap_or_else(|f| panic!("{what}: {:?}", f.err));
                         accepted += 1;
                     }
