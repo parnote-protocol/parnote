@@ -32,7 +32,10 @@ use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 use litesvm::{LiteSVM, types::TransactionResult};
 use parnote_litesvm_tests::{
     codes,
-    consts::{FeeBuild, NOW0, S_A, S_A_SECRET, S_B, S_B_SECRET, SYSTEM, U_A, U_B, escrow_id, key, kp, pool_id, seed},
+    consts::{
+        FeeBuild, NOW0, S_A, S_A_SECRET, S_B, S_B_SECRET, SYSTEM, U_A, U_B, escrow_id, key, keypair_of, kp, pool_id,
+        seed,
+    },
     curve,
     escrow::{self as esc, FullFields, Terms, fixture_swap},
     hex32,
@@ -307,8 +310,12 @@ impl Model {
         }
     }
 
-    /// Reference key of an address within a `transact` call.
-    fn key_of(&self, a: &Address, nf: &[Address; 2]) -> rp::Key {
+    /// Reference key of an address within a `transact` call. Total: an
+    /// untracked address (never produced by the menus, which only name tracked
+    /// accounts or the instruction's own nullifier accounts) gets a synthetic
+    /// key `reg.len() + i` from `ext`, far below the reserved pool keys at
+    /// `u32::MAX - 4..=u32::MAX` (Gate 2 Round-2 R2-B-P1-1).
+    fn key_of(&self, a: &Address, nf: &[Address; 2], ext: &[Address]) -> rp::Key {
         if *a == pl::pool_state() {
             rp::KEY_POOL_STATE
         } else if *a == root_history() {
@@ -319,19 +326,25 @@ impl Model {
             rp::KEY_NF_0
         } else if *a == nf[1] {
             rp::KEY_NF_1
+        } else if let Some(i) = self.reg.iter().position(|(x, _)| x == a) {
+            rp::Key(i as u32)
         } else {
-            rp::Key(self.reg.iter().position(|(x, _)| x == a).expect("registered address") as u32)
+            let i = ext.iter().position(|x| x == a).expect("harness: untracked transact accounts are listed in ext");
+            rp::Key((self.reg.len() + i) as u32)
         }
     }
 
-    fn addr_of(&self, k: rp::Key, nf: &[Address; 2]) -> Address {
+    fn addr_of(&self, k: rp::Key, nf: &[Address; 2], ext: &[Address]) -> Address {
         match k {
             rp::KEY_POOL_STATE => pl::pool_state(),
             rp::KEY_ROOT_HISTORY => root_history(),
             rp::KEY_POOL_VAULT => pl::pool_vault(),
             rp::KEY_NF_0 => nf[0],
             rp::KEY_NF_1 => nf[1],
-            rp::Key(i) => self.reg[i as usize].0,
+            rp::Key(i) => match self.reg.get(i as usize) {
+                Some((a, _)) => *a,
+                None => ext[i as usize - self.reg.len()],
+            },
         }
     }
 
@@ -792,16 +805,19 @@ impl Model {
     /// metas; never a program or reserved account, which the runtime would
     /// demote to read-only).
     fn pool_sub(&self, arg: u8) -> Address {
-        [
-            key(seed::WALLET),
-            pl::pool_state(),
-            root_history(),
-            pl::pool_vault(),
-            self.swaps[self.slots[0]].terms.vault(),
-            key(OUTSIDER),
-            non_canonical_vault(),
-            key(FRESH),
-        ][(arg % 8) as usize]
+        match arg % 9 {
+            0 => key(seed::WALLET),
+            1 => pl::pool_state(),
+            2 => root_history(),
+            3 => pl::pool_vault(),
+            4 => self.swaps[self.slots[0]].terms.vault(),
+            5 => key(OUTSIDER),
+            6 => non_canonical_vault(),
+            7 => key(FRESH),
+            // A pool-owned zero-data account at another address once `pre_1` is
+            // spent (always in the prefixed configuration).
+            _ => pl::nf_pda(pl::proof(PREFIX[0]).nf0()),
+        }
     }
 
     /// Applies fault `f` to `ix`; returns a label suffix.
@@ -1058,11 +1074,17 @@ impl Model {
         fee_recipient: Address,
     ) -> (Result<(u64, [u8; 32]), rp::PoolError>, Model) {
         let mut after = self.clone();
+        let mut ext: Vec<Address> = Vec::new();
+        for a in [payer, depositor, recipient, fee_recipient] {
+            if !nf.contains(&a) && !self.reg.iter().any(|(x, _)| *x == a) && !ext.contains(&a) {
+                ext.push(a);
+            }
+        }
         let keys = rp::AccountKeys {
-            payer: self.key_of(&payer, nf),
-            depositor: self.key_of(&depositor, nf),
-            recipient: self.key_of(&recipient, nf),
-            fee_recipient: self.key_of(&fee_recipient, nf),
+            payer: self.key_of(&payer, nf, &ext),
+            depositor: self.key_of(&depositor, nf, &ext),
+            recipient: self.key_of(&recipient, nf, &ext),
+            fee_recipient: self.key_of(&fee_recipient, nf, &ext),
             recipient_is_signer: recipient_signs,
         };
         let pool = after.pool.as_mut().expect("initialized pool");
@@ -1078,7 +1100,7 @@ impl Model {
             }
         }
         pool.balances = tracked.iter().map(|(k, a)| (*k, self.bal(a))).collect();
-        let addr = |k: rp::Key| self.addr_of(k, nf);
+        let addr = |k: rp::Key| self.addr_of(k, nf, &ext);
         let crypto = Crypto { addr: &addr };
         let r = pool.transact(&crypto, self.now, self.slot, input, &keys, &mut rp::Trace::default());
         let bals = std::mem::take(&mut pool.balances);
@@ -1228,10 +1250,11 @@ impl Model {
         };
         let canon = [pl::nf_pda(&nf_vals[0]), pl::nf_pda(&nf_vals[1])];
         let nf = nf_accounts(*fault, &nf_vals, proof_list()[(pidx + 1) % proof_list().len()]);
-        let payer = key_menu(self, *payer, &canon);
-        let depositor = key_menu(self, *depositor, &canon);
-        let recipient = key_menu(self, *recipient, &canon);
-        let fee_recipient = key_menu(self, *fee_recipient, &canon);
+        // Menu entries 11 and 12 are the instruction's nullifier accounts #3 and #4.
+        let payer = key_menu(self, *payer, &nf);
+        let depositor = key_menu(self, *depositor, &nf);
+        let recipient = key_menu(self, *recipient, &nf);
+        let fee_recipient = key_menu(self, *fee_recipient, &nf);
         let k = Keys {
             payer,
             depositor,
@@ -1415,7 +1438,7 @@ impl Model {
         let p = proof_list()[pidx];
         let canon = [p.nf_pdas().0, p.nf_pdas().1];
         let nf = nf_accounts(fault, &[*p.nf0(), *p.nf1()], proof_list()[(pidx + 1) % proof_list().len()]);
-        let fee_recipient = key_menu(self, fee_sel, &canon);
+        let fee_recipient = key_menu(self, fee_sel, &nf);
         let caller_flags = match variant % 4 {
             0 | 1 => p.flags & !0x02,
             2 => p.flags | 0x02,
@@ -1807,7 +1830,7 @@ impl Model {
         let p = proof_list()[pidx];
         let canon = [p.nf_pdas().0, p.nf_pdas().1];
         let nf = nf_accounts(fault, &[*p.nf0(), *p.nf1()], proof_list()[(pidx + 1) % proof_list().len()]);
-        let fee_recipient = key_menu(self, fee_sel, &canon);
+        let fee_recipient = key_menu(self, fee_sel, &nf);
         let flags = match variant % 4 {
             0 | 1 => p.flags,
             2 => p.flags | 0x02,
@@ -2322,6 +2345,13 @@ impl Engine {
         let mut all = vec![cu_limit_ix(1_400_000)];
         all.extend_from_slice(ixs);
         let payer = kp(seed::GAS);
+        debug_assert!(
+            all.iter()
+                .flat_map(|ix| ix.accounts.iter())
+                .filter(|m| m.is_signer)
+                .all(|m| keypair_of(&m.pubkey).is_some()),
+            "harness: every signer is a test actor, so the transaction could be signed for real"
+        );
         let msg = Message::new(&all, Some(&payer.pubkey()));
         // Signatures are not verified (`Opts::fuzz`); the signer flags come from
         // the message header, so an unsigned transaction with one default
@@ -2347,7 +2377,7 @@ impl Engine {
 
     fn fail(&self, what: &str) -> ! {
         panic!(
-            "DIVERGENCE ({:?}, {}): {what}\n--- trace ({} steps) ---\n{}",
+            "ERROR: DIVERGENCE ({:?}, {}): {what}\n--- trace ({} steps) ---\n{}",
             self.model.build,
             if self.cfg.fresh { "fresh" } else { "prefixed" },
             self.trace.len(),
@@ -2541,6 +2571,17 @@ pub fn run_traced(data: &[u8]) -> Vec<String> {
         e.step(a);
     }
     e.trace
+}
+
+/// Plans every transaction action of `data` against the snapshot model without
+/// sending anything (the totality sweep of `tests/replay.rs`); model-only
+/// actions are skipped. Returns the number of plans.
+#[doc(hidden)]
+pub fn plan_only(data: &[u8]) -> usize {
+    let (cfg, acts) = input::decode(data);
+    let mut m = snapshot(cfg).model;
+    m.begin_tx();
+    acts.iter().filter(|a| is_tx(a)).filter_map(|a| m.plan(a)).count()
 }
 
 /// Runs one fuzz input; panics on any divergence. Returns the number of actions.

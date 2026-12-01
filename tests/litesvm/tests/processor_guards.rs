@@ -276,6 +276,26 @@ fn pool_transact_account_guards() {
         env.expect_custom(std::slice::from_ref(&base), pe::INVALID_POOL_VAULT, label);
         restore(&mut env, pv, pv_orig.clone());
     }
+    // The PDA binding alone (Gate 2 Round-2 R2-B-P2-3): pool-owned, zero-data
+    // accounts at another address pass the owner and data checks and fail only
+    // on the address derived from the stored vault_bump.
+    let rent_zero = env.rent0;
+    put(&mut env, nc_vault, rent_zero, vec![], pool_id());
+    let spent_nf = pool::proof("pre_1").nf_pdas().0;
+    let spent = env.account(&spent_nf).expect("spent nullifier PDA");
+    assert!(spent.owner == pool_id() && spent.data.is_empty(), "pre_1's nullifier PDA is pool-owned with zero data");
+    for (label, a) in [
+        ("pool_vault = pool-owned zero-data non-canonical PDA", nc_vault),
+        ("pool_vault = spent nullifier PDA", spent_nf),
+    ] {
+        env.expect_custom(&[with_meta(&base, 2, AccountMeta::new(a, false))], pe::INVALID_POOL_VAULT, label);
+    }
+    restore(&mut env, nc_vault, None);
+    let mut a = ps_orig.clone().expect("pool_state");
+    a.data[3] = a.data[3].wrapping_add(1);
+    env.svm.set_account(ps, a).expect("vault_bump surgery");
+    env.expect_custom(std::slice::from_ref(&base), pe::INVALID_POOL_VAULT, "PoolState.vault_bump + 1");
+    restore(&mut env, ps, ps_orig.clone());
 
     // Nullifier accounts that are neither pool-owned (spent) nor empty system accounts.
     let (nf0, _) = p.nf_pdas();

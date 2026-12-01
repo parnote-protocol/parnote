@@ -34,16 +34,37 @@ pub fn pda(seeds: &[&[u8]]) -> (Address, u8) {
     Address::find_program_address(seeds, &pool_id())
 }
 
+/// The `["pool-state"]` PDA (derived once per process).
 pub fn pool_state() -> Address {
-    pda(&[b"pool-state"]).0
+    static A: OnceLock<Address> = OnceLock::new();
+    *A.get_or_init(|| pda(&[b"pool-state"]).0)
 }
 
+/// The `["pool-vault"]` PDA (derived once per process).
 pub fn pool_vault() -> Address {
-    pda(&[b"pool-vault"]).0
+    static A: OnceLock<Address> = OnceLock::new();
+    *A.get_or_init(|| pda(&[b"pool-vault"]).0)
 }
 
+/// Bound of each PDA memo table (cleared when full, so a long campaign keeps a
+/// bounded RSS).
+pub const PDA_CACHE_MAX: usize = 65_536;
+
+/// The `["nf", nf]` PDA (memoized: the fuzzer derives the same few thousand
+/// nullifier PDAs millions of times).
 pub fn nf_pda(nf: &[u8; 32]) -> Address {
-    pda(&[b"nf", nf]).0
+    static M: OnceLock<std::sync::Mutex<BTreeMap<[u8; 32], Address>>> = OnceLock::new();
+    let m = M.get_or_init(Default::default);
+    if let Some(a) = m.lock().expect("nf_pda cache").get(nf) {
+        return *a;
+    }
+    let a = pda(&[b"nf", nf]).0;
+    let mut g = m.lock().expect("nf_pda cache");
+    if g.len() >= PDA_CACHE_MAX {
+        g.clear();
+    }
+    g.insert(*nf, a);
+    a
 }
 
 /// A real `DEVNET_TEST_ONLY` Groth16 proof with its public statement and calldata

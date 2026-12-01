@@ -6,7 +6,7 @@
 
 use parnote_fuzz::{
     engine::{fk, proof_index as pi},
-    input::{Action as A, Config, Fault, encode},
+    input::{self, Action as A, Config, Fault, encode},
     run,
 };
 
@@ -94,9 +94,15 @@ fn fund(slot: u8, proof: &str, payer: u8, fault: Fault) -> A {
     A::Fund { slot, proof: pi(proof), fee_recipient: KR, variant: 0, payer, fault }
 }
 
+/// Gate 2 Round-2 R2-B-P1-1: `transact` with `+ r` on `nf_0` (mutation 7) and a
+/// non-canonical `nf_0` account (fault 13, arg 2) while `payer` is menu entry
+/// 11. The planner used to name the untracked canonical PDA of `nf_0 + r` and
+/// panic; entry 11 now is the instruction's account #3 (expected: `ForbiddenAlias`).
+const R2_REPRO: [u8; 14] = [0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x00, 0x00, 0x0d, 0x02];
+
 /// Named seed sequences.
 pub fn seeds() -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
+    let mut out = vec![("r2-key-menu-repro".to_string(), R2_REPRO.to_vec())];
     for build in 0..3u8 {
         let pre = Config { build, fresh: false };
         let fresh = Config { build, fresh: true };
@@ -503,6 +509,58 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
         );
     }
     out
+}
+
+#[test]
+fn r2_key_menu_reproducer_agrees() {
+    let trace = parnote_fuzz::engine::run_traced(&R2_REPRO);
+    assert_eq!(trace.len(), 1);
+    assert!(trace[0].contains("expect Custom(20492)"), "ForbiddenAlias (0x500C): {}", trace[0]);
+}
+
+/// The `transact` planner is total (Gate 2 Round-2 R2-B-P1-1): every mutation
+/// (with each of its first five parameters), fault class, fault argument `0..6`
+/// and account-menu selector 8 to 15 (pool accounts, nullifier accounts, escrow
+/// PDAs, fee recipient), alone as `payer` and in all four account positions at
+/// once, plans without a panic, for a withdrawal on the prefixed pool and a
+/// deposit on a fresh pool.
+#[test]
+fn transact_planner_totality_sweep() {
+    let start = std::time::Instant::now();
+    let mut plans = 0;
+    for (fresh, proof) in [(false, pi("wd4")), (true, pi("dep_a"))] {
+        let cfg = Config { build: 0, fresh };
+        for mutation in 0..16u8 {
+            for fault in 0..14u8 {
+                for arg in 0..6u8 {
+                    let mut acts = Vec::new();
+                    for p1 in 0..5u8 {
+                        for sel in 8..16u8 {
+                            for k in [[sel, KD, KX, KR], [sel; 4]] {
+                                acts.push(A::Transact {
+                                    proof,
+                                    payer: k[0],
+                                    depositor: k[1],
+                                    recipient: k[2],
+                                    fee_recipient: k[3],
+                                    signers: arg,
+                                    mutation,
+                                    p1,
+                                    p2: arg as u16,
+                                    fault: f(fault, arg),
+                                });
+                            }
+                        }
+                    }
+                    for chunk in acts.chunks(input::MAX_ACTIONS) {
+                        plans += parnote_fuzz::engine::plan_only(&encode(cfg, chunk));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(plans, 2 * 16 * 14 * 6 * 5 * 8 * 2);
+    println!("{plans} transact plans without a panic in {:.1} s", start.elapsed().as_secs_f64());
 }
 
 #[test]

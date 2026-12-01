@@ -90,11 +90,11 @@ impl Terms {
     }
 
     pub fn state_pda(&self) -> (Address, u8) {
-        Address::find_program_address(&[b"escrow-state", &self.hash()], &escrow_id())
+        escrow_pda(b"escrow-state", &self.hash())
     }
 
     pub fn vault_pda(&self) -> (Address, u8) {
-        Address::find_program_address(&[b"escrow-vault", &self.hash()], &escrow_id())
+        escrow_pda(b"escrow-vault", &self.hash())
     }
 
     pub fn state(&self) -> Address {
@@ -119,6 +119,23 @@ impl Terms {
             _ => 0,
         }
     }
+}
+
+/// `[seed, terms_hash]` PDA of the escrow program (memoized by seed and terms hash).
+fn escrow_pda(seed: &'static [u8], terms_hash: &[u8; 32]) -> (Address, u8) {
+    type Cache = std::sync::Mutex<std::collections::BTreeMap<(&'static [u8], [u8; 32]), (Address, u8)>>;
+    static M: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let m = M.get_or_init(Default::default);
+    if let Some(r) = m.lock().expect("escrow PDA cache").get(&(seed, *terms_hash)) {
+        return *r;
+    }
+    let r = Address::find_program_address(&[seed, terms_hash], &escrow_id());
+    let mut g = m.lock().expect("escrow PDA cache");
+    if g.len() >= crate::pool::PDA_CACHE_MAX {
+        g.clear();
+    }
+    g.insert((seed, *terms_hash), r);
+    r
 }
 
 /// Fixture swap `i` (`SW0`, `SW1`, `SW2`) between the test actors Alice and Bob.
