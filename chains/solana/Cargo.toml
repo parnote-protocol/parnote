@@ -49,6 +49,7 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(target_os, values("solana"))',
+    'cfg(kani)',
     'cfg(parnote_vk_blocklist_selftest, values("exact", "delta", "generator"))',
 ] }
 

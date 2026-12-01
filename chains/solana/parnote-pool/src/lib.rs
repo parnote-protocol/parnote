@@ -43,4 +43,8 @@ pub mod processor;
 pub mod state;
 pub mod vk;
 
+// Phase 2.3 `AWS Kani` proof harnesses (`cargo kani` only).
+#[cfg(kani)]
+mod kani_proofs;
+
 pub use error::PoolError;

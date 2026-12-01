@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Phase 2.3 bounded `AWS Kani` proof harnesses for `parnote-escrow-ed25519`
+//! (`ESCROW_ED25519.md` Section 13, obligations E-1 to E-6, E-9 to E-11).
+//!
+//! Compiled only under `cfg(kani)` (`cargo kani`); normal, `cargo test` and
+//! `cargo-build-sbf` builds never see this module. The crate stays
+//! `forbid(unsafe_code)`.
+//!
+//! # Method
+//!
+//! Every harness calls the production functions of [`crate::state`],
+//! [`crate::curve`] and [`crate::layout`] on symbolic inputs.
+//!
+//! | Runtime piece | Model | Why it is sound |
+//! | :--- | :--- | :--- |
+//! | [`Ed25519Group`] (harnesses 7, 8, 9 rogue key) | `point_check`: the production byte rules plus an arbitrary subgroup verdict; `add`: an arbitrary (recorded) result; `neg`, `is_identity`, `scalar_canonical`: production; `mul_base`: a toy injective map | every production verdict is reachable; the windows and the reveal logic do not depend on curve arithmetic |
+//! | `sol_curve_group_op` (harness 9, `SyscallCurve`) | `multiply_edwards` and `add_edwards` stubbed to return any result | over-approximation: proves the byte-level rules of `point_check` hold whatever the syscalls return |
+//! | [`SettleLedger`] (harness 8) | a balance per account identity; aliased accounts share one balance; each move panics if its source and destination alias, conserves its two balances and is logged | the System `Transfer`s and the `settle_to_pool` deposit of Section 7.4 |
+//! | `state::deployer_fee` (harness 8) | stubbed: any `u64` | settlement properties hold for every stored fee; the formula is covered by the host vectors (its 128-bit division is out of reach for CBMC, Phase 2.3 report) |
+//!
+//! Spec values (`1_200`, `7_200`, `6_240`, `2_592_000`, `200`, `l`, `p`) are
+//! literals here, so a mutation of a production constant cannot silently
+//! change an assertion.
+//!
+//! # Assumptions
+//!
+//! Every `kani::assume` in this module has the form `assume(r.is_ok())`
+//! where `r` is the result of the production guard of an instruction that
+//! must have succeeded on chain for the state to exist:
+//!
+//! | Site | Production guard | On-chain instruction |
+//! | :--- | :--- | :--- |
+//! | `open` | [`validate_open`] | `create_swap` (`0x09`), `open_swap_public` (`0x00`) |
+//! | `fund` | [`EscrowState::fund_check`], [`EscrowState::fund_finish`] | `fund_swap_from_pool` (`0x0a`) |
+//! | `ready` | [`EscrowState::set_ready`] | `set_ready` (`0x01`) |
+//! | `terminal` | [`EscrowState::claim`], `refund`, `punish`, `cancel_mutual` | `0x02` to `0x05` |
+//!
+//! No assumption constrains a value that the program does not itself check.
+
+use core::cell::{Cell, RefCell};
+
+use solana_curve25519::{edwards::PodEdwardsPoint, scalar::PodScalar};
+
+use crate::{
+    config::DEPLOYER_FEE_BPS,
+    constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN},
+    curve::{
+        Ed25519Group, IDENTITY, L_LE, SyscallCurve, encoding_is_canonical, eq32, is_negative_zero, lt_le,
+        negate_encoding, scalar_is_canonical, y_is_canonical,
+    },
+    error::EscrowError,
+    layout::{LayoutKind, decode_full, decode_settled, encode_full, encode_settled, layout_kind},
+    state::{
+        EscrowState, FundRequest, OpenPlan, SettleChecks, SettleLedger, SettleRoute, SettledState, Status,
+        validate_open,
+    },
+    terms::SwapTerms,
+};
+
+// ---------------------------------------------------------------------------
+// Independent specification values
+// ---------------------------------------------------------------------------
+
+/// `l` as four little-endian `u64` limbs (least significant first).
+const SPEC_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000];
+/// `p = 2^255 - 19` as four little-endian `u64` limbs.
+const SPEC_P: [u64; 4] = [0xffff_ffff_ffff_ffed, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff];
+
+fn le_limbs(x: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|i| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&x[8 * i..8 * i + 8]);
+        u64::from_le_bytes(b)
+    })
+}
+
+/// `a < b` on little-endian limbs, most significant limb first.
+fn limbs_lt(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    if a[3] != b[3] {
+        return a[3] < b[3];
+    }
+    if a[2] != b[2] {
+        return a[2] < b[2];
+    }
+    if a[1] != b[1] {
+        return a[1] < b[1];
+    }
+    a[0] < b[0]
+}
+
+/// `1 <= u256_le(s) <= l - 1`.
+fn spec_scalar_ok(s: &[u8; 32]) -> bool {
+    let v = le_limbs(s);
+    v != [0; 4] && limbs_lt(&v, &SPEC_L)
+}
+
+/// `y` of an encoding: bit 7 of byte 31 cleared.
+fn spec_y(p: &[u8; 32]) -> [u64; 4] {
+    let mut v = le_limbs(p);
+    v[3] &= 0x7fff_ffff_ffff_ffff;
+    v
+}
+
+/// `y < p`.
+fn spec_y_lt_p(p: &[u8; 32]) -> bool {
+    limbs_lt(&spec_y(p), &SPEC_P)
+}
+
+/// `(y == 1 || y == p - 1) && (bytes[31] & 0x80 != 0)`.
+fn spec_negative_zero(p: &[u8; 32]) -> bool {
+    let y = spec_y(p);
+    let p_minus_1 = [SPEC_P[0] - 1, SPEC_P[1], SPEC_P[2], SPEC_P[3]];
+    (p[31] & 0x80 != 0) && (y == [1, 0, 0, 0] || y == p_minus_1)
+}
+
+/// The identity encoding `01 00 .. 00`.
+fn spec_identity() -> [u8; 32] {
+    let mut o = [0u8; 32];
+    o[0] = 1;
+    o
+}
+
+/// `-P` for a canonical encoding with `x != 0`: the sign bit flipped.
+fn spec_neg(p: &[u8; 32]) -> [u8; 32] {
+    let mut n = *p;
+    n[31] ^= 0x80;
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/// Group model for the state machine harnesses.
+struct ModelGroup {
+    /// The result of the last `add` call (`None`: not called).
+    last_add: Cell<Option<Option<[u8; 32]>>>,
+}
+
+impl ModelGroup {
+    fn new() -> Self {
+        ModelGroup { last_add: Cell::new(None) }
+    }
+}
+
+impl Ed25519Group for ModelGroup {
+    fn point_check(&self, p: &[u8; 32]) -> bool {
+        // Production byte rules; the prime-order subgroup verdict is arbitrary.
+        encoding_is_canonical(p) && !eq32(p, &IDENTITY) && kani::any()
+    }
+    fn add(&self, _a: &[u8; 32], _b: &[u8; 32]) -> Option<[u8; 32]> {
+        let r = if kani::any() { Some(kani::any()) } else { None };
+        self.last_add.set(Some(r));
+        r
+    }
+    fn neg(&self, a: &[u8; 32]) -> [u8; 32] {
+        negate_encoding(a)
+    }
+    fn is_identity(&self, a: &[u8; 32]) -> bool {
+        eq32(a, &IDENTITY)
+    }
+    fn scalar_canonical(&self, s: &[u8; 32]) -> bool {
+        scalar_is_canonical(s)
+    }
+    fn mul_base(&self, s: &[u8; 32]) -> Option<[u8; 32]> {
+        // A toy injective `s -> s * G` on `s < l` (the syscall rejects `s >= l`).
+        if lt_le(s, &L_LE) { Some(*s) } else { None }
+    }
+}
+
+/// Stub of [`crate::state::deployer_fee`] for harness 8: any `u64`. The settlement
+/// properties hold for every stored `deployer_fee`; the formula itself
+/// (`floor(payout_amount * bps / 10_000)`) is covered by the `deployer_fee`
+/// and `terms_hash` vectors of `tests/vectors.rs`. Stubbing removes a 128-bit
+/// division that CBMC cannot reason about in reasonable time.
+fn stub_deployer_fee(_payout_amount: u64, _bps: u16) -> u64 {
+    kani::any()
+}
+
+/// Stub of the `multiply_edwards` syscall wrapper: any result.
+fn stub_multiply_edwards(_s: &PodScalar, _p: &PodEdwardsPoint) -> Option<PodEdwardsPoint> {
+    if kani::any() { Some(PodEdwardsPoint(kani::any())) } else { None }
+}
+
+/// Stub of the `add_edwards` syscall wrapper: any result.
+fn stub_add_edwards(_a: &PodEdwardsPoint, _b: &PodEdwardsPoint) -> Option<PodEdwardsPoint> {
+    if kani::any() { Some(PodEdwardsPoint(kani::any())) } else { None }
+}
+
+/// Fully symbolic `SwapTermsV3`.
+fn any_terms() -> SwapTerms {
+    SwapTerms {
+        asset_chain_tag: kani::any(),
+        alice_refund_auth: kani::any(),
+        bob_claim_auth: kani::any(),
+        s_a: kani::any(),
+        s_b: kani::any(),
+        u_a: kani::any(),
+        u_b: kani::any(),
+        alice_salt: kani::any(),
+        bob_salt: kani::any(),
+        zeph_height_hint: kani::any(),
+        payout_amount: kani::any(),
+        claim_stipend: kani::any(),
+        target_amount: kani::any(),
+        t0: kani::any(),
+        t_ready_deadline: kani::any(),
+        t2: kani::any(),
+        claim_window: kani::any(),
+        target_min_conf: kani::any(),
+    }
+}
+
+/// `create_swap` / `open_swap_public` on symbolic terms at a symbolic time,
+/// with a symbolic `DEPLOYER_FEE_BPS` and `rent_min_0`.
+fn open(g: &ModelGroup, rent_min_0: u64) -> (EscrowState, OpenPlan, SwapTerms, i64) {
+    let terms = any_terms();
+    let open_ts: i64 = kani::any();
+    let bps: u16 = kani::any();
+    let plan = validate_open(g, &terms, open_ts, bps, rent_min_0);
+    // Assumption `open`: the opening instruction succeeded.
+    kani::assume(plan.is_ok());
+    let Ok(plan) = plan else { unreachable!() };
+    let st = EscrowState::new_unfunded(&terms, &kani::any(), kani::any(), kani::any(), open_ts, &plan);
+    (st, plan, terms, open_ts)
+}
+
+/// `fund_swap_from_pool` as the processor runs it: `fund_check` before the
+/// CPI, then `fund_finish` on the live vault balance after it
+/// (`processor/fund.rs`, the only caller of `fund_finish`).
+fn fund_ix(st: &mut EscrowState, now: i64, req: &FundRequest, vault_after_cpi: u64) -> Result<(), EscrowError> {
+    st.fund_check(now, req)?;
+    st.fund_finish(vault_after_cpi)
+}
+
+fn any_fund_request() -> FundRequest {
+    FundRequest { pool_fee_recipient_is_escrow_pda: kani::any(), public_in: kani::any(), public_out: kani::any() }
+}
+
+/// The window guard consequences of Section 5.1, with literal constants.
+fn assert_window_guards(st: &EscrowState) {
+    assert!(st.open_ts < st.t0 && st.t0 <= st.t_ready_deadline);
+    assert!(st.claim_window as i64 >= 1_200);
+    assert!(st.t_ready_deadline as i128 + st.claim_window as i128 + 7_200 <= st.t2 as i128);
+}
+
+/// Every transition from a terminal state rejects and leaves the state unchanged (E-2).
+fn assert_absorbing(st: &EscrowState, g: &ModelGroup) {
+    assert!(st.status.is_terminal());
+    let now: i64 = kani::any();
+    let s: [u8; 32] = kani::any();
+    let mut c = *st;
+    assert!(c.set_ready(now, kani::any(), kani::any()).is_err() && c == *st);
+    assert!(c.claim(g, now, &s).is_err() && c == *st);
+    assert!(c.refund(g, now, &s).is_err() && c == *st);
+    assert!(c.punish(now).is_err() && c == *st);
+    assert!(c.cancel_mutual(now).is_err() && c == *st);
+    assert!(fund_ix(&mut c, now, &any_fund_request(), kani::any()).is_err() && c == *st);
+    assert!(c.close_unfunded_check(now).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Harness 7: disjoint windows and monotonicity
+// ---------------------------------------------------------------------------
+
+/// E-1, E-2, E-3: for every `now: i64`, no swap edge in `Unfunded`, `fund`
+/// and `close_unfunded` exclusive, `claim` unreachable in `Open`,
+/// `!(can_claim && can_refund)`, `!(can_refund && can_punish)`,
+/// `!(can_claim && can_punish)`, `!(can_cancel && can_punish)`; the `Ready`
+/// refund window is `>= 7_200 s` and non-empty, the SDK refund signing window
+/// `>= 6_240 s`, the claim window `>= 1_200 s`; every predicate is monotone in
+/// time; terminal states are absorbing and `revealed_scalar` is write-once.
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_escrow_disjoint_windows_and_monotonicity() {
+    let g = ModelGroup::new();
+    let rent: u64 = kani::any();
+    let (mut st, _plan, _terms, _open_ts) = open(&g, rent);
+    assert_window_guards(&st);
+    let now: i64 = kani::any();
+    let later: i64 = kani::any();
+
+    // Unfunded.
+    assert_eq!(st.status, Status::Unfunded);
+    assert!(!st.can_set_ready(now) && !st.can_claim(now) && !st.can_refund(now));
+    assert!(!st.can_punish(now) && !st.can_cancel(now) && !st.can_settle());
+    assert!(st.can_fund(now) != st.can_close_unfunded(now));
+    if now <= later {
+        assert!(!st.can_close_unfunded(now) || st.can_close_unfunded(later));
+        assert!(!st.can_fund(later) || st.can_fund(now));
+    }
+
+    // Open (fund_swap_from_pool or open_swap_public).
+    if kani::any() {
+        let r = fund_ix(&mut st, kani::any(), &any_fund_request(), kani::any());
+        // Assumption `fund`: fund_swap_from_pool succeeded.
+        kani::assume(r.is_ok());
+    } else {
+        st.mark_open();
+    }
+    assert_eq!(st.status, Status::Open);
+    assert!(!st.can_claim(now));
+    assert!(!(st.can_refund(now) && st.can_punish(now)));
+    assert!(!(st.can_cancel(now) && st.can_punish(now)));
+    assert!(st.can_refund(st.t0) && !st.can_punish(st.t0));
+    if now <= later {
+        assert!(!st.can_punish(now) || st.can_punish(later));
+        assert!(!st.can_set_ready(later) || st.can_set_ready(now));
+        assert!(!st.can_cancel(later) || st.can_cancel(now));
+    }
+
+    if kani::any() {
+        // Ready.
+        let ready_ts: i64 = kani::any();
+        let r = st.set_ready(ready_ts, kani::any(), rent);
+        // Assumption `ready`: set_ready succeeded.
+        kani::assume(r.is_ok());
+        assert_eq!(st.status, Status::Ready);
+        let tcd = st.t_claim_deadline;
+        assert!(tcd as i128 - ready_ts as i128 >= 1_200);
+        assert!(st.t2 as i128 - tcd as i128 >= 7_200);
+        let (start, end) = st.sdk_refund_window_ready();
+        assert!(end as i128 - start as i128 >= 6_240);
+        assert!(st.can_refund(tcd) && !st.can_claim(tcd) && !st.can_punish(tcd));
+        assert!(st.can_claim(tcd - 1));
+        assert!(!(st.can_claim(now) && st.can_refund(now)));
+        assert!(!(st.can_refund(now) && st.can_punish(now)));
+        assert!(!(st.can_claim(now) && st.can_punish(now)));
+        assert!(!(st.can_cancel(now) && st.can_punish(now)));
+        assert!(!st.can_set_ready(now));
+        if now <= later {
+            assert!(!st.can_claim(later) || st.can_claim(now));
+            assert!(!st.can_punish(now) || st.can_punish(later));
+        }
+    }
+
+    // A terminal transition from Open or Ready.
+    let t: i64 = kani::any();
+    let s: [u8; 32] = kani::any();
+    let live = st;
+    let r = match kani::any::<u8>() % 4 {
+        0 => st.claim(&g, t, &s),
+        1 => st.refund(&g, t, &s),
+        2 => st.punish(t),
+        _ => st.cancel_mutual(t),
+    };
+    // Assumption `terminal`: the transition succeeded.
+    kani::assume(r.is_ok());
+    match st.status {
+        Status::Claimed => {
+            assert_eq!(live.status, Status::Ready);
+            assert!(t < live.t_claim_deadline);
+            assert_eq!(st.revealed_scalar, s);
+        }
+        Status::Refunded => {
+            assert!(t < live.t2);
+            assert_eq!(st.revealed_scalar, s);
+        }
+        Status::Punished => {
+            assert!(t >= live.t2);
+            assert_eq!(st.revealed_scalar, live.revealed_scalar);
+        }
+        Status::Cancelled => {
+            assert!(t < live.t2);
+            assert_eq!(st.revealed_scalar, live.revealed_scalar);
+        }
+        _ => panic!("non-terminal status after a terminal transition"),
+    }
+    assert_absorbing(&st, &g);
+    kani::cover!(st.status == Status::Claimed, "claim reachable");
+    kani::cover!(st.status == Status::Refunded && live.status == Status::Ready, "refund from Ready reachable");
+}
+
+// ---------------------------------------------------------------------------
+// Harness 8: no deadlock, Unfunded lifecycle, settlement and zero-dust sweep
+// ---------------------------------------------------------------------------
+
+/// Account identities of the settlement model.
+const N_ACC: usize = 7;
+/// `escrow_vault_pda` (system-owned, zero data).
+const A_VAULT: usize = 0;
+/// `escrow_state_pda` (owned by this program).
+const A_STATE: usize = 1;
+/// The `parnote-pool` vault PDA (owned by `parnote-pool`).
+const A_POOL_VAULT: usize = 2;
+/// Identities `3..7` are wallets (system-owned or not, symbolically).
+const FIRST_WALLET: usize = 3;
+
+/// A lamport move `(from, to, amount)` between account identities.
+type Move = (usize, usize, u64);
+
+/// Settlement ledger over [`N_ACC`] identities. Each move holds both
+/// balances mutably at once (aliased source and destination panic), conserves
+/// the sum of its two balances (asserted) and is recorded, so the harness
+/// checks the exact move list of Section 7.4; exact per-account conservation
+/// under any aliasing follows from both.
+struct SettleModel {
+    bal: [RefCell<u64>; N_ACC],
+    dest: usize,
+    dfr: usize,
+    fee_payer: usize,
+    log: [Move; 3],
+    moves: usize,
+}
+
+impl SettleModel {
+    fn mv(&mut self, from: usize, to: usize, amount: u64) -> Result<(), EscrowError> {
+        let mut src = self.bal[from].borrow_mut();
+        let mut dst = self.bal[to].borrow_mut();
+        let s = src.checked_sub(amount).ok_or(EscrowError::VaultBalanceMismatch)?;
+        let d = dst.checked_add(amount).ok_or(EscrowError::Overflow)?;
+        assert_eq!(s as u128 + d as u128, *src as u128 + *dst as u128);
+        *src = s;
+        *dst = d;
+        assert!(self.moves < self.log.len());
+        self.log[self.moves] = (from, to, amount);
+        self.moves += 1;
+        Ok(())
+    }
+
+    fn balances(&self) -> [u64; N_ACC] {
+        core::array::from_fn(|i| *self.bal[i].borrow())
+    }
+}
+
+impl SettleLedger for SettleModel {
+    type Error = EscrowError;
+    fn pay_winner(&mut self, amount: u64) -> Result<(), EscrowError> {
+        self.mv(A_VAULT, self.dest, amount)
+    }
+    fn deployer_fee_recipient_lamports(&self) -> u64 {
+        *self.bal[self.dfr].borrow()
+    }
+    fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), EscrowError> {
+        self.mv(A_VAULT, self.dfr, amount)
+    }
+    fn vault_lamports(&self) -> u64 {
+        *self.bal[A_VAULT].borrow()
+    }
+    fn sweep_to_fee_payer(&mut self, amount: u64) -> Result<(), EscrowError> {
+        self.mv(A_VAULT, self.fee_payer, amount)
+    }
+}
+
+/// `payout_amount + deployer_fee + claim_stipend` fits in `u64` (checked by
+/// `validate_open` at opening; the three amounts never change afterwards).
+fn fits_u64(st: &EscrowState) -> bool {
+    st.payout_amount as u128 + st.deployer_fee as u128 + st.claim_stipend as u128 <= u64::MAX as u128
+}
+
+/// Adds griefer dust to the vault model (a System `Transfer` that may fail).
+fn add_dust(vault: u64) -> u64 {
+    vault.checked_add(kani::any()).unwrap_or(vault)
+}
+
+/// E-4, E-7, E-9, E-10, ADR-003: the `Unfunded` lifecycle, an honest
+/// non-`punish` exit before `t2`, `vault >= payout_amount >= rent_min_0` after
+/// `set_ready`, the `deployer_fee` cap and success-only, rent-gated payment,
+/// the settlement account rules, exact conservation under every permitted
+/// settlement aliasing, `escrow_vault_pda == 0` after settlement for every
+/// terminal state and every `griefer_dust`, no double settlement, and the
+/// `close_settled_state` condition.
+#[kani::proof]
+#[kani::unwind(34)]
+#[kani::stub(crate::state::deployer_fee, stub_deployer_fee)]
+fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
+    let g = ModelGroup::new();
+    let rent: u64 = kani::any();
+    let (mut st, plan, terms, open_ts) = open(&g, rent);
+
+    // ADR-003: DEPLOYER_FEE_BPS in 0..=200 (this build and every build).
+    assert!(DEPLOYER_FEE_BPS <= 200);
+    let bad_bps: u16 = kani::any();
+    if bad_bps > 200 {
+        assert_eq!(validate_open(&g, &terms, open_ts, bad_bps, rent), Err(EscrowError::FeeBpsOutOfRange));
+    }
+    assert_eq!(st.deployer_fee, plan.deployer_fee);
+    assert_eq!(
+        plan.vault_required as u128,
+        st.payout_amount as u128 + st.deployer_fee as u128 + st.claim_stipend as u128
+    );
+    assert!(st.payout_amount >= rent);
+    assert!(st.claim_stipend == 0 || st.claim_stipend >= rent);
+
+    // Unfunded: fund_swap_from_pool (now < t0) xor close_unfunded (now >= t0).
+    let now_f: i64 = kani::any();
+    let req = any_fund_request();
+    let fc = st.fund_check(now_f, &req);
+    assert_eq!(
+        fc.is_ok(),
+        now_f < st.t0 && !req.pool_fee_recipient_is_escrow_pda && req.public_in == 0 && req.public_out > 0
+    );
+    if req.pool_fee_recipient_is_escrow_pda {
+        // Unconditional: even with `fee == 0` and otherwise valid fields.
+        assert!(fc.is_err());
+    }
+    let cu = st.close_unfunded_check(now_f);
+    assert_eq!(cu.is_ok(), now_f >= st.t0);
+    assert!(!(fc.is_ok() && cu.is_ok()));
+
+    // Open, with the vault holding at least vault_required (plus any dust).
+    let mut vault: u64 = kani::any();
+    if kani::any() {
+        // fund_swap_from_pool: the live balance after the CPI.
+        // Assumption `fund`: the instruction succeeded.
+        let r = fund_ix(&mut st, now_f, &req, vault);
+        kani::assume(r.is_ok());
+    } else {
+        // open_swap_public: pre-existing dust plus exactly vault_required.
+        let Some(v) = vault.checked_add(plan.vault_required) else {
+            return;
+        };
+        vault = v;
+        st.mark_open();
+    }
+    assert!(vault >= st.vault_required());
+    vault = add_dust(vault);
+
+    // E-4 honest exits before t2 from Open: refund from t0, cancel any time before t2.
+    let honest = |st: &EscrowState, at: i64| {
+        assert!(at < st.t2 && st.can_refund(at) && !st.can_claim(at) && !st.can_punish(at));
+        let mut c = *st;
+        // Alice holds s_a with s_a * G == S_a (toy map: s_a = S_a when S_a < l).
+        if scalar_is_canonical(&st.s_a) {
+            assert!(c.refund(&g, at, &st.s_a).is_ok());
+            assert_eq!(c.status, Status::Refunded);
+        }
+        let now: i64 = kani::any();
+        let mut c = *st;
+        if now < st.t2 {
+            assert!(c.cancel_mutual(now).is_ok());
+        }
+    };
+    honest(&st, st.t0);
+
+    if kani::any() {
+        // set_ready: the stipend leaves the vault.
+        let ready_ts: i64 = kani::any();
+        let bob: u64 = kani::any();
+        let stipend = st.set_ready(ready_ts, bob, rent);
+        // Assumption `ready`: set_ready succeeded.
+        kani::assume(stipend.is_ok());
+        let Ok(stipend) = stipend else { unreachable!() };
+        assert_eq!(stipend, st.claim_stipend);
+        // The stipend transfer never fails on the vault, never leaves Bob below rent.
+        assert!(vault >= stipend);
+        if stipend > 0 {
+            assert!(bob as u128 + stipend as u128 >= rent as u128);
+        }
+        vault -= stipend;
+        // E-4: vault >= payout_amount >= rent_min_0 after set_ready.
+        assert!(vault as u128 >= st.payout_amount as u128 + st.deployer_fee as u128);
+        assert!(vault >= st.payout_amount && st.payout_amount >= rent);
+        vault = add_dust(vault);
+        honest(&st, st.t_claim_deadline);
+    }
+    assert!(vault >= st.vault_floor_owed());
+
+    // Terminal.
+    let t: i64 = kani::any();
+    let s: [u8; 32] = kani::any();
+    let r = match kani::any::<u8>() % 4 {
+        0 => st.claim(&g, t, &s),
+        1 => st.refund(&g, t, &s),
+        2 => st.punish(t),
+        _ => st.cancel_mutual(t),
+    };
+    // Assumption `terminal`: the transition succeeded.
+    kani::assume(r.is_ok());
+    vault = add_dust(vault);
+
+    // End of part 1 (lifecycle): the inductive invariant at every reachable
+    // terminal state, for every griefer_dust history.
+    assert!(st.status.is_terminal() && !st.vault_settled);
+    assert!(fits_u64(&st));
+    assert!(vault >= st.vault_floor_owed());
+    assert!(st.status != Status::Claimed || st.stipend_disbursed);
+
+    // Part 2 (settlement) starts from an arbitrary unsettled terminal state
+    // with independent symbolic inputs; settlement liveness is asserted under
+    // the part 1 invariant, every other property unconditionally.
+    let mut st = any_full_state();
+    st.status = match kani::any::<u8>() % 4 {
+        0 => Status::Claimed,
+        1 => Status::Refunded,
+        2 => Status::Punished,
+        _ => Status::Cancelled,
+    };
+    let vault: u64 = kani::any();
+    let invariant = fits_u64(&st) && vault >= st.vault_floor_owed();
+
+    // Settlement accounts (identities): destination and fee_payer may be any
+    // account, including the escrow PDAs; DEPLOYER_FEE_RECIPIENT is the
+    // compile-time wallet key (a PDA is never a wallet key).
+    let id = |n: usize| kani::any::<u8>() as usize % n;
+    let dest_id = id(N_ACC);
+    let fee_payer_id = id(N_ACC);
+    let pool_fee_recipient_id = id(N_ACC);
+    let dfr_id = FIRST_WALLET + id(N_ACC - FIRST_WALLET);
+    let wallet_system_owned: [bool; N_ACC] = kani::any();
+    let system_owned = |i: usize| i == A_VAULT || (i >= FIRST_WALLET && wallet_system_owned[i]);
+    let to_pool: bool = kani::any();
+    let route = if to_pool {
+        SettleRoute::ToPool {
+            has_adapter_data_hash: kani::any(),
+            pool_fee_recipient_is_escrow_pda: pool_fee_recipient_id < 2,
+            public_in: kani::any(),
+            public_out: kani::any(),
+        }
+    } else {
+        SettleRoute::Public { destination_is_escrow_pda: dest_id < 2, destination_system_owned: system_owned(dest_id) }
+    };
+    let dfr_writable: bool = kani::any();
+    let checks = SettleChecks {
+        fee_payer_is_escrow_pda: fee_payer_id < 2,
+        deployer_fee_recipient_writable: dfr_writable,
+        route,
+    };
+    let sc = st.settle_check(&checks);
+    // DEPLOYER_FEE_RECIPIENT writability matters iff deployer_fee > 0.
+    let flipped = st.settle_check(&SettleChecks { deployer_fee_recipient_writable: !dfr_writable, ..checks });
+    if st.deployer_fee == 0 {
+        assert_eq!(sc, flipped);
+    } else if !dfr_writable {
+        assert!(sc.is_err());
+    }
+    let Ok(win) = sc else {
+        return;
+    };
+    // Winner amount per the payout table (Section 7.2).
+    let expected = match st.status {
+        Status::Claimed => st.payout_amount as u128,
+        _ => {
+            st.payout_amount as u128
+                + st.deployer_fee as u128
+                + if st.stipend_disbursed { 0 } else { st.claim_stipend as u128 }
+        }
+    };
+    if fits_u64(&st) {
+        assert_eq!(win as u128, expected);
+    }
+    assert!(fee_payer_id >= 2);
+    let dest = match route {
+        SettleRoute::Public { .. } => {
+            assert!(dest_id >= 2 && system_owned(dest_id));
+            dest_id
+        }
+        SettleRoute::ToPool { has_adapter_data_hash, public_in, public_out, .. } => {
+            assert!(!has_adapter_data_hash && pool_fee_recipient_id >= 2);
+            assert!(public_in == win && public_out == 0);
+            A_POOL_VAULT
+        }
+    };
+
+    // Flows on live balances under the permitted aliasing.
+    let mut before: [u64; N_ACC] = kani::any();
+    before[A_VAULT] = vault;
+    let mut ledger = SettleModel {
+        bal: before.map(RefCell::new),
+        dest,
+        dfr: dfr_id,
+        fee_payer: fee_payer_id,
+        log: [(0, 0, 0); 3],
+        moves: 0,
+    };
+    let out = st.settle_flows(&mut ledger, win, rent);
+    // Liveness: settlement never fails while no credited balance can exceed
+    // u64 (every account holds less than the total SOL supply, far below 2^64).
+    let mut room = true;
+    for (k, b) in before.iter().enumerate() {
+        room &= k == A_VAULT || *b as u128 + vault as u128 <= u64::MAX as u128;
+    }
+    if room && invariant {
+        assert!(out.is_ok());
+    }
+    let Ok(out) = out else {
+        return;
+    };
+    let after = ledger.balances();
+    // Zero-dust sweep: the vault is empty for every terminal state and dust.
+    assert_eq!(after[A_VAULT], 0);
+    // Success-only, rent-gated deployer fee.
+    let dfr_live = before[dfr_id] as u128 + if dfr_id == dest { win as u128 } else { 0 };
+    let fee_due =
+        st.status == Status::Claimed && st.deployer_fee > 0 && dfr_live + st.deployer_fee as u128 >= rent as u128;
+    assert_eq!(out.deployer_fee_paid, fee_due);
+    let paid_fee = if fee_due { st.deployer_fee as u128 } else { 0 };
+    assert_eq!(out.swept as u128, vault as u128 - win as u128 - paid_fee);
+    // Exactly the moves of Section 7.4 steps 1 to 3, in this order: with
+    // per-move conservation this is exact per-account conservation.
+    let mut expected: [Move; 3] = [(A_VAULT, dest, win), (0, 0, 0), (0, 0, 0)];
+    let mut n = 1;
+    if fee_due {
+        expected[n] = (A_VAULT, dfr_id, st.deployer_fee);
+        n += 1;
+    }
+    if out.swept > 0 {
+        expected[n] = (A_VAULT, fee_payer_id, out.swept);
+        n += 1;
+    }
+    assert_eq!(ledger.moves, n);
+    for (got, want) in ledger.log.iter().zip(expected.iter()) {
+        assert!(got.0 == want.0 && got.1 == want.1 && got.2 == want.2);
+    }
+
+    // Mark settled: no double settlement; close_settled_state condition.
+    let now_s: i64 = kani::any();
+    st.mark_settled(now_s);
+    assert!(!st.can_settle());
+    assert_eq!(st.settle_check(&checks), Err(EscrowError::AlreadySettled));
+    let mut full = [0u8; ESCROW_STATE_FULL_LEN];
+    assert!(encode_full(&st, &mut full));
+    assert_eq!(decode_full(&full), None);
+    let ss = st.settled_state();
+    assert!(ss.vault_settled && ss.settled_at == now_s);
+    let probe = SettledState { vault_settled: kani::any(), settled_at: kani::any(), ..ss };
+    let now_c: i64 = kani::any();
+    let both: bool = kani::any();
+    let close = probe.close_check(now_c, both);
+    assert_eq!(close.is_ok(), probe.vault_settled && (both || now_c as i128 >= probe.settled_at as i128 + 2_592_000));
+    if !probe.vault_settled {
+        assert_eq!(close, Err(EscrowError::NotSettled));
+    }
+    kani::cover!(st.status == Status::Claimed && out.deployer_fee_paid, "Claimed pays a rent-payable fee");
+    kani::cover!(st.status == Status::Claimed && st.deployer_fee > 0 && !out.deployer_fee_paid, "sub-rent fee swept");
+    kani::cover!(dest == fee_payer_id && dfr_id == dest && out.swept > 0, "destination = fee_payer = DFR");
+}
+
+// ---------------------------------------------------------------------------
+// Harness 9: Ed25519 scalar and canonical point rules
+// ---------------------------------------------------------------------------
+
+/// E-5, E-6 (byte level): `1 <= s <= l - 1`; `y < p`; the algebraic `-0`
+/// rule; `escrow_point_check` rejects every non-canonical encoding and the
+/// identity whatever the curve syscalls return; `S_b != S_a`,
+/// `S_b != -S_a` and `S_a + S_b != O` at opening; a reveal accepts only a
+/// canonical scalar.
+#[kani::proof]
+#[kani::unwind(34)]
+#[kani::stub(solana_curve25519::edwards::multiply_edwards, stub_multiply_edwards)]
+#[kani::stub(solana_curve25519::edwards::add_edwards, stub_add_edwards)]
+fn kani_ed25519_scalar_and_canonical_point_checks() {
+    // Scalars.
+    let s: [u8; 32] = kani::any();
+    assert_eq!(scalar_is_canonical(&s), spec_scalar_ok(&s));
+    assert_eq!(SyscallCurve.scalar_canonical(&s), spec_scalar_ok(&s));
+
+    // Encodings.
+    let p: [u8; 32] = kani::any();
+    assert_eq!(y_is_canonical(&p), spec_y_lt_p(&p));
+    assert_eq!(is_negative_zero(&p), spec_negative_zero(&p));
+    assert_eq!(encoding_is_canonical(&p), spec_y_lt_p(&p) && !spec_negative_zero(&p));
+    let accepted = SyscallCurve.point_check(&p);
+    if accepted {
+        assert!(spec_y_lt_p(&p));
+        assert!(!spec_negative_zero(&p));
+        assert!(p != spec_identity());
+    }
+    kani::cover!(accepted, "a canonical non-identity point can pass");
+
+    // Rogue-key rule at opening.
+    let g = ModelGroup::new();
+    let terms = any_terms();
+    let r = validate_open(&g, &terms, kani::any(), kani::any(), kani::any());
+    if r.is_ok() {
+        assert!(terms.s_a != terms.s_b);
+        assert!(terms.s_b != spec_neg(&terms.s_a));
+        let sum = g.last_add.get();
+        assert!(matches!(sum, Some(Some(q)) if q != spec_identity()));
+        for k in [&terms.s_a, &terms.s_b, &terms.u_a, &terms.u_b] {
+            assert!(spec_y_lt_p(k) && !spec_negative_zero(k) && *k != spec_identity());
+        }
+    }
+
+    // Reveal: `claim` on the production curve accepts only canonical scalars.
+    let mut st = EscrowState::new_unfunded(
+        &terms,
+        &kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        &OpenPlan { deployer_fee: kani::any(), vault_required: kani::any() },
+    );
+    st.status = Status::Ready;
+    st.t_claim_deadline = kani::any();
+    let reveal: [u8; 32] = kani::any();
+    let c = st.claim(&SyscallCurve, kani::any(), &reveal);
+    if c.is_ok() {
+        assert!(spec_scalar_ok(&reveal));
+        assert_eq!(st.revealed_scalar, reveal);
+    }
+    if reveal == [0u8; 32] {
+        // `mul(0, G) == O` succeeds in the syscall: zero must be rejected in program code.
+        assert!(c.is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness 10: EscrowState layouts and the shrink
+// ---------------------------------------------------------------------------
+
+fn any_status() -> Status {
+    match kani::any::<u8>() % 7 {
+        0 => Status::Open,
+        1 => Status::Ready,
+        2 => Status::Claimed,
+        3 => Status::Refunded,
+        4 => Status::Punished,
+        5 => Status::Cancelled,
+        _ => Status::Unfunded,
+    }
+}
+
+fn any_full_state() -> EscrowState {
+    EscrowState {
+        status: any_status(),
+        stipend_disbursed: kani::any(),
+        vault_settled: false,
+        state_bump: kani::any(),
+        vault_bump: kani::any(),
+        terms_hash: kani::any(),
+        alice_refund_auth: kani::any(),
+        bob_claim_auth: kani::any(),
+        s_a: kani::any(),
+        s_b: kani::any(),
+        u_a: kani::any(),
+        u_b: kani::any(),
+        alice_salt: kani::any(),
+        bob_salt: kani::any(),
+        zeph_height_hint: kani::any(),
+        payout_amount: kani::any(),
+        deployer_fee: kani::any(),
+        claim_stipend: kani::any(),
+        open_ts: kani::any(),
+        t0: kani::any(),
+        t_ready_deadline: kani::any(),
+        t2: kani::any(),
+        claim_window: kani::any(),
+        t_claim_deadline: kani::any(),
+        revealed_scalar: kani::any(),
+        settled_at: kani::any(),
+        asset_chain_tag: kani::any(),
+    }
+}
+
+fn slice32(d: &[u8], at: usize) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    o.copy_from_slice(&d[at..at + 32]);
+    o
+}
+
+fn slice16(d: &[u8], at: usize) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&d[at..at + 16]);
+    o
+}
+
+/// E-11: the `400 B` full and `216 B` settled layouts round-trip, decoding is
+/// strict (every accepted byte string is the encoding of its decoded value),
+/// the discovery `memcmp` offsets hold the authority keys, and the shrink
+/// preserves `asset_chain_tag`, the revealed scalar and `counterparty_S`.
+#[kani::proof]
+// `memcmp` of the 400-byte buffers loops once per byte.
+#[kani::unwind(401)]
+fn kani_escrow_state_layouts_and_shrink() {
+    // Full layout round trip and offsets (Section 8.1).
+    let st = any_full_state();
+    let mut full = [0u8; 400];
+    assert!(encode_full(&st, &mut full));
+    assert_eq!(full.len(), ESCROW_STATE_FULL_LEN);
+    assert_eq!(decode_full(&full), Some(st));
+    assert_eq!(layout_kind(&full), Some(LayoutKind::Full));
+    assert_eq!((full[0], full[1], full[2]), (1, 3, st.status as u8));
+    assert_eq!(slice32(&full, 40), st.alice_refund_auth);
+    assert_eq!(slice32(&full, 72), st.bob_claim_auth);
+    assert_eq!(slice32(&full, 104), st.s_a);
+    assert_eq!(slice32(&full, 136), st.s_b);
+    assert_eq!(slice32(&full, 344), st.revealed_scalar);
+    assert_eq!(slice16(&full, 384), st.asset_chain_tag);
+
+    // Strict decoding of an arbitrary 400-byte account.
+    let raw: [u8; 400] = kani::any();
+    if let Some(d) = decode_full(&raw) {
+        let mut re = [0u8; 400];
+        assert!(encode_full(&d, &mut re));
+        assert_eq!(re, raw);
+        assert!(!d.vault_settled);
+    }
+
+    // The shrink (Section 8.2) of a settled terminal state.
+    let mut t = st;
+    t.status = match kani::any::<u8>() % 4 {
+        0 => Status::Claimed,
+        1 => Status::Refunded,
+        2 => Status::Punished,
+        _ => Status::Cancelled,
+    };
+    t.mark_settled(kani::any());
+    let ss = t.settled_state();
+    let mut settled = [0u8; 216];
+    assert!(encode_settled(&ss, &mut settled));
+    assert_eq!(settled.len(), ESCROW_STATE_SETTLED_LEN);
+    assert_eq!(decode_settled(&settled), Some(ss));
+    assert_eq!(layout_kind(&settled), Some(LayoutKind::Settled));
+    assert_eq!((settled[0], settled[1], settled[2]), (2, 3, t.status as u8));
+    assert!(settled[3] & 0x02 != 0);
+    assert_eq!(settled[3] & 0x01 != 0, t.stipend_disbursed);
+    assert_eq!(i64::from_le_bytes(settled[8..16].try_into().unwrap()), t.settled_at);
+    assert_eq!(slice32(&settled, 24), t.alice_refund_auth);
+    assert_eq!(slice32(&settled, 56), t.bob_claim_auth);
+    assert_eq!(slice32(&settled, 136), t.revealed_scalar);
+    assert_eq!(slice16(&settled, 168), t.asset_chain_tag);
+    let (salt, cu, cs) = match t.status {
+        Status::Claimed => (t.alice_salt, t.u_b, t.s_b),
+        Status::Refunded => (t.bob_salt, t.u_a, t.s_a),
+        _ => ([0u8; 16], [0u8; 32], [0u8; 32]),
+    };
+    assert_eq!(slice16(&settled, 88), salt);
+    assert_eq!(slice32(&settled, 104), cu);
+    assert_eq!(slice32(&settled, 184), cs);
+
+    // Strict decoding of an arbitrary 216-byte account.
+    let raw_s: [u8; 216] = kani::any();
+    if let Some(d) = decode_settled(&raw_s) {
+        let mut re = [0u8; 216];
+        assert!(encode_settled(&d, &mut re));
+        assert_eq!(re, raw_s);
+        assert!(d.vault_settled && d.status.is_terminal());
+    }
+    // A 400-byte buffer is never a settled layout and vice versa.
+    assert_eq!(decode_settled(&full), None);
+    assert_eq!(decode_full(&settled), None);
+}
