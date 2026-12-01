@@ -13,6 +13,8 @@
 //! at compile time if its `vk_delta_2` or its canonical digest equals the
 //! `DEVNET_TEST_ONLY` key's (`PICUS_VERIFICATION_REPORT.md` Section 7 item 11).
 
+#![forbid(unsafe_code)]
+
 pub mod blocklist;
 mod guard;
 

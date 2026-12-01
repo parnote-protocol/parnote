@@ -12,6 +12,11 @@
 #      recipient-no-bps   PARNOTE_DEPLOYER_FEE_RECIPIENT set while DEPLOYER_FEE_BPS = 0
 #      bps-malformed      PARNOTE_DEPLOYER_FEE_BPS=5%
 #      recipient-bad      PARNOTE_DEPLOYER_FEE_RECIPIENT that is neither hex nor base58
+#      deny-pool-id       recipient == a pinned PARNOTE_POOL_PROGRAM_ID (Gate 2 audit A-P2-3)
+#      deny-placeholder   recipient == the placeholder POOL_PROGRAM_ID
+#      deny-<name>        recipient == each denylisted loader, program and sysvar
+#                         (BPF loaders upgradeable, v2 and v4, ComputeBudget,
+#                         AddressLookupTable, Clock, Rent, Instructions)
 #
 # B. builds that MUST compile and pass tests/fee_config.rs with the expected
 #    constant: the reference build (0 bps, System program recipient), 5 bps and
@@ -77,6 +82,29 @@ expect_failure bps-malformed "PARNOTE_DEPLOYER_FEE_BPS: expected a decimal integ
     PARNOTE_DEPLOYER_FEE_BPS=5% PARNOTE_DEPLOYER_FEE_RECIPIENT="${RCPT_HEX}" -- "${FEAT[@]}"
 expect_failure recipient-bad "PARNOTE_DEPLOYER_FEE_RECIPIENT" \
     PARNOTE_DEPLOYER_FEE_BPS=5 PARNOTE_DEPLOYER_FEE_RECIPIENT="0OIl-not-a-key" -- "${FEAT[@]}"
+
+# Recipient denylist (Gate 2 audit A-P2-3). The pinned pool ID is the KS1 spike ID (see C below).
+DENY="PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient"
+POOL_ID=AYp17WttCZX6SKiXuY5DH91653Mt41WDNL9mmXz7xTCg
+PLACEHOLDER_HEX="$(printf '%s' 'parnote-pool-UNSET-PHASE5-DEPLOY' | od -An -v -tx1 | tr -d ' \n')"
+expect_failure deny-pool-id "${DENY}: the parnote-pool program ID" \
+    PARNOTE_POOL_PROGRAM_ID="${POOL_ID}" PARNOTE_DEPLOYER_FEE_BPS=5 PARNOTE_DEPLOYER_FEE_RECIPIENT="${POOL_ID}" \
+    -- "${FEAT[@]}"
+expect_failure deny-placeholder "${DENY}: the placeholder pool program ID" \
+    PARNOTE_DEPLOYER_FEE_BPS=5 PARNOTE_DEPLOYER_FEE_RECIPIENT="${PLACEHOLDER_HEX}" -- "${FEAT[@]}"
+for entry in \
+    "bpf-upgradeable BPFLoaderUpgradeab1e11111111111111111111111 the upgradeable BPF loader" \
+    "bpf-v2 BPFLoader2111111111111111111111111111111111 the BPF loader v2" \
+    "loader-v4 LoaderV411111111111111111111111111111111111 the loader v4" \
+    "compute-budget ComputeBudget111111111111111111111111111111 the ComputeBudget program" \
+    "alt AddressLookupTab1e1111111111111111111111111 the AddressLookupTable program" \
+    "sysvar-clock SysvarC1ock11111111111111111111111111111111 the Clock sysvar" \
+    "sysvar-rent SysvarRent111111111111111111111111111111111 the Rent sysvar" \
+    "sysvar-instructions Sysvar1nstructions1111111111111111111111111 the Instructions sysvar"; do
+    read -r tag key what <<<"${entry}"
+    expect_failure "deny-${tag}" "${DENY}: ${what}" \
+        PARNOTE_DEPLOYER_FEE_BPS=200 PARNOTE_DEPLOYER_FEE_RECIPIENT="${key}" -- "${FEAT[@]}"
+done
 
 # expect_config <name> <expected bps> <env assignments...>
 expect_config() {

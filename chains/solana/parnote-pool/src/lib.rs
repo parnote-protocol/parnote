@@ -29,8 +29,16 @@
 //! build without it is the mainnet build: it refuses to compile until the
 //! Phase 5 ceremony key is provisioned, and rejects the `DEVNET_TEST_ONLY` key
 //! at compile time (see [`vk`]).
+//!
+//! # Unsafe code
+//!
+//! `unsafe_code` is denied crate-wide. The only permitted exceptions are the
+//! scoped `#[allow(unsafe_code)]` items around the syscall FFI ([`bn254`],
+//! [`crypto`]) and the alignment-1 zero-copy overlay ([`layout`]). [`math`],
+//! [`state`], [`groth16`], [`vk`] and [`processor`] are `forbid(unsafe_code)`.
 
 #![cfg_attr(target_os = "solana", no_std)]
+#![deny(unsafe_code)]
 
 pub mod bn254;
 pub mod constants;

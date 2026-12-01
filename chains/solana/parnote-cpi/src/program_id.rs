@@ -25,9 +25,25 @@ compile_error!(
 );
 
 /// Mainnet slot (Phase 5). Placeholder that only exists so the `compile_error!`
-/// above is the sole diagnostic. Phase 5 replaces this item with the real ID.
+/// above is the leading diagnostic. Phase 5 replaces this item with the real ID.
 #[cfg(not(feature = "devnet-test-id"))]
 pub const POOL_PROGRAM_ID: Address = Address::new_from_array([0u8; 32]);
+
+// Positive guard (Gate 2 audit A-P2-4): it stays active after Phase 5 removes
+// the `compile_error!` above, so a mainnet build can never pin the all-zero
+// (System program) ID or the Devnet placeholder as the pool program ID.
+#[cfg(not(feature = "devnet-test-id"))]
+const _: () = {
+    let a = POOL_PROGRAM_ID.as_array();
+    let mut nonzero = false;
+    let mut i = 0;
+    while i < 32 {
+        nonzero |= a[i] != 0;
+        i += 1;
+    }
+    assert!(nonzero, "parnote-cpi: the mainnet POOL_PROGRAM_ID must not be the all-zero System program ID");
+    assert!(!POOL_PROGRAM_ID_IS_PLACEHOLDER, "parnote-cpi: the mainnet POOL_PROGRAM_ID must not be the placeholder");
+};
 
 // A mainnet build never takes the program ID from the environment.
 #[cfg(not(feature = "devnet-test-id"))]

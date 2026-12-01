@@ -2,6 +2,8 @@
 //! Instruction dispatch. Exactly two instructions exist: `initialize` (`0x00`)
 //! and `transact` (`0x01`). There is no admin, pause, upgrade or swap logic.
 
+#![forbid(unsafe_code)]
+
 mod initialize;
 mod system;
 mod transact;

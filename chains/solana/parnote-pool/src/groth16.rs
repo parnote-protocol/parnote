@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Groth16 verification of the 128-byte `(-A, B, C)` proof (`PROTOCOL_POOL.md`
-//! Section 7).
+//! Groth16 verification of the 128-byte `(-A, B, C)` proof (`PROTOCOL_POOL.md` Section 7).
 //!
-//! `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`, with
-//! `vk_x = IC[0] + sum_i input_i * IC[i + 1]`. The pairing syscall returns
-//! success even for a failing pairing, so the full 32-byte result buffer is
-//! compared to `0x00..01`. G2 decompression performs no subgroup check; a
-//! decompressed point is only ever consumed by the pairing.
+//! `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`, with `vk_x = IC[0] + sum_i input_i * IC[i + 1]`.
+//! The pairing syscall returns success even for a failing pairing, so the full 32-byte result buffer is
+//! compared to `0x00..01`. G2 decompression performs no subgroup check; a decompressed point is only ever
+//! consumed by the pairing.
 //!
 //! The caller MUST have checked that every public input is `< R_BN254`
 //! (Section 5.2.3 step 6): the G1 multiplication accepts larger scalars.
+
+#![forbid(unsafe_code)]
 
 use crate::{
     bn254::{self, PAIRING_ELEMENT_LEN, PAIRING_PAIRS},

@@ -7,7 +7,7 @@
 //! | settled | `2` | 216 B | `alice_refund_auth` at 24, `bob_claim_auth` at 56 |
 //!
 //! Every offset is asserted at compile time to be gap-free and to sum to the
-//! exact size; `tests/layout.rs` also checks them against the reference
+//! exact size; `tests/ref_parity.rs` also checks them against the reference
 //! tables `FULL_LAYOUT` and `SETTLED_LAYOUT`. Decoding is strict: wrong size,
 //! `kind`, `version`, status, undefined flag bits or non-zero reserved bytes
 //! are rejected, so only layouts this program wrote are ever accepted.

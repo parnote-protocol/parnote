@@ -14,6 +14,11 @@
 //! - `DEPLOYER_FEE_BPS > 0` while `DEPLOYER_FEE_RECIPIENT` is the System program
 //!   (a fee needs a real recipient), or `DEPLOYER_FEE_BPS == 0` while a
 //!   recipient is set (a forgotten fee);
+//! - `DEPLOYER_FEE_BPS > 0` while `DEPLOYER_FEE_RECIPIENT` is a known program
+//!   or sysvar that can never receive the fee (Gate 2 audit A-P2-3): the
+//!   `parnote-pool` program ID (pinned or placeholder), the BPF loaders
+//!   (upgradeable, v2, v4), `ComputeBudget`, `AddressLookupTable`, and the
+//!   `Clock`, `Rent` and `Instructions` sysvars;
 //! - either variable is not a valid encoding.
 //!
 //! With `DEPLOYER_FEE_BPS = 0` the reference build never pays a fee and accepts
@@ -24,7 +29,7 @@
 
 use pinocchio::Address;
 
-use crate::constants::MAX_DEPLOYER_FEE_BPS;
+use crate::{constants::MAX_DEPLOYER_FEE_BPS, curve::eq32};
 
 /// The compile-time deployer fee in basis points (`0..=200`).
 pub const DEPLOYER_FEE_BPS: u16 = match option_env!("PARNOTE_DEPLOYER_FEE_BPS") {
@@ -52,6 +57,56 @@ const _: () = assert!(
 const _: () = assert!(
     (DEPLOYER_FEE_BPS == 0) == is_zero(DEPLOYER_FEE_RECIPIENT.as_array()),
     "PARNOTE_DEPLOYER_FEE_RECIPIENT: set a recipient (other than the System program) iff DEPLOYER_FEE_BPS is non-zero"
+);
+
+// Compile-time denylist (Gate 2 audit A-P2-3): with a non-zero fee, the
+// recipient must not be a known program or sysvar. Credits to an executable
+// or sysvar account fail, so a `--final` build with such a recipient could
+// never settle a `Claimed` swap that owes the fee. Each guard is trivially
+// true for the reference build (`0` bps, System program recipient).
+const fn recipient_allowed(key: &[u8; 32]) -> bool {
+    DEPLOYER_FEE_BPS == 0 || !eq32(DEPLOYER_FEE_RECIPIENT.as_array(), key)
+}
+
+const _: () = assert!(
+    recipient_allowed(parnote_cpi::POOL_PROGRAM_ID.as_array()),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the parnote-pool program ID (POOL_PROGRAM_ID)"
+);
+const _: () = assert!(
+    recipient_allowed(&parnote_cpi::PLACEHOLDER_POOL_PROGRAM_ID),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the placeholder pool program ID"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("BPFLoaderUpgradeab1e11111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the upgradeable BPF loader"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("BPFLoader2111111111111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the BPF loader v2"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("LoaderV411111111111111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the loader v4"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("ComputeBudget111111111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the ComputeBudget program"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("AddressLookupTab1e1111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the AddressLookupTable program"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("SysvarC1ock11111111111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the Clock sysvar"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("SysvarRent111111111111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the Rent sysvar"
+);
+const _: () = assert!(
+    recipient_allowed(&parse_key("Sysvar1nstructions1111111111111111111111111")),
+    "PARNOTE_DEPLOYER_FEE_RECIPIENT: denylisted recipient: the Instructions sysvar"
 );
 
 /// Parses a decimal `u16` at compile time; panics (a compile error in `const`

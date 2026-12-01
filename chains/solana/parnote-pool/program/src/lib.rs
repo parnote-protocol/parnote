@@ -7,7 +7,12 @@
 //! (`parnote_pool::processor::process_instruction`). Deployed `--final`.
 
 #![cfg_attr(target_os = "solana", no_std)]
+#![deny(unsafe_code)]
 
+// The `unsafe` inside Pinocchio's `program_entrypoint!`, `no_allocator!` and
+// `nostd_panic_handler!` comes from external macro expansions, which rustc
+// does not lint, so no `allow(unsafe_code)` is needed: any hand-written
+// `unsafe` in this crate is a compile error.
 #[cfg(target_os = "solana")]
 mod entrypoint {
     // One more than the largest instruction (10 accounts): Pinocchio ignores

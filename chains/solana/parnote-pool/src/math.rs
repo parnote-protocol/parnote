@@ -4,6 +4,8 @@
 //! Every function here mirrors one function or expression of the reference
 //! model `spec/ref-state-machine/src/pool.rs` and is a Phase 2.3 Kani target.
 
+#![forbid(unsafe_code)]
+
 use crate::constants::{R_BN254_BE, TVL_END, TVL_RAMP_S, TVL_START};
 use crate::error::PoolError;
 
