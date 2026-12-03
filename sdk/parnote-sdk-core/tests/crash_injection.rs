@@ -1889,11 +1889,12 @@ fn claim_fee_uses_observed_t_claim_deadline_and_absent_uses_t0_profile() {
     let o_urgent = obs_at(&w, &w.bob, Some(EscrowState::Full(ready_full)), START + 1_100, 10_000);
     let s = w.bob.session.as_mut().unwrap();
     assert_eq!(s.decide(&o_urgent, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
-    let Prepared::Escrow { fee_policy, .. } =
+    let Prepared::Escrow { fee_policy, escalated, .. } =
         s.prepare(&Action::Escrow(EscrowIxKind::Claim), &payer, &mut rng).unwrap()
     else {
         unreachable!()
     };
+    assert!(escalated, "R3-F-I-02: Claim must mark escalated = true");
     assert_eq!(fee_policy.percentile, 95, "must escalate against real t_claim_deadline (700s left)");
     assert!(
         fee_policy.max_total_lamports
@@ -1917,4 +1918,86 @@ fn claim_fee_uses_observed_t_claim_deadline_and_absent_uses_t0_profile() {
     .unwrap();
     let o_abs = obs_at(&w, &w.alice, None, w.terms.t0 - 2_000, 0);
     assert_eq!(sa.decide(&o_abs, &mut rng).unwrap(), Action::Done(Outcome::NeverOpened));
+}
+
+/// R3-F-P2-02 (C3): A Bob whose WAL was rolled back to before `INTENT_TARGET_LOCK`
+/// (only `Negotiated` present) treats a `Pending` or `Confirmed` target-chain lock
+/// at `(S, V)` as chain-ahead evidence:
+/// - In `Open`: records `Recovered` and adopts the lock instead of double-locking.
+/// - In `Ready`: records `Recovered` and claims (`Action::Escrow(Claim)`) on `Confirmed`.
+/// - In `Refunded`: sweeps (`Action::Sweep`) instead of returning `Done(BobNeverLocked)`.
+#[test]
+fn rolled_back_bob_treats_target_lock_as_chain_ahead_across_open_ready_refunded() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("r3-p2-02-bob-rollback");
+    let alice_sc = parnote_sdk_core::crypto::ed25519::SwapScalars::derive(
+        parnote_sdk_core::crypto::ed25519::SwapRole::Alice,
+        &w.alice.root.swap_seed().0,
+        &w.params_a.deployment.program_id.0,
+        &w.terms.alice_salt,
+    )
+    .unwrap();
+
+    let fresh_bob = |seed: u8, rng: &mut TestRng| {
+        SwapSession::create(
+            MemWal::default(),
+            [seed; 32],
+            Role::Bob,
+            w.terms.clone(),
+            0,
+            None,
+            &w.bob.root.swap_seed(),
+            &w.params_b,
+            rng,
+        )
+        .unwrap()
+    };
+
+    // 1. Open + Pending target lock -> records Recovered & adopts lock, never double-locks.
+    let mut bob_open = fresh_bob(0x81, &mut rng);
+    let mut o_open = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
+    o_open.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+    o_open.target.as_mut().unwrap().lock = LockVerdict::Pending { tx_hash: "tx-bob-lock-1".into(), confirmations: 2 };
+    assert_eq!(bob_open.decide(&o_open, &mut rng).unwrap(), Action::Wait("waiting for Ready"));
+    assert!(bob_open.is_recovered(), "Open with observed target lock must mark Bob recovered");
+    assert_eq!(bob_open.wal_state().lock_tx.as_deref(), Some("tx-bob-lock-1"));
+
+    // 2. Ready + Confirmed target lock -> records Recovered and claims (reproduces Fable PoC).
+    let mut bob_ready = fresh_bob(0x82, &mut rng);
+    let mut ready_full = open_full(&w);
+    ready_full.status = Status::Ready;
+    ready_full.t_claim_deadline = START + 1_800;
+    let mut o_ready = obs_at(&w, &w.bob, Some(EscrowState::Full(ready_full)), START + 60, 0);
+    o_ready.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+        tx_hash: "tx-bob-lock-2".into(),
+        output_key: "out-key-2".into(),
+        amount: w.terms.target_amount,
+    };
+    assert_eq!(bob_ready.decide(&o_ready, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
+    assert!(bob_ready.is_recovered(), "Ready with confirmed target lock must mark Bob recovered");
+    assert_eq!(bob_ready.wal_state().lock_tx.as_deref(), Some("tx-bob-lock-2"));
+
+    // 3. Refunded + Confirmed target lock -> sweeps instead of Done(BobNeverLocked) (Fable PoC).
+    let mut bob_ref = fresh_bob(0x83, &mut rng);
+    let mut ref_full = open_full(&w);
+    ref_full.status = Status::Refunded;
+    ref_full.flags = 0x02;
+    ref_full.revealed_scalar = alice_sc.s.to_bytes();
+    let mut o_ref = obs_at(&w, &w.bob, Some(EscrowState::Full(ref_full.clone())), START + 20_000, 0);
+    o_ref.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+        tx_hash: "tx-bob-lock-3".into(),
+        output_key: "out-key-3".into(),
+        amount: w.terms.target_amount,
+    };
+    let first = bob_ref.decide(&o_ref, &mut rng).unwrap();
+    assert_eq!(first, Action::Wait("sweep jitter"), "must plan sweep rather than Done(BobNeverLocked)");
+    assert!(bob_ref.is_recovered());
+    let nb = bob_ref.wal_state().sweep_not_before.unwrap();
+    let mut o_sweep = obs_at(&w, &w.bob, Some(EscrowState::Full(ref_full)), nb + 1, 1_000);
+    o_sweep.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+        tx_hash: "tx-bob-lock-3".into(),
+        output_key: "out-key-3".into(),
+        amount: w.terms.target_amount,
+    };
+    assert_eq!(bob_ref.decide(&o_sweep, &mut rng).unwrap(), Action::Sweep);
 }

@@ -148,6 +148,51 @@ fn is_torn_tail(rest: &[u8]) -> bool {
 }
 
 impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
+    /// Creates a fresh WAL by writing frame `0` (the [`WalHeader`]), `fsync`ing
+    /// it, and committing its `.head` (`count = 1`) before any record is
+    /// appended. This eliminates any unopenable crash window between `fsync`
+    /// and `.head` on the first record append (`R3-F-I-01`).
+    pub fn create<G: RngCore + CryptoRng>(storage: S, key: [u8; 32], swap_id: [u8; 32], rng: &mut G) -> Result<Self> {
+        if !storage.read_all()?.is_empty() || storage.read_head()?.is_some() {
+            return Err(err!(Wal, "WAL storage is not empty; use SwapWal::open"));
+        }
+        let mut w = SwapWal {
+            storage,
+            key,
+            swap_id,
+            seq: 0,
+            prev_hash: [0u8; 32],
+            good_len: 0,
+            poisoned: false,
+            _r: PhantomData,
+        };
+        w.write_header_and_commit(rng)?;
+        Ok(w)
+    }
+
+    fn write_header_and_commit<G: RngCore + CryptoRng>(&mut self, rng: &mut G) -> Result<()> {
+        let hdr = WalHeader {
+            adapter_id: R::ADAPTER_ID.into(),
+            schema_version: R::SCHEMA_VERSION,
+            swap_id_hex: hex::encode(&self.swap_id),
+        };
+        let json = serde_json::to_vec(&hdr).map_err(|e| err!(Wal, "encode header: {e}"))?;
+        let (f, h) = self.frame(0, &[0u8; 32], &json, rng)?;
+        if let Err(e) = self.storage.append(&f).and_then(|()| self.storage.sync()) {
+            let _ = self.storage.truncate_to(self.good_len);
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.good_len = self.good_len.saturating_add(f.len());
+        self.prev_hash = h;
+        self.seq = 1;
+        if let Err(e) = self.commit_head() {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Opens (or creates) the log and returns every durable record (the
     /// header excluded).
     pub fn open(mut storage: S, key: [u8; 32], swap_id: [u8; 32]) -> Result<(Self, Vec<R>)> {
@@ -287,34 +332,33 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
         Ok((frame, h))
     }
 
-    /// Appends one record and `fsync`s it (the header goes with the first
-    /// record in the same write). Only after this returns may the caller act
-    /// on the record. On `append`, `sync`, or `commit_head` failure, attempts
-    /// rollback to `good_len` and poisons the handle so an in-memory retry
-    /// cannot append duplicate sequence frames before reopening.
+    /// Appends one record and `fsync`s it. If the WAL has not yet committed its
+    /// header frame (`seq == 0`), the header frame and its `.head` (`count = 1`)
+    /// are committed first so a crash between `fsync` and `commit_head` on the
+    /// first record always reopens cleanly (`seq = 2 <= count + 1`). Only after
+    /// this returns may the caller act on the record. On `append`, `sync`, or
+    /// `commit_head` failure, attempts rollback to `good_len` and poisons the
+    /// handle so an in-memory retry cannot append duplicate sequence frames
+    /// before reopening.
     pub fn append<G: RngCore + CryptoRng>(&mut self, rec: &R, rng: &mut G) -> Result<()> {
         if self.poisoned {
             return Err(err!(Wal, "WAL handle poisoned after an earlier I/O or head failure; reopen before appending"));
         }
-        let mut bytes = Vec::new();
-        let (mut seq, mut prev) = (self.seq, self.prev_hash);
-        if seq == 0 {
-            let hdr = WalHeader {
-                adapter_id: R::ADAPTER_ID.into(),
-                schema_version: R::SCHEMA_VERSION,
-                swap_id_hex: hex::encode(&self.swap_id),
-            };
-            let json = serde_json::to_vec(&hdr).map_err(|e| err!(Wal, "encode header: {e}"))?;
-            let (f, h) = self.frame(0, &prev, &json, rng)?;
-            bytes.extend(f);
-            prev = h;
-            seq = 1;
-        }
         let mut json = serde_json::to_vec(rec).map_err(|e| err!(Wal, "encode: {e}"))?;
-        let framed = self.frame(seq, &prev, &json, rng);
+        let est_body = 24usize.saturating_add(40).saturating_add(json.len()).saturating_add(16);
+        if est_body > MAX_FRAME {
+            json.zeroize();
+            return Err(err!(Wal, "WAL record of {est_body} bytes exceeds MAX_FRAME"));
+        }
+        if self.seq == 0
+            && let Err(e) = self.write_header_and_commit(rng)
+        {
+            json.zeroize();
+            return Err(e);
+        }
+        let framed = self.frame(self.seq, &self.prev_hash, &json, rng);
         json.zeroize();
-        let (f, h) = framed?;
-        bytes.extend(f);
+        let (bytes, h) = framed?;
         if let Err(e) = self.storage.append(&bytes).and_then(|()| self.storage.sync()) {
             let _ = self.storage.truncate_to(self.good_len);
             self.poisoned = true;
@@ -322,7 +366,7 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
         }
         self.good_len = self.good_len.saturating_add(bytes.len());
         self.prev_hash = h;
-        self.seq = seq + 1;
+        self.seq += 1;
         if let Err(e) = self.commit_head() {
             self.poisoned = true;
             return Err(e);

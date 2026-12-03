@@ -385,11 +385,25 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             head: ReplayHead,
             records: Vec<SyncRecord>,
             verified: Verified,
-            fetched: Vec<(String, Value)>,
+            fetched: Vec<(String, Value, usize)>,
             sig_eps: BTreeSet<usize>,
+            sig_set: BTreeSet<String>,
+            first_pass_min_ahead_slot: u64,
             head_slot: u64,
             records_len: usize,
         }
+
+        let cache_verified = |fetched: Vec<(String, Value, usize)>, verified: Verified, total_recs: usize| {
+            let verified_recs = match verified {
+                Verified::Head => total_recs,
+                Verified::Prefix(p) => p,
+            };
+            for (s, v, end_rec) in fetched {
+                if matches!(verified, Verified::Head) || (verified_recs > 0 && end_rec <= verified_recs) {
+                    self.cache_put(Self::tx_cache_key(&s), v);
+                }
+            }
+        };
 
         let mut last_err = None;
         let mut saved_prefix: Option<SavedPrefix> = None;
@@ -412,78 +426,101 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                 Err(e) => return Err(e),
             };
             let mut tx_eps: BTreeSet<usize> = BTreeSet::new();
-            let mut fetched: Vec<(String, Value)> = Vec::new();
+            let mut fetched: Vec<(String, Value, usize)> = Vec::new();
             let covered_slot = sigs.iter().map(|(_, sl)| *sl).max().unwrap_or(start.last_slot);
+            enum AttemptErr {
+                Bulk(crate::Error),
+                Quorum(crate::Error),
+            }
             let attempt = async {
                 let mut head = *start;
                 let mut records = Vec::new();
                 for (s, sig_slot) in &sigs {
-                    let (v, ep_opt) = self.fetch_finalized_transaction(s, skip_registry, false).await?;
+                    let (v, ep_opt) =
+                        self.fetch_finalized_transaction(s, skip_registry, false).await.map_err(AttemptErr::Bulk)?;
                     if let Some(ep) = ep_opt {
                         tx_eps.insert(ep);
                     }
                     if v.is_null() {
-                        return Err(err!(Mirror, "finalized transaction {s} missing from bulk node"));
+                        return Err(AttemptErr::Bulk(err!(Mirror, "finalized transaction {s} missing from bulk node")));
                     }
                     if !v.pointer("/meta/err").is_none_or(Value::is_null) {
-                        return Err(err!(
+                        return Err(AttemptErr::Bulk(err!(
                             Mirror,
                             "finalized transaction {s} reports meta.err despite err=null signature"
-                        ));
+                        )));
                     }
-                    let (slot, sig, found) = parse_transacts(&v, pool_program)?;
+                    let (slot, sig, found) = parse_transacts(&v, pool_program).map_err(AttemptErr::Bulk)?;
                     if slot != *sig_slot {
-                        return Err(err!(Mirror, "finalized transaction {s} slot {slot} != signature slot {sig_slot}"));
+                        return Err(AttemptErr::Bulk(err!(
+                            Mirror,
+                            "finalized transaction {s} slot {slot} != signature slot {sig_slot}"
+                        )));
                     }
-                    records.extend(records_from(&mut head, slot, sig, &found)?);
+                    records.extend(records_from(&mut head, slot, sig, &found).map_err(AttemptErr::Bulk)?);
                     if ep_opt.is_some() {
-                        fetched.push((s.clone(), v));
+                        fetched.push((s.clone(), v, records.len()));
                     }
                 }
-                let obs = self.accumulator_observations(pool_program, pool_state).await?;
-                let verified = verify_head_at(start, &records, &obs, covered_slot)?;
-                Ok::<_, crate::Error>((head, records, verified, obs))
+                // R3-F-I-04: quorum read errors (including `observations_from_legs`)
+                // originate in the quorum layer and must NOT penalize bulk endpoints.
+                let obs = self.accumulator_observations(pool_program, pool_state).await.map_err(AttemptErr::Quorum)?;
+                let verified = verify_head_at(start, &records, &obs, covered_slot).map_err(AttemptErr::Bulk)?;
+                Ok::<_, AttemptErr>((head, records, verified, obs))
             }
             .await;
             match attempt {
                 Ok((head, records, verified, obs)) => {
                     let head_slot = covered_slot.max(head.last_slot);
-                    let ahead_not_reached = matches!(verified, Verified::Prefix(_))
-                        && obs.iter().any(|o| o.slot > head_slot && o.acc != head.acc);
+                    let min_ahead_slot =
+                        obs.iter().filter(|o| o.slot > head_slot && o.acc != head.acc).map(|o| o.slot).min();
                     if pass == 0
                         && !skip_registry
-                        && ahead_not_reached
+                        && let Some(first_pass_min_ahead_slot) = min_ahead_slot
+                        && matches!(verified, Verified::Prefix(_))
                         && sig_eps.iter().any(|&ep| self.is_registry_endpoint(ep))
                         && !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty()
                     {
                         let records_len = records.len();
-                        saved_prefix =
-                            Some(SavedPrefix { head, records, verified, fetched, sig_eps, head_slot, records_len });
+                        let sig_set: BTreeSet<String> = sigs.into_iter().map(|(s, _)| s).collect();
+                        saved_prefix = Some(SavedPrefix {
+                            head,
+                            records,
+                            verified,
+                            fetched,
+                            sig_eps,
+                            sig_set,
+                            first_pass_min_ahead_slot,
+                            head_slot,
+                            records_len,
+                        });
                         continue;
                     }
                     if let Some(prev) = saved_prefix {
-                        let made_progress = matches!(verified, Verified::Head)
-                            || records.len() > prev.records_len
-                            || head_slot > prev.head_slot;
-                        if made_progress {
+                        // R3-F-I-04: penalize the pass-0 registry bulk endpoint
+                        // ONLY when the non-registry retry discovers a signature
+                        // at `slot <= first_pass_min_ahead_slot` that the registry
+                        // endpoint provably omitted (not merely newer slots).
+                        let provably_omitted = sigs
+                            .iter()
+                            .any(|(s, sl)| *sl <= prev.first_pass_min_ahead_slot && !prev.sig_set.contains(s));
+                        if provably_omitted {
                             for ep in prev.sig_eps {
                                 if self.is_registry_endpoint(ep) && !sig_eps.contains(&ep) {
                                     self.penalize_endpoint(ep);
                                 }
                             }
                         } else if prev.records_len > records.len() || prev.head_slot > head_slot {
-                            for (s, v) in prev.fetched {
-                                self.cache_put(Self::tx_cache_key(&s), v);
-                            }
+                            cache_verified(prev.fetched, prev.verified, prev.records.len());
                             return Ok((prev.head, prev.records, prev.verified));
                         }
                     }
-                    for (s, v) in fetched {
-                        self.cache_put(Self::tx_cache_key(&s), v);
-                    }
+                    cache_verified(fetched, verified, records.len());
                     return Ok((head, records, verified));
                 }
-                Err(e @ (crate::Error::Mirror(_) | crate::Error::Rpc(_) | crate::Error::Encoding(_))) => {
+                Err(AttemptErr::Bulk(
+                    e @ (crate::Error::Mirror(_) | crate::Error::Rpc(_) | crate::Error::Encoding(_)),
+                )) => {
                     for ep in tx_eps {
                         self.penalize_endpoint(ep);
                     }
@@ -496,16 +533,20 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                     self.evict_tail(&sig_only);
                     last_err = Some(e);
                 }
-                Err(e @ (crate::Error::NoEndpoint(_) | crate::Error::Quorum(_))) if saved_prefix.is_some() => {
+                Err(AttemptErr::Quorum(e)) if saved_prefix.is_some() => {
                     last_err = Some(e);
                 }
-                Err(e) => return Err(e),
+                Err(AttemptErr::Quorum(e)) => return Err(e),
+                Err(AttemptErr::Bulk(e @ (crate::Error::NoEndpoint(_) | crate::Error::Quorum(_))))
+                    if saved_prefix.is_some() =>
+                {
+                    last_err = Some(e);
+                }
+                Err(AttemptErr::Bulk(e)) => return Err(e),
             }
         }
         if let Some(prev) = saved_prefix {
-            for (s, v) in prev.fetched {
-                self.cache_put(Self::tx_cache_key(&s), v);
-            }
+            cache_verified(prev.fetched, prev.verified, prev.records.len());
             return Ok((prev.head, prev.records, prev.verified));
         }
         Err(last_err.unwrap_or_else(|| err!(Mirror, "tail sync failed")))

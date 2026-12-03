@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_ffi_frb::{
-    FfiClientConfig, FfiDevnetPinsConfig, FfiEndpointConfig, FfiNetwork, ParnoteClient, ParnoteError,
+    FfiBuiltLock, FfiClientConfig, FfiDevnetPinsConfig, FfiEndpointConfig, FfiHttpHeader, FfiLockCheckRequest,
+    FfiNetwork, FfiPreparedStep, FfiSplitAddress, FfiSweepRequest, ParnoteClient, ParnoteError,
     decode_shielded_address, derive_cryptonote_spend_key_from_mnemonic, derive_external_signer_root,
-    derive_parnote_mnemonic_from_external, derive_target_wallet_seed_from_mnemonic, external_signer_derivation_message,
-    generate_mnemonic_24, sdk_version, validate_wss_endpoint_url,
+    derive_external_signer_root_checked, derive_parnote_mnemonic_from_external,
+    derive_target_wallet_seed_from_mnemonic, external_signer_derivation_message, generate_mnemonic_24, sdk_version,
+    validate_wss_endpoint_url,
 };
 
 fn dummy_devnet_pins() -> FfiDevnetPinsConfig {
@@ -57,13 +59,14 @@ fn minimal_config() -> FfiClientConfig {
         http_timeout_ms: 5_000,
         rent_ttl_ms: 60_000,
         max_cache_entries: 128,
+        burned_keys_path: None,
     }
 }
 
 #[test]
 fn frb_production_constructors_fail_closed_and_never_panic() {
     let root = Some(vec![0x42u8; 64]);
-    let res = ParnoteClient::new_mainnet(None, String::new(), root.clone(), minimal_config(), None, None);
+    let res = ParnoteClient::new_mainnet(None, String::new(), root.clone(), minimal_config(), None, None, None);
     assert!(
         matches!(res, Err(ParnoteError::Refused { .. }) | Err(ParnoteError::Config { .. })),
         "unpinned mainnet must fail closed"
@@ -71,16 +74,27 @@ fn frb_production_constructors_fail_closed_and_never_panic() {
 
     #[cfg(not(feature = "devnet"))]
     {
-        let dev_res =
-            ParnoteClient::new_devnet(None, String::new(), root, minimal_config(), dummy_devnet_pins(), None, None);
+        let dev_res = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            root,
+            minimal_config(),
+            dummy_devnet_pins(),
+            None,
+            None,
+            None,
+        );
         assert!(
             matches!(dev_res, Err(ParnoteError::Config { .. })),
             "new_devnet must fail closed when devnet feature is disabled"
         );
     }
 
-    let bad = ParnoteClient::new_mainnet(None, String::new(), Some(vec![1u8; 10]), minimal_config(), None, None);
+    let bad = ParnoteClient::new_mainnet(None, String::new(), Some(vec![1u8; 10]), minimal_config(), None, None, None);
     assert!(matches!(bad, Err(ParnoteError::Encoding { .. })));
+    let zero_root =
+        ParnoteClient::new_mainnet(None, String::new(), Some(vec![0u8; 64]), minimal_config(), None, None, None);
+    assert!(matches!(zero_root, Err(ParnoteError::Refused { .. })));
     let _ = dummy_devnet_pins();
 }
 
@@ -195,6 +209,79 @@ fn frb_adr004_seed_bridging_ffi_parity_and_typed_errors() {
     ));
 }
 
+#[test]
+fn p32_c_p2_2_frb_redacted_debug_and_checked_external_signer() {
+    let secret = "deadcafe".repeat(8);
+    let split = FfiSplitAddress {
+        prefix: 0xb8,
+        spend_hex: "11".repeat(32),
+        view_hex: "22".repeat(32),
+        address: "ZEPH_FRB".into(),
+    };
+    assert!(
+        !format!(
+            "{:?}",
+            FfiSweepRequest {
+                split: split.clone(),
+                spend_key_hex: secret.clone(),
+                view_key_hex: secret.clone(),
+                asset_type: "ZEPH".into(),
+                restore_height: 1,
+                destination: "D".into(),
+            }
+        )
+        .contains(&secret)
+    );
+    assert!(
+        !format!(
+            "{:?}",
+            FfiLockCheckRequest {
+                split,
+                view_key_hex: secret.clone(),
+                asset_type: "ZEPH".into(),
+                target_amount: 1,
+                target_min_conf: 1,
+                zeph_height_hint: 1,
+                bound_tx_hash: None,
+                bound_output_key: None,
+            }
+        )
+        .contains(&secret)
+    );
+    assert!(!format!("{:?}", FfiBuiltLock { tx_hash: "h".into(), tx_metadata: vec![0xEE; 4], fee: 1 }).contains("238"));
+    assert!(
+        !format!("{:?}", FfiPreparedStep::RelayLock { tx_hash: "h".into(), tx_metadata: vec![0xDD; 4] })
+            .contains("221")
+    );
+    assert!(
+        !format!("{:?}", FfiHttpHeader { name: "Authorization".into(), value: "Bearer secret_frb_tok".into() })
+            .contains("secret_frb_tok")
+    );
+
+    let signer = SigningKey::from_bytes(&[0x55u8; 32]);
+    let w = bs58::encode(signer.verifying_key().to_bytes()).into_string();
+    let p = bs58::encode([0x11u8; 32]).into_string();
+    let msg = external_signer_derivation_message(w.clone(), FfiNetwork::Devnet, p.clone()).unwrap();
+    let sig = signer.sign(&msg).to_bytes().to_vec();
+    let mut bad = sig.clone();
+    bad[0] ^= 1;
+    assert_eq!(
+        derive_external_signer_root_checked(
+            w.clone(),
+            FfiNetwork::Devnet,
+            p.clone(),
+            sig.clone(),
+            sig.clone(),
+            Some("pw".into()),
+            false
+        )
+        .unwrap()
+        .len(),
+        64
+    );
+    assert!(derive_external_signer_root_checked(w, FfiNetwork::Devnet, p, sig, bad, Some("pw".into()), false).is_err());
+}
+
 #[cfg(feature = "devnet")]
 mod devnet_e2e {
     use std::{
@@ -212,7 +299,9 @@ mod devnet_e2e {
         FfiHttpResponse, FfiLockCheckRequest, FfiLockReceipt, FfiLockVerdict, FfiOpeningKind, FfiOwnOutgoing,
         FfiRecoverSwapParams, FfiResumeSwapParams, FfiRole, FfiSplitAddress, FfiSubscriptionMode, FfiSwapAction,
         FfiSwapOutcome, FfiSwapStatus, FfiSwapTerms, FfiSweepReceipt, FfiSweepRequest, FfiT0Profile,
-        HttpTransportCallback, MonotonicClockCallback, ParnoteClient, ParnoteError, WalHeadStore,
+        FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbWalHeadStore,
+        FrbWalletCallback, FrbWalletTwoPhaseCallback, HttpTransportCallback, MonotonicClockCallback, ParnoteClient,
+        ParnoteError, WalHeadStore,
     };
     use parnote_sdk_core::{
         escrow::{AssetChainTag, Status, SwapTerms},
@@ -484,6 +573,19 @@ mod devnet_e2e {
     }
 
     impl HttpTransportCallback for SimSolanaRpc {
+        fn get(&self, url: String, headers: Vec<FfiHttpHeader>) -> Result<FfiHttpResponse, ParnoteError> {
+            let mut st = self.state.lock().unwrap();
+            st.headers_seen.push((
+                url.clone(),
+                headers.into_iter().map(|mut h| (std::mem::take(&mut h.name), std::mem::take(&mut h.value))).collect(),
+            ));
+            if url == REGISTRY_URL {
+                let reg = st.registry_body.clone().unwrap_or_else(|| b"{}".to_vec());
+                return Ok(FfiHttpResponse { status: 200, retry_after_s: None, body: reg });
+            }
+            Ok(FfiHttpResponse { status: 404, retry_after_s: None, body: Vec::new() })
+        }
+
         fn post(
             &self,
             url: String,
@@ -491,12 +593,11 @@ mod devnet_e2e {
             body: Vec<u8>,
         ) -> Result<FfiHttpResponse, ParnoteError> {
             let mut st = self.state.lock().unwrap();
-            st.headers_seen.push((url.clone(), headers.into_iter().map(|h| (h.name, h.value)).collect()));
+            st.headers_seen.push((
+                url.clone(),
+                headers.into_iter().map(|mut h| (std::mem::take(&mut h.name), std::mem::take(&mut h.value))).collect(),
+            ));
 
-            if url == REGISTRY_URL {
-                let reg = st.registry_body.clone().unwrap_or_else(|| b"{}".to_vec());
-                return Ok(FfiHttpResponse { status: 200, retry_after_s: None, body: reg });
-            }
             if st.fail_op2_with_429 && url == OP2_URL {
                 return Ok(FfiHttpResponse { status: 429, retry_after_s: Some(30), body: b"{}".to_vec() });
             }
@@ -711,7 +812,7 @@ mod devnet_e2e {
         fn relay_lock(&self, built: FfiBuiltLock) -> Result<FfiLockReceipt, ParnoteError> {
             *self.lock_tx_hash.lock().unwrap() = Some(built.tx_hash.clone());
             *self.lock_height.lock().unwrap() = Some(self.tip.load(Ordering::SeqCst));
-            Ok(FfiLockReceipt { tx_hash: built.tx_hash, fee: built.fee })
+            Ok(FfiLockReceipt { tx_hash: built.tx_hash.clone(), fee: built.fee })
         }
         fn own_outgoing_to_split(&self, _split: FfiSplitAddress) -> Result<FfiOwnOutgoing, ParnoteError> {
             match self.lock_tx_hash.lock().unwrap().clone() {
@@ -801,6 +902,7 @@ mod devnet_e2e {
             http_timeout_ms: 2_000,
             rent_ttl_ms: 60_000,
             max_cache_entries: 256,
+            burned_keys_path: None,
         }
     }
 
@@ -861,8 +963,9 @@ mod devnet_e2e {
                 Some("wss://127.0.0.1:1".into()),
             ),
             pins_cfg.clone(),
-            Some(Arc::new(clock.clone())),
-            Some(rpc.clone()),
+            Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
+            Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
+            None,
         )
         .unwrap();
         let bob = ParnoteClient::new_devnet(
@@ -871,8 +974,9 @@ mod devnet_e2e {
             Some(vec![0xE2u8; 64]),
             make_client_config(None, None, None, None),
             pins_cfg,
-            Some(Arc::new(clock.clone())),
-            Some(rpc.clone()),
+            Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
+            Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
+            None,
         )
         .unwrap();
 
@@ -888,7 +992,7 @@ mod devnet_e2e {
         rpc.state.lock().unwrap().fail_op2_with_429 = false;
         assert_eq!(alice.fetch_and_merge_registry(0, 2).unwrap().nodes_merged, 1);
         assert!(matches!(
-            alice.subscribe_account(alice.wallet_public_solana_address(), "finalized".into()).unwrap(),
+            alice.probe_wss_subscription(alice.wallet_public_solana_address(), "finalized".into()).unwrap(),
             FfiSubscriptionMode::PollingFallback { .. }
         ));
 
@@ -953,6 +1057,10 @@ mod devnet_e2e {
         let head_store_a = Arc::new(MemHeadStore { heads: Mutex::new(BTreeMap::new()) });
         let target_wallet = Arc::new(SimTargetWallet::new(tip0));
 
+        let w_cb = FrbWalletCallback::from_arc(target_wallet.clone());
+        let tp_cb = FrbWalletTwoPhaseCallback::from_arc(target_wallet.clone());
+        let hs_cb = FrbWalHeadStore::from_arc(head_store_a.clone());
+
         let alice_sess = alice
             .open_swap_session(
                 FfiCreateSwapParams {
@@ -965,8 +1073,11 @@ mod devnet_e2e {
                     t0_profile: FfiT0Profile::Standard,
                     wal_path: Some(wal_a_path.to_string_lossy().into_owned()),
                     head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
                 },
-                Some(head_store_a.clone()),
+                Some(hs_cb.clone()),
+                None,
             )
             .unwrap();
         let wal_snapshot = std::fs::read(&wal_a_path).unwrap();
@@ -982,20 +1093,20 @@ mod devnet_e2e {
                     t0_profile: FfiT0Profile::Standard,
                     wal_path: None,
                     head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
                 },
+                None,
                 None,
             )
             .unwrap();
 
         assert_eq!(
-            alice_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap().action,
+            alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
             FfiSwapAction::Escrow { kind: FfiEscrowIxKind::OpenSwapPublic }
         );
         clock.advance(5);
-        assert_eq!(
-            bob_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap().action,
-            FfiSwapAction::Lock
-        );
+        assert_eq!(bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action, FfiSwapAction::Lock);
 
         // Bob R3-C-I-1 seed-only recovery via incoming_amounts_for_split.
         let found = bob.scan_seed_only_recovery("BOB_ZPH".into(), Some(2)).unwrap();
@@ -1012,10 +1123,13 @@ mod devnet_e2e {
                     t0_profile: FfiT0Profile::Standard,
                     wal_path: None,
                     head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
                 },
                 None,
-                Some(target_wallet.clone()),
-                Some(target_wallet.clone()),
+                Some(w_cb.clone()),
+                Some(tp_cb.clone()),
+                None,
             )
             .unwrap();
         assert!(rec_sess.is_recovered().unwrap());
@@ -1024,39 +1138,39 @@ mod devnet_e2e {
         // Complete SetReady (clearing privacy jitter) -> Claim -> SettlePublic -> Sweep -> Done + early co-signed close.
         target_wallet.mine(30);
         clock.advance(60);
-        let mut a2 = alice_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap();
+        let mut a2 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
         while matches!(a2.action, FfiSwapAction::Wait { .. }) {
             target_wallet.mine(1);
             clock.advance(60);
-            a2 = alice_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap();
+            a2 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
         }
         assert_eq!(a2.action, FfiSwapAction::Escrow { kind: FfiEscrowIxKind::SetReady });
         clock.advance(5);
         assert_eq!(
-            bob_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap().action,
+            bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
             FfiSwapAction::Escrow { kind: FfiEscrowIxKind::Claim }
         );
         clock.advance(5);
         assert_eq!(
-            bob_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap().action,
+            bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
             FfiSwapAction::Escrow { kind: FfiEscrowIxKind::SettlePublic }
         );
         clock.advance(5);
         assert_eq!(
-            bob_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap().action,
+            bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
             FfiSwapAction::Done { outcome: FfiSwapOutcome::BobGotSol }
         );
-        let mut a3 = alice_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap();
+        let mut a3 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
         while matches!(a3.action, FfiSwapAction::Wait { .. }) {
             clock.advance(60);
             target_wallet.mine(1);
-            a3 = alice_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap();
+            a3 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
         }
         assert_eq!(a3.action, FfiSwapAction::Sweep);
         target_wallet.sweep_confirmed.store(true, Ordering::SeqCst);
         clock.advance(30);
         assert_eq!(
-            alice_sess.step(target_wallet.clone(), Some(target_wallet)).unwrap().action,
+            alice_sess.step(w_cb, Some(tp_cb)).unwrap().action,
             FfiSwapAction::Done { outcome: FfiSwapOutcome::AliceGotTarget }
         );
 
@@ -1075,6 +1189,10 @@ mod devnet_e2e {
             .unwrap();
         assert_eq!(cosig.signer_pubkey, ffi_terms.bob_claim_auth);
 
+        // Verify parity methods `broadcast_raw` and `on_open_failed` exist on FRB session.
+        let _acks = alice_sess.broadcast_raw(close_tx.wire_bytes).unwrap();
+        let _ = alice_sess.on_open_failed(FfiEscrowIxKind::CreateSwap, Some(6000));
+
         // Verify WalHeadStore callback detects stale WAL restore after closing session handle.
         let swap_id = alice_sess.swap_id_hex().unwrap();
         drop(alice_sess);
@@ -1087,8 +1205,11 @@ mod devnet_e2e {
                 t0_profile: FfiT0Profile::Standard,
                 wal_path: wal_a_path.to_string_lossy().into_owned(),
                 head_path: None,
+                settle_shielded: false,
+                forbid_main_account_linkage: None,
             },
-            Some(head_store_a),
+            Some(hs_cb),
+            None,
         );
         assert!(matches!(rollback, Err(ParnoteError::Wal { .. })), "WalHeadStore rollback must fail closed");
         let _ = std::fs::remove_dir_all(&base);
@@ -1108,8 +1229,9 @@ mod devnet_e2e {
             None,
             make_client_config(None, None, None, None),
             pins_cfg.clone(),
-            Some(Arc::new(clock.clone())),
-            Some(rpc.clone()),
+            Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
+            Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
+            None,
         )
         .unwrap();
         assert_eq!(bridged_client.wallet_public_solana_address(), "9Fn9MkwCFoyVsQCtUsH7sCmzM61PBQrAWn4LUMKcTmNa");
@@ -1120,8 +1242,9 @@ mod devnet_e2e {
             None,
             make_client_config(None, None, None, None),
             pins_cfg,
-            Some(Arc::new(clock)),
-            Some(rpc),
+            Some(FrbClockCallback::from_arc(Arc::new(clock))),
+            Some(FrbHttpTransportCallback::from_arc(rpc)),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1142,5 +1265,136 @@ mod devnet_e2e {
         );
         assert!(matches!(ref_client.derive_target_wallet_seed("zph".into()), Err(ParnoteError::Refused { .. })));
         assert!(matches!(ref_client.derive_cryptonote_spend_key(String::new()), Err(ParnoteError::Refused { .. })));
+    }
+
+    #[test]
+    fn p32_c_p1_5_frb_dart_fn_future_async_callbacks_end_to_end() {
+        // Construct ALL Dart-facing callback handles using real async DartFnFuture closures!
+        let clock = SimClock::new(START_TS);
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
+        let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0));
+
+        let c_utc = clock.clone();
+        let c_mono = clock.clone();
+        let dart_clock = FrbClockCallback::new(
+            move || {
+                let v = c_utc.now();
+                Box::pin(async move { v })
+            },
+            move || {
+                let v = c_mono.mono_ms.load(Ordering::SeqCst);
+                Box::pin(async move { v })
+            },
+        );
+        let r_post = rpc.clone();
+        let r_get = rpc.clone();
+        let dart_http = FrbHttpTransportCallback::new(
+            move |url, headers, body| {
+                let r = r_post.clone();
+                Box::pin(async move { r.post(url, headers, body) })
+            },
+            move |url, headers| {
+                let r = r_get.clone();
+                Box::pin(async move { r.get(url, headers) })
+            },
+        );
+        let burned_mem = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let b_load = burned_mem.clone();
+        let b_save = burned_mem;
+        let dart_burned = FrbBurnedKeysStore::new(
+            move || {
+                let b = b_load.lock().unwrap().clone();
+                Box::pin(async move { Ok(b) })
+            },
+            move |bytes| {
+                *b_save.lock().unwrap() = Some(bytes);
+                Box::pin(async move { Ok(()) })
+            },
+        );
+
+        let client = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0xF5u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(dart_clock),
+            Some(dart_http),
+            Some(dart_burned),
+        )
+        .unwrap();
+        assert_eq!(client.public_sol_balance(None).unwrap(), 9_000_000_000);
+        assert!(client.router_stats().is_ok());
+        assert!(!client.calls_per_endpoint().unwrap().is_empty());
+
+        let fp_sk = Arc::new(SigningKey::from_bytes(&[0x66u8; 32]));
+        let fp1 = fp_sk.clone();
+        let fp2 = fp_sk;
+        let dart_fee_payer = FrbFeePayerCallback::new(
+            move || {
+                let pk = bs58::encode(fp1.verifying_key().to_bytes()).into_string();
+                Box::pin(async move { Ok(pk) })
+            },
+            move |msg| {
+                let sig = fp2.sign(&msg).to_bytes().to_vec();
+                Box::pin(async move { Ok(sig) })
+            },
+        );
+        let dart_wallet = FrbWalletCallback::new(
+            || Box::pin(async { Ok(100u64) }),
+            || Box::pin(async { Ok(false) }),
+            || Box::pin(async { Ok("DART_ZPH".into()) }),
+            |_| Box::pin(async { Ok(1000u64) }),
+            |_, _| Box::pin(async { Ok(FfiLockReceipt { tx_hash: "h".into(), fee: 1000 }) }),
+            |_| Box::pin(async { Ok(FfiLockVerdict::NotFound) }),
+            |_| {
+                Box::pin(async {
+                    Ok(FfiSweepReceipt { tx_hashes: vec![], amount: 0, fee: 0, remaining_balance: Some(0) })
+                })
+            },
+        );
+        let offer_a = client.new_swap_offer(FfiRole::Alice).unwrap();
+        let offer_b = client.new_swap_offer(FfiRole::Bob).unwrap();
+        let terms = FfiSwapTerms {
+            asset_chain_tag: AssetChainTag::ZEPHYR_ZPH.into(),
+            alice_refund_auth: client.wallet_swap_auth_address(FfiRole::Alice, 0),
+            bob_claim_auth: client.wallet_swap_auth_address(FfiRole::Bob, 0),
+            s_a_hex: offer_a.spend_pub_hex,
+            s_b_hex: offer_b.spend_pub_hex,
+            u_a_hex: offer_a.view_pub_hex,
+            u_b_hex: offer_b.view_pub_hex,
+            alice_salt_hex: offer_a.salt_hex,
+            bob_salt_hex: offer_b.salt_hex,
+            zeph_height_hint: 100,
+            payout_amount: 1_000_000_000,
+            claim_stipend: 3_000_000,
+            target_amount: 100_000,
+            t0: START_TS + 3_600,
+            t_ready_deadline: START_TS + 10_800,
+            t2: START_TS + 21_600,
+            claim_window: 1_800,
+            target_min_conf: 10,
+        };
+        let sess = client
+            .open_swap_session(
+                FfiCreateSwapParams {
+                    role: FfiRole::Bob,
+                    terms,
+                    key_index: 0,
+                    opening: None,
+                    target_destination: "DART_ZPH".into(),
+                    settle_destination: client.wallet_public_solana_address(),
+                    t0_profile: FfiT0Profile::Standard,
+                    wal_path: None,
+                    head_path: None,
+                    settle_shielded: true,
+                    forbid_main_account_linkage: None,
+                },
+                None,
+                Some(dart_fee_payer),
+            )
+            .unwrap();
+        let step = sess.step(dart_wallet, None).unwrap();
+        assert!(matches!(step.action, FfiSwapAction::Wait { .. }));
     }
 }

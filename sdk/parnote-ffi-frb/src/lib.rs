@@ -2,15 +2,21 @@
 //! # `parnote-ffi-frb`
 //!
 //! Thin, zero-business-logic `flutter_rust_bridge` v2 FFI layer over
-//! `parnote-sdk-core` targeting Flutter / Dart mobile wallets.
+//! `parnote-ffi-common` and `parnote-sdk-core` targeting Flutter / Dart mobile
+//! wallets (`MIT OR Apache-2.0`, zero `MPL-2.0`).
 
 pub mod api;
 pub mod callbacks;
 pub mod error;
-mod router_actor;
 pub mod session;
-mod transport;
 pub mod types;
-mod wallet_state;
 
 pub use api::*;
+pub use callbacks::{
+    BurnedKeysStore, CryptoNoteChainWalletCallback, CryptoNoteChainWalletTwoPhaseCallback, FeePayerCallback,
+    FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbWalHeadStore,
+    FrbWalletCallback, FrbWalletTwoPhaseCallback, HttpTransportCallback, MonotonicClockCallback, WalHeadStore,
+};
+pub use error::{FfiResult, ParnoteError};
+pub use session::ParnoteSwapSession;
+pub use types::*;

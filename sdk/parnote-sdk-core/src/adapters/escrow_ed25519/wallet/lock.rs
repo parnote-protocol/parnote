@@ -11,11 +11,23 @@ use alloc::{
     vec::Vec,
 };
 
+use curve25519_dalek::{
+    constants::ED25519_BASEPOINT_TABLE,
+    edwards::{CompressedEdwardsY, EdwardsPoint},
+    scalar::Scalar,
+    traits::Identity,
+};
 use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
+    crypto::ed25519::{decode_checked, h_s, keccak256},
     error::{Result, err},
-    wallet::{LockVerdict, cryptonote::parse_tx_extra},
+    hex,
+    wallet::{
+        LockVerdict,
+        cryptonote::{TxExtra, parse_tx_extra, write_varint},
+    },
 };
 
 /// Every fact about one candidate output.
@@ -43,6 +55,12 @@ pub struct OutputFacts {
     pub outputs_to_split_in_tx: usize,
     /// `tx_extra` parsed cleanly.
     pub extra_ok: bool,
+    /// Wire RingCT v2 (`rct_signatures.ecdhInfo[vout].amount`) verification
+    /// against the dual-daemon-agreed `as_json` (`R3-F-P2-03`):
+    /// `Some(true)` = decrypted wire amount matched `amount`,
+    /// `Some(false)` = mismatch or undecryptable (fails closed),
+    /// `None` = not evaluated (`ecdhInfo` absent or no view context provided).
+    pub wire_amount_ok: Option<bool>,
 }
 
 /// The predicate: an empty list means the output qualifies.
@@ -90,6 +108,9 @@ pub fn failures(f: &OutputFacts, asset: &str, target_amount: u64, min_conf: u32)
     if !f.extra_ok {
         v.push("tx_extra malformed".into());
     }
+    if f.wire_amount_ok == Some(false) {
+        v.push("wire RingCT amount mismatch or undecryptable".into());
+    }
     v
 }
 
@@ -106,6 +127,98 @@ pub fn is_pending_lock(f: &OutputFacts, asset: &str, target_amount: u64) -> bool
         && f.wallet_frozen == Some(false)
         && f.outputs_to_split_in_tx == 1
         && f.extra_ok
+        && f.wire_amount_ok != Some(false)
+}
+
+/// Decrypts a CryptoNote RingCT v2 / Zephyr 8-byte encrypted output amount
+/// (`rct_signatures.ecdhInfo[vout].amount`) using view secret `v`, transaction
+/// public key `R`, and `vout_index`:
+///
+/// `shared = Hs(8 * v * R || varint(vout_index))`
+/// `amount_le = enc_amount_8 ^ Keccak256("amount" || shared)[0..8]`
+pub fn decrypt_rct_v2_amount(
+    view_key: &Scalar,
+    tx_pubkey: &[u8; 32],
+    vout_index: usize,
+    enc_amount_hex: &str,
+) -> Option<u64> {
+    let r_pt = CompressedEdwardsY(*tx_pubkey).decompress()?;
+    let deriv_pt = (r_pt * view_key).mul_by_cofactor();
+    if deriv_pt == EdwardsPoint::identity() {
+        return None;
+    }
+    let deriv = Zeroizing::new(deriv_pt.compress().to_bytes());
+    let mut idx_bytes = Vec::with_capacity(10);
+    write_varint(&mut idx_bytes, vout_index as u64);
+    let mut hs = h_s(&[&deriv[..], &idx_bytes]);
+    let mask = Zeroizing::new(keccak256(&[b"amount", hs.as_bytes()]));
+    hs.zeroize();
+    let enc: [u8; 8] = hex::decode_n(enc_amount_hex).ok()?;
+    let mut plain = [0u8; 8];
+    for i in 0..8 {
+        plain[i] = enc[i] ^ mask[i];
+    }
+    Some(u64::from_le_bytes(plain))
+}
+
+/// Verifies `rct_signatures.ecdhInfo[vout_index].amount` against `expected_amount`
+/// using the candidate pubkeys in `tx_extra` (`0x01` and `0x04[vout_index]`)
+/// whose one-time output key reproduces `output_key_hex == Hs(8*v*R || vout)*G + S`.
+///
+/// Returns `None` if `rct_signatures.ecdhInfo` is absent in `dec`, `Some(true)`
+/// if present and decrypted amount matches `expected_amount`, and `Some(false)`
+/// on any mismatch or malformed/missing entry (fail closed).
+fn verify_wire_rct_amount(
+    dec: &Value,
+    vout_index: usize,
+    output_key_hex: &str,
+    expected_amount: u64,
+    tx_extra: &TxExtra,
+    view_key: &Scalar,
+    split_spend: &[u8; 32],
+) -> Option<bool> {
+    let ecdh_val = dec.pointer("/rct_signatures/ecdhInfo")?;
+    let Some(ecdh_arr) = ecdh_val.as_array() else {
+        return Some(false);
+    };
+    let Some(enc_hex) = ecdh_arr.get(vout_index).and_then(|e| e.get("amount")).and_then(Value::as_str) else {
+        return Some(false);
+    };
+    let Ok(out_key_bytes): Result<[u8; 32]> = hex::decode_n(output_key_hex) else {
+        return Some(false);
+    };
+    let Some(s_pt) = decode_checked(split_spend) else {
+        return Some(false);
+    };
+    let mut idx_bytes = Vec::with_capacity(10);
+    write_varint(&mut idx_bytes, vout_index as u64);
+    for r_bytes in tx_extra.tx_pubkeys.iter().chain(tx_extra.additional_pubkeys.get(vout_index)) {
+        let Some(r_pt) = CompressedEdwardsY(*r_bytes).decompress() else {
+            continue;
+        };
+        let deriv_pt = (r_pt * view_key).mul_by_cofactor();
+        if deriv_pt == EdwardsPoint::identity() {
+            continue;
+        }
+        let deriv = Zeroizing::new(deriv_pt.compress().to_bytes());
+        let mut hs = h_s(&[&deriv[..], &idx_bytes]);
+        let derived_pub = (ED25519_BASEPOINT_TABLE * &hs + s_pt).compress().to_bytes();
+        if derived_pub != out_key_bytes {
+            hs.zeroize();
+            continue;
+        }
+        let mask = Zeroizing::new(keccak256(&[b"amount", hs.as_bytes()]));
+        hs.zeroize();
+        let Ok(enc): Result<[u8; 8]> = hex::decode_n(enc_hex) else {
+            return Some(false);
+        };
+        let mut plain = [0u8; 8];
+        for i in 0..8 {
+            plain[i] = enc[i] ^ mask[i];
+        }
+        return Some(u64::from_le_bytes(plain) == expected_amount);
+    }
+    Some(false)
 }
 
 fn subaddr(v: &Value) -> Option<(u64, u64)> {
@@ -115,6 +228,18 @@ fn subaddr(v: &Value) -> Option<(u64, u64)> {
 /// Builds facts from `wallet2` `incoming_transfers` (`transfer_type = "all"`)
 /// entries and daemon `/get_transactions` (`decode_as_json = true`) entries.
 pub fn collect_facts(incoming: &[Value], daemon_txs: &[Value]) -> Result<Vec<OutputFacts>> {
+    collect_facts_verified(incoming, daemon_txs, None)
+}
+
+/// Like [`collect_facts`], and when `view_ctx` (`Some((view_key, split_spend))`)
+/// is supplied and `rct_signatures.ecdhInfo` is present in daemon `as_json`,
+/// independently decrypts the RingCT v2 wire amount (`R3-F-P2-03`) and sets
+/// `wire_amount_ok = Some(false)` on any mismatch or undecryptable entry.
+pub fn collect_facts_verified(
+    incoming: &[Value],
+    daemon_txs: &[Value],
+    view_ctx: Option<(&Scalar, &[u8; 32])>,
+) -> Result<Vec<OutputFacts>> {
     let mut out = Vec::new();
     for o in incoming {
         let tx_hash = o
@@ -143,6 +268,7 @@ pub fn collect_facts(incoming: &[Value], daemon_txs: &[Value]) -> Result<Vec<Out
                 .filter(|x| x.get("tx_hash").and_then(Value::as_str) == Some(tx_hash))
                 .count(),
             extra_ok: false,
+            wire_amount_ok: None,
         };
         let entry = daemon_txs.iter().find(|t| t.get("tx_hash").and_then(Value::as_str) == Some(tx_hash));
         if let Some(e) = entry {
@@ -155,12 +281,13 @@ pub fn collect_facts(incoming: &[Value], daemon_txs: &[Value]) -> Result<Vec<Out
             if let Some(js) = e.get("as_json").and_then(Value::as_str) {
                 let dec: Value = serde_json::from_str(js).map_err(|e| err!(Wallet, "as_json: {e}"))?;
                 f.unlock_time = dec.get("unlock_time").and_then(Value::as_u64);
-                let matches: Vec<&Value> = dec
+                let matches: Vec<(usize, &Value)> = dec
                     .get("vout")
                     .and_then(Value::as_array)
                     .map(|v| {
                         v.iter()
-                            .filter(|vo| {
+                            .enumerate()
+                            .filter(|(_, vo)| {
                                 vo.pointer("/target/tagged_key/key").and_then(Value::as_str) == Some(output_key)
                             })
                             .collect()
@@ -169,13 +296,24 @@ pub fn collect_facts(incoming: &[Value], daemon_txs: &[Value]) -> Result<Vec<Out
                 f.wire_key_matches = matches.len();
                 if matches.len() == 1 {
                     f.wire_asset_type =
-                        matches[0].pointer("/target/tagged_key/asset_type").and_then(Value::as_str).map(String::from);
+                        matches[0].1.pointer("/target/tagged_key/asset_type").and_then(Value::as_str).map(String::from);
                 }
                 let extra: Option<Vec<u8>> = dec.get("extra").and_then(Value::as_array).and_then(|a| {
                     a.iter().map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok())).collect::<Option<Vec<u8>>>()
                 });
                 // Section 10.2 item 6: padding followed by data is flagged, never accepted.
-                f.extra_ok = extra.is_some_and(|x| parse_tx_extra(&x).is_ok_and(|t| !t.padding_followed_by_data));
+                let parsed_extra = extra.and_then(|x| parse_tx_extra(&x).ok()).filter(|t| !t.padding_followed_by_data);
+                f.extra_ok = parsed_extra.is_some();
+                if let (Some((vk, spend)), Some(tx_extra)) = (view_ctx, parsed_extra.as_ref())
+                    && matches.len() == 1
+                {
+                    if let Some(expected_amt) = f.amount {
+                        f.wire_amount_ok =
+                            verify_wire_rct_amount(&dec, matches[0].0, output_key, expected_amt, tx_extra, vk, spend);
+                    } else if dec.pointer("/rct_signatures/ecdhInfo").is_some() {
+                        f.wire_amount_ok = Some(false);
+                    }
+                }
             }
         }
         out.push(f);
@@ -262,12 +400,27 @@ pub fn is_pending_pool_lock(
     asset: &str,
     target_amount: u64,
 ) -> bool {
+    is_pending_pool_lock_verified(entry, pool_entries, daemon_txs, asset, target_amount, None)
+}
+
+/// Like [`is_pending_pool_lock`], additionally verifying the RingCT v2 wire
+/// amount from `rct_signatures.ecdhInfo` against `entry.amount` whenever
+/// `view_ctx` is supplied and `ecdhInfo` is present in daemon `as_json`.
+pub fn is_pending_pool_lock_verified(
+    entry: &Value,
+    pool_entries: &[Value],
+    daemon_txs: &[Value],
+    asset: &str,
+    target_amount: u64,
+    view_ctx: Option<(&Scalar, &[u8; 32])>,
+) -> bool {
     let Some(txid) = entry.get("txid").and_then(Value::as_str) else { return false };
     if pool_entries.iter().filter(|p| p.get("txid").and_then(Value::as_str) == Some(txid)).count() != 1 {
         return false;
     }
+    let Some(wallet_amount) = entry.get("amount").and_then(Value::as_u64) else { return false };
     if entry.get("asset_type").and_then(Value::as_str) != Some(asset)
-        || entry.get("amount").and_then(Value::as_u64).is_none_or(|a| a < target_amount)
+        || wallet_amount < target_amount
         || entry.get("subaddr_index").and_then(subaddr) != Some((0, 0))
         || entry.get("double_spend_seen").and_then(Value::as_bool) != Some(false)
     {
@@ -288,10 +441,19 @@ pub fn is_pending_pool_lock(
         .get("extra")
         .and_then(Value::as_array)
         .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok())).collect::<Option<Vec<u8>>>());
-    if !extra.is_some_and(|x| parse_tx_extra(&x).is_ok_and(|t| !t.padding_followed_by_data)) {
+    let Some(parsed_extra) = extra.and_then(|x| parse_tx_extra(&x).ok()).filter(|t| !t.padding_followed_by_data) else {
         return false;
+    };
+    let Some(vouts) = dec.get("vout").and_then(Value::as_array) else { return false };
+    if let Some((vk, spend)) = view_ctx
+        && dec.pointer("/rct_signatures/ecdhInfo").is_some()
+    {
+        return vouts.iter().enumerate().any(|(idx, vo)| {
+            vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset)
+                && vo.pointer("/target/tagged_key/key").and_then(Value::as_str).is_some_and(|key_hex| {
+                    verify_wire_rct_amount(&dec, idx, key_hex, wallet_amount, &parsed_extra, vk, spend) == Some(true)
+                })
+        });
     }
-    dec.get("vout").and_then(Value::as_array).is_some_and(|v| {
-        v.iter().any(|vo| vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset))
-    })
+    vouts.iter().any(|vo| vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset))
 }

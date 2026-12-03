@@ -4,8 +4,11 @@
 //!
 //! Scanning and sweeping stay delegated to `wallet2`, which handles
 //! `tx_extra` tag `0x04` correctly; the SDK adds the Section 9.5 key checks
-//! before every `generate_from_keys` and takes every chain fact from the
-//! daemon (`/get_transactions`), never from the view-only wallet.
+//! before every `generate_from_keys`, takes every chain fact from the
+//! daemon (`/get_transactions`), and independently cross-checks RingCT v2
+//! output amounts from the daemon-agreed `as_json` (`rct_signatures.ecdhInfo`)
+//! whenever present (`R3-F-P2-03`). Normative deployment requirement:
+//! `ephemeral_wallet_rpc_url` MUST sync from a trusted user-operated daemon.
 //!
 //! Hardening:
 //!
@@ -50,7 +53,7 @@ use crate::{
     wallet::{
         BuiltLock, CryptoNoteChainWallet, LockCheckRequest, LockReceipt, LockVerdict, OwnOutgoing, SplitAddress,
         SweepReceipt, SweepRequest,
-        lock::{collect_facts, is_pending_pool_lock, verdict},
+        lock::{collect_facts_verified, is_pending_pool_lock_verified, verdict},
     },
 };
 
@@ -73,6 +76,9 @@ pub struct Wallet2Config {
     /// A separate `wallet-rpc` used only for ephemeral split wallets.
     /// Must point to loopback (`127.0.0.1`, `::1`, `localhost`) unless
     /// `allow_non_loopback_ephemeral_rpc` is explicitly enabled.
+    ///
+    /// Normative requirement (`R3-F-P2-03`): this `wallet-rpc` process MUST
+    /// sync from a trusted user-operated daemon (never an untrusted remote node).
     pub ephemeral_wallet_rpc_url: String,
     /// Opt-in flag allowing a non-loopback `ephemeral_wallet_rpc_url`
     /// (off by default: view/spend keys and amounts trust the ephemeral RPC).
@@ -213,7 +219,7 @@ impl<T: HttpTransport> Wallet2<T> {
     ) -> Result<Value> {
         self.seq.set(self.seq.get() + 1);
         let id = self.seq.get();
-        let mut s = Zeroizing::new(String::with_capacity(512));
+        let mut s = Zeroizing::new(String::with_capacity(1024));
         let _ = write!(
             s,
             r#"{{"jsonrpc":"2.0","id":{id},"method":"generate_from_keys","params":{{"filename":"{filename}","address":"{address}""#
@@ -492,14 +498,15 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
             hashes.sort();
             hashes.dedup();
             let txs = self.daemon_txs(&hashes).await?;
-            let facts = collect_facts(&incoming, &txs)?;
+            let view_ctx = Some((&req.view_key, &req.split.spend));
+            let facts = collect_facts_verified(&incoming, &txs, view_ctx)?;
             let v = verdict(&facts, &req.asset_type, req.target_amount, req.target_min_conf, req.bound.as_ref());
             // A dust output that makes the verdict `Rejected` must not hide a
             // pending real lock from item 9, so the pool check runs for both.
             if matches!(v, LockVerdict::NotFound | LockVerdict::Rejected { .. })
-                && let Some(p) = pool_entries
-                    .iter()
-                    .find(|p| is_pending_pool_lock(p, &pool_entries, &txs, &req.asset_type, req.target_amount))
+                && let Some(p) = pool_entries.iter().find(|p| {
+                    is_pending_pool_lock_verified(p, &pool_entries, &txs, &req.asset_type, req.target_amount, view_ctx)
+                })
             {
                 return Ok(LockVerdict::Pending {
                     tx_hash: p.get("txid").and_then(Value::as_str).unwrap_or("").to_string(),

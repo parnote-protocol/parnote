@@ -138,6 +138,10 @@ struct Gpa {
     malformed_a: bool,
     /// R3-C-P2-1: operator B ignores `memcmp` filters and replays all size-matching accounts.
     ignore_memcmp_b: bool,
+    /// R3-F-P2-01: operator B returns HTTP 503 on `getMultipleAccounts`.
+    gma_503_b: bool,
+    /// R3-F-P2-01: operator B returns `null` for all accounts on `getMultipleAccounts`.
+    gma_null_b: bool,
     queries: RefCell<usize>,
     sig_queries: RefCell<usize>,
 }
@@ -152,6 +156,8 @@ impl Gpa {
             poison_a: false,
             malformed_a: false,
             ignore_memcmp_b: false,
+            gma_503_b: false,
+            gma_null_b: false,
             queries: RefCell::new(0),
             sig_queries: RefCell::new(0),
         }
@@ -223,10 +229,16 @@ impl HttpTransport for &Gpa {
                 })
             }
             "getMultipleAccounts" => {
+                if url == OP_B && self.gma_503_b {
+                    return Ok(HttpResponse { status: 503, retry_after_s: None, body: vec![] });
+                }
                 let keys = v["params"][0].as_array().unwrap();
                 let vals: Vec<Value> = keys
                     .iter()
                     .map(|k| {
+                        if url == OP_B && self.gma_null_b {
+                            return Value::Null;
+                        }
                         let k = Pubkey::from_base58(k.as_str().unwrap()).unwrap();
                         self.accounts.iter().find(|a| a.0 == k).map_or(Value::Null, |(_, o, d)| acc_json(o, d))
                     })
@@ -674,4 +686,46 @@ fn gpa_replaying_prior_index_still_terminates_at_gap_limit() {
     assert_eq!(found_b[0].key_index, 0);
     assert_eq!(found_b[0].state_address, state_0);
     assert_eq!(q_bob_scan, 44, "Bob scan must also terminate cleanly at gap_limit");
+}
+
+/// R3-F-P2-01 (C1): `recovery::scan` propagates quorum errors on `gpa`
+/// candidates (1-of-2 HTTP 503 or 1-of-2 `null`) instead of silently dropping
+/// live swaps, while still safely skipping a fabricated `gpa` pubkey when the
+/// quorum agrees `Ok(None)`.
+#[test]
+fn recovery_scan_propagates_quorum_errors_and_skips_agreed_absent() {
+    let (ra, rb) = (root("r3-p2-01-alice"), root("r3-p2-01-bob"));
+    let s0 = terms(&ra, &rb, 0, 0, 1, AssetChainTag::ZEPHYR_ZPH);
+    let state_0 = s0.addresses(&PROGRAM).state;
+    let accounts = vec![(state_0, PROGRAM, full_layout(&s0, 1, 0x00, 0, [0; 32]))];
+    let history = history_of(&accounts);
+
+    // Mode 0: both quorum operators agree -> Ok(1).
+    let g_ok = Gpa::new(accounts.clone(), history.clone());
+    let found = block_on(recovery::scan(&two_operator_router(&g_ok), &PROGRAM, &ra, Some(3))).unwrap();
+    assert_eq!(found.len(), 1);
+
+    // Mode 1: operator B returns HTTP 503 on quorum re-read -> Err (never Ok(0)!).
+    let mut g_503 = Gpa::new(accounts.clone(), history.clone());
+    g_503.gma_503_b = true;
+    assert!(
+        block_on(recovery::scan(&two_operator_router(&g_503), &PROGRAM, &ra, Some(3))).is_err(),
+        "1-of-2 HTTP 503 on quorum re-read must fail closed"
+    );
+
+    // Mode 2: operator B answers `null` on quorum re-read (1 vs 1 split) -> Err.
+    let mut g_null = Gpa::new(accounts.clone(), history.clone());
+    g_null.gma_null_b = true;
+    assert!(
+        block_on(recovery::scan(&two_operator_router(&g_null), &PROGRAM, &ra, Some(3))).is_err(),
+        "1-of-2 null disagreement on quorum re-read must fail closed"
+    );
+
+    // Mode 3: hostile gpa leg fabricates a non-existent pubkey -> both quorum
+    // operators agree `Ok(None)` -> safely skipped and real swap still found.
+    let mut g_fab = Gpa::new(accounts, history);
+    g_fab.fabricate_b = Some((Pubkey([0xee; 32]), PROGRAM, full_layout(&s0, 1, 0x00, 0, [0; 32])));
+    let found_fab = block_on(recovery::scan(&two_operator_router(&g_fab), &PROGRAM, &ra, Some(3))).unwrap();
+    assert_eq!(found_fab.len(), 1);
+    assert_eq!(found_fab[0].state_address, state_0);
 }

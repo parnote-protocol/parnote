@@ -279,6 +279,9 @@ def check_receipt(path: str) -> int:
         elif neg["check"] == "structure" and neg["id"] == "target_event_out_of_range":
             target = body[40:104].hex()
             assert sum(1 for e in events.values() if e["signature_hex"] == target) <= event, neg["id"]
+        elif neg["check"] == "structure" and neg["id"] == "unattested_nonzero_challenge":
+            challenge = body[108:140]
+            assert body[-1] == 0 and challenge != b"\x00" * 32, neg["id"]
     return total
 
 

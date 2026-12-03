@@ -161,6 +161,41 @@ fn adr004_seed_bridging_deterministic_vectors_and_guards() {
     assert!(derive_bip39_mnemonic_from_external("CHAIN0123456789A", &ext_secret).is_ok());
 }
 
+/// R3-F-P2-04 (C2): deterministic key-index allocation recycles abandoned
+/// negotiations (and Bob `close_unfunded` indices) and refuses allocation
+/// `>= gap_limit` past the highest on-chain-evidenced index.
+#[test]
+fn key_index_allocator_recycles_abandoned_and_enforces_gap_limit() {
+    use parnote_sdk_core::keys::KeyIndexAllocator;
+
+    assert!(matches!(KeyIndexAllocator::new(0), Err(Error::Refused(_))));
+    let mut alloc = KeyIndexAllocator::new(4).unwrap();
+    assert_eq!(alloc.max_allocatable(), 3);
+    assert_eq!(alloc.allocate().unwrap(), 0);
+    assert_eq!(alloc.allocate().unwrap(), 1);
+    assert_eq!(alloc.allocate().unwrap(), 2);
+    assert_eq!(alloc.allocate().unwrap(), 3);
+    // 5th concurrent unconfirmed negotiation would exceed gap_limit (4) -> refused!
+    assert!(matches!(alloc.allocate(), Err(Error::Refused(_))));
+
+    // Abandoned negotiations recycle deterministically in ascending order.
+    alloc.mark_abandoned(3);
+    alloc.mark_abandoned(1);
+    assert_eq!(alloc.allocate().unwrap(), 1);
+    assert_eq!(alloc.allocate().unwrap(), 3);
+    assert!(matches!(alloc.allocate(), Err(Error::Refused(_))));
+
+    // Recording on-chain evidence on index 2 permanently retires it and slides the window to 2 + 3 = 5.
+    alloc.record_on_chain_evidence(2);
+    alloc.mark_abandoned(2); // evidenced index must never be recycled
+    assert_eq!(alloc.highest_evidenced(), Some(2));
+    assert_eq!(alloc.max_allocatable(), 5);
+    assert_eq!(alloc.allocate().unwrap(), 4);
+    assert_eq!(alloc.allocate().unwrap(), 5);
+    assert!(matches!(alloc.allocate(), Err(Error::Refused(_))));
+    assert!(matches!(alloc.reserve_explicit(6), Err(Error::Refused(_))));
+}
+
 #[test]
 fn external_signer_root_is_verified_and_deterministic() {
     use ed25519_dalek::Signer;

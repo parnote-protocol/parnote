@@ -689,6 +689,9 @@ fn negative_receipts() -> Vec<Value> {
         mk("other_pool_program", "structure", "the receipt names another pool program", &|r| {
             r.pool_program = Pubkey([3; 32])
         }),
+        mk("unattested_nonzero_challenge", "structure", "an unattested receipt carries a non-zero challenge", &|r| {
+            r.challenge = challenge()
+        }),
     ]
 }
 
@@ -696,7 +699,7 @@ fn negative_receipts() -> Vec<Value> {
 fn origin_receipt_vector_is_reproducible() {
     let v = json!({
         "scheme": "parnote-receipt-v1",
-        "status": "FROZEN (Phase 3.1 Round-1 remediation, MIRROR_AND_REGISTRY.md Section 9)",
+        "status": "FROZEN (Phase 3.1 revision 4, MIRROR_AND_REGISTRY.md Section 9)",
         "license": "MIT OR Apache-2.0",
         "generated_by": "parnote-sdk-core tests/notes.rs",
         "verified_by": ["sdk/parnote-sdk-core/xcheck/note_xcheck.py (layout, binding, ciphertext disclosures, origins)", "sdk/parnote-sdk-core/xcheck/note_xcheck.mjs (ciphertext disclosures, Poseidon linkage with circomlibjs)"],

@@ -5,10 +5,59 @@
 
 use alloc::{string::String, vec::Vec};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 use crate::escrow::{T0Profile, ix::EscrowIxKind};
 pub use crate::wal::{SwapWal, WalHeader, WalSchema};
+
+/// Sensitive string inside a WAL record (e.g. base64 `tx_metadata`), zeroized
+/// on drop and redacted in `Debug` output. Serializes as a plain JSON string.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ZeroizedString(pub Zeroizing<String>);
+
+impl ZeroizedString {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for ZeroizedString {
+    fn from(s: String) -> Self {
+        ZeroizedString(Zeroizing::new(s))
+    }
+}
+
+impl From<&str> for ZeroizedString {
+    fn from(s: &str) -> Self {
+        ZeroizedString(Zeroizing::new(String::from(s)))
+    }
+}
+
+impl core::ops::Deref for ZeroizedString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl core::fmt::Debug for ZeroizedString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "<redacted:{} bytes>", self.0.len())
+    }
+}
+
+impl Serialize for ZeroizedString {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ZeroizedString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|s| ZeroizedString(Zeroizing::new(s)))
+    }
+}
 
 /// Which party this device plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +113,7 @@ pub enum Ed25519WalRecord {
     /// Two-phase lock: the signed, not yet relayed transaction metadata
     /// (base64-encoded `tx_metadata` for `wallet-rpc` `relay_tx`). Re-relaying
     /// the same metadata is idempotent (its key images conflict with themselves).
-    TargetLockBuilt { tx_hash: String, tx_metadata_b64: String },
+    TargetLockBuilt { tx_hash: String, tx_metadata_b64: ZeroizedString },
     /// The lock transaction hash (relayed, or adopted from the target chain).
     TargetLockSent { tx_hash: String },
     /// Reconciliation found no lock on the target chain, confirmed by the

@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Host callback traits for Flutter/Dart and `parnote-sdk-core` bridges.
+//! Host callback traits and Dart-callable FRB v2 `DartFnFuture` opaque
+//! handles bridged cleanly to `parnote-ffi-common::callbacks` (`P32-C-P1-5`).
+//!
+//! All Dart-facing callback handles accept async `DartFnFuture` closures and
+//! resolve them on FRB's Rust worker thread pool via `block_on`, never blocking
+//! the Dart UI isolate. Rust integration tests can also construct any handle
+//! via `from_arc(...)` (`#[frb(ignore)]`).
 
 use std::sync::Arc;
 
-use parnote_sdk_core::{
-    Error as CoreError, Result as CoreResult,
-    platform::{
-        Clock, MemWal, WalStorage,
-        native::{FileWal, SystemClock},
+use flutter_rust_bridge::{DartFnFuture, frb};
+use parnote_ffi_common::{
+    callbacks::{
+        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostWalHeadStore,
+        HostWalletCallback, HostWalletTwoPhaseCallback,
     },
-    wallet::{
-        BuiltLock, CryptoNoteChainWallet, LockCheckRequest, LockReceipt, LockVerdict, OwnOutgoing, SplitAddress,
-        SweepReceipt, SweepRequest,
+    error::{CommonError, CommonResult},
+    types::{
+        CommonBuiltLock, CommonHttpHeader, CommonHttpResponse, CommonLockCheckRequest, CommonLockReceipt,
+        CommonLockVerdict, CommonOwnOutgoing, CommonSplitAddress, CommonSweepReceipt, CommonSweepRequest,
     },
 };
+use parnote_sdk_core::platform::block_on;
 
 use crate::{
     error::FfiResult,
@@ -23,8 +31,7 @@ use crate::{
     },
 };
 
-/// The 7-method target-chain wallet callback interface (`ESCROW_ED25519.md`
-/// Section 10.5) for Flutter/Dart host wallets.
+/// Rust trait for the 7-method target-chain wallet callback interface.
 pub trait CryptoNoteChainWalletCallback: Send + Sync {
     fn get_chain_tip(&self) -> FfiResult<u64>;
     fn is_chain_paused(&self) -> FfiResult<bool>;
@@ -35,9 +42,8 @@ pub trait CryptoNoteChainWalletCallback: Send + Sync {
     fn sweep_split_output(&self, req: FfiSweepRequest) -> FfiResult<FfiSweepReceipt>;
 }
 
-/// Optional host-wallet extensions for two-phase locking, own-history
-/// reconciliation, sweep confirmation tracking, and `R3-C-I-1` Bob seed-only
-/// recovery candidate amount lookup.
+/// Rust trait for optional two-phase locking, own-history reconciliation,
+/// sweep confirmation tracking, and `R3-C-I-1` Bob recovery lookup.
 pub trait CryptoNoteChainWalletTwoPhaseCallback: Send + Sync {
     fn build_split_lock(&self, split: FfiSplitAddress, amount: u64) -> FfiResult<Option<FfiBuiltLock>>;
     fn relay_lock(&self, built: FfiBuiltLock) -> FfiResult<FfiLockReceipt>;
@@ -51,216 +57,491 @@ pub trait CryptoNoteChainWalletTwoPhaseCallback: Send + Sync {
     ) -> FfiResult<Vec<u64>>;
 }
 
-/// Optional platform secure-storage callback for the MAC-ed WAL `.head`
-/// commitment (Android Keystore / iOS Keychain excluded from device backups).
+/// Rust trait for separated MAC-ed WAL `.head` storage.
 pub trait WalHeadStore: Send + Sync {
     fn read_head(&self, swap_id_hex: String) -> FfiResult<Option<Vec<u8>>>;
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> FfiResult<()>;
 }
 
-/// Optional boot-time monotonic clock callback (iOS `CLOCK_UPTIME_RAW` /
-/// `mach_continuous_time`).
+/// Rust trait for durable `BurnedKeys` persistence (`P32-C-P1-2`).
+pub trait BurnedKeysStore: Send + Sync {
+    fn load_burned_keys(&self) -> FfiResult<Option<Vec<u8>>>;
+    fn save_burned_keys(&self, bytes: Vec<u8>) -> FfiResult<()>;
+}
+
+/// Rust trait for external / relayer fee-payer signing (`P32-C-P0-2`).
+pub trait FeePayerCallback: Send + Sync {
+    fn fee_payer_pubkey(&self) -> FfiResult<String>;
+    fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> FfiResult<Vec<u8>>;
+}
+
+/// Rust trait for boot-time monotonic clock callbacks.
 pub trait MonotonicClockCallback: Send + Sync {
     fn device_utc(&self) -> i64;
     fn monotonic_ms(&self) -> u64;
 }
 
-/// Optional custom HTTP transport callback.
+/// Rust trait for custom HTTP transport callbacks (`POST` + `GET`, `P32-C-P2-1`).
 pub trait HttpTransportCallback: Send + Sync {
     fn post(&self, url: String, headers: Vec<FfiHttpHeader>, body: Vec<u8>) -> FfiResult<FfiHttpResponse>;
+    fn get(&self, url: String, headers: Vec<FfiHttpHeader>) -> FfiResult<FfiHttpResponse>;
 }
 
-pub(crate) struct FfiWalletBridge {
-    pub core: Arc<dyn CryptoNoteChainWalletCallback>,
-    pub two_phase: Option<Arc<dyn CryptoNoteChainWalletTwoPhaseCallback>>,
-}
+// ---------------------------------------------------------------------------
+// Adapters from Rust traits -> parnote-ffi-common Host* traits
+// ---------------------------------------------------------------------------
 
-impl CryptoNoteChainWallet for FfiWalletBridge {
-    async fn get_chain_tip(&self) -> CoreResult<u64> {
-        self.core.get_chain_tip().map_err(CoreError::from)
+struct TraitWalletAdapter(Arc<dyn CryptoNoteChainWalletCallback>);
+impl HostWalletCallback for TraitWalletAdapter {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        self.0.get_chain_tip().map_err(CommonError::from)
     }
-
-    async fn is_chain_paused(&self) -> CoreResult<bool> {
-        self.core.is_chain_paused().map_err(CoreError::from)
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        self.0.is_chain_paused().map_err(CommonError::from)
     }
-
-    async fn get_receive_address(&self) -> CoreResult<String> {
-        self.core.get_receive_address().map_err(CoreError::from)
+    fn get_receive_address(&self) -> CommonResult<String> {
+        self.0.get_receive_address().map_err(CommonError::from)
     }
-
-    async fn estimate_fee(&self, amount: u64) -> CoreResult<u64> {
-        self.core.estimate_fee(amount).map_err(CoreError::from)
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
+        self.0.estimate_fee(amount).map_err(CommonError::from)
     }
-
-    async fn send_to_split_address(&self, split: &SplitAddress, amount: u64) -> CoreResult<LockReceipt> {
-        self.core
-            .send_to_split_address(FfiSplitAddress::from_core(split), amount)
-            .map(LockReceipt::from)
-            .map_err(CoreError::from)
+    fn send_to_split_address(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<CommonLockReceipt> {
+        self.0.send_to_split_address(split.into(), amount).map(Into::into).map_err(CommonError::from)
     }
-
-    async fn check_lock_output(&self, req: &LockCheckRequest) -> CoreResult<LockVerdict> {
-        self.core.check_lock_output(FfiLockCheckRequest::from_core(req)).map(LockVerdict::from).map_err(CoreError::from)
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        self.0.check_lock_output(req.into()).map(Into::into).map_err(CommonError::from)
     }
-
-    async fn sweep_split_output(&self, req: &SweepRequest) -> CoreResult<SweepReceipt> {
-        self.core.sweep_split_output(FfiSweepRequest::from_core(req)).map(SweepReceipt::from).map_err(CoreError::from)
-    }
-
-    async fn build_split_lock(&self, split: &SplitAddress, amount: u64) -> CoreResult<Option<BuiltLock>> {
-        match &self.two_phase {
-            Some(tp) => tp
-                .build_split_lock(FfiSplitAddress::from_core(split), amount)
-                .map(|opt| opt.map(BuiltLock::from))
-                .map_err(CoreError::from),
-            None => Ok(None),
-        }
-    }
-
-    async fn relay_lock(&self, built: &BuiltLock) -> CoreResult<LockReceipt> {
-        match &self.two_phase {
-            Some(tp) => tp.relay_lock(FfiBuiltLock::from(built)).map(LockReceipt::from).map_err(CoreError::from),
-            None => Err(CoreError::Wallet("two-phase lock not supported".into())),
-        }
-    }
-
-    async fn own_outgoing_to_split(&self, split: &SplitAddress) -> CoreResult<OwnOutgoing> {
-        match &self.two_phase {
-            Some(tp) => tp
-                .own_outgoing_to_split(FfiSplitAddress::from_core(split))
-                .map(OwnOutgoing::from)
-                .map_err(CoreError::from),
-            None => Ok(OwnOutgoing::Unknown),
-        }
-    }
-
-    async fn sweep_confirmed(&self, tx_hashes: &[String], min_conf: u32) -> CoreResult<Option<String>> {
-        match &self.two_phase {
-            Some(tp) => tp.sweep_confirmed(tx_hashes.to_vec(), min_conf).map_err(CoreError::from),
-            None => Ok(None),
-        }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.0.sweep_split_output(req.into()).map(Into::into).map_err(CommonError::from)
     }
 }
 
-pub(crate) struct FfiWalStorage {
-    inner: WalBackend,
-    head_store: Option<(String, Arc<dyn WalHeadStore>)>,
-}
-
-enum WalBackend {
-    File(FileWal),
-    Mem(MemWal),
-}
-
-impl core::fmt::Debug for FfiWalStorage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FfiWalStorage")
-            .field("file_backed", &matches!(self.inner, WalBackend::File(_)))
-            .field("external_head_store", &self.head_store.is_some())
-            .finish()
+struct TraitTwoPhaseAdapter(Arc<dyn CryptoNoteChainWalletTwoPhaseCallback>);
+impl HostWalletTwoPhaseCallback for TraitTwoPhaseAdapter {
+    fn build_split_lock(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<Option<CommonBuiltLock>> {
+        self.0.build_split_lock(split.into(), amount).map(|o| o.map(Into::into)).map_err(CommonError::from)
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        self.0.relay_lock(built.into()).map(Into::into).map_err(CommonError::from)
+    }
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        self.0.own_outgoing_to_split(split.into()).map(Into::into).map_err(CommonError::from)
+    }
+    fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> CommonResult<Option<String>> {
+        self.0.sweep_confirmed(tx_hashes, min_conf).map_err(CommonError::from)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        view_key_hex: String,
+        restore_height: u64,
+    ) -> CommonResult<Vec<u64>> {
+        self.0.incoming_amounts_for_split(split.into(), view_key_hex, restore_height).map_err(CommonError::from)
     }
 }
 
-impl FfiWalStorage {
-    pub(crate) fn open(
-        wal_path: Option<&str>,
-        head_path: Option<&str>,
-        swap_id_hex: String,
-        head_store: Option<Arc<dyn WalHeadStore>>,
-    ) -> CoreResult<Self> {
-        let inner = match (wal_path, head_path) {
-            (Some(wp), Some(hp)) => WalBackend::File(FileWal::open_with_head_path(wp, hp)?),
-            (Some(wp), None) => WalBackend::File(FileWal::open(wp)?),
-            (None, _) => WalBackend::Mem(MemWal::with_head()),
-        };
-        Ok(FfiWalStorage { inner, head_store: head_store.map(|s| (swap_id_hex, s)) })
+struct TraitHeadStoreAdapter(Arc<dyn WalHeadStore>);
+impl HostWalHeadStore for TraitHeadStoreAdapter {
+    fn read_head(&self, swap_id_hex: String) -> CommonResult<Option<Vec<u8>>> {
+        self.0.read_head(swap_id_hex).map_err(CommonError::from)
+    }
+    fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()> {
+        self.0.write_head(swap_id_hex, head).map_err(CommonError::from)
     }
 }
 
-impl WalStorage for FfiWalStorage {
-    fn append(&mut self, bytes: &[u8]) -> CoreResult<()> {
-        match &mut self.inner {
-            WalBackend::File(f) => f.append(bytes),
-            WalBackend::Mem(m) => m.append(bytes),
-        }
+struct TraitBurnedKeysAdapter(Arc<dyn BurnedKeysStore>);
+impl HostBurnedKeysStore for TraitBurnedKeysAdapter {
+    fn load_burned_keys(&self) -> CommonResult<Option<Vec<u8>>> {
+        self.0.load_burned_keys().map_err(CommonError::from)
     }
-
-    fn sync(&mut self) -> CoreResult<()> {
-        match &mut self.inner {
-            WalBackend::File(f) => f.sync(),
-            WalBackend::Mem(m) => m.sync(),
-        }
-    }
-
-    fn read_all(&self) -> CoreResult<Vec<u8>> {
-        match &self.inner {
-            WalBackend::File(f) => f.read_all(),
-            WalBackend::Mem(m) => m.read_all(),
-        }
-    }
-
-    fn truncate_to(&mut self, len: usize) -> CoreResult<()> {
-        match &mut self.inner {
-            WalBackend::File(f) => f.truncate_to(len),
-            WalBackend::Mem(m) => m.truncate_to(len),
-        }
-    }
-
-    fn supports_head(&self) -> bool {
-        self.head_store.is_some()
-            || match &self.inner {
-                WalBackend::File(f) => f.supports_head(),
-                WalBackend::Mem(m) => m.supports_head(),
-            }
-    }
-
-    fn read_head(&self) -> CoreResult<Option<Vec<u8>>> {
-        if let Some((swap_id, store)) = &self.head_store {
-            return store.read_head(swap_id.clone()).map_err(CoreError::from);
-        }
-        match &self.inner {
-            WalBackend::File(f) => f.read_head(),
-            WalBackend::Mem(m) => m.read_head(),
-        }
-    }
-
-    fn write_head(&mut self, head: &[u8]) -> CoreResult<()> {
-        if let Some((swap_id, store)) = &self.head_store {
-            return store.write_head(swap_id.clone(), head.to_vec()).map_err(CoreError::from);
-        }
-        match &mut self.inner {
-            WalBackend::File(f) => f.write_head(head),
-            WalBackend::Mem(m) => m.write_head(head),
-        }
+    fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()> {
+        self.0.save_burned_keys(bytes).map_err(CommonError::from)
     }
 }
 
-pub(crate) enum FfiClock {
-    System(SystemClock),
-    Host(Arc<dyn MonotonicClockCallback>),
-}
-
-impl FfiClock {
-    pub(crate) fn new(host: Option<Arc<dyn MonotonicClockCallback>>) -> Self {
-        match host {
-            Some(cb) => FfiClock::Host(cb),
-            None => FfiClock::System(SystemClock::default()),
-        }
+struct TraitFeePayerAdapter(Arc<dyn FeePayerCallback>);
+impl HostFeePayerCallback for TraitFeePayerAdapter {
+    fn fee_payer_pubkey(&self) -> CommonResult<String> {
+        self.0.fee_payer_pubkey().map_err(CommonError::from)
+    }
+    fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> CommonResult<Vec<u8>> {
+        self.0.sign_fee_payer(message_bytes).map_err(CommonError::from)
     }
 }
 
-impl Clock for FfiClock {
+struct TraitClockAdapter(Arc<dyn MonotonicClockCallback>);
+impl HostClockCallback for TraitClockAdapter {
     fn device_utc(&self) -> i64 {
-        match self {
-            FfiClock::System(s) => s.device_utc(),
-            FfiClock::Host(h) => h.device_utc(),
+        self.0.device_utc()
+    }
+    fn monotonic_ms(&self) -> u64 {
+        self.0.monotonic_ms()
+    }
+}
+
+struct TraitHttpAdapter(Arc<dyn HttpTransportCallback>);
+impl HostHttpTransportCallback for TraitHttpAdapter {
+    fn post(&self, url: String, headers: Vec<CommonHttpHeader>, body: Vec<u8>) -> CommonResult<CommonHttpResponse> {
+        let h: Vec<FfiHttpHeader> = headers.into_iter().map(Into::into).collect();
+        self.0.post(url, h, body).map(Into::into).map_err(CommonError::from)
+    }
+    fn get(&self, url: String, headers: Vec<CommonHttpHeader>) -> CommonResult<CommonHttpResponse> {
+        let h: Vec<FfiHttpHeader> = headers.into_iter().map(Into::into).collect();
+        self.0.get(url, h).map(Into::into).map_err(CommonError::from)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DartFnFuture closure adapters -> parnote-ffi-common Host* traits (P32-C-P1-5)
+// ---------------------------------------------------------------------------
+
+type DartFn0<R> = Box<dyn Fn() -> DartFnFuture<R> + Send + Sync>;
+type DartFn1<A, R> = Box<dyn Fn(A) -> DartFnFuture<R> + Send + Sync>;
+type DartFn2<A, B, R> = Box<dyn Fn(A, B) -> DartFnFuture<R> + Send + Sync>;
+type DartFn3<A, B, C, R> = Box<dyn Fn(A, B, C) -> DartFnFuture<R> + Send + Sync>;
+
+struct DartWalletAdapter {
+    get_chain_tip: DartFn0<FfiResult<u64>>,
+    is_chain_paused: DartFn0<FfiResult<bool>>,
+    get_receive_address: DartFn0<FfiResult<String>>,
+    estimate_fee: DartFn1<u64, FfiResult<u64>>,
+    send_to_split_address: DartFn2<FfiSplitAddress, u64, FfiResult<FfiLockReceipt>>,
+    check_lock_output: DartFn1<FfiLockCheckRequest, FfiResult<FfiLockVerdict>>,
+    sweep_split_output: DartFn1<FfiSweepRequest, FfiResult<FfiSweepReceipt>>,
+}
+
+impl HostWalletCallback for DartWalletAdapter {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        block_on((self.get_chain_tip)()).map_err(CommonError::from)
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        block_on((self.is_chain_paused)()).map_err(CommonError::from)
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        block_on((self.get_receive_address)()).map_err(CommonError::from)
+    }
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
+        block_on((self.estimate_fee)(amount)).map_err(CommonError::from)
+    }
+    fn send_to_split_address(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<CommonLockReceipt> {
+        block_on((self.send_to_split_address)(split.into(), amount)).map(Into::into).map_err(CommonError::from)
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        block_on((self.check_lock_output)(req.into())).map(Into::into).map_err(CommonError::from)
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        block_on((self.sweep_split_output)(req.into())).map(Into::into).map_err(CommonError::from)
+    }
+}
+
+struct DartTwoPhaseAdapter {
+    build_split_lock: DartFn2<FfiSplitAddress, u64, FfiResult<Option<FfiBuiltLock>>>,
+    relay_lock: DartFn1<FfiBuiltLock, FfiResult<FfiLockReceipt>>,
+    own_outgoing_to_split: DartFn1<FfiSplitAddress, FfiResult<FfiOwnOutgoing>>,
+    sweep_confirmed: DartFn2<Vec<String>, u32, FfiResult<Option<String>>>,
+    incoming_amounts_for_split: DartFn3<FfiSplitAddress, String, u64, FfiResult<Vec<u64>>>,
+}
+
+impl HostWalletTwoPhaseCallback for DartTwoPhaseAdapter {
+    fn build_split_lock(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<Option<CommonBuiltLock>> {
+        block_on((self.build_split_lock)(split.into(), amount)).map(|o| o.map(Into::into)).map_err(CommonError::from)
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        block_on((self.relay_lock)(built.into())).map(Into::into).map_err(CommonError::from)
+    }
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        block_on((self.own_outgoing_to_split)(split.into())).map(Into::into).map_err(CommonError::from)
+    }
+    fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> CommonResult<Option<String>> {
+        block_on((self.sweep_confirmed)(tx_hashes, min_conf)).map_err(CommonError::from)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        view_key_hex: String,
+        restore_height: u64,
+    ) -> CommonResult<Vec<u64>> {
+        block_on((self.incoming_amounts_for_split)(split.into(), view_key_hex, restore_height))
+            .map_err(CommonError::from)
+    }
+}
+
+struct DartHeadStoreAdapter {
+    read_head: DartFn1<String, FfiResult<Option<Vec<u8>>>>,
+    write_head: DartFn2<String, Vec<u8>, FfiResult<()>>,
+}
+
+impl HostWalHeadStore for DartHeadStoreAdapter {
+    fn read_head(&self, swap_id_hex: String) -> CommonResult<Option<Vec<u8>>> {
+        block_on((self.read_head)(swap_id_hex)).map_err(CommonError::from)
+    }
+    fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()> {
+        block_on((self.write_head)(swap_id_hex, head)).map_err(CommonError::from)
+    }
+}
+
+struct DartBurnedKeysAdapter {
+    load_burned_keys: DartFn0<FfiResult<Option<Vec<u8>>>>,
+    save_burned_keys: DartFn1<Vec<u8>, FfiResult<()>>,
+}
+
+impl HostBurnedKeysStore for DartBurnedKeysAdapter {
+    fn load_burned_keys(&self) -> CommonResult<Option<Vec<u8>>> {
+        block_on((self.load_burned_keys)()).map_err(CommonError::from)
+    }
+    fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()> {
+        block_on((self.save_burned_keys)(bytes)).map_err(CommonError::from)
+    }
+}
+
+struct DartFeePayerAdapter {
+    fee_payer_pubkey: DartFn0<FfiResult<String>>,
+    sign_fee_payer: DartFn1<Vec<u8>, FfiResult<Vec<u8>>>,
+}
+
+impl HostFeePayerCallback for DartFeePayerAdapter {
+    fn fee_payer_pubkey(&self) -> CommonResult<String> {
+        block_on((self.fee_payer_pubkey)()).map_err(CommonError::from)
+    }
+    fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> CommonResult<Vec<u8>> {
+        block_on((self.sign_fee_payer)(message_bytes)).map_err(CommonError::from)
+    }
+}
+
+struct DartClockAdapter {
+    device_utc: DartFn0<i64>,
+    monotonic_ms: DartFn0<u64>,
+}
+
+impl HostClockCallback for DartClockAdapter {
+    fn device_utc(&self) -> i64 {
+        block_on((self.device_utc)())
+    }
+    fn monotonic_ms(&self) -> u64 {
+        block_on((self.monotonic_ms)())
+    }
+}
+
+struct DartHttpAdapter {
+    post: DartFn3<String, Vec<FfiHttpHeader>, Vec<u8>, FfiResult<FfiHttpResponse>>,
+    get: DartFn2<String, Vec<FfiHttpHeader>, FfiResult<FfiHttpResponse>>,
+}
+
+impl HostHttpTransportCallback for DartHttpAdapter {
+    fn post(&self, url: String, headers: Vec<CommonHttpHeader>, body: Vec<u8>) -> CommonResult<CommonHttpResponse> {
+        let h: Vec<FfiHttpHeader> = headers.into_iter().map(Into::into).collect();
+        block_on((self.post)(url, h, body)).map(Into::into).map_err(CommonError::from)
+    }
+    fn get(&self, url: String, headers: Vec<CommonHttpHeader>) -> CommonResult<CommonHttpResponse> {
+        let h: Vec<FfiHttpHeader> = headers.into_iter().map(Into::into).collect();
+        block_on((self.get)(url, h)).map(Into::into).map_err(CommonError::from)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dart-facing FRB v2 opaque callback handles
+// ---------------------------------------------------------------------------
+
+/// Dart-constructible handle for the 7-method CryptoNote wallet callback.
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbWalletCallback {
+    pub(crate) inner: Arc<dyn HostWalletCallback>,
+}
+
+impl FrbWalletCallback {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        get_chain_tip: impl Fn() -> DartFnFuture<FfiResult<u64>> + Send + Sync + 'static,
+        is_chain_paused: impl Fn() -> DartFnFuture<FfiResult<bool>> + Send + Sync + 'static,
+        get_receive_address: impl Fn() -> DartFnFuture<FfiResult<String>> + Send + Sync + 'static,
+        estimate_fee: impl Fn(u64) -> DartFnFuture<FfiResult<u64>> + Send + Sync + 'static,
+        send_to_split_address: impl Fn(FfiSplitAddress, u64) -> DartFnFuture<FfiResult<FfiLockReceipt>>
+        + Send
+        + Sync
+        + 'static,
+        check_lock_output: impl Fn(FfiLockCheckRequest) -> DartFnFuture<FfiResult<FfiLockVerdict>> + Send + Sync + 'static,
+        sweep_split_output: impl Fn(FfiSweepRequest) -> DartFnFuture<FfiResult<FfiSweepReceipt>> + Send + Sync + 'static,
+    ) -> Self {
+        FrbWalletCallback {
+            inner: Arc::new(DartWalletAdapter {
+                get_chain_tip: Box::new(get_chain_tip),
+                is_chain_paused: Box::new(is_chain_paused),
+                get_receive_address: Box::new(get_receive_address),
+                estimate_fee: Box::new(estimate_fee),
+                send_to_split_address: Box::new(send_to_split_address),
+                check_lock_output: Box::new(check_lock_output),
+                sweep_split_output: Box::new(sweep_split_output),
+            }),
         }
     }
 
-    fn monotonic_ms(&self) -> u64 {
-        match self {
-            FfiClock::System(s) => s.monotonic_ms(),
-            FfiClock::Host(h) => h.monotonic_ms(),
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn CryptoNoteChainWalletCallback>) -> Self {
+        FrbWalletCallback { inner: Arc::new(TraitWalletAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for optional two-phase locking and recovery callbacks.
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbWalletTwoPhaseCallback {
+    pub(crate) inner: Arc<dyn HostWalletTwoPhaseCallback>,
+}
+
+impl FrbWalletTwoPhaseCallback {
+    pub fn new(
+        build_split_lock: impl Fn(FfiSplitAddress, u64) -> DartFnFuture<FfiResult<Option<FfiBuiltLock>>>
+        + Send
+        + Sync
+        + 'static,
+        relay_lock: impl Fn(FfiBuiltLock) -> DartFnFuture<FfiResult<FfiLockReceipt>> + Send + Sync + 'static,
+        own_outgoing_to_split: impl Fn(FfiSplitAddress) -> DartFnFuture<FfiResult<FfiOwnOutgoing>> + Send + Sync + 'static,
+        sweep_confirmed: impl Fn(Vec<String>, u32) -> DartFnFuture<FfiResult<Option<String>>> + Send + Sync + 'static,
+        incoming_amounts_for_split: impl Fn(FfiSplitAddress, String, u64) -> DartFnFuture<FfiResult<Vec<u64>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        FrbWalletTwoPhaseCallback {
+            inner: Arc::new(DartTwoPhaseAdapter {
+                build_split_lock: Box::new(build_split_lock),
+                relay_lock: Box::new(relay_lock),
+                own_outgoing_to_split: Box::new(own_outgoing_to_split),
+                sweep_confirmed: Box::new(sweep_confirmed),
+                incoming_amounts_for_split: Box::new(incoming_amounts_for_split),
+            }),
         }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn CryptoNoteChainWalletTwoPhaseCallback>) -> Self {
+        FrbWalletTwoPhaseCallback { inner: Arc::new(TraitTwoPhaseAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for separated WAL `.head` storage.
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbWalHeadStore {
+    pub(crate) inner: Arc<dyn HostWalHeadStore>,
+}
+
+impl FrbWalHeadStore {
+    pub fn new(
+        read_head: impl Fn(String) -> DartFnFuture<FfiResult<Option<Vec<u8>>>> + Send + Sync + 'static,
+        write_head: impl Fn(String, Vec<u8>) -> DartFnFuture<FfiResult<()>> + Send + Sync + 'static,
+    ) -> Self {
+        FrbWalHeadStore {
+            inner: Arc::new(DartHeadStoreAdapter { read_head: Box::new(read_head), write_head: Box::new(write_head) }),
+        }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn WalHeadStore>) -> Self {
+        FrbWalHeadStore { inner: Arc::new(TraitHeadStoreAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for durable `BurnedKeys` persistence (`P32-C-P1-2`).
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbBurnedKeysStore {
+    pub(crate) inner: Arc<dyn HostBurnedKeysStore>,
+}
+
+impl FrbBurnedKeysStore {
+    pub fn new(
+        load_burned_keys: impl Fn() -> DartFnFuture<FfiResult<Option<Vec<u8>>>> + Send + Sync + 'static,
+        save_burned_keys: impl Fn(Vec<u8>) -> DartFnFuture<FfiResult<()>> + Send + Sync + 'static,
+    ) -> Self {
+        FrbBurnedKeysStore {
+            inner: Arc::new(DartBurnedKeysAdapter {
+                load_burned_keys: Box::new(load_burned_keys),
+                save_burned_keys: Box::new(save_burned_keys),
+            }),
+        }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn BurnedKeysStore>) -> Self {
+        FrbBurnedKeysStore { inner: Arc::new(TraitBurnedKeysAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for external / relayer fee-payer signing (`P32-C-P0-2`).
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbFeePayerCallback {
+    pub(crate) inner: Arc<dyn HostFeePayerCallback>,
+}
+
+impl FrbFeePayerCallback {
+    pub fn new(
+        fee_payer_pubkey: impl Fn() -> DartFnFuture<FfiResult<String>> + Send + Sync + 'static,
+        sign_fee_payer: impl Fn(Vec<u8>) -> DartFnFuture<FfiResult<Vec<u8>>> + Send + Sync + 'static,
+    ) -> Self {
+        FrbFeePayerCallback {
+            inner: Arc::new(DartFeePayerAdapter {
+                fee_payer_pubkey: Box::new(fee_payer_pubkey),
+                sign_fee_payer: Box::new(sign_fee_payer),
+            }),
+        }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn FeePayerCallback>) -> Self {
+        FrbFeePayerCallback { inner: Arc::new(TraitFeePayerAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for boot-time monotonic clock callbacks.
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbClockCallback {
+    pub(crate) inner: Arc<dyn HostClockCallback>,
+}
+
+impl FrbClockCallback {
+    pub fn new(
+        device_utc: impl Fn() -> DartFnFuture<i64> + Send + Sync + 'static,
+        monotonic_ms: impl Fn() -> DartFnFuture<u64> + Send + Sync + 'static,
+    ) -> Self {
+        FrbClockCallback {
+            inner: Arc::new(DartClockAdapter {
+                device_utc: Box::new(device_utc),
+                monotonic_ms: Box::new(monotonic_ms),
+            }),
+        }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn MonotonicClockCallback>) -> Self {
+        FrbClockCallback { inner: Arc::new(TraitClockAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for custom HTTP transport (`POST` + `GET`, `P32-C-P2-1`).
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbHttpTransportCallback {
+    pub(crate) inner: Arc<dyn HostHttpTransportCallback>,
+}
+
+impl FrbHttpTransportCallback {
+    pub fn new(
+        post: impl Fn(String, Vec<FfiHttpHeader>, Vec<u8>) -> DartFnFuture<FfiResult<FfiHttpResponse>>
+        + Send
+        + Sync
+        + 'static,
+        get: impl Fn(String, Vec<FfiHttpHeader>) -> DartFnFuture<FfiResult<FfiHttpResponse>> + Send + Sync + 'static,
+    ) -> Self {
+        FrbHttpTransportCallback { inner: Arc::new(DartHttpAdapter { post: Box::new(post), get: Box::new(get) }) }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn HttpTransportCallback>) -> Self {
+        FrbHttpTransportCallback { inner: Arc::new(TraitHttpAdapter(cb)) }
     }
 }

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "parnote-ffi-uniffi"
-description = "Thin UniFFI mobile FFI bindings (Android Kotlin and iOS Swift) over parnote-sdk-core"
+description = "Thin UniFFI mobile FFI bindings (Android Kotlin and iOS Swift) over parnote-ffi-common"
 version = "3.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -19,28 +19,22 @@ required-features = ["cli"]
 
 [features]
 default = ["prover"]
-prover = ["parnote-sdk-core/prover"]
-witnesscalc = ["prover", "parnote-sdk-core/witnesscalc"]
-devnet = ["parnote-sdk-core/devnet"]
+prover = ["parnote-ffi-common/prover"]
+witnesscalc = ["prover", "parnote-ffi-common/witnesscalc"]
+devnet = ["parnote-ffi-common/devnet"]
 cli = ["uniffi/cli"]
 
 [dependencies]
-parnote-sdk-core = { path = "../parnote-sdk-core", default-features = false, features = ["native"] }
+parnote-ffi-common = { path = "../parnote-ffi-common", default-features = false }
 uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 thiserror = "2.0"
-ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"] }
-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1"
-serde_json = "1.0.140"
-ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
-curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
-rand_core = { version = "0.6.4", default-features = false }
-url = "2.5.4"
-bs58 = "0.5.1"
 
 [dev-dependencies]
+parnote-sdk-core = { path = "../parnote-sdk-core", default-features = false, features = ["native"] }
+bs58 = "0.5.1"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
+serde_json = "1.0.140"
 sha2 = { version = "0.10.9", default-features = false }
 
 [lints.clippy]

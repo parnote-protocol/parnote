@@ -314,7 +314,7 @@ fn wal_rejects_mid_file_corruption_rollback_and_oversized_records() {
     let big_meta = vec![0xABu8; 100 * 1024];
     let big_rec = WalRecord::TargetLockBuilt {
         tx_hash: "biglock".into(),
-        tx_metadata_b64: parnote_sdk_core::rpc::quorum::base64_encode(&big_meta),
+        tx_metadata_b64: parnote_sdk_core::rpc::quorum::base64_encode(&big_meta).into(),
     };
     w_big.append(&big_rec, &mut rng).unwrap();
     let (_, recs) = W::open(w_big.storage().clone(), key, id).unwrap();
@@ -394,6 +394,18 @@ fn wal_append_rolls_back_and_poisons_on_sync_or_head_failure() {
     assert!(w2.append(&WalRecord::LocalAborted, &mut rng).is_err(), "poisoned after head failure");
     let (_, recs2) = W::open(w2.storage().clone(), key, id).unwrap();
     assert_eq!(recs2, vec![WalRecord::LocalAborted, WalRecord::CloseCosigned]);
+
+    // R3-F-I-01: `SwapWal::create` commits the header frame and `.head` (`count = 1`)
+    // upfront so a crash between `fsync` and `write_head` on the very first record
+    // append leaves an openable WAL (`seq = 2 <= count + 1`).
+    let mut w_first = W::create(FaultWal::default(), key, id, &mut rng).unwrap();
+    assert!(w_first.storage().head.is_some(), "header .head committed at create time");
+    w_first.storage_mut().fail_head = true;
+    assert!(w_first.append(&WalRecord::LocalAborted, &mut rng).is_err());
+    let mut disk = w_first.storage().clone();
+    disk.fail_head = false;
+    let (_, recs_first) = W::open(disk, key, id).unwrap();
+    assert_eq!(recs_first, vec![WalRecord::LocalAborted], "first record recovered cleanly after .head crash");
 }
 
 /// R2-N-P2-04: `FileWal::open_with_head_path` stores the head commitment in an

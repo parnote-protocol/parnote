@@ -43,6 +43,7 @@ fn qualifying() -> OutputFacts {
         wire_asset_type: Some("ZPH".into()),
         outputs_to_split_in_tx: 1,
         extra_ok: true,
+        wire_amount_ok: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn predicate_rejects_each_condition_and_fails_closed() {
         ("wallet locked", |f| f.wallet_unlocked = Some(false)),
         ("split outputs 2", |f| f.outputs_to_split_in_tx = 2),
         ("bad tx_extra", |f| f.extra_ok = false),
+        ("wire RingCT amount mismatch", |f| f.wire_amount_ok = Some(false)),
     ];
     for (label, m) in cases {
         let mut f = qualifying();
@@ -808,4 +810,133 @@ fn wallet_selector_routes_by_asset_tag() {
     assert!(sel.get("monero:XMR").is_err(), "a disabled asset never gets a wallet");
     let w = sel.get("zephyr:ZPH").unwrap();
     assert!(matches!(block_on(w.check_lock_output(&req_for(&a, v))).unwrap(), LockVerdict::Confirmed { .. }));
+}
+
+/// R3-F-P2-03 (C4): RingCT v2 encrypted output amount verification against the
+/// dual-daemon-agreed `as_json` (`rct_signatures.ecdhInfo[vout].amount`):
+/// accepts a matching wire amount (for both `0x01` and `0x04[vout]` pubkeys)
+/// and fails closed when a colluding view-wallet RPC lies about `amount`.
+#[test]
+fn ringct_v2_wire_amount_decryption_and_tampered_amount_rejection() {
+    use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, edwards::CompressedEdwardsY};
+    use parnote_sdk_core::{
+        crypto::ed25519::{h_s, keccak256},
+        hex,
+        wallet::lock::{collect_facts_verified, decrypt_rct_v2_amount},
+    };
+
+    let (_s, v, split_addr) = split();
+    let s_pt = CompressedEdwardsY(split_addr.spend).decompress().unwrap();
+    let tx_sec = Scalar::from(777u64);
+    let tx_pub = mul_base(&tx_sec);
+
+    let make_output = |vout_idx: usize, real_amount: u64| -> (String, String) {
+        let r_pt = CompressedEdwardsY(tx_pub).decompress().unwrap();
+        let deriv = (r_pt * v).mul_by_cofactor().compress().to_bytes();
+        let mut idx_bytes = Vec::new();
+        write_varint(&mut idx_bytes, vout_idx as u64);
+        let hs = h_s(&[&deriv, &idx_bytes]);
+        let out_pub = (ED25519_BASEPOINT_TABLE * &hs + s_pt).compress().to_bytes();
+        let mask = keccak256(&[b"amount", hs.as_bytes()]);
+        let amt_le = real_amount.to_le_bytes();
+        let mut enc = [0u8; 8];
+        for i in 0..8 {
+            enc[i] = amt_le[i] ^ mask[i];
+        }
+        (hex::encode(&out_pub), hex::encode(&enc))
+    };
+
+    let (out_key_hex, enc_5000_hex) = make_output(0, 5_000);
+    assert_eq!(decrypt_rct_v2_amount(&v, &tx_pub, 0, &enc_5000_hex), Some(5_000));
+
+    let mut extra_01 = vec![0x01u8];
+    extra_01.extend_from_slice(&tx_pub);
+    let as_json_5000 = json!({
+        "unlock_time": 0,
+        "vout": [{"target": {"tagged_key": {"key": out_key_hex, "asset_type": "ZPH", "view_tag": "00"}}}],
+        "extra": extra_01,
+        "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": enc_5000_hex}] }
+    })
+    .to_string();
+    let incoming = vec![json!({
+        "tx_hash": "rct-tx-1",
+        "pubkey": out_key_hex,
+        "amount": 5_000u64,
+        "asset_type": "ZPH",
+        "subaddr_index": {"major": 0, "minor": 0},
+        "frozen": false,
+        "unlocked": true
+    })];
+    let daemon_ok = vec![json!({
+        "tx_hash": "rct-tx-1",
+        "as_json": as_json_5000,
+        "in_pool": false,
+        "double_spend_seen": false,
+        "block_height": 600_005,
+        "confirmations": 30
+    })];
+    let facts_ok = collect_facts_verified(&incoming, &daemon_ok, Some((&v, &split_addr.spend))).unwrap();
+    assert_eq!(facts_ok[0].wire_amount_ok, Some(true));
+    assert!(matches!(verdict(&facts_ok, "ZPH", 5_000, 30, None), LockVerdict::Confirmed { amount: 5_000, .. }));
+
+    // Tampered case: view wallet claims 5_000, while daemon-agreed wire tx actually encrypts 1 atomic unit!
+    let (_same_key, enc_1_hex) = make_output(0, 1);
+    let as_json_1 = json!({
+        "unlock_time": 0,
+        "vout": [{"target": {"tagged_key": {"key": out_key_hex, "asset_type": "ZPH", "view_tag": "00"}}}],
+        "extra": extra_01,
+        "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": enc_1_hex}] }
+    })
+    .to_string();
+    let daemon_tampered = vec![json!({
+        "tx_hash": "rct-tx-1",
+        "as_json": as_json_1,
+        "in_pool": false,
+        "double_spend_seen": false,
+        "block_height": 600_005,
+        "confirmations": 30
+    })];
+    let facts_bad = collect_facts_verified(&incoming, &daemon_tampered, Some((&v, &split_addr.spend))).unwrap();
+    assert_eq!(facts_bad[0].wire_amount_ok, Some(false));
+    assert!(
+        matches!(verdict(&facts_bad, "ZPH", 5_000, 30, None), LockVerdict::Rejected { .. }),
+        "tampered wallet amount against daemon ecdhInfo must be rejected (never Confirmed or Pending)"
+    );
+
+    // Additional pubkey (`0x04[vout]`) case at vout index 1.
+    let (out_key_1, enc_7000_hex) = make_output(1, 7_000);
+    let dummy_pub = mul_base(&Scalar::from(999u64));
+    let mut extra_04 = vec![0x04u8, 0x02];
+    extra_04.extend_from_slice(&dummy_pub);
+    extra_04.extend_from_slice(&tx_pub);
+    let as_json_04 = json!({
+        "unlock_time": 0,
+        "vout": [
+            {"target": {"tagged_key": {"key": "00".repeat(32), "asset_type": "ZPH", "view_tag": "00"}}},
+            {"target": {"tagged_key": {"key": out_key_1, "asset_type": "ZPH", "view_tag": "00"}}}
+        ],
+        "extra": extra_04,
+        "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": "0000000000000000"}, {"amount": enc_7000_hex}] }
+    })
+    .to_string();
+    let incoming_04 = vec![json!({
+        "tx_hash": "rct-tx-2",
+        "pubkey": out_key_1,
+        "amount": 7_000u64,
+        "asset_type": "ZPH",
+        "subaddr_index": {"major": 0, "minor": 0},
+        "frozen": false,
+        "unlocked": true
+    })];
+    let daemon_04 = vec![json!({
+        "tx_hash": "rct-tx-2",
+        "as_json": as_json_04,
+        "in_pool": false,
+        "double_spend_seen": false,
+        "block_height": 600_005,
+        "confirmations": 30
+    })];
+    let facts_04 = collect_facts_verified(&incoming_04, &daemon_04, Some((&v, &split_addr.spend))).unwrap();
+    assert_eq!(facts_04[0].wire_amount_ok, Some(true));
+    assert!(matches!(verdict(&facts_04, "ZPH", 7_000, 30, None), LockVerdict::Confirmed { amount: 7_000, .. }));
 }

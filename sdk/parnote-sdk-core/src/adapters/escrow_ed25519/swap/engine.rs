@@ -28,7 +28,7 @@ use alloc::{string::String, vec::Vec};
 
 use curve25519_dalek::scalar::Scalar;
 use rand_core::{CryptoRng, RngCore};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     adapters::escrow_ed25519::enabled_asset,
@@ -52,7 +52,7 @@ use crate::{
     },
     swap::{
         rules::{self, Clocks, CosignContext},
-        wal::{Role, SecretKind, SwapWal, UserConfirmation, WalRecord},
+        wal::{Role, SecretKind, SwapWal, UserConfirmation, WalRecord, ZeroizedString},
     },
     wallet::{LockCheckRequest, LockVerdict, SplitAddress, SweepRequest},
 };
@@ -175,6 +175,10 @@ pub enum Prepared {
         cu_limit: Option<u32>,
         /// Priority-fee bounds (deadline-aware for secret and punish retries).
         fee_policy: PriorityFeePolicy,
+        /// `true` for deadline-bound / urgent transactions (`Claim`, `Refund`,
+        /// `Punish`) that MUST be priced via `Router::bounded_unit_price_urgent`
+        /// on `Route::Safety` (`R3-F-I-02`).
+        escalated: bool,
     },
     /// Lock parameters.
     Lock {
@@ -184,7 +188,7 @@ pub enum Prepared {
     /// Relay this persisted lock transaction (`tx_metadata` for `wallet-rpc` `relay_tx`).
     RelayLock {
         tx_hash: String,
-        tx_metadata: Vec<u8>,
+        tx_metadata: Zeroizing<Vec<u8>>,
     },
     Sweep(SweepRequest),
 }
@@ -208,11 +212,11 @@ pub struct InFlight {
 }
 
 /// State folded from the WAL.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WalState {
     pub recovered: bool,
     pub intent_lock: bool,
-    pub lock_built: Option<(String, Vec<u8>)>,
+    pub lock_built: Option<(String, Zeroizing<Vec<u8>>)>,
     pub lock_tx: Option<String>,
     pub secret: Option<SecretKind>,
     pub ever_signed: Vec<EscrowIxKind>,
@@ -229,6 +233,30 @@ pub struct WalState {
     pub lock_absent: bool,
 }
 
+impl core::fmt::Debug for WalState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WalState")
+            .field("recovered", &self.recovered)
+            .field("intent_lock", &self.intent_lock)
+            .field("lock_built", &self.lock_built.as_ref().map(|(h, m)| (h, m.len())))
+            .field("lock_tx", &self.lock_tx)
+            .field("secret", &self.secret)
+            .field("ever_signed", &self.ever_signed)
+            .field("in_flight_len", &self.in_flight.len())
+            .field("local_aborted", &self.local_aborted)
+            .field("terminal", &self.terminal)
+            .field("revealed_present", &self.revealed.is_some())
+            .field("user_confirmed", &self.user_confirmed)
+            .field("sweep_not_before", &self.sweep_not_before)
+            .field("sweep_sent", &self.sweep_sent)
+            .field("sweep_tx", &self.sweep_tx)
+            .field("close_cosigned", &self.close_cosigned)
+            .field("abandoned", &self.abandoned)
+            .field("lock_absent", &self.lock_absent)
+            .finish()
+    }
+}
+
 impl WalState {
     fn apply(&mut self, r: &WalRecord) -> Result<()> {
         match r {
@@ -236,7 +264,7 @@ impl WalState {
             WalRecord::Recovered { .. } => self.recovered = true,
             WalRecord::IntentTargetLock { .. } => self.intent_lock = true,
             WalRecord::TargetLockBuilt { tx_hash, tx_metadata_b64 } => {
-                self.lock_built = Some((tx_hash.clone(), base64_decode(tx_metadata_b64)?))
+                self.lock_built = Some((tx_hash.clone(), Zeroizing::new(base64_decode(tx_metadata_b64.as_str())?)))
             }
             WalRecord::TargetLockSent { tx_hash } => self.lock_tx = Some(tx_hash.clone()),
             WalRecord::LockAbsent => self.lock_absent = true,
@@ -529,15 +557,12 @@ impl<W: WalStorage> SwapSession<W> {
     ) -> Result<Self> {
         let addrs = terms.addresses(&p.deployment.program_id);
         let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
-        let (mut wal, existing) = SwapWal::open(storage, wal_key, addrs.terms_hash)?;
-        if !existing.is_empty() {
-            return Err(err!(Wal, "a WAL already exists for these terms"));
-        }
         if role == Role::Alice
             && !matches!(opening, Some(EscrowIxKind::OpenSwapPublic) | Some(EscrowIxKind::CreateSwap))
         {
             return Err(err!(Config, "Alice opens with OpenSwapPublic or CreateSwap"));
         }
+        let mut wal = SwapWal::create(storage, wal_key, addrs.terms_hash, rng)?;
         wal.append(&Self::negotiated(role, &terms, key_index, opening, p.t0_profile, false, None), rng)?;
         Ok(Self::assemble(wal, WalState::default(), role, terms, false, addrs, key_index, opening, scalars, p, rng))
     }
@@ -927,6 +952,7 @@ impl<W: WalStorage> SwapSession<W> {
                 self.record(WalRecord::RevealedObserved { revealed_hex: hex::encode(&r) }, rng)?;
             }
         }
+        self.check_bob_target_ahead(obs, rng)?;
         if let Some(t) = self.st.terminal {
             return self.decide_terminal(t, obs, rng);
         }
@@ -986,6 +1012,31 @@ impl<W: WalStorage> SwapSession<W> {
         };
         if let Some(reason) = reason {
             self.record(WalRecord::Recovered { reason: reason.into() }, rng)?;
+        }
+        Ok(())
+    }
+
+    /// `R3-F-P2-02`: A `Pending` or `Confirmed` target-chain lock at `(S, V)`
+    /// with no local `intent_lock` or `lock_tx` is chain-ahead evidence for
+    /// Bob (e.g. a rolled-back WAL). Record `Recovered` and adopt the observed
+    /// lock hash so `Open` never double-locks, `Ready` claims under
+    /// recovered-Bob rules, and `Refunded` sweeps instead of exiting with
+    /// `Done(BobNeverLocked)`.
+    fn check_bob_target_ahead<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<()> {
+        if self.role == Role::Bob
+            && !self.st.intent_lock
+            && self.st.lock_tx.is_none()
+            && let Some(tx_hash) = Self::observed_lock(obs)
+        {
+            if !self.st.recovered {
+                self.record(
+                    WalRecord::Recovered {
+                        reason: "target-chain lock observed at split address without local intent".into(),
+                    },
+                    rng,
+                )?;
+            }
+            self.record(WalRecord::TargetLockSent { tx_hash }, rng)?;
         }
         Ok(())
     }
@@ -1387,15 +1438,17 @@ impl<W: WalStorage> SwapSession<W> {
             Action::Escrow(kind) => {
                 let attempt = self.st.ever_signed.iter().filter(|k| *k == kind).count() as u32;
                 let urgent = PriorityFeePolicy::deadline_aware(t.payout_amount, self.secs_left(*kind), attempt);
-                let (ixs, cu_limit, fee_policy) = match kind {
+                let (ixs, cu_limit, fee_policy, escalated) = match kind {
                     EscrowIxKind::OpenSwapPublic => {
-                        (alloc::vec![eix::open_swap_public(&d, payer, &t, &a)], None, default)
+                        (alloc::vec![eix::open_swap_public(&d, payer, &t, &a)], None, default, false)
                     }
-                    EscrowIxKind::CreateSwap => (alloc::vec![eix::create_swap(&d, payer, &t, &a)], None, default),
+                    EscrowIxKind::CreateSwap => {
+                        (alloc::vec![eix::create_swap(&d, payer, &t, &a)], None, default, false)
+                    }
                     EscrowIxKind::FundSwapFromPool | EscrowIxKind::SettleToPool => {
                         return Err(err!(Config, "{kind:?} needs a proof: use the pool flow builders"));
                     }
-                    EscrowIxKind::CloseUnfunded => (alloc::vec![eix::close_unfunded(&d, &t, &a)], None, default),
+                    EscrowIxKind::CloseUnfunded => (alloc::vec![eix::close_unfunded(&d, &t, &a)], None, default, false),
                     EscrowIxKind::SetReady => {
                         if self.role != Role::Alice
                             || self.st.recovered
@@ -1410,7 +1463,7 @@ impl<W: WalStorage> SwapSession<W> {
                         if self.in_flight_of(EscrowIxKind::Refund) {
                             return Err(err!(Refused, "never set_ready and refund in flight together"));
                         }
-                        (alloc::vec![eix::set_ready(&d, &t, &a)], None, default)
+                        (alloc::vec![eix::set_ready(&d, &t, &a)], None, default, false)
                     }
                     EscrowIxKind::Claim => {
                         if self.role != Role::Bob {
@@ -1424,6 +1477,7 @@ impl<W: WalStorage> SwapSession<W> {
                             alloc::vec![eix::claim(&d, &t, &a, &self.scalars.s.to_bytes())],
                             Some(DEADLINE_IX_CU_LIMIT),
                             urgent,
+                            true,
                         )
                     }
                     EscrowIxKind::Refund => {
@@ -1441,9 +1495,12 @@ impl<W: WalStorage> SwapSession<W> {
                             alloc::vec![eix::refund(&d, &t, &a, &self.scalars.s.to_bytes())],
                             Some(DEADLINE_IX_CU_LIMIT),
                             urgent,
+                            true,
                         )
                     }
-                    EscrowIxKind::Punish => (alloc::vec![eix::punish(&d, &t, &a)], Some(DEADLINE_IX_CU_LIMIT), urgent),
+                    EscrowIxKind::Punish => {
+                        (alloc::vec![eix::punish(&d, &t, &a)], Some(DEADLINE_IX_CU_LIMIT), urgent, true)
+                    }
                     EscrowIxKind::SettlePublic => (
                         alloc::vec![eix::settle_public(
                             &d,
@@ -1455,10 +1512,11 @@ impl<W: WalStorage> SwapSession<W> {
                         )?],
                         None,
                         default,
+                        false,
                     ),
                     other => return Err(err!(Refused, "{other:?} is user-initiated (co-sign flows)")),
                 };
-                Ok(Prepared::Escrow { kind: *kind, ixs, cu_limit, fee_policy })
+                Ok(Prepared::Escrow { kind: *kind, ixs, cu_limit, fee_policy, escalated })
             }
             Action::Lock => {
                 if self.role != Role::Bob
@@ -1589,7 +1647,10 @@ impl<W: WalStorage> SwapSession<W> {
             return Err(err!(Refused, "a different lock transaction is already persisted"));
         }
         self.record(
-            WalRecord::TargetLockBuilt { tx_hash: tx_hash.into(), tx_metadata_b64: base64_encode(tx_metadata) },
+            WalRecord::TargetLockBuilt {
+                tx_hash: tx_hash.into(),
+                tx_metadata_b64: ZeroizedString::from(base64_encode(tx_metadata)),
+            },
             rng,
         )
     }

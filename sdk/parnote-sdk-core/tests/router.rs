@@ -1340,3 +1340,161 @@ fn sync_tail_genuine_rpc_lag_returns_prefix_without_penalizing() {
     assert!(matches!(verified_fb, Verified::Prefix(_)));
     assert_eq!(recs_fb.len(), 1);
 }
+
+/// R3-F-I-04:
+/// 1. A registry bulk endpoint is NOT penalized when a non-registry retry only
+///    discovers a newer transaction at `slot > first_pass_min_ahead_slot`.
+/// 2. A quorum `observations_from_legs` error does NOT penalize bulk endpoints.
+/// 3. On `Verified::Prefix(p)`, only transactions within `recs[..p]` are cached.
+#[test]
+fn sync_tail_precise_penalties_and_prefix_only_caching() {
+    use parnote_sdk_core::mirror::{ReplayHead, tail::Verified};
+    use parnote_sdk_core::pool::PoolAccounts;
+    let pool_prog = Pubkey([7; 32]);
+    let pool = PoolAccounts::new(pool_prog, Pubkey([8; 32]));
+    let (wire1, sig1, acc1) = signed_transact_fixture(&pool, [0x51; 32], 1, &[0u8; 32]);
+    let (wire2, sig2, acc2) = signed_transact_fixture(&pool, [0x52; 32], 2, &acc1);
+
+    let make_ps = |acc: [u8; 32], leaves: u64| {
+        let mut ps = vec![0u8; 1_144];
+        ps[0] = 1;
+        ps[1] = 3;
+        ps[16..24].copy_from_slice(&leaves.to_le_bytes());
+        ps[1112..1144].copy_from_slice(&acc);
+        ps
+    };
+    let ps1 = make_ps(acc1, 2);
+    let ps2 = make_ps(acc2, 4);
+
+    // Case 1: pass 0 sees PoolState ahead at slot 101, while non-registry pass 1
+    // only sees a new tx at slot 105 (> 101). Registry endpoint is NOT penalized!
+    let m = Mock::new();
+    let (w1_a, s1_a) = (wire1.clone(), sig1.clone());
+    m.on("https://busy.community.example", move |method, _| match method {
+        "getSignaturesForAddress" => ok(json!([{"signature": s1_a, "slot": 100, "err": null}])),
+        "getTransaction" => {
+            ok(json!({"slot": 100, "transaction": [base64_encode(&w1_a), "base64"], "meta": {"err": null}}))
+        }
+        other => panic!("unexpected {other}"),
+    });
+    let (w1_b, w2_b, s1_b, s2_b) = (wire1.clone(), wire2.clone(), sig1.clone(), sig2.clone());
+    let ps2_op1 = ps2.clone();
+    let ps2_op2 = ps2.clone();
+    let gma_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gma_calls_1 = gma_calls.clone();
+    m.on("https://busy.op1.example", move |method, params| match method {
+        "getSignaturesForAddress" => {
+            ok(json!([{"signature": s2_b, "slot": 105, "err": null}, {"signature": s1_b, "slot": 100, "err": null}]))
+        }
+        "getTransaction" => {
+            let s = params[0].as_str().unwrap();
+            if s == s1_b {
+                ok(json!({"slot": 100, "transaction": [base64_encode(&w1_b), "base64"], "meta": {"err": null}}))
+            } else {
+                ok(json!({"slot": 105, "transaction": [base64_encode(&w2_b), "base64"], "meta": {"err": null}}))
+            }
+        }
+        "getMultipleAccounts" => {
+            let n = gma_calls_1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let slot = if n == 0 { 101 } else { 105 };
+            ok(json!({"context": {"slot": slot}, "value": [acct(&ps2_op1, &pool_prog)]}))
+        }
+        other => panic!("unexpected {other}"),
+    });
+    m.on("https://busy.op2.example2", move |method, _| match method {
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 105}, "value": [acct(&ps2_op2, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    let mut reg_ep = ep("https://busy.community.example", "comm-busy", &["bulk"], 100);
+    reg_ep.registry = true;
+    let r = router(
+        &m,
+        ManualClock::new(0),
+        vec![
+            reg_ep,
+            ep("https://busy.op1.example", "op1", &["quorum", "bulk"], 100),
+            ep("https://busy.op2.example2", "op2", &["quorum"], 100),
+        ],
+    );
+    let (_head, recs, verified) =
+        block_on(r.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+    assert_eq!(verified, Verified::Head);
+    assert_eq!(recs.len(), 2);
+    let cands: Vec<String> = r.candidates(Route::Bulk).into_iter().map(|i| r.endpoints()[i].url.clone()).collect();
+    assert!(
+        cands.iter().any(|u| u.contains("busy.community")),
+        "new slot > first_pass_min_ahead_slot must not penalize"
+    );
+
+    // Case 2: quorum returns malformed PoolState (`observations_from_legs` Err(Rpc)) -> bulk NOT penalized!
+    let mq = Mock::new();
+    let (w1_q, s1_q) = (wire1.clone(), sig1.clone());
+    mq.on("https://good.bulk.example", move |method, _| match method {
+        "getSignaturesForAddress" => ok(json!([{"signature": s1_q, "slot": 100, "err": null}])),
+        "getTransaction" => {
+            ok(json!({"slot": 100, "transaction": [base64_encode(&w1_q), "base64"], "meta": {"err": null}}))
+        }
+        other => panic!("unexpected {other}"),
+    });
+    mq.on("https://bad.q1.example", move |method, _| match method {
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 100}, "value": [Value::Null]})),
+        other => panic!("unexpected {other}"),
+    });
+    mq.on("https://bad.q2.example2", move |method, _| match method {
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 100}, "value": [Value::Null]})),
+        other => panic!("unexpected {other}"),
+    });
+    let rq = router(
+        &mq,
+        ManualClock::new(0),
+        vec![
+            ep("https://good.bulk.example", "bulk1", &["bulk"], 100),
+            ep("https://bad.q1.example", "q1", &["quorum"], 100),
+            ep("https://bad.q2.example2", "q2", &["quorum"], 100),
+        ],
+    );
+    assert!(block_on(rq.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).is_err());
+    assert!(
+        !rq.candidates(Route::Bulk).is_empty(),
+        "quorum observations_from_legs error must not penalize honest bulk endpoint"
+    );
+
+    // Case 3: Verified::Prefix(1) caches only sig1 (not unauthenticated sig2).
+    let mp = Mock::new();
+    let (w1_p, w2_p, s1_p, s2_p) = (wire1.clone(), wire2.clone(), sig1.clone(), sig2.clone());
+    let ps1_a = ps1.clone();
+    let ps1_b = ps1.clone();
+    mp.on("https://pref.op1.example", move |method, params| match method {
+        "getSignaturesForAddress" => {
+            ok(json!([{"signature": s2_p, "slot": 102, "err": null}, {"signature": s1_p, "slot": 100, "err": null}]))
+        }
+        "getTransaction" => {
+            let s = params[0].as_str().unwrap();
+            if s == s1_p {
+                ok(json!({"slot": 100, "transaction": [base64_encode(&w1_p), "base64"], "meta": {"err": null}}))
+            } else {
+                ok(json!({"slot": 102, "transaction": [base64_encode(&w2_p), "base64"], "meta": {"err": null}}))
+            }
+        }
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 100}, "value": [acct(&ps1_a, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    mp.on("https://pref.op2.example2", move |method, _| match method {
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 100}, "value": [acct(&ps1_b, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    let rp = router(
+        &mp,
+        ManualClock::new(0),
+        vec![
+            ep("https://pref.op1.example", "op1", &["quorum", "bulk"], 100),
+            ep("https://pref.op2.example2", "op2", &["quorum"], 100),
+        ],
+    );
+    let (_h, recs_p, ver_p) =
+        block_on(rp.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+    assert_eq!(ver_p, Verified::Prefix(1));
+    assert_eq!(recs_p.len(), 2);
+    assert!(rp.evict_transaction(&sig1), "verified prefix tx sig1 must be cached");
+    assert!(!rp.evict_transaction(&sig2), "unverified suffix tx sig2 must NOT be cached");
+}

@@ -57,8 +57,9 @@ pub fn filters(role: Role) -> [(usize, usize); 2] {
 }
 
 /// Scans both roles across the gap limit (see the module documentation).
-/// Accounts not owned by the escrow program, with the wrong size, failing
-/// the layout decoders, or not confirmed by the quorum are skipped.
+/// Accounts agreed by the quorum to be absent or owned by another program, or
+/// failing the layout decoders, are skipped; quorum read errors propagate so a
+/// transient or hostile operator outage never silently hides an active swap.
 pub async fn scan<T: HttpTransport, C: Clock>(
     router: &Router<T, C>,
     escrow_program: &Pubkey,
@@ -85,8 +86,10 @@ pub async fn scan<T: HttpTransport, C: Clock>(
                         continue;
                     }
                     // Quorum re-read: the gpa union is only an untrusted candidate pubkey list.
-                    let Ok(legs) = router.quorum_accounts(&[acc.pubkey]).await else { continue };
-                    let Ok(Some(data)) = account_from_legs(&legs, escrow_program) else { continue };
+                    // Propagate quorum errors (`Err`) so an operator outage or 1-of-2 split
+                    // never silently hides a live swap; skip only quorum-agreed `Ok(None)`.
+                    let legs = router.quorum_accounts(&[acc.pubkey]).await?;
+                    let Some(data) = account_from_legs(&legs, escrow_program)? else { continue };
                     if data.len() != size || data[off..off + 32] != key.0 {
                         continue;
                     }

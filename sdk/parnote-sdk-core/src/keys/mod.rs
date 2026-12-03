@@ -24,13 +24,14 @@
 
 pub mod external;
 
-use alloc::string::String;
+use alloc::{collections::BTreeSet, string::String};
 
 use ark_bn254::Fr;
 use curve25519_dalek::Scalar;
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, RngCore};
+use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -95,9 +96,11 @@ impl core::fmt::Debug for WalletRoot {
 pub fn generate_mnemonic<R: RngCore + CryptoRng>(rng: &mut R) -> String {
     let mut entropy = [0u8; 32];
     rng.fill_bytes(&mut entropy);
-    let m = bip39::Mnemonic::from_entropy(&entropy).expect("32 bytes of entropy");
+    let mut m = bip39::Mnemonic::from_entropy(&entropy).expect("32 bytes of entropy");
     entropy.zeroize();
-    m.to_string()
+    let s = m.to_string();
+    m.zeroize();
+    s
 }
 
 /// One-way ADR-004 bridge from a canonical 32-byte external wallet secret to a
@@ -116,19 +119,25 @@ pub fn derive_bip39_mnemonic_from_external(chain_tag: &str, external_secret: &[u
     let mac = Zeroizing::new(hmac512(BIP39_FROM_EXTERNAL_TAG, &[chain_tag.as_bytes(), &[0u8], external_secret]));
     let mut entropy = Zeroizing::new([0u8; 32]);
     entropy.copy_from_slice(&mac[..32]);
-    let mnemonic = bip39::Mnemonic::from_entropy(&entropy[..]).map_err(|e| err!(Crypto, "bip39 from_entropy: {e}"))?;
-    Ok(Zeroizing::new(mnemonic.to_string()))
+    let mut mnemonic =
+        bip39::Mnemonic::from_entropy(&entropy[..]).map_err(|e| err!(Crypto, "bip39 from_entropy: {e}"))?;
+    let s = Zeroizing::new(mnemonic.to_string());
+    mnemonic.zeroize();
+    Ok(s)
 }
 
 impl WalletRoot {
     /// From a BIP-39 mnemonic (English, checksum verified) and passphrase.
     pub fn from_mnemonic(phrase: &str, passphrase: &str) -> Result<Self> {
-        let m =
+        let mut m =
             bip39::Mnemonic::parse_in(bip39::Language::English, phrase).map_err(|e| err!(Crypto, "mnemonic: {e}"))?;
         if m.word_count() != 24 {
+            m.zeroize();
             return Err(err!(Refused, "Parnote wallets use 24-word mnemonics"));
         }
-        Ok(WalletRoot(m.to_seed(passphrase)))
+        let seed = m.to_seed(passphrase);
+        m.zeroize();
+        Ok(WalletRoot(seed))
     }
 
     /// From raw root bytes (tests, FFI).
@@ -272,4 +281,161 @@ impl core::fmt::Debug for SwapSeed {
 /// Address of a signing key.
 pub fn address(k: &SigningKey) -> Pubkey {
     Pubkey(k.verifying_key().to_bytes())
+}
+
+/// Deterministic swap authority key-index allocator enforcing the recovery gap
+/// limit (`MIRROR_AND_REGISTRY.md` Section 8.3, `R3-F-P2-04`).
+///
+/// Tracks negotiations per role so that:
+/// - Indices from abandoned or never-opened swaps (including Bob indices after
+///   `create_swap -> close_unfunded`, which leaves no Bob signature history)
+///   are deterministically recycled in ascending order via [`Self::mark_abandoned`].
+/// - No fresh index is ever allocated `>= gap_limit` past the highest index
+///   with confirmed on-chain evidence (or `>= gap_limit` when no index has
+///   on-chain evidence yet), preventing a counterparty from exhausting the
+///   recovery gap window and stranding later swaps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyIndexAllocator {
+    gap_limit: u32,
+    highest_evidenced: Option<u32>,
+    evidenced: BTreeSet<u32>,
+    in_use: BTreeSet<u32>,
+    reusable: BTreeSet<u32>,
+    next_fresh: u32,
+}
+
+impl Default for KeyIndexAllocator {
+    fn default() -> Self {
+        Self::with_default_gap()
+    }
+}
+
+impl KeyIndexAllocator {
+    /// Creates a new allocator with an explicit `gap_limit` (must be `>= 1`).
+    pub fn new(gap_limit: u32) -> Result<Self> {
+        if gap_limit == 0 {
+            return Err(err!(Refused, "gap_limit must be at least 1"));
+        }
+        Ok(Self {
+            gap_limit,
+            highest_evidenced: None,
+            evidenced: BTreeSet::new(),
+            in_use: BTreeSet::new(),
+            reusable: BTreeSet::new(),
+            next_fresh: 0,
+        })
+    }
+
+    /// Creates a new allocator using [`DEFAULT_GAP_LIMIT`] (`20`).
+    pub fn with_default_gap() -> Self {
+        Self {
+            gap_limit: DEFAULT_GAP_LIMIT,
+            highest_evidenced: None,
+            evidenced: BTreeSet::new(),
+            in_use: BTreeSet::new(),
+            reusable: BTreeSet::new(),
+            next_fresh: 0,
+        }
+    }
+
+    pub fn gap_limit(&self) -> u32 {
+        self.gap_limit
+    }
+
+    pub fn highest_evidenced(&self) -> Option<u32> {
+        self.highest_evidenced
+    }
+
+    pub fn in_use(&self) -> &BTreeSet<u32> {
+        &self.in_use
+    }
+
+    pub fn reusable(&self) -> &BTreeSet<u32> {
+        &self.reusable
+    }
+
+    /// Highest index that may be allocated without exceeding `gap_limit - 1`
+    /// indices beyond `highest_evidenced` (or `gap_limit - 1` from `0` when no
+    /// index has on-chain evidence yet).
+    pub fn max_allocatable(&self) -> u32 {
+        match self.highest_evidenced {
+            Some(h) => h.saturating_add(self.gap_limit.saturating_sub(1)),
+            None => self.gap_limit.saturating_sub(1),
+        }
+    }
+
+    /// Allocates the lowest reusable abandoned index, or the next fresh index
+    /// within the recovery gap window. Fails closed with `Error::Refused` if
+    /// allocating a fresh index would place it `>= gap_limit` past the highest
+    /// on-chain-evidenced index.
+    pub fn allocate(&mut self) -> Result<u32> {
+        let max_allowed = self.max_allocatable();
+        if let Some(&idx) = self
+            .reusable
+            .iter()
+            .find(|&&i| !self.evidenced.contains(&i) && !self.in_use.contains(&i) && i <= max_allowed)
+        {
+            self.reusable.remove(&idx);
+            self.in_use.insert(idx);
+            return Ok(idx);
+        }
+        while self.evidenced.contains(&self.next_fresh) || self.in_use.contains(&self.next_fresh) {
+            self.next_fresh =
+                self.next_fresh.checked_add(1).ok_or_else(|| err!(Refused, "key index space exhausted"))?;
+        }
+        if self.next_fresh > max_allowed {
+            return Err(err!(
+                Refused,
+                "key index {} would exceed recovery gap limit {} beyond highest on-chain evidenced index {:?}",
+                self.next_fresh,
+                self.gap_limit,
+                self.highest_evidenced
+            ));
+        }
+        let idx = self.next_fresh;
+        self.next_fresh = idx.checked_add(1).ok_or_else(|| err!(Refused, "key index space exhausted"))?;
+        self.in_use.insert(idx);
+        Ok(idx)
+    }
+
+    /// Validates and reserves a caller-chosen `key_index` against the gap window.
+    pub fn reserve_explicit(&mut self, index: u32) -> Result<()> {
+        if !self.evidenced.contains(&index) && index > self.max_allocatable() {
+            return Err(err!(
+                Refused,
+                "explicit key index {index} exceeds recovery gap limit {} beyond highest on-chain evidenced index {:?}",
+                self.gap_limit,
+                self.highest_evidenced
+            ));
+        }
+        self.reusable.remove(&index);
+        self.in_use.insert(index);
+        if index >= self.next_fresh {
+            self.next_fresh = index.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Marks an index whose negotiation was abandoned or never produced
+    /// on-chain evidence (for example a dropped negotiation or Bob after
+    /// `close_unfunded`) as reusable for future allocations.
+    pub fn mark_abandoned(&mut self, index: u32) {
+        self.in_use.remove(&index);
+        if !self.evidenced.contains(&index) {
+            self.reusable.insert(index);
+        }
+    }
+
+    /// Records confirmed on-chain evidence (a quorum-verified live/retained
+    /// escrow account or finalized signature history) for `index`, permanently
+    /// retiring it from reuse and advancing the recovery gap window.
+    pub fn record_on_chain_evidence(&mut self, index: u32) {
+        self.reusable.remove(&index);
+        self.in_use.remove(&index);
+        self.evidenced.insert(index);
+        self.highest_evidenced = Some(self.highest_evidenced.map_or(index, |h| h.max(index)));
+        if index >= self.next_fresh {
+            self.next_fresh = index.saturating_add(1);
+        }
+    }
 }

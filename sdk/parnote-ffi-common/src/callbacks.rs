@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Shared host callback traits bridged to `parnote-sdk-core`.
+
+use std::sync::Arc;
+
+use parnote_sdk_core::{
+    Error as CoreError, Result as CoreResult,
+    wallet::{
+        BuiltLock, CryptoNoteChainWallet, LockCheckRequest, LockReceipt, LockVerdict, OwnOutgoing, SplitAddress,
+        SweepReceipt, SweepRequest,
+    },
+};
+
+use crate::{
+    error::CommonResult,
+    types::{
+        CommonBuiltLock, CommonHttpHeader, CommonHttpResponse, CommonLockCheckRequest, CommonLockReceipt,
+        CommonLockVerdict, CommonOwnOutgoing, CommonSplitAddress, CommonSweepReceipt, CommonSweepRequest,
+    },
+};
+
+/// The 7-method target-chain wallet callback interface (`ESCROW_ED25519.md` Section 10.5).
+pub trait HostWalletCallback: Send + Sync {
+    fn get_chain_tip(&self) -> CommonResult<u64>;
+    fn is_chain_paused(&self) -> CommonResult<bool>;
+    fn get_receive_address(&self) -> CommonResult<String>;
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64>;
+    fn send_to_split_address(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<CommonLockReceipt>;
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict>;
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt>;
+}
+
+/// Optional host-wallet extensions for two-phase locking, own-history
+/// reconciliation, sweep confirmation, and `R3-C-I-1` Bob recovery lookup.
+pub trait HostWalletTwoPhaseCallback: Send + Sync {
+    fn build_split_lock(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<Option<CommonBuiltLock>>;
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt>;
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing>;
+    fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> CommonResult<Option<String>>;
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        view_key_hex: String,
+        restore_height: u64,
+    ) -> CommonResult<Vec<u64>>;
+}
+
+/// Platform secure-storage callback for the MAC-ed WAL `.head` commitment.
+pub trait HostWalHeadStore: Send + Sync {
+    fn read_head(&self, swap_id_hex: String) -> CommonResult<Option<Vec<u8>>>;
+    fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()>;
+}
+
+/// Persistent storage callback for `BurnedKeys` (`P32-C-P1-2`, `MIRROR_AND_REGISTRY.md` Section 9.1).
+pub trait HostBurnedKeysStore: Send + Sync {
+    fn load_burned_keys(&self) -> CommonResult<Option<Vec<u8>>>;
+    fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()>;
+}
+
+/// Optional external / relayer fee-payer callback for shielded swaps so
+/// `solana_main_account` is never linked to shielded swap authorities (`P32-C-P0-2`).
+pub trait HostFeePayerCallback: Send + Sync {
+    fn fee_payer_pubkey(&self) -> CommonResult<String>;
+    fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> CommonResult<Vec<u8>>;
+}
+
+/// Optional boot-time monotonic clock callback (e.g. iOS `CLOCK_UPTIME_RAW`).
+pub trait HostClockCallback: Send + Sync {
+    fn device_utc(&self) -> i64;
+    fn monotonic_ms(&self) -> u64;
+}
+
+/// Optional custom HTTP transport callback supporting both `POST` (JSON-RPC)
+/// and `GET` (signed `parnote-registry.json`, `P32-C-P2-1`).
+pub trait HostHttpTransportCallback: Send + Sync {
+    fn post(&self, url: String, headers: Vec<CommonHttpHeader>, body: Vec<u8>) -> CommonResult<CommonHttpResponse>;
+    fn get(&self, url: String, headers: Vec<CommonHttpHeader>) -> CommonResult<CommonHttpResponse>;
+}
+
+/// Bridges `HostWalletCallback` + optional `HostWalletTwoPhaseCallback` into
+/// `parnote-sdk-core`'s `CryptoNoteChainWallet`.
+pub struct CommonWalletBridge {
+    pub core: Arc<dyn HostWalletCallback>,
+    pub two_phase: Option<Arc<dyn HostWalletTwoPhaseCallback>>,
+}
+
+impl CryptoNoteChainWallet for CommonWalletBridge {
+    async fn get_chain_tip(&self) -> CoreResult<u64> {
+        self.core.get_chain_tip().map_err(CoreError::from)
+    }
+
+    async fn is_chain_paused(&self) -> CoreResult<bool> {
+        self.core.is_chain_paused().map_err(CoreError::from)
+    }
+
+    async fn get_receive_address(&self) -> CoreResult<String> {
+        self.core.get_receive_address().map_err(CoreError::from)
+    }
+
+    async fn estimate_fee(&self, amount: u64) -> CoreResult<u64> {
+        self.core.estimate_fee(amount).map_err(CoreError::from)
+    }
+
+    async fn send_to_split_address(&self, split: &SplitAddress, amount: u64) -> CoreResult<LockReceipt> {
+        self.core
+            .send_to_split_address(CommonSplitAddress::from_core(split), amount)
+            .map(LockReceipt::from)
+            .map_err(CoreError::from)
+    }
+
+    async fn check_lock_output(&self, req: &LockCheckRequest) -> CoreResult<LockVerdict> {
+        self.core
+            .check_lock_output(CommonLockCheckRequest::from_core(req))
+            .map(LockVerdict::from)
+            .map_err(CoreError::from)
+    }
+
+    async fn sweep_split_output(&self, req: &SweepRequest) -> CoreResult<SweepReceipt> {
+        self.core
+            .sweep_split_output(CommonSweepRequest::from_core(req))
+            .map(SweepReceipt::from)
+            .map_err(CoreError::from)
+    }
+
+    async fn build_split_lock(&self, split: &SplitAddress, amount: u64) -> CoreResult<Option<BuiltLock>> {
+        match &self.two_phase {
+            Some(tp) => tp
+                .build_split_lock(CommonSplitAddress::from_core(split), amount)
+                .map(|opt| opt.map(BuiltLock::from))
+                .map_err(CoreError::from),
+            None => Ok(None),
+        }
+    }
+
+    async fn relay_lock(&self, built: &BuiltLock) -> CoreResult<LockReceipt> {
+        match &self.two_phase {
+            Some(tp) => tp.relay_lock(CommonBuiltLock::from(built)).map(LockReceipt::from).map_err(CoreError::from),
+            None => Err(CoreError::Wallet("two-phase lock not supported".into())),
+        }
+    }
+
+    async fn own_outgoing_to_split(&self, split: &SplitAddress) -> CoreResult<OwnOutgoing> {
+        match &self.two_phase {
+            Some(tp) => tp
+                .own_outgoing_to_split(CommonSplitAddress::from_core(split))
+                .map(OwnOutgoing::from)
+                .map_err(CoreError::from),
+            None => Ok(OwnOutgoing::Unknown),
+        }
+    }
+
+    async fn sweep_confirmed(&self, tx_hashes: &[String], min_conf: u32) -> CoreResult<Option<String>> {
+        match &self.two_phase {
+            Some(tp) => tp.sweep_confirmed(tx_hashes.to_vec(), min_conf).map_err(CoreError::from),
+            None => Ok(None),
+        }
+    }
+}

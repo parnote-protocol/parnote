@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Typed error mapping across the `flutter_rust_bridge` boundary.
 
-use parnote_sdk_core::Error as CoreError;
+use parnote_ffi_common::error::CommonError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -36,55 +36,52 @@ pub enum ParnoteError {
     Other { message: String },
 }
 
-impl From<CoreError> for ParnoteError {
-    fn from(e: CoreError) -> Self {
+impl From<CommonError> for ParnoteError {
+    fn from(e: CommonError) -> Self {
         match e {
-            CoreError::Encoding(message) => ParnoteError::Encoding { message },
-            CoreError::Crypto(message) => ParnoteError::Crypto { message },
-            CoreError::Refused(message) => ParnoteError::Refused { message },
-            CoreError::NotYet(message) => ParnoteError::NotYet { message },
-            CoreError::Rpc(message) => ParnoteError::Rpc { message },
-            CoreError::NoEndpoint(message) => ParnoteError::NoEndpoint { message },
-            CoreError::Quorum(message) => ParnoteError::Quorum { message },
-            CoreError::Mirror(message) => ParnoteError::Mirror { message },
-            CoreError::Wal(message) => ParnoteError::Wal { message },
-            CoreError::Wallet(message) => ParnoteError::Wallet { message },
-            CoreError::Renegotiate(message) => ParnoteError::Renegotiate { message },
-            CoreError::Prover(message) => ParnoteError::Prover { message },
-            CoreError::Config(message) => ParnoteError::Config { message },
-            other => ParnoteError::Other { message: other.to_string() },
+            CommonError::Encoding { message } => ParnoteError::Encoding { message },
+            CommonError::Crypto { message } => ParnoteError::Crypto { message },
+            CommonError::Refused { message } => ParnoteError::Refused { message },
+            CommonError::NotYet { message } => ParnoteError::NotYet { message },
+            CommonError::Rpc { message } => ParnoteError::Rpc { message },
+            CommonError::NoEndpoint { message } => ParnoteError::NoEndpoint { message },
+            CommonError::Quorum { message } => ParnoteError::Quorum { message },
+            CommonError::Mirror { message } => ParnoteError::Mirror { message },
+            CommonError::Wal { message } => ParnoteError::Wal { message },
+            CommonError::Wallet { message } => ParnoteError::Wallet { message },
+            CommonError::Renegotiate { message } => ParnoteError::Renegotiate { message },
+            CommonError::Prover { message } => ParnoteError::Prover { message },
+            CommonError::Config { message } => ParnoteError::Config { message },
+            CommonError::Other { message } => ParnoteError::Other { message },
         }
     }
 }
 
-impl From<ParnoteError> for CoreError {
+impl From<ParnoteError> for CommonError {
     fn from(e: ParnoteError) -> Self {
         match e {
-            ParnoteError::Encoding { message } => CoreError::Encoding(message),
-            ParnoteError::Crypto { message } => CoreError::Crypto(message),
-            ParnoteError::Refused { message } => CoreError::Refused(message),
-            ParnoteError::NotYet { message } => CoreError::NotYet(message),
-            ParnoteError::Rpc { message } => CoreError::Rpc(message),
-            ParnoteError::NoEndpoint { message } => CoreError::NoEndpoint(message),
-            ParnoteError::Quorum { message } => CoreError::Quorum(message),
-            ParnoteError::Mirror { message } => CoreError::Mirror(message),
-            ParnoteError::Wal { message } => CoreError::Wal(message),
-            ParnoteError::Wallet { message } => CoreError::Wallet(message),
-            ParnoteError::Renegotiate { message } => CoreError::Renegotiate(message),
-            ParnoteError::Prover { message } => CoreError::Prover(message),
-            ParnoteError::Config { message } => CoreError::Config(message),
-            ParnoteError::Other { message } => CoreError::Wallet(message),
+            ParnoteError::Encoding { message } => CommonError::Encoding { message },
+            ParnoteError::Crypto { message } => CommonError::Crypto { message },
+            ParnoteError::Refused { message } => CommonError::Refused { message },
+            ParnoteError::NotYet { message } => CommonError::NotYet { message },
+            ParnoteError::Rpc { message } => CommonError::Rpc { message },
+            ParnoteError::NoEndpoint { message } => CommonError::NoEndpoint { message },
+            ParnoteError::Quorum { message } => CommonError::Quorum { message },
+            ParnoteError::Mirror { message } => CommonError::Mirror { message },
+            ParnoteError::Wal { message } => CommonError::Wal { message },
+            ParnoteError::Wallet { message } => CommonError::Wallet { message },
+            ParnoteError::Renegotiate { message } => CommonError::Renegotiate { message },
+            ParnoteError::Prover { message } => CommonError::Prover { message },
+            ParnoteError::Config { message } => CommonError::Config { message },
+            ParnoteError::Other { message } => CommonError::Other { message },
         }
     }
 }
 
 pub type FfiResult<T> = Result<T, ParnoteError>;
 
-/// Runs a closure inside `std::panic::catch_unwind` so no Rust panic can
-/// unwind across the Dart FFI boundary.
 pub(crate) fn guard_ffi<T>(f: impl FnOnce() -> FfiResult<T>) -> FfiResult<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(res) => res,
-        Err(_) => Err(ParnoteError::Other { message: "internal SDK panic caught at FFI boundary".into() }),
-    }
+    parnote_ffi_common::error::guard_ffi(f, || ParnoteError::Other {
+        message: "internal SDK panic caught at FFI boundary".into(),
+    })
 }

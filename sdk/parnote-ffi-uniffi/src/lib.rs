@@ -1,58 +1,38 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! # `parnote-ffi-uniffi`
 //!
-//! Thin, zero-business-logic UniFFI mobile FFI layer over `parnote-sdk-core`
-//! targeting Android (Kotlin/Java) and iOS (Swift) wallets.
-//!
-//! Every cryptographic primitive, wire encoder, quorum check, WAL integrity
-//! invariant, swap state transition, pin verification, and Origin Receipt rule
-//! runs inside `parnote-sdk-core`.
+//! Thin, zero-business-logic UniFFI mobile FFI layer over `parnote-ffi-common`
+//! and `parnote-sdk-core` targeting Android (Kotlin/Java) and iOS (Swift) wallets.
 
 uniffi::setup_scaffolding!();
 
 pub mod callbacks;
 pub mod client;
 pub mod error;
-mod router_actor;
 pub mod session;
-mod transport;
 pub mod types;
-mod wallet_state;
 
 pub use callbacks::{
-    CryptoNoteChainWalletCallback, CryptoNoteChainWalletTwoPhaseCallback, HttpTransportCallback,
-    MonotonicClockCallback, WalHeadStore,
+    BurnedKeysStore, CryptoNoteChainWalletCallback, CryptoNoteChainWalletTwoPhaseCallback, FeePayerCallback,
+    HttpTransportCallback, MonotonicClockCallback, WalHeadStore,
 };
 pub use client::ParnoteClient;
 pub use error::{FfiResult, ParnoteError};
 pub use session::ParnoteSwapSession;
 pub use types::*;
 
-use parnote_sdk_core::{
-    hex,
-    keys::{
-        WalletRoot, derive_bip39_mnemonic_from_external,
-        external::{ExternalRootPolicy, derivation_message, root_from_signature},
-        generate_mnemonic,
-    },
-    note::address::ShieldedAddress,
-    platform::native::OsRng,
-    rpc::validate_wss_url,
-};
-use zeroize::{Zeroize, Zeroizing};
-
-use crate::{error::guard_ffi, types::parse_pubkey};
+use crate::error::guard_ffi;
 
 /// Returns the crate version of `parnote-ffi-uniffi`.
 #[uniffi::export]
 pub fn sdk_version() -> String {
-    env!("CARGO_PKG_VERSION").into()
+    parnote_ffi_common::sdk_version()
 }
 
 /// Generates a fresh 24-word English BIP-39 mnemonic using `OsRng`.
 #[uniffi::export]
 pub fn generate_mnemonic_24() -> String {
-    generate_mnemonic(&mut OsRng)
+    parnote_ffi_common::generate_mnemonic_24()
 }
 
 /// One-way ADR-004 bridge from a canonical 32-byte external wallet secret
@@ -61,18 +41,8 @@ pub fn generate_mnemonic_24() -> String {
 #[uniffi::export]
 pub fn derive_parnote_mnemonic_from_external(chain_tag: String, external_secret_32: Vec<u8>) -> FfiResult<String> {
     guard_ffi(move || {
-        let mut raw = external_secret_32;
-        let mut secret = Zeroizing::new([0u8; 32]);
-        let valid = if raw.len() == 32 {
-            secret.copy_from_slice(&raw);
-            Ok(())
-        } else {
-            Err(ParnoteError::Encoding { message: "external_secret_32 must be 32 bytes".into() })
-        };
-        raw.zeroize();
-        valid?;
-        let mut phrase = derive_bip39_mnemonic_from_external(&chain_tag, &secret).map_err(ParnoteError::from)?;
-        Ok(std::mem::take(&mut *phrase))
+        parnote_ffi_common::derive_parnote_mnemonic_from_external(chain_tag, external_secret_32)
+            .map_err(ParnoteError::from)
     })
 }
 
@@ -85,14 +55,8 @@ pub fn derive_target_wallet_seed_from_mnemonic(
     chain_tag: String,
 ) -> FfiResult<Vec<u8>> {
     guard_ffi(move || {
-        let mut phrase = mnemonic;
-        let mut pass = passphrase;
-        let root_res = WalletRoot::from_mnemonic(&phrase, &pass);
-        phrase.zeroize();
-        pass.zeroize();
-        let root = root_res.map_err(ParnoteError::from)?;
-        let seed = root.derive_target_wallet_seed(&chain_tag).map_err(ParnoteError::from)?;
-        Ok(seed.to_vec())
+        parnote_ffi_common::derive_target_wallet_seed_from_mnemonic(mnemonic, passphrase, chain_tag)
+            .map_err(ParnoteError::from)
     })
 }
 
@@ -106,14 +70,8 @@ pub fn derive_cryptonote_spend_key_from_mnemonic(
     chain_tag: String,
 ) -> FfiResult<Vec<u8>> {
     guard_ffi(move || {
-        let mut phrase = mnemonic;
-        let mut pass = passphrase;
-        let root_res = WalletRoot::from_mnemonic(&phrase, &pass);
-        phrase.zeroize();
-        pass.zeroize();
-        let root = root_res.map_err(ParnoteError::from)?;
-        let key = root.derive_cryptonote_spend_key(&chain_tag).map_err(ParnoteError::from)?;
-        Ok(key.to_vec())
+        parnote_ffi_common::derive_cryptonote_spend_key_from_mnemonic(mnemonic, passphrase, chain_tag)
+            .map_err(ParnoteError::from)
     })
 }
 
@@ -126,15 +84,13 @@ pub fn external_signer_derivation_message(
     pool_program_id: String,
 ) -> FfiResult<Vec<u8>> {
     guard_ffi(|| {
-        let w = parse_pubkey(&wallet_pubkey)?;
-        let p = parse_pubkey(&pool_program_id)?;
-        Ok(derivation_message(&w, network.into(), &p))
+        parnote_ffi_common::external_signer_derivation_message(wallet_pubkey, network.into(), pool_program_id)
+            .map_err(ParnoteError::from)
     })
 }
 
 /// Derives a 64-byte `WalletRoot` from an external Solana wallet's Ed25519
-/// signature over `external_signer_derivation_message` (strict Ed25519 verify +
-/// scrypt passphrase stretch unless `allow_signature_only` is opted in).
+/// signature over `external_signer_derivation_message`.
 #[uniffi::export]
 pub fn derive_external_signer_root(
     wallet_pubkey: String,
@@ -145,32 +101,100 @@ pub fn derive_external_signer_root(
     allow_signature_only: bool,
 ) -> FfiResult<Vec<u8>> {
     guard_ffi(|| {
-        let w = parse_pubkey(&wallet_pubkey)?;
-        let p = parse_pubkey(&pool_program_id)?;
-        let sig: [u8; 64] = signature_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| ParnoteError::Encoding { message: "Ed25519 signature must be 64 bytes".into() })?;
-        let policy = ExternalRootPolicy { passphrase: passphrase.as_deref(), allow_signature_only };
-        let root = root_from_signature(&w, &sig, network.into(), &p, &policy).map_err(ParnoteError::from)?;
-        Ok(root.as_bytes().to_vec())
+        parnote_ffi_common::derive_external_signer_root(
+            wallet_pubkey,
+            network.into(),
+            pool_program_id,
+            signature_bytes,
+            passphrase,
+            allow_signature_only,
+        )
+        .map_err(ParnoteError::from)
     })
 }
 
-/// Decodes and validates a base58 Parnote shielded payment address (`0x50`
-/// prefix + double-SHA256 checksum + canonical BN254 `owner_pk`).
+/// First-setup deterministic signer check (`MIRROR_AND_REGISTRY.md` Section 8.1,
+/// `P32-C-P2-2`): verifies two signatures over the derivation message are
+/// byte-identical before deriving the 64-byte `WalletRoot`.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn derive_external_signer_root_checked(
+    wallet_pubkey: String,
+    network: FfiNetwork,
+    pool_program_id: String,
+    first_signature_bytes: Vec<u8>,
+    second_signature_bytes: Vec<u8>,
+    passphrase: Option<String>,
+    allow_signature_only: bool,
+) -> FfiResult<Vec<u8>> {
+    guard_ffi(|| {
+        parnote_ffi_common::derive_external_signer_root_checked(
+            wallet_pubkey,
+            network.into(),
+            pool_program_id,
+            first_signature_bytes,
+            second_signature_bytes,
+            passphrase,
+            allow_signature_only,
+        )
+        .map_err(ParnoteError::from)
+    })
+}
+
+/// Decodes and validates a base58 Parnote shielded payment address.
 #[uniffi::export]
 pub fn decode_shielded_address(address: String) -> FfiResult<FfiDecodedShieldedAddress> {
+    guard_ffi(|| parnote_ffi_common::decode_shielded_address(address).map(Into::into).map_err(ParnoteError::from))
+}
+
+/// Validates a WebSocket RPC URL against `MIRROR_AND_REGISTRY.md` Section 5.4.
+#[uniffi::export]
+pub fn validate_wss_endpoint_url(url: String, allow_private: bool) -> FfiResult<()> {
+    guard_ffi(|| parnote_ffi_common::validate_wss_endpoint_url(url, allow_private).map_err(ParnoteError::from))
+}
+
+/// Validates a CryptoNote `SplitAddress` against its view key and optional spend
+/// key (`ESCROW_ED25519.md` Section 9.5, `P32-C-P2-4`).
+#[uniffi::export]
+pub fn check_split_address(
+    split: FfiSplitAddress,
+    view_key_hex: String,
+    spend_key_hex: Option<String>,
+) -> FfiResult<()> {
     guard_ffi(|| {
-        let a = ShieldedAddress::decode(&address).map_err(ParnoteError::from)?;
-        Ok(FfiDecodedShieldedAddress { owner_pk_hex: hex::encode(&a.owner_pk), view_pub_hex: hex::encode(&a.view_pub) })
+        parnote_ffi_common::check_split_address(split.into(), view_key_hex, spend_key_hex).map_err(ParnoteError::from)
     })
 }
 
-/// Validates a WebSocket RPC URL against `MIRROR_AND_REGISTRY.md` Section 5.4
-/// (`wss://` to public host, or `ws(s)://` to `.onion`, or private when
-/// `allow_private` is true).
+/// Evaluates the full `ESCROW_ED25519.md` Section 10.2 lock predicate (including
+/// `R3-F-P2-03` RingCT v2 wire amount verification) inside `parnote-sdk-core`
+/// (`P32-C-P2-4`).
 #[uniffi::export]
-pub fn validate_wss_endpoint_url(url: String, allow_private: bool) -> FfiResult<()> {
-    guard_ffi(|| validate_wss_url(&url, allow_private).map_err(ParnoteError::from))
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_lock_verdict(
+    incoming_transfers_json: String,
+    daemon_txs_json: String,
+    split: FfiSplitAddress,
+    view_key_hex: String,
+    asset_type: String,
+    target_amount: u64,
+    target_min_conf: u32,
+    bound_tx_hash: Option<String>,
+    bound_output_key: Option<String>,
+) -> FfiResult<FfiLockVerdict> {
+    guard_ffi(|| {
+        parnote_ffi_common::evaluate_lock_verdict(
+            incoming_transfers_json,
+            daemon_txs_json,
+            split.into(),
+            view_key_hex,
+            asset_type,
+            target_amount,
+            target_min_conf,
+            bound_tx_hash,
+            bound_output_key,
+        )
+        .map(Into::into)
+        .map_err(ParnoteError::from)
+    })
 }
