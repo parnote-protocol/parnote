@@ -305,4 +305,241 @@ fn wal_rejects_mid_file_corruption_rollback_and_oversized_records() {
     assert!(w2.storage().durable.is_empty());
     // Another swap's or adapter's log is refused by its header.
     assert!(W::open(good.clone(), key, [7u8; 32]).is_err());
+    // R2-N-P2-04: deleting the `.head` commitment on a non-empty WAL (`seq > 1`) fails closed.
+    let mut no_head = good.clone();
+    no_head.head = None;
+    assert!(W::open(no_head, key, id).is_err(), "missing .head on non-empty WAL fails closed");
+    // R2-F-P1-03: base64 `TargetLockBuilt` with multi-input `tx_metadata` > 64 KiB fits within MAX_FRAME (512 KiB).
+    let (mut w_big, _) = W::open(MemWal::with_head(), key, id).unwrap();
+    let big_meta = vec![0xABu8; 100 * 1024];
+    let big_rec = WalRecord::TargetLockBuilt {
+        tx_hash: "biglock".into(),
+        tx_metadata_b64: parnote_sdk_core::rpc::quorum::base64_encode(&big_meta),
+    };
+    w_big.append(&big_rec, &mut rng).unwrap();
+    let (_, recs) = W::open(w_big.storage().clone(), key, id).unwrap();
+    assert_eq!(recs, vec![big_rec]);
+}
+
+/// R2-C-P2-4 / R2-N-P2-04: a `sync()` or `write_head()` failure rolls back
+/// the partial append and poisons the in-memory `SwapWal` handle so a retry
+/// cannot append duplicate sequence frames and corrupt the WAL.
+#[test]
+fn wal_append_rolls_back_and_poisons_on_sync_or_head_failure() {
+    use parnote_sdk_core::{
+        Error,
+        platform::WalStorage,
+        swap::{SwapWal, WalRecord},
+    };
+    #[derive(Clone, Debug, Default)]
+    struct FaultWal {
+        data: Vec<u8>,
+        head: Option<Vec<u8>>,
+        fail_sync: bool,
+        fail_head: bool,
+    }
+    impl WalStorage for FaultWal {
+        fn append(&mut self, bytes: &[u8]) -> parnote_sdk_core::Result<()> {
+            self.data.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn sync(&mut self) -> parnote_sdk_core::Result<()> {
+            if self.fail_sync {
+                return Err(Error::Wal("injected ENOSPC".into()));
+            }
+            Ok(())
+        }
+        fn read_all(&self) -> parnote_sdk_core::Result<Vec<u8>> {
+            Ok(self.data.clone())
+        }
+        fn truncate_to(&mut self, len: usize) -> parnote_sdk_core::Result<()> {
+            self.data.truncate(len);
+            Ok(())
+        }
+        fn supports_head(&self) -> bool {
+            true
+        }
+        fn read_head(&self) -> parnote_sdk_core::Result<Option<Vec<u8>>> {
+            Ok(self.head.clone())
+        }
+        fn write_head(&mut self, head: &[u8]) -> parnote_sdk_core::Result<()> {
+            if self.fail_head {
+                return Err(Error::Wal("injected head I/O error".into()));
+            }
+            self.head = Some(head.to_vec());
+            Ok(())
+        }
+    }
+    type W = SwapWal<FaultWal, WalRecord>;
+    let mut rng = TestRng::new("fault-wal");
+    let (key, id) = ([5u8; 32], [6u8; 32]);
+    let (mut w, _) = W::open(FaultWal::default(), key, id).unwrap();
+    w.append(&WalRecord::LocalAborted, &mut rng).unwrap();
+    let len_after_one = w.storage().data.len();
+
+    // Inject sync failure: rolls back bytes to `good_len` and poisons the handle.
+    w.storage_mut().fail_sync = true;
+    assert!(w.append(&WalRecord::CloseCosigned, &mut rng).is_err());
+    assert_eq!(w.storage().data.len(), len_after_one, "failed sync rolled back to good_len");
+    w.storage_mut().fail_sync = false;
+    assert!(w.append(&WalRecord::CloseCosigned, &mut rng).is_err(), "poisoned handle refuses retry");
+    // Reopening from storage succeeds cleanly with the first durable record intact.
+    let (mut w2, recs) = W::open(w.storage().clone(), key, id).unwrap();
+    assert_eq!(recs, vec![WalRecord::LocalAborted]);
+
+    // Inject head write failure: poisons the handle; reopen reconciles the 1-frame-ahead WAL.
+    w2.storage_mut().fail_head = true;
+    assert!(w2.append(&WalRecord::CloseCosigned, &mut rng).is_err());
+    w2.storage_mut().fail_head = false;
+    assert!(w2.append(&WalRecord::LocalAborted, &mut rng).is_err(), "poisoned after head failure");
+    let (_, recs2) = W::open(w2.storage().clone(), key, id).unwrap();
+    assert_eq!(recs2, vec![WalRecord::LocalAborted, WalRecord::CloseCosigned]);
+}
+
+/// R2-N-P2-04: `FileWal::open_with_head_path` stores the head commitment in an
+/// independent path so restoring a backup of the WAL directory alone is caught.
+#[cfg(feature = "native")]
+#[test]
+fn file_wal_separate_head_path_catches_directory_restore() {
+    use parnote_sdk_core::{
+        platform::native::FileWal,
+        swap::{SwapWal, WalRecord},
+    };
+    let dir = std::env::temp_dir().join(format!("parnote-wal-sep-head-{}", std::process::id()));
+    let head_dir = std::env::temp_dir().join(format!("parnote-wal-keychain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&head_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&head_dir).unwrap();
+    let wal_path = dir.join("swap.wal");
+    let head_path = head_dir.join("swap.head");
+    let mut rng = TestRng::new("sep-head");
+    let (key, id) = ([5u8; 32], [6u8; 32]);
+    type W = SwapWal<FileWal, WalRecord>;
+    {
+        let (mut w, _) = W::open(FileWal::open_with_head_path(&wal_path, &head_path).unwrap(), key, id).unwrap();
+        w.append(&WalRecord::LocalAborted, &mut rng).unwrap();
+    }
+    let backup = std::fs::read(&wal_path).unwrap();
+    {
+        let (mut w, _) = W::open(FileWal::open_with_head_path(&wal_path, &head_path).unwrap(), key, id).unwrap();
+        w.append(&WalRecord::CloseCosigned, &mut rng).unwrap();
+    }
+    // Restoring the WAL directory alone leaves the separate head ahead -> rollback caught!
+    std::fs::write(&wal_path, &backup).unwrap();
+    assert!(W::open(FileWal::open_with_head_path(&wal_path, &head_path).unwrap(), key, id).is_err());
+    // Deleting the head file on a non-empty WAL also fails closed.
+    std::fs::remove_file(&head_path).unwrap();
+    assert!(W::open(FileWal::open_with_head_path(&wal_path, &head_path).unwrap(), key, id).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&head_dir).unwrap();
+}
+
+/// R2-N-P2-10: `VerifiedPins`-gated constructors bind `EscrowDeployment`,
+/// `PoolAccounts`, `SessionParams`, and `SwapSession::create_verified` to the
+/// on-chain verified pins.
+#[cfg(feature = "devnet")]
+#[test]
+fn verified_pins_gate_deployment_pool_and_session() {
+    use parnote_sdk_core::{
+        pins::{Pins, ProgramPin},
+        platform::MemWal,
+        pool::PoolAccounts,
+        rpc::quorum::base64_encode,
+        swap::{Role, SessionParams, SwapSession},
+    };
+    let pool_id = Pubkey([0x11; 32]);
+    let pool_pd = Pubkey([0x12; 32]);
+    let esc_id = Pubkey([0x21; 32]);
+    let esc_pd = Pubkey([0x22; 32]);
+    let pool_elf = b"\x7fELF pool bytes\0\0\0\0".to_vec();
+    let esc_elf = b"\x7fELF escrow bytes\0\0".to_vec();
+    let make_prog = |pd: &Pubkey| {
+        let mut d = 2u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&pd.0);
+        d
+    };
+    let make_pd = |elf: &[u8]| {
+        let mut d = 3u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&100u64.to_le_bytes());
+        d.push(0); // --final
+        d.extend_from_slice(&[0u8; 32]);
+        d.extend_from_slice(elf);
+        d.extend_from_slice(&[0u8; 32]);
+        d
+    };
+    struct PinNet {
+        accts: std::collections::BTreeMap<Pubkey, Vec<u8>>,
+    }
+    impl HttpTransport for &PinNet {
+        async fn post(&self, _url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            let k = Pubkey::from_base58(v["params"][0][0].as_str().unwrap()).unwrap();
+            let loader = well_known::bpf_loader_upgradeable().to_base58();
+            let val = self
+                .accts
+                .get(&k)
+                .map(|d| json!({"data": [base64_encode(d), "base64"], "owner": loader, "lamports": 1_000_000}))
+                .unwrap_or(Value::Null);
+            Ok(HttpResponse {
+                status: 200,
+                retry_after_s: None,
+                body: serde_json::to_vec(
+                    &json!({"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": 100}, "value": [val]}}),
+                )
+                .unwrap(),
+            })
+        }
+    }
+    let mut accts = std::collections::BTreeMap::new();
+    accts.insert(pool_id, make_prog(&pool_pd));
+    accts.insert(pool_pd, make_pd(&pool_elf));
+    accts.insert(esc_id, make_prog(&esc_pd));
+    accts.insert(esc_pd, make_pd(&esc_elf));
+    let net = PinNet { accts };
+    let router = Router::new(
+        &net,
+        ManualClock::new(0),
+        vec![
+            Endpoint::new("https://a.op1.example", "op1", Caps::parse(&["quorum"]).unwrap(), 100),
+            Endpoint::new("https://b.op2.example2", "op2", Caps::parse(&["quorum"]).unwrap(), 100),
+        ],
+        RouterConfig::default(),
+    )
+    .unwrap();
+    let pool_pin = ProgramPin {
+        program_id: pool_id,
+        elf_len: pool_elf.len() as u32,
+        elf_sha256: Sha256::digest(&pool_elf).into(),
+    };
+    let esc_pin =
+        ProgramPin { program_id: esc_id, elf_len: esc_elf.len() as u32, elf_sha256: Sha256::digest(&esc_elf).into() };
+    let esc_dep = EscrowDeployment::new(esc_id, 0, Pubkey([0; 32])).unwrap();
+    let pins = Pins::devnet_override(pool_pin, esc_pin, esc_dep).unwrap();
+    let verified = block_on(router.verify_pins(&pins)).unwrap();
+    assert_eq!(EscrowDeployment::from_verified(&verified).unwrap(), esc_dep);
+    assert_eq!(PoolAccounts::from_verified(&verified, Pubkey([9; 32])).program_id, pool_id);
+    let params =
+        SessionParams::from_verified(&verified, "dest".into(), Pubkey([3; 32]), escrow::T0Profile::Standard).unwrap();
+    assert_eq!(params.deployment, esc_dep);
+    // Mismatched deployment is refused by `create_verified`.
+    let mut wrong = params.clone();
+    wrong.deployment = EscrowDeployment::new(Pubkey([0x99; 32]), 0, Pubkey([0; 32])).unwrap();
+    let root = WalletRoot::from_bytes([0x44; 64]);
+    let mut rng = TestRng::new("verified-session");
+    assert!(
+        SwapSession::create_verified(
+            MemWal::default(),
+            *root.wal_key(),
+            Role::Bob,
+            terms(),
+            0,
+            None,
+            &root.swap_seed(),
+            &verified,
+            &wrong,
+            &mut rng
+        )
+        .is_err()
+    );
 }

@@ -6,6 +6,7 @@
 //! `block_height` across a reorg). Every missing field rejects.
 
 use alloc::{
+    collections::BTreeMap,
     string::{String, ToString},
     vec::Vec,
 };
@@ -99,7 +100,10 @@ pub fn is_pending_lock(f: &OutputFacts, asset: &str, target_amount: u64) -> bool
         && f.unlock_time == Some(0)
         && f.wire_key_matches == 1
         && f.wire_asset_type.as_deref() == Some(asset)
+        && f.wallet_asset_type.as_deref() == Some(asset)
         && f.amount.is_some_and(|a| a >= target_amount)
+        && f.wallet_subaddr_index == Some((0, 0))
+        && f.wallet_frozen == Some(false)
         && f.outputs_to_split_in_tx == 1
         && f.extra_ok
 }
@@ -180,6 +184,13 @@ pub fn collect_facts(incoming: &[Value], daemon_txs: &[Value]) -> Result<Vec<Out
 }
 
 /// The verdict over every candidate output (a bound `(tx_hash, key)` restricts the set).
+///
+/// Groups outputs per `tx_hash` first so unrelated 1-unit dust or malformed
+/// transactions (`amount < target_amount`, wrong asset, bad `tx_extra`, or
+/// multiple outputs in one tx) cannot grief a valid lock into `Rejected`.
+/// Rejects if `>= 2` distinct *qualifying* (`>= target_amount`, single-output,
+/// valid asset/extra/unlock_time) transactions pay the split address (double-lock
+/// protection), or if zero qualifying transactions exist alongside junk.
 pub fn verdict(
     facts: &[OutputFacts],
     asset: &str,
@@ -192,29 +203,44 @@ pub fn verdict(
     if cands.is_empty() {
         return LockVerdict::NotFound;
     }
-    // Several distinct transactions paying the split address is the
-    // signature of a double lock (or of a griefing payment): never confirm.
-    let mut txs: Vec<&str> = cands.iter().map(|f| f.tx_hash.as_str()).collect();
-    txs.sort_unstable();
-    txs.dedup();
-    if bound.is_none() && txs.len() > 1 {
-        return LockVerdict::Rejected {
-            reasons: alloc::vec![alloc::format!("{} distinct transactions pay the split address", txs.len())],
-        };
-    }
-    let mut reasons = Vec::new();
+    let mut by_tx: BTreeMap<&str, Vec<&OutputFacts>> = BTreeMap::new();
     for f in &cands {
+        by_tx.entry(f.tx_hash.as_str()).or_default().push(f);
+    }
+    let mut confirmed: Vec<&OutputFacts> = Vec::new();
+    let mut pending: Vec<&OutputFacts> = Vec::new();
+    let mut reasons = Vec::new();
+    for (tx_hash, group) in &by_tx {
+        if group.len() != 1 {
+            reasons.push(alloc::format!("{tx_hash}: {} outputs to the split address in this tx", group.len()));
+            continue;
+        }
+        let f = group[0];
         let fl = failures(f, asset, target_amount, min_conf);
         if fl.is_empty() {
-            return LockVerdict::Confirmed {
-                tx_hash: f.tx_hash.clone(),
-                output_key: f.output_key.clone(),
-                amount: f.amount.unwrap_or(0),
-            };
+            confirmed.push(f);
+        } else if is_pending_lock(f, asset, target_amount) {
+            pending.push(f);
+        } else {
+            reasons.push(alloc::format!("{tx_hash}: {}", fl.join("; ")));
         }
-        reasons.push(alloc::format!("{}: {}", f.tx_hash, fl.join("; ")));
     }
-    if let Some(p) = cands.iter().find(|f| is_pending_lock(f, asset, target_amount)) {
+    let qualifying_count = confirmed.len() + pending.len();
+    if bound.is_none() && qualifying_count > 1 {
+        return LockVerdict::Rejected {
+            reasons: alloc::vec![alloc::format!(
+                "{qualifying_count} distinct qualifying transactions pay the split address"
+            )],
+        };
+    }
+    if let Some(f) = confirmed.first() {
+        return LockVerdict::Confirmed {
+            tx_hash: f.tx_hash.clone(),
+            output_key: f.output_key.clone(),
+            amount: f.amount.unwrap_or(0),
+        };
+    }
+    if let Some(p) = pending.first() {
         return LockVerdict::Pending { tx_hash: p.tx_hash.clone(), confirmations: p.daemon_confirmations.unwrap_or(0) };
     }
     LockVerdict::Rejected { reasons }

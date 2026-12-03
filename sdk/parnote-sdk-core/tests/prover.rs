@@ -167,7 +167,7 @@ fn native_proof_from_sdk_witness_verifies() {
     assert!(CircomWitnessCalc::new_pinned(vec![0u8; 10], &pins::DEVNET_WCD_SHA256).is_err(), "unpinned graph refused");
     let (w, _, _) = withdrawal();
     let t = std::time::Instant::now();
-    let wit = wgen.generate(&w.to_circom_json()).unwrap();
+    let mut wit = wgen.generate(&w.to_circom_json()).unwrap();
     let wit_ms = t.elapsed().as_millis();
     assert_eq!(wit.len(), prover.n_vars());
     let t = std::time::Instant::now();
@@ -186,6 +186,10 @@ fn native_proof_from_sdk_witness_verifies() {
     let mut wrong = w.publics;
     wrong[6] = [0; 32];
     assert!(prover.prove(&wit, &wrong, &mut rand_core::OsRng).is_err());
+    // R2-N-P2-08 / R2-C-I-3: prove_and_wipe verifies and zeroes every witness wire in place.
+    let proof2 = prover.prove_and_wipe(&mut wit, &w.publics, &mut rand_core::OsRng).unwrap();
+    assert!(prover.verify_128(&proof2, &w.publics).unwrap());
+    assert!(wit.iter().all(|f| *f == ark_bn254::Fr::from(0u64)), "witness wires zeroized");
     println!(
         "key load {load_ms} ms, witness {wit_ms} ms, prove {prove_ms} ms, proof {}",
         parnote_sdk_core::hex::encode(&proof)

@@ -194,18 +194,20 @@ pub struct AccObservation {
     pub next_leaf_index: u64,
 }
 
-/// Parses quorum legs of `getMultipleAccounts([pool_state])`.
+/// Parses quorum legs of `getMultipleAccounts([pool_state])`, skipping any
+/// single malformed leg so one hostile or broken operator never vetoes the
+/// agreeing quorum.
 pub fn observations_from_legs(legs: &[QuorumLeg], pool_program: &Pubkey) -> Result<Vec<AccObservation>> {
-    legs.iter()
-        .map(|l| {
-            let slot = l.result["context"]["slot"].as_u64().ok_or_else(|| err!(Rpc, "no context slot"))?;
-            let (data, owner, _) = crate::rpc::quorum::decode_account(&l.result["value"][0])?
-                .ok_or_else(|| err!(Rpc, "PoolState missing"))?;
+    let out: Vec<AccObservation> = legs
+        .iter()
+        .filter_map(|l| {
+            let slot = l.result.get("context")?.get("slot")?.as_u64()?;
+            let (data, owner, _) = crate::rpc::quorum::decode_account(&l.result["value"][0]).ok()??;
             if owner != *pool_program || data.len() != POOL_STATE_LEN {
-                return Err(err!(Rpc, "PoolState owner or size mismatch"));
+                return None;
             }
-            let s = PoolState::decode(&data)?;
-            Ok(AccObservation {
+            let s = PoolState::decode(&data).ok()?;
+            Some(AccObservation {
                 operator_id: l.operator_id.clone(),
                 url: l.url.clone(),
                 slot,
@@ -213,7 +215,11 @@ pub fn observations_from_legs(legs: &[QuorumLeg], pool_program: &Pubkey) -> Resu
                 next_leaf_index: s.next_leaf_index,
             })
         })
-        .collect()
+        .collect();
+    if out.is_empty() && !legs.is_empty() {
+        return Err(err!(Rpc, "no valid PoolState observation in quorum legs"));
+    }
+    Ok(out)
 }
 
 /// How much of the replayed history the observations authenticate.
@@ -228,52 +234,71 @@ pub enum Verified {
     Prefix(usize),
 }
 
-/// Verifies replayed `records` (starting from `start`) against observations.
+/// Verifies replayed `records` (starting from `start`) against observations,
+/// harmonizing `MIRROR_AND_REGISTRY.md` Section 4.3 item 3 with Section 5.4:
 ///
-/// - An observation matching no replayed accumulator at or before the last
-///   replayed slot (`start.last_slot` for an empty tail) fails closed: a
-///   missed or forged event, including a forged chunk head.
-/// - An observation matching accumulator `k` supports every prefix `<= k`.
-///   `Head` needs `>= 2` distinct operators and hosts at the head; `Prefix(p)`
-///   is the largest `p` supported by `>= 2` distinct operators and hosts.
+/// - `Head` needs `>= 2` distinct operators and hosts at the final accumulator;
+///   `Prefix(p)` is the largest `p < n` supported by `>= 2` distinct operators
+///   and hosts. One hostile or lagging leg never vetoes an agreeing quorum.
+/// - `Err(Error::Mirror)` is raised when `>= 2` distinct-operator, distinct-host
+///   observations contradict the replayed history at or before `last_slot` (the
+///   slot of the last replayed record, or `start.last_slot` for an empty tail),
+///   OR when no `>= 2` diverse prefix is supported and contradicting
+///   observations tie or outnumber matching ones.
 pub fn verify_head(start: &ReplayHead, records: &[SyncRecord], obs: &[AccObservation]) -> Result<Verified> {
+    verify_head_at(start, records, obs, 0)
+}
+
+fn verify_head_at(
+    start: &ReplayHead,
+    records: &[SyncRecord],
+    obs: &[AccObservation],
+    covered_slot: u64,
+) -> Result<Verified> {
     let mut accs = Vec::with_capacity(records.len() + 1);
     accs.push(start.acc);
     for r in records {
         accs.push(r.acc_after);
     }
     let n = records.len();
-    let last_slot = records.last().map_or(start.last_slot, |r| r.slot);
+    let last_slot = records.last().map_or(start.last_slot, |r| r.slot).max(covered_slot);
     let mut matched: Vec<(usize, &AccObservation)> = Vec::new();
+    let mut contradicting: Vec<&AccObservation> = Vec::new();
     for o in obs {
         match accs.iter().rposition(|a| *a == o.acc) {
             Some(p) => matched.push((p, o)),
             None => {
                 // Ahead of our tail is only possible for a later slot.
                 if o.slot <= last_slot {
-                    return Err(err!(Mirror, "operator {} accumulator matches no replayed prefix", o.operator_id));
+                    contradicting.push(o);
                 }
             }
         }
     }
-    let supported = |p: usize| -> bool {
-        let ops: BTreeSet<&str> =
-            matched.iter().filter(|(k, _)| *k >= p).map(|(_, o)| o.operator_id.as_str()).collect();
-        let hosts: BTreeSet<String> =
-            matched.iter().filter(|(k, _)| *k >= p).filter_map(|(_, o)| host_key(&o.url).ok()).collect();
-        ops.len() >= SDK_QUORUM_MIN && hosts.len() >= SDK_QUORUM_MIN
+    let diverse_count = |list: &[&AccObservation]| -> usize {
+        let ops: BTreeSet<&str> = list.iter().map(|o| o.operator_id.as_str()).collect();
+        let hosts: BTreeSet<String> = list.iter().filter_map(|o| host_key(&o.url).ok()).collect();
+        ops.len().min(hosts.len())
     };
-    let at_head = |p: usize| -> bool {
-        let ops: BTreeSet<&str> =
-            matched.iter().filter(|(k, _)| *k == p).map(|(_, o)| o.operator_id.as_str()).collect();
-        let hosts: BTreeSet<String> =
-            matched.iter().filter(|(k, _)| *k == p).filter_map(|(_, o)| host_key(&o.url).ok()).collect();
-        ops.len() >= SDK_QUORUM_MIN && hosts.len() >= SDK_QUORUM_MIN
-    };
-    if at_head(n) {
+    let contra_n = diverse_count(&contradicting);
+    if contra_n >= SDK_QUORUM_MIN {
+        return Err(err!(Mirror, "{contra_n} distinct operators report an accumulator matching no replayed prefix"));
+    }
+    let matched_at =
+        |p: usize| -> Vec<&AccObservation> { matched.iter().filter(|(k, _)| *k == p).map(|(_, o)| *o).collect() };
+    let matched_ge =
+        |p: usize| -> Vec<&AccObservation> { matched.iter().filter(|(k, _)| *k >= p).map(|(_, o)| *o).collect() };
+    if diverse_count(&matched_at(n)) >= SDK_QUORUM_MIN {
         return Ok(Verified::Head);
     }
-    Ok(Verified::Prefix((0..n).rev().find(|p| supported(*p)).unwrap_or(0)))
+    if let Some(p) = (0..n).rev().find(|&p| diverse_count(&matched_ge(p)) >= SDK_QUORUM_MIN) {
+        return Ok(Verified::Prefix(p));
+    }
+    let matched_n = diverse_count(&matched_ge(0));
+    if contra_n > 0 && contra_n >= matched_n {
+        return Err(err!(Mirror, "operator {} accumulator matches no replayed prefix", contradicting[0].operator_id));
+    }
+    Ok(Verified::Prefix(0))
 }
 
 impl<T: HttpTransport, C: Clock> Router<T, C> {
@@ -287,12 +312,20 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         observations_from_legs(&legs, pool_program)
     }
 
-    /// The successful tail signatures after `until_signature`, oldest first.
-    pub async fn tail_signatures(&self, pool_state: &Pubkey, until_signature: Option<&str>) -> Result<Vec<String>> {
+    async fn tail_signatures_tracked(
+        &self,
+        pool_state: &Pubkey,
+        until_signature: Option<&str>,
+        skip_registry: bool,
+    ) -> Result<(Vec<(String, u64)>, BTreeSet<usize>)> {
         let mut sigs: Vec<(String, u64, bool)> = Vec::new();
+        let mut eps: BTreeSet<usize> = BTreeSet::new();
         let mut before: Option<String> = None;
         loop {
-            let page = self.signatures_for_address(pool_state, before.as_deref(), until_signature, 1000).await?;
+            let (page, ep_idx) = self
+                .signatures_for_address_tracked(pool_state, before.as_deref(), until_signature, 1000, skip_registry)
+                .await?;
+            eps.insert(ep_idx);
             let n = page.len();
             before = page.last().map(|p| p.0.clone());
             sigs.extend(page);
@@ -301,7 +334,14 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             }
         }
         sigs.reverse();
-        Ok(sigs.into_iter().filter(|s| s.2).map(|s| s.0).collect())
+        Ok((sigs.into_iter().filter(|s| s.2).map(|s| (s.0, s.1)).collect(), eps))
+    }
+
+    /// The successful tail signatures after `until_signature`, oldest first.
+    pub async fn tail_signatures(&self, pool_state: &Pubkey, until_signature: Option<&str>) -> Result<Vec<String>> {
+        self.tail_signatures_tracked(pool_state, until_signature, false)
+            .await
+            .map(|(s, _)| s.into_iter().map(|(sig, _)| sig).collect())
     }
 
     /// Streams the tail one verified transaction at a time (bounded memory).
@@ -327,9 +367,13 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
 
     /// Tail sync end to end: stream the finalized tail after
     /// `until_signature`, replay it from `start`, and verify the result
-    /// against fresh two-operator accumulator observations. On an accumulator
-    /// mismatch every cached tail transaction is evicted (a poisoned
-    /// single-endpoint answer must not survive) and the sync is retried once.
+    /// against fresh two-operator accumulator observations.
+    ///
+    /// Transactions are cached only after `parse_transacts` and `verify_head`
+    /// succeed. On a tampered `meta` or accumulator mismatch (`Error::Mirror`,
+    /// `Error::Rpc`, `Error::Encoding`), the serving bulk endpoint's circuit
+    /// breaker is tripped immediately, cached tail entries are evicted, and
+    /// subsequent passes prefer non-registry bulk endpoints (up to 4 passes).
     pub async fn sync_tail(
         &self,
         pool_program: &Pubkey,
@@ -338,25 +382,70 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         until_signature: Option<&str>,
     ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
         let mut last_err = None;
-        for _ in 0..2 {
-            let sigs = self.tail_signatures(pool_state, until_signature).await?;
+        for pass in 0..4u32 {
+            // Prefer user-configured non-registry bulk endpoints on retry passes
+            // when any non-registry bulk endpoint is available.
+            let skip_registry = pass > 0 && !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty();
+            let (sigs, sig_eps) = match self.tail_signatures_tracked(pool_state, until_signature, skip_registry).await {
+                Ok(v) => v,
+                Err(e @ (crate::Error::Rpc(_) | crate::Error::Encoding(_))) => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut tx_eps: BTreeSet<usize> = BTreeSet::new();
+            let mut fetched: Vec<(String, Value)> = Vec::new();
+            let covered_slot = sigs.iter().map(|(_, sl)| *sl).max().unwrap_or(start.last_slot);
             let attempt = async {
                 let mut head = *start;
                 let mut records = Vec::new();
-                for s in &sigs {
-                    let v = self.finalized_transaction(s).await?;
+                for (s, sig_slot) in &sigs {
+                    let (v, ep_opt) = self.fetch_finalized_transaction(s, skip_registry, false).await?;
+                    if let Some(ep) = ep_opt {
+                        tx_eps.insert(ep);
+                    }
+                    if v.is_null() {
+                        return Err(err!(Mirror, "finalized transaction {s} missing from bulk node"));
+                    }
+                    if !v.pointer("/meta/err").is_none_or(Value::is_null) {
+                        return Err(err!(
+                            Mirror,
+                            "finalized transaction {s} reports meta.err despite err=null signature"
+                        ));
+                    }
                     let (slot, sig, found) = parse_transacts(&v, pool_program)?;
+                    if slot != *sig_slot {
+                        return Err(err!(Mirror, "finalized transaction {s} slot {slot} != signature slot {sig_slot}"));
+                    }
                     records.extend(records_from(&mut head, slot, sig, &found)?);
+                    if ep_opt.is_some() {
+                        fetched.push((s.clone(), v));
+                    }
                 }
                 let obs = self.accumulator_observations(pool_program, pool_state).await?;
-                let verified = verify_head(start, &records, &obs)?;
+                let verified = verify_head_at(start, &records, &obs, covered_slot)?;
                 Ok::<_, crate::Error>((head, records, verified))
             }
             .await;
             match attempt {
-                Ok(r) => return Ok(r),
-                Err(e @ crate::Error::Mirror(_)) => {
-                    self.evict_tail(&sigs);
+                Ok(r) => {
+                    for (s, v) in fetched {
+                        self.cache_put(Self::tx_cache_key(&s), v);
+                    }
+                    return Ok(r);
+                }
+                Err(e @ (crate::Error::Mirror(_) | crate::Error::Rpc(_) | crate::Error::Encoding(_))) => {
+                    for ep in tx_eps {
+                        self.penalize_endpoint(ep);
+                    }
+                    if matches!(e, crate::Error::Mirror(_)) {
+                        for ep in sig_eps {
+                            self.penalize_endpoint(ep);
+                        }
+                    }
+                    let sig_only: Vec<String> = sigs.into_iter().map(|(s, _)| s).collect();
+                    self.evict_tail(&sig_only);
                     last_err = Some(e);
                 }
                 Err(e) => return Err(e),

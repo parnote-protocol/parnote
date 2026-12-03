@@ -277,19 +277,23 @@ fn immutable_answers_are_cached_with_rent_ttl() {
     assert!(r.evict_transaction(&sig));
     block_on(r.finalized_transaction(&sig)).unwrap();
     assert_eq!(m.methods().iter().filter(|x| x.1 == "getTransaction").count(), 2);
-    // A lying endpoint that answers with another transaction is refused and never cached.
+    // A lying endpoint that answers with another transaction is refused, penalized, and never cached.
     m.on("https://a.example", move |method, _| match method {
         "getTransaction" => ok(tx_result(&other_wire)),
         _ => ok(json!(null)),
     });
     let (_, sig3) = signed_tx(3);
     assert!(block_on(r.finalized_transaction(&sig3)).is_err());
+    // Breaker tripped immediately on dishonesty: advance past cooldown to prove nothing was cached.
+    assert!(matches!(block_on(r.finalized_transaction(&sig3)), Err(Error::NoEndpoint(_))));
+    r.clock().advance(20);
     assert!(block_on(r.finalized_transaction(&sig3)).is_err());
     assert_eq!(
         m.methods().iter().filter(|x| x.1 == "getTransaction").count(),
         4,
         "nothing cached for a refused answer"
     );
+    r.clock().advance(40);
     m.on("https://a.example", |method, _| match method {
         "getMinimumBalanceForRentExemption" => ok(json!(650_240)),
         "getEpochInfo" => ok(json!({"epoch": 900})),
@@ -423,9 +427,29 @@ fn host_key_bypass_matrix() {
     assert_ne!(k("https://x.co.uk"), k("https://y.co.uk"));
     assert_eq!(k("https://a.shop.co.uk"), k("https://b.shop.co.uk"));
     assert_ne!(k("https://a.workers.dev"), k("https://b.workers.dev"));
-    // Onion services keep their full name.
+    // R2-N-P2-07: Onion subdomains collapse to `<id>.onion` so one hidden service cannot Sybil host diversity.
     let onion = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz234567.onion";
-    assert_eq!(k(&format!("http://rpc.{onion}")), format!("rpc.{onion}"));
+    let onion2 = "zyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcba234567.onion";
+    assert_eq!(k(&format!("http://rpc.{onion}")), onion);
+    assert_eq!(k(&format!("http://a.{onion}")), k(&format!("http://b.{onion}")));
+    assert_ne!(k(&format!("http://{onion}")), k(&format!("http://{onion2}")));
+    assert!(host_key("http://onion").is_err(), "bare .onion rejected");
+    // R2-N-P2-07 / R2-C-I-2: `Router::new` validates `Endpoint.wss_url`.
+    let m_wss = Mock::new();
+    for bad_wss in [
+        "ws://rpc.example.com",
+        "https://rpc.example.com",
+        "wss://127.0.0.1:8900",
+        "wss://10.0.0.1:8900",
+        "wss://user:pass@rpc.example.com",
+    ] {
+        let mut e = ep("https://rpc.example.com", "op", &["wss"], 10);
+        e.wss_url = Some(bad_wss.into());
+        assert!(Router::new(&m_wss, ManualClock::new(0), vec![e], RouterConfig::default()).is_err(), "{bad_wss}");
+    }
+    let mut good_wss = ep("https://rpc.example.com", "op", &["wss"], 10);
+    good_wss.wss_url = Some("wss://rpc.example.com".into());
+    assert!(Router::new(&m_wss, ManualClock::new(0), vec![good_wss], RouterConfig::default()).is_ok());
     // The URL policy: https to public hosts only, unless devnet.
     use parnote_sdk_core::rpc::validate_endpoint_url as v;
     assert!(v("https://rpc.example.com", false).is_ok());
@@ -724,4 +748,338 @@ fn maker_announcement_invariants_and_rollback() {
     }
     let long = MakerAnnouncement { endpoints: vec!["https://e.example".into(); 256], ..base };
     assert!(long.body().is_err(), "a list longer than its u8 count is refused, never truncated");
+}
+
+/// R2-C-P1-3 / R2-N-P2-01: universal `largest_agreeing` and slot-veto fixes:
+/// - 1-of-3 hostile index-0 leg never vetoes `verify_program_pin` or `quorum_transaction`
+/// - `slot = 0` or missing `context.slot` never vetoes `view_from_legs_at`
+/// - `absoluteSlot = u64::MAX` never poisons `height_from_legs`
+/// - 2-vs-2 metric ties (on `blockHeight` or `Clock`) fail closed
+/// - `quorum_transaction` routes over `caps.quorum` only (never community `Route::Bulk`)
+#[test]
+fn quorum_slot_veto_index0_hostile_and_metric_ties() {
+    use parnote_sdk_core::{
+        pins::ProgramPin,
+        rpc::{
+            QuorumLeg,
+            quorum::{height_from_legs, view_from_legs_at},
+        },
+    };
+    use sha2::{Digest, Sha256};
+
+    let owner = Pubkey([7; 32]);
+    let state = vec![1u8; 400];
+    let mk_view_leg = |op: &str, url: &str, slot: Option<u64>, ts: i64| QuorumLeg {
+        operator_id: op.into(),
+        url: url.into(),
+        result: json!({
+            "context": match slot { Some(s) => json!({"slot": s}), None => json!({}) },
+            "value": [acct(&state, &owner), acct(&clock_data(ts), &well_known::sysvar_clock())]
+        }),
+    };
+    // 1. Hostile leg returning slot=0 (or missing slot) is filtered out BEFORE largest_agreeing.
+    let legs_slot0 = vec![
+        mk_view_leg("evil", "https://evil.example0", Some(0), 1_900_000_000),
+        mk_view_leg("op-a", "https://a.op-a.example", Some(1_100), 1_900_000_000),
+        mk_view_leg("op-b", "https://b.op-b.example2", Some(1_105), 1_900_000_002),
+    ];
+    let v = view_from_legs_at(&legs_slot0, &owner, Some(1_050)).unwrap();
+    assert_eq!(v.min_slot, 1_100);
+    assert_eq!(v.dissenters, vec!["evil".to_string()]);
+    let legs_noslot = vec![
+        mk_view_leg("evil", "https://evil.example0", None, 1_900_000_000),
+        mk_view_leg("op-a", "https://a.op-a.example", Some(1_100), 1_900_000_000),
+        mk_view_leg("op-b", "https://b.op-b.example2", Some(1_105), 1_900_000_002),
+    ];
+    let v2 = view_from_legs_at(&legs_noslot, &owner, Some(1_050)).unwrap();
+    assert_eq!(v2.min_slot, 1_100);
+
+    // 2. 2-vs-2 Clock split with identical account bytes fails closed!
+    let legs_clock_tie = vec![
+        mk_view_leg("op-a", "https://a.one.example", Some(1_100), 1_900_000_000),
+        mk_view_leg("op-b", "https://b.two.example", Some(1_100), 1_900_000_005),
+        mk_view_leg("op-c", "https://c.three.example", Some(1_100), 1_900_005_000),
+        mk_view_leg("op-d", "https://d.four.example", Some(1_100), 1_900_005_005),
+    ];
+    assert!(view_from_legs_at(&legs_clock_tie, &owner, None).is_err(), "2-vs-2 clock tie fails closed");
+
+    // 3. `height_from_legs`: hostile leg with agreeing blockHeight and absoluteSlot = u64::MAX does NOT poison max_slot!
+    let mk_h = |op: &str, url: &str, h: u64, s: u64| QuorumLeg {
+        operator_id: op.into(),
+        url: url.into(),
+        result: json!({"blockHeight": h, "absoluteSlot": s}),
+    };
+    let h_poison = vec![
+        mk_h("evil", "https://e.zero.example", 1_005, u64::MAX),
+        mk_h("op-a", "https://a.one.example", 1_000, 1_100),
+        mk_h("op-b", "https://b.two.example", 1_010, 1_112),
+    ];
+    let hv = height_from_legs(&h_poison).unwrap();
+    assert_eq!((hv.min_block_height, hv.max_block_height, hv.max_slot), (1_000, 1_010, 1_112));
+
+    // 4. `height_from_legs`: 2-vs-2 blockHeight split fails closed!
+    let h_tie = vec![
+        mk_h("op-a", "https://a.one.example", 1_000, 1_100),
+        mk_h("op-b", "https://b.two.example", 1_005, 1_105),
+        mk_h("op-c", "https://c.three.example", 5_000, 5_100),
+        mk_h("op-d", "https://d.four.example", 5_005, 5_105),
+    ];
+    assert!(height_from_legs(&h_tie).is_err(), "2-vs-2 height tie fails closed");
+
+    // 5. `verify_program_pin`: hostile index-0 leg returning bogus ProgramData / wrong ELF never vetoes 2 honest legs;
+    //    2-vs-2 tie fails closed.
+    let prog_id = Pubkey([0x51; 32]);
+    let real_pd = Pubkey([0x52; 32]);
+    let fake_pd = Pubkey([0x53; 32]);
+    let elf = b"\x7fELF valid program\0\0".to_vec();
+    let pin = ProgramPin { program_id: prog_id, elf_len: elf.len() as u32, elf_sha256: Sha256::digest(&elf).into() };
+    let loader = well_known::bpf_loader_upgradeable();
+    let prog_bytes = |pd: &Pubkey| {
+        let mut d = 2u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&pd.0);
+        d
+    };
+    let pd_bytes = move |auth: u8| {
+        let mut d = 3u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&50u64.to_le_bytes());
+        d.push(auth);
+        d.extend_from_slice(&[0u8; 32]);
+        d.extend_from_slice(&elf);
+        d.extend_from_slice(&[0u8; 16]);
+        d
+    };
+    let m = Mock::new();
+    let pd_ok = pd_bytes(0);
+    let pd_bad = pd_bytes(1);
+    let prog_ok = prog_bytes(&real_pd);
+    let prog_bad = prog_bytes(&fake_pd);
+    let honest_pin = move |_method: &str, params: &Value| {
+        let k = Pubkey::from_base58(params[0][0].as_str().unwrap()).unwrap();
+        let d = if k == prog_id { &prog_ok } else { &pd_ok };
+        ok(json!({"context": {"slot": 50}, "value": [acct(d, &loader)]}))
+    };
+    let hostile_pin = move |_method: &str, params: &Value| {
+        let k = Pubkey::from_base58(params[0][0].as_str().unwrap()).unwrap();
+        let d = if k == prog_id { &prog_bad } else { &pd_bad };
+        ok(json!({"context": {"slot": 50}, "value": [acct(d, &loader)]}))
+    };
+    m.on("https://evil.zero.example", hostile_pin.clone());
+    m.on("https://a.one.example", honest_pin.clone());
+    m.on("https://b.two.example", honest_pin.clone());
+    m.on("https://evil2.three.example", hostile_pin);
+    let r3 = router(
+        &m,
+        ManualClock::new(0),
+        vec![
+            ep("https://evil.zero.example", "evil", &["quorum"], 100),
+            ep("https://a.one.example", "op-a", &["quorum"], 100),
+            ep("https://b.two.example", "op-b", &["quorum"], 100),
+        ],
+    );
+    assert!(block_on(r3.verify_program_pin(&pin)).is_ok(), "hostile index-0 leg ignored when 2 honest agree");
+    let r4 = router(
+        &m,
+        ManualClock::new(0),
+        vec![
+            ep("https://evil.zero.example", "evil", &["quorum"], 100),
+            ep("https://evil2.three.example", "evil2", &["quorum"], 100),
+            ep("https://a.one.example", "op-a", &["quorum"], 100),
+            ep("https://b.two.example", "op-b", &["quorum"], 100),
+        ],
+    );
+    assert!(block_on(r4.verify_program_pin(&pin)).is_err(), "2-vs-2 pin tie fails closed");
+
+    // 6. `quorum_transaction`: hostile index-0 leg returning null/forged meta ignored;
+    //    never queries untrusted community bulk node; -32602 falls back from tx version 1 to 0.
+    let (wire, sig) = signed_tx(11);
+    let mq = Mock::new();
+    let w_ok1 = wire.clone();
+    let w_ok2 = wire.clone();
+    mq.on("https://comm.reg.example", |_, _| panic!("quorum_transaction must never query registry bulk nodes"));
+    mq.on("https://evil.zero.example", |_, _| ok(Value::Null));
+    // op-a is a pre-SIMD-0385 node rejecting maxSupportedTransactionVersion: 1 with -32602, accepting 0!
+    mq.on("https://a.one.example", move |_, params| {
+        if params[1]["maxSupportedTransactionVersion"] == json!(1) {
+            return Ok(HttpResponse {
+                status: 200,
+                retry_after_s: None,
+                body: br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid version"}}"#.to_vec(),
+            });
+        }
+        assert_eq!(params[1]["maxSupportedTransactionVersion"], json!(0));
+        ok(tx_result(&w_ok1))
+    });
+    mq.on("https://b.two.example", move |_, _| ok(tx_result(&w_ok2)));
+    let mut reg_ep = ep("https://comm.reg.example", "comm", &["bulk"], 100);
+    reg_ep.registry = true;
+    let rq = router(
+        &mq,
+        ManualClock::new(0),
+        vec![
+            reg_ep,
+            ep("https://evil.zero.example", "evil", &["quorum", "bulk"], 100),
+            ep("https://a.one.example", "op-a", &["quorum", "bulk"], 100),
+            ep("https://b.two.example", "op-b", &["quorum"], 100),
+        ],
+    );
+    let qtx = block_on(rq.quorum_transaction(&sig)).unwrap();
+    assert_eq!(qtx["slot"], json!(5));
+    // Also check finalized_transaction -32602 fallback on op-a.
+    let rf = router(&mq, ManualClock::new(0), vec![ep("https://a.one.example", "op-a", &["bulk"], 100)]);
+    assert_eq!(block_on(rf.finalized_transaction(&sig)).unwrap()["slot"], json!(5));
+}
+
+/// R2-C-P1-2 / R2-N-P2-05: a lying low-scarcity community bulk node returning
+/// valid signed transaction bytes with tampered `meta.loadedAddresses` or
+/// stripped `meta.innerInstructions` has its circuit breaker tripped, never
+/// permanently poisons the cache, and `sync_tail` fails over to the honest user
+/// bulk node and completes cleanly.
+#[test]
+fn sync_tail_evicts_and_penalizes_lying_community_bulk_node() {
+    use parnote_sdk_core::{
+        mirror::ReplayHead,
+        pool::{PoolAccounts, TransactArgs, TransactKeys, sync_step, transact_ix},
+        solana::Message,
+    };
+
+    let pool_prog = Pubkey([0x70; 32]);
+    let pool = PoolAccounts::new(pool_prog, Pubkey([0x71; 32]));
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[0x33; 32]);
+    let payer = Pubkey(signer.verifying_key().to_bytes());
+    let mut cm0 = [0u8; 32];
+    cm0[31] = 1;
+    let mut cm1 = [0u8; 32];
+    cm1[31] = 2;
+    let mut nf0 = [0u8; 32];
+    nf0[31] = 3;
+    let mut nf1 = [0u8; 32];
+    nf1[31] = 4;
+    let t_args = TransactArgs {
+        proof: [0; 128],
+        root: cm0,
+        nf_0: nf0,
+        nf_1: nf1,
+        cm_0: cm0,
+        cm_1: cm1,
+        public_in: 1_000_000,
+        public_out: 0,
+        fee: 0,
+        root_index: 0,
+        flags: 0,
+        ct_0: [0x11; 89],
+        ct_1: [0x22; 89],
+        adapter_data_hash: None,
+    };
+    let keys = TransactKeys { depositor: payer, depositor_signs: true, ..TransactKeys::payer_only(payer) };
+    let ix = transact_ix(&pool, &t_args, &keys).unwrap();
+    let msg = Message::compile_legacy(&payer, &[ix], [0xaa; 32]).unwrap();
+    let mut tx = parnote_sdk_core::solana::Transaction::unsigned(msg);
+    tx.sign(&[&signer]).unwrap();
+    let wire = tx.serialize();
+    let sig = bs58::encode(tx.signature()).into_string();
+    let expected_acc = sync_step(&[0u8; 32], true, &t_args);
+
+    let mut ps = vec![0u8; 1_144];
+    ps[0] = 1;
+    ps[1] = 3;
+    ps[16..24].copy_from_slice(&2u64.to_le_bytes());
+    ps[1112..1144].copy_from_slice(&expected_acc);
+
+    for mode in ["tampered_loaded_addresses", "forged_meta_err"] {
+        let m = Mock::new();
+        let w_bad = wire.clone();
+        let s_bad = sig.clone();
+        m.on("https://liar.community.example", move |method, _| match method {
+            "getSignaturesForAddress" => ok(json!([{"signature": s_bad, "slot": 100, "err": null}])),
+            "getTransaction" => {
+                if mode == "tampered_loaded_addresses" {
+                    // Valid signed legacy bytes, but bogus loadedAddresses triggers Error::Rpc in parse_transacts!
+                    ok(json!({
+                        "slot": 100,
+                        "transaction": [base64_encode(&w_bad), "base64"],
+                        "meta": {"err": null, "loadedAddresses": {"writable": [Pubkey([9; 32]).to_base58()], "readonly": []}}
+                    }))
+                } else {
+                    // Valid signed bytes, but forged meta.err hides the transact -> Error::Mirror in verify_head!
+                    ok(json!({
+                        "slot": 100,
+                        "transaction": [base64_encode(&w_bad), "base64"],
+                        "meta": {"err": {"InstructionError": [0, "Custom"]}}
+                    }))
+                }
+            }
+            other => panic!("unexpected {other}"),
+        });
+        let w_ok = wire.clone();
+        let s_ok = sig.clone();
+        let ps1 = ps.clone();
+        let ps2 = ps.clone();
+        m.on("https://honest.op1.example", move |method, _| match method {
+            "getSignaturesForAddress" => ok(json!([{"signature": s_ok, "slot": 100, "err": null}])),
+            "getTransaction" => ok(json!({
+                "slot": 100,
+                "transaction": [base64_encode(&w_ok), "base64"],
+                "meta": {"err": null}
+            })),
+            "getMultipleAccounts" => ok(json!({"context": {"slot": 100}, "value": [acct(&ps1, &pool_prog)]})),
+            other => panic!("unexpected {other}"),
+        });
+        m.on("https://honest.op2.example2", move |method, _| match method {
+            "getMultipleAccounts" => ok(json!({"context": {"slot": 100}, "value": [acct(&ps2, &pool_prog)]})),
+            other => panic!("unexpected {other}"),
+        });
+        let mut liar = ep("https://liar.community.example", "comm-liar", &["bulk"], 100);
+        liar.registry = true;
+        let r = router(
+            &m,
+            ManualClock::new(0),
+            vec![
+                liar,
+                ep("https://honest.op1.example", "op1", &["quorum", "bulk"], 100),
+                ep("https://honest.op2.example2", "op2", &["quorum"], 100),
+            ],
+        );
+        let (head, recs, verified) =
+            block_on(r.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+        assert_eq!(verified, parnote_sdk_core::mirror::tail::Verified::Head, "mode {mode}");
+        assert_eq!(recs.len(), 1, "mode {mode}");
+        assert_eq!(head.acc, expected_acc, "mode {mode}");
+        // Liar's circuit breaker is now open: it is excluded from Bulk candidates!
+        let remaining_cands: Vec<String> =
+            r.candidates(Route::Bulk).into_iter().map(|i| r.endpoints()[i].url.clone()).collect();
+        assert!(!remaining_cands.iter().any(|u| u.contains("liar")), "liar breaker tripped in {mode}");
+    }
+}
+
+/// R2-C-P2-1 / R2-N-P2-02: `bounded_unit_price_urgent` queries `Route::Safety`
+/// (taking the max across responders) and applies a non-zero floor via
+/// `policy.cap_price(cu_limit)` on escalated retries against zero/empty samples.
+#[test]
+fn bounded_unit_price_urgent_uses_safety_route_and_escalation_floor() {
+    use parnote_sdk_core::solana::compute_budget::{DEADLINE_IX_CU_LIMIT, PriorityFeePolicy};
+    let m = Mock::new();
+    m.on("https://zero.op1.example", |_, _| ok(json!([{"prioritizationFee": 0}])));
+    m.on("https://busy.op2.example2", |_, _| ok(json!([{"prioritizationFee": 250_000}])));
+    m.on("https://comm.generic.example3", |_, _| panic!("safety route must not query registry node"));
+    let mut comm = ep("https://comm.generic.example3", "comm", &["bulk"], 100);
+    comm.registry = true;
+    let r = router(
+        &m,
+        ManualClock::new(0),
+        vec![
+            comm,
+            ep("https://zero.op1.example", "op1", &["quorum"], 100),
+            ep("https://busy.op2.example2", "op2", &["quorum"], 100),
+        ],
+    );
+    let pol = PriorityFeePolicy::deadline_aware(1_000_000_000, Some(600), 0);
+    let price = block_on(r.bounded_unit_price_urgent(&[Pubkey([1; 32])], DEADLINE_IX_CU_LIMIT, &pol, false)).unwrap();
+    assert_eq!(price, 250_000, "max across safety responders beats zero-reporting node");
+    // When all safety nodes report zero samples on an escalated retry, floor via cap_price applies!
+    m.on("https://busy.op2.example2", |_, _| ok(json!([])));
+    let esc_pol = PriorityFeePolicy::deadline_aware(1_000_000_000, Some(60), 2);
+    let floor_price =
+        block_on(r.bounded_unit_price_urgent(&[Pubkey([1; 32])], DEADLINE_IX_CU_LIMIT, &esc_pol, true)).unwrap();
+    assert_eq!(floor_price, esc_pol.cap_price(DEADLINE_IX_CU_LIMIT));
+    assert!(floor_price > 0, "escalated retry never drops to 0 fee");
 }

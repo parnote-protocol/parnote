@@ -500,6 +500,7 @@ fn origin_receipt_verifies_and_rejects_tampering() {
     let plain = |f: &dyn Fn(&mut OriginReceipt)| {
         let mut r = sc.receipt.clone();
         r.attestation = None;
+        r.challenge = [0u8; 32];
         f(&mut r);
         r
     };
@@ -554,11 +555,21 @@ fn origin_receipt_verifies_and_rejects_tampering() {
     let rep = receipt::verify(&partial, &sc, &c).unwrap();
     assert!(!rep.fully_covered && !rep.totals.conservation_checked);
     assert_eq!(rep.undisclosed.len(), 2, "N1 and the transfer's dummy are not opened");
+    // R2-C-I-1: an unattested receipt with a non-zero challenge is rejected by both decode and verify.
+    let mut bad_ch = sc.receipt.clone();
+    bad_ch.attestation = None;
+    assert!(bad_ch.challenge != [0u8; 32]);
+    assert!(OriginReceipt::decode(&bad_ch.encode()).is_err(), "decode rejects non-zero challenge without attestation");
+    assert!(receipt::verify(&bad_ch, &sc, &c).is_err(), "verify rejects non-zero challenge without attestation");
     // A key that still owns an unspent (or not finalized spent) note is never disclosed; disclosure burns it.
     let mut burned = parnote_sdk_core::note::burned::BurnedKeys::new();
-    assert!(receipt::check_disclosable(4, &[([1; 32], true), ([2; 32], false)], &mut burned).is_err());
+    assert!(receipt::check_disclosable(4, &[1; 32], &[([1; 32], true), ([2; 32], false)], &mut burned).is_err());
     assert!(!burned.is_burned(4));
-    assert!(receipt::check_disclosable(2, &[([1; 32], true)], &mut burned).is_ok());
+    // R2-C-I-1: empty slice or missing target_cm is rejected so callers cannot bypass the spend check.
+    assert!(receipt::check_disclosable(2, &[1; 32], &[], &mut burned).is_err());
+    assert!(receipt::check_disclosable(2, &[9; 32], &[([1; 32], true)], &mut burned).is_err());
+    assert!(!burned.is_burned(2));
+    assert!(receipt::check_disclosable(2, &[1; 32], &[([1; 32], true)], &mut burned).is_ok());
     assert!(burned.is_burned(2) && burned.check_issue(2).is_err());
     assert!(OriginReceipt::decode(&sc.receipt.encode()[..50]).is_err(), "truncated receipt never panics");
 }

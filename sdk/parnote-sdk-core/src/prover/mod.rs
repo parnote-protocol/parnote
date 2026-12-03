@@ -28,6 +28,7 @@ use ark_relations::r1cs::ConstraintMatrices;
 use ark_serialize::{CanonicalDeserialize, Compress, Validate};
 use rand_core::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 pub use witness::{TransactWitness, WitnessGenerator};
 
@@ -176,15 +177,30 @@ impl Prover {
             witness,
         );
         // The Groth16 blinding scalars reveal the witness with the proof.
-        r = Fr::from(0u64);
-        s = Fr::from(0u64);
-        let _ = (r, s);
+        // Wipe backing limbs with `Zeroize` + `black_box` to defeat dead-store elimination.
+        r.0.0.zeroize();
+        s.0.0.zeroize();
+        core::hint::black_box(&mut r);
+        core::hint::black_box(&mut s);
         let proof = proof.map_err(|e| err!(Prover, "{}", e.to_string()))?;
         let bytes = encoding::proof_to_128(&proof);
         if !self.verify_128(&bytes, expected_publics)? {
             return Err(err!(Prover, "self-check: the proof does not verify"));
         }
         Ok(bytes)
+    }
+
+    /// Proves from a mutable witness vector and wipes every witness wire in place
+    /// before returning (whether proving succeeded or failed).
+    pub fn prove_and_wipe<R: RngCore + CryptoRng>(
+        &self,
+        witness: &mut [Fr],
+        expected_publics: &[[u8; 32]; N_PUBLIC],
+        rng: &mut R,
+    ) -> Result<[u8; 128]> {
+        let res = self.prove(witness, expected_publics, rng);
+        wipe_witness(witness);
+        res
     }
 
     /// Verifies a 128-byte proof against the embedded verifying key.
@@ -196,5 +212,15 @@ impl Prover {
 
     pub fn n_vars(&self) -> usize {
         self.n_vars
+    }
+}
+
+/// Overwrites every BN254 witness scalar in place using volatile zeroization
+/// and `black_box` so private witness wires (`sk`, blindings) do not linger in
+/// heap memory after proving.
+pub fn wipe_witness(witness: &mut [Fr]) {
+    for w in witness.iter_mut() {
+        w.0.0.zeroize();
+        core::hint::black_box(w);
     }
 }

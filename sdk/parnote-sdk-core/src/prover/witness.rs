@@ -2,10 +2,10 @@
 //! `transact.circom` witness inputs and the pluggable witness generator.
 
 use alloc::{string::String, vec::Vec};
+use core::fmt::Write as _;
 
 use ark_bn254::Fr;
 use ark_ff::{BigInt, PrimeField};
-use serde_json::{Map, Value};
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -148,40 +148,79 @@ impl TransactWitness {
     }
 
     /// The circom input JSON (decimal strings), signal names of
-    /// `transact.circom`. It holds the spending keys: zeroized on drop.
+    /// `transact.circom`. Formatted directly into a `Zeroizing<String>` buffer
+    /// without intermediate unzeroized `serde_json::Map` allocations for
+    /// spending keys or blindings.
     pub fn to_circom_json(&self) -> Zeroizing<String> {
-        let d = |x: &[u8; 32]| Value::String(be_to_decimal(x));
-        let n = |x: u64| Value::String(alloc::format!("{x}"));
-        let mut m = Map::new();
-        m.insert("root".into(), d(&self.root));
-        m.insert("public_in".into(), n(self.public_in));
-        m.insert("public_out".into(), n(self.public_out));
-        m.insert("fee".into(), n(self.fee));
-        m.insert("is_terminal_exit".into(), n(self.is_terminal_exit as u64));
+        fn push_u64(buf: &mut String, first: &mut bool, k: &str, v: u64) {
+            if !*first {
+                buf.push(',');
+            }
+            *first = false;
+            let _ = write!(buf, r#""{k}":"{v}""#);
+        }
+        fn push_be(buf: &mut String, first: &mut bool, k: &str, v: &[u8; 32]) {
+            if !*first {
+                buf.push(',');
+            }
+            *first = false;
+            let dec = Zeroizing::new(be_to_decimal(v));
+            let _ = write!(buf, r#""{k}":"{}""#, dec.as_str());
+        }
+        let mut out = Zeroizing::new(String::with_capacity(8192));
+        let mut first = true;
+        out.push('{');
+        push_be(&mut out, &mut first, "root", &self.root);
+        push_u64(&mut out, &mut first, "public_in", self.public_in);
+        push_u64(&mut out, &mut first, "public_out", self.public_out);
+        push_u64(&mut out, &mut first, "fee", self.fee);
+        push_u64(&mut out, &mut first, "is_terminal_exit", self.is_terminal_exit as u64);
         for (i, slot) in self.inputs.iter().enumerate() {
-            let (amount, sk, blind, leaf, path, dummy, nonce) = match slot {
+            let (amount, mut sk, mut blind, leaf, path, dummy, mut nonce) = match slot {
                 InputSlot::Real { amount, sk, blind, leaf_index, path } => {
                     (*amount, *sk, *blind, *leaf_index, *path, 0u64, [0u8; 32])
                 }
                 InputSlot::Dummy { nonce } => (0, [0u8; 32], [0u8; 32], 0, [[0u8; 32]; TREE_DEPTH], 1, *nonce),
             };
-            m.insert(alloc::format!("in_{i}"), n(amount));
-            m.insert(alloc::format!("sk_{i}"), d(&sk));
-            m.insert(alloc::format!("blind_in_{i}"), d(&blind));
-            m.insert(alloc::format!("leaf_index_{i}"), n(leaf));
-            m.insert(alloc::format!("path_elements_{i}"), Value::Array(path.iter().map(d).collect()));
-            m.insert(alloc::format!("is_dummy_{i}"), n(dummy));
-            m.insert(alloc::format!("dummy_nonce_{i}"), d(&nonce));
+            let k_in = alloc::format!("in_{i}");
+            push_u64(&mut out, &mut first, &k_in, amount);
+            let k_sk = alloc::format!("sk_{i}");
+            push_be(&mut out, &mut first, &k_sk, &sk);
+            let k_bl = alloc::format!("blind_in_{i}");
+            push_be(&mut out, &mut first, &k_bl, &blind);
+            let k_li = alloc::format!("leaf_index_{i}");
+            push_u64(&mut out, &mut first, &k_li, leaf);
+            out.push(',');
+            let _ = write!(out, r#""path_elements_{i}":["#);
+            for (p_idx, elem) in path.iter().enumerate() {
+                if p_idx > 0 {
+                    out.push(',');
+                }
+                let dec = Zeroizing::new(be_to_decimal(elem));
+                let _ = write!(out, r#""{}""#, dec.as_str());
+            }
+            out.push(']');
+            let k_dm = alloc::format!("is_dummy_{i}");
+            push_u64(&mut out, &mut first, &k_dm, dummy);
+            let k_dn = alloc::format!("dummy_nonce_{i}");
+            push_be(&mut out, &mut first, &k_dn, &nonce);
+            sk.zeroize();
+            blind.zeroize();
+            nonce.zeroize();
         }
         for (j, o) in self.outputs.iter().enumerate() {
-            m.insert(alloc::format!("out_{j}"), n(o.amount));
-            m.insert(alloc::format!("pk_out_{j}"), d(&o.owner_pk));
-            m.insert(alloc::format!("blind_out_{j}"), d(&o.blind));
+            let k_out = alloc::format!("out_{j}");
+            push_u64(&mut out, &mut first, &k_out, o.amount);
+            let k_pk = alloc::format!("pk_out_{j}");
+            push_be(&mut out, &mut first, &k_pk, &o.owner_pk);
+            let k_bl = alloc::format!("blind_out_{j}");
+            push_be(&mut out, &mut first, &k_bl, &o.blind);
         }
         for (k, name) in ["nf_0", "nf_1", "cm_0", "cm_1", "packed_amounts", "ext_hash"].iter().enumerate() {
-            m.insert((*name).into(), d(&self.publics[k + 1]));
+            push_be(&mut out, &mut first, name, &self.publics[k + 1]);
         }
-        Zeroizing::new(serde_json::to_string(&Value::Object(m)).expect("json"))
+        out.push('}');
+        out
     }
 }
 

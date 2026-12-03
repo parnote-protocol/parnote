@@ -62,11 +62,12 @@ pub fn diverse(legs: &[&QuorumLeg]) -> bool {
 
 /// Picks the largest subset of items (by distinct operators) that agree on a
 /// key and whose `metric` values lie within `spread`, with `>= 2` distinct
-/// operators and hosts. Two different keys with equal support fail closed.
+/// operators and hosts. Equal-size disagreeing sets (whether across different
+/// keys or across disjoint metric windows for the same key) fail closed.
 /// One leg keyed for agreement: `(agreement key, metric, leg)`.
-type Item<'a, K> = (K, i128, &'a QuorumLeg);
+pub(crate) type Item<'a, K> = (K, i128, &'a QuorumLeg);
 
-fn largest_agreeing<'a, 'b, K: PartialEq + Clone>(
+pub(crate) fn largest_agreeing<'a, 'b, K: PartialEq + Clone>(
     items: &'b [Item<'a, K>],
     spread: i128,
 ) -> Result<(K, Vec<&'b Item<'a, K>>)> {
@@ -81,23 +82,38 @@ fn largest_agreeing<'a, 'b, K: PartialEq + Clone>(
     for k in keys {
         let mut group: Vec<&Item<'a, K>> = items.iter().filter(|(kk, _, _)| *kk == k).collect();
         group.sort_by_key(|(_, m, _)| *m);
-        // Sliding window over the metric.
-        let mut win: Option<Vec<&Item<'a, K>>> = None;
+        // Sliding window over the metric; track all max-size diverse windows to detect
+        // equal-size disjoint metric splits within the same key (e.g. 2-vs-2 clocks/heights).
+        let mut max_n = 0usize;
+        let mut best_wins: Vec<(Vec<&Item<'a, K>>, BTreeSet<&str>)> = Vec::new();
         for i in 0..group.len() {
             let w: Vec<_> = group[i..].iter().copied().take_while(|(_, m, _)| m - group[i].1 <= spread).collect();
             let legs: Vec<&QuorumLeg> = w.iter().map(|x| x.2).collect();
-            if diverse(&legs) && win.as_ref().is_none_or(|b| w.len() > b.len()) {
-                win = Some(w);
+            if !diverse(&legs) {
+                continue;
+            }
+            let ops: BTreeSet<&str> = w.iter().map(|x| x.2.operator_id.as_str()).collect();
+            let n = ops.len();
+            if n > max_n {
+                max_n = n;
+                best_wins.clear();
+                best_wins.push((w, ops));
+            } else if n == max_n {
+                best_wins.push((w, ops));
             }
         }
-        let Some(w) = win else { continue };
-        let n = w.iter().map(|x| x.2.operator_id.as_str()).collect::<BTreeSet<_>>().len();
+        if best_wins.is_empty() {
+            continue;
+        }
+        let key_tie =
+            best_wins.iter().enumerate().any(|(i, (_, a))| best_wins[i + 1..].iter().any(|(_, b)| a.is_disjoint(b)));
+        let w = best_wins.swap_remove(0).0;
         match &best {
-            Some((_, _, bn)) if n == *bn => tie = true,
-            Some((_, _, bn)) if n < *bn => {}
+            Some((_, _, bn)) if max_n == *bn => tie = true,
+            Some((_, _, bn)) if max_n < *bn => {}
             _ => {
-                best = Some((k, w, n));
-                tie = false;
+                best = Some((k, w, max_n));
+                tie = key_tie;
             }
         }
     }
@@ -113,12 +129,32 @@ fn largest_agreeing<'a, 'b, K: PartialEq + Clone>(
 /// byte for byte with clocks within `30 s`. One lagging or hostile leg is
 /// reported as a dissenter instead of vetoing the view.
 pub fn view_from_legs(legs: &[QuorumLeg], expected_owner: &Pubkey) -> Result<FinalizedView> {
+    view_from_legs_at(legs, expected_owner, None)
+}
+
+/// [`view_from_legs`] enforcing `context.slot >= min_context_slot` on each leg
+/// **before** subset selection, so a single lagging or hostile leg returning
+/// `slot = 0` or omitting `context.slot` is excluded rather than poisoning the
+/// agreeing quorum.
+pub fn view_from_legs_at(
+    legs: &[QuorumLeg],
+    expected_owner: &Pubkey,
+    min_context_slot: Option<u64>,
+) -> Result<FinalizedView> {
     let mut items: Vec<(Option<Vec<u8>>, i128, &QuorumLeg)> = Vec::new();
     let mut slots: Vec<u64> = Vec::new();
     let mut malformed: Vec<String> = Vec::new();
     for l in legs {
         let parsed = (|| -> Result<(Option<Vec<u8>>, i64, u64)> {
-            let slot = l.result.get("context").and_then(|c| c.get("slot")).and_then(Value::as_u64).unwrap_or(0);
+            let slot = l
+                .result
+                .get("context")
+                .and_then(|c| c.get("slot"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err!(Rpc, "no context slot"))?;
+            if min_context_slot.is_some_and(|min| slot < min) {
+                return Err(err!(Quorum, "leg slot {slot} is below required minContextSlot"));
+            }
             let vals = l.result.get("value").and_then(Value::as_array).ok_or_else(|| err!(Rpc, "no value array"))?;
             if vals.len() != 2 {
                 return Err(err!(Rpc, "getMultipleAccounts returned {} entries", vals.len()));
@@ -185,26 +221,59 @@ pub struct QuorumHeightView {
 
 /// Legs further apart than this many blocks never agree on a height.
 pub const HEIGHT_SPREAD_MAX: u64 = 75;
+/// Legs further apart than this many slots never agree on a causal slot
+/// (eliminates a single hostile leg poisoning `max_slot = u64::MAX`).
+pub const SLOT_SPREAD_MAX: u64 = 150;
 
 /// The largest set of `>= 2` distinct-operator, distinct-host `getEpochInfo`
-/// legs whose block heights lie within [`HEIGHT_SPREAD_MAX`].
+/// legs whose `blockHeight` values lie within [`HEIGHT_SPREAD_MAX`] **and**
+/// whose `absoluteSlot` values lie within [`SLOT_SPREAD_MAX`]. Equal-size
+/// disjoint splits fail closed.
 pub fn height_from_legs(legs: &[QuorumLeg]) -> Result<QuorumHeightView> {
-    let mut items: Vec<((), i128, &QuorumLeg)> = Vec::new();
-    let mut slot_of: Vec<(*const QuorumLeg, u64)> = Vec::new();
+    let mut entries: Vec<(i128, i128, &QuorumLeg)> = Vec::new();
     for l in legs {
         let h = l.result.get("blockHeight").and_then(Value::as_u64);
         let s = l.result.get("absoluteSlot").and_then(Value::as_u64);
         if let (Some(h), Some(s)) = (h, s) {
-            items.push(((), h as i128, l));
-            slot_of.push((l as *const QuorumLeg, s));
+            entries.push((h as i128, s as i128, l));
         }
     }
-    let ((), win) = largest_agreeing(&items, HEIGHT_SPREAD_MAX as i128)?;
-    let slot = |l: &QuorumLeg| slot_of.iter().find(|(p, _)| core::ptr::eq(*p, l)).map(|x| x.1).unwrap_or(0);
+    let hs = HEIGHT_SPREAD_MAX as i128;
+    let ss = SLOT_SPREAD_MAX as i128;
+    let mut max_n = 0usize;
+    type HeightEntry<'a> = (i128, i128, &'a QuorumLeg);
+    let mut best_wins: Vec<(Vec<&HeightEntry<'_>>, BTreeSet<&str>)> = Vec::new();
+    for &(h0, _, _) in &entries {
+        for &(_, s0, _) in &entries {
+            let w: Vec<_> =
+                entries.iter().filter(|&&(h, s, _)| h >= h0 && h - h0 <= hs && s >= s0 && s - s0 <= ss).collect();
+            let qlegs: Vec<&QuorumLeg> = w.iter().map(|x| x.2).collect();
+            if !diverse(&qlegs) {
+                continue;
+            }
+            let ops: BTreeSet<&str> = w.iter().map(|x| x.2.operator_id.as_str()).collect();
+            let n = ops.len();
+            if n > max_n {
+                max_n = n;
+                best_wins.clear();
+                best_wins.push((w, ops));
+            } else if n == max_n {
+                best_wins.push((w, ops));
+            }
+        }
+    }
+    if best_wins.is_empty() {
+        return Err(err!(Quorum, "no >= 2 distinct-operator, distinct-host legs agree on height and slot"));
+    }
+    let tie = best_wins.iter().enumerate().any(|(i, (_, a))| best_wins[i + 1..].iter().any(|(_, b)| a.is_disjoint(b)));
+    if tie {
+        return Err(err!(Quorum, "two disagreeing height quorums of equal size"));
+    }
+    let win = &best_wins[0].0;
     Ok(QuorumHeightView {
-        min_block_height: win.iter().map(|x| x.1).min().unwrap_or(0) as u64,
-        max_block_height: win.iter().map(|x| x.1).max().unwrap_or(0) as u64,
-        max_slot: win.iter().map(|x| slot(x.2)).max().unwrap_or(0),
+        min_block_height: win.iter().map(|x| x.0).min().unwrap_or(0) as u64,
+        max_block_height: win.iter().map(|x| x.0).max().unwrap_or(0) as u64,
+        max_slot: win.iter().map(|x| x.1).max().unwrap_or(0) as u64,
     })
 }
 
@@ -249,11 +318,7 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         }
         let params = json!([[account.to_base58(), well_known::sysvar_clock().to_base58()], cfg]);
         let legs = self.quorum_call("getMultipleAccounts", params, SDK_QUORUM_MIN).await?;
-        let v = view_from_legs(&legs, expected_owner)?;
-        if min_context_slot.is_some_and(|s| v.min_slot < s) {
-            return Err(err!(Quorum, "quorum view is older than the required context slot"));
-        }
-        Ok(v)
+        view_from_legs_at(&legs, expected_owner, min_context_slot)
     }
 
     /// The quorum finalized block height (`getEpochInfo` at `"finalized"`).

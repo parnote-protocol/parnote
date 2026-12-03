@@ -28,6 +28,7 @@ use alloc::{string::String, vec::Vec};
 
 use curve25519_dalek::scalar::Scalar;
 use rand_core::{CryptoRng, RngCore};
+use zeroize::Zeroize;
 
 use crate::{
     adapters::escrow_ed25519::enabled_asset,
@@ -41,7 +42,9 @@ use crate::{
     },
     hex,
     keys::SwapSeed,
+    pins::VerifiedPins,
     platform::WalStorage,
+    rpc::quorum::{base64_decode, base64_encode},
     solana::{
         compute_budget::{DEADLINE_IX_CU_LIMIT, PriorityFeePolicy},
         message::{Instruction, Message, decode_transaction},
@@ -178,10 +181,10 @@ pub enum Prepared {
         split: SplitAddress,
         amount: u64,
     },
-    /// Relay this persisted lock transaction.
+    /// Relay this persisted lock transaction (`tx_metadata` for `wallet-rpc` `relay_tx`).
     RelayLock {
         tx_hash: String,
-        blob: Vec<u8>,
+        tx_metadata: Vec<u8>,
     },
     Sweep(SweepRequest),
 }
@@ -232,8 +235,8 @@ impl WalState {
             WalRecord::Negotiated { recovered, .. } => self.recovered |= *recovered,
             WalRecord::Recovered { .. } => self.recovered = true,
             WalRecord::IntentTargetLock { .. } => self.intent_lock = true,
-            WalRecord::TargetLockBuilt { tx_hash, blob_hex } => {
-                self.lock_built = Some((tx_hash.clone(), hex::decode(blob_hex)?))
+            WalRecord::TargetLockBuilt { tx_hash, tx_metadata_b64 } => {
+                self.lock_built = Some((tx_hash.clone(), base64_decode(tx_metadata_b64)?))
             }
             WalRecord::TargetLockSent { tx_hash } => self.lock_tx = Some(tx_hash.clone()),
             WalRecord::LockAbsent => self.lock_absent = true,
@@ -307,8 +310,18 @@ pub struct SwapSession<W: WalStorage> {
     last_secret_prepare_ms: Option<u64>,
     last_height: Option<QuorumHeight>,
     last_clocks: Option<Clocks>,
+    /// Observed on-chain `EscrowFull.t_claim_deadline` from `Status::Ready`.
+    last_t_claim_deadline: Option<i64>,
     destination: String,
     settle_destination: Pubkey,
+}
+
+impl<W: WalStorage> Drop for SwapSession<W> {
+    fn drop(&mut self) {
+        if let Some((_, ref mut meta)) = self.st.lock_built {
+            meta.zeroize();
+        }
+    }
 }
 
 impl<W: WalStorage + core::fmt::Debug> core::fmt::Debug for SwapSession<W> {
@@ -352,6 +365,23 @@ pub struct SessionParams {
     pub settle_destination: Pubkey,
     /// The item 10 `t0` profile of this swap (re-checked when Bob locks).
     pub t0_profile: T0Profile,
+}
+
+impl SessionParams {
+    /// Builds [`SessionParams`] from a verified on-chain [`VerifiedPins`] witness.
+    pub fn from_verified(
+        pins: &VerifiedPins,
+        destination: String,
+        settle_destination: Pubkey,
+        t0_profile: T0Profile,
+    ) -> Result<Self> {
+        Ok(SessionParams {
+            deployment: EscrowDeployment::from_verified(pins)?,
+            destination,
+            settle_destination,
+            t0_profile,
+        })
+    }
 }
 
 /// A co-sign request from the counterparty, with this party's own checks.
@@ -405,8 +435,86 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
+    fn check_verified_pins(pins: &VerifiedPins, p: &SessionParams) -> Result<()> {
+        let verified = pins.escrow_deployment()?;
+        if p.deployment != verified {
+            return Err(err!(Refused, "SessionParams deployment does not match VerifiedPins"));
+        }
+        Ok(())
+    }
+
+    /// Starts a new swap using a verified on-chain [`VerifiedPins`] witness
+    /// (preferred production and FFI constructor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_verified<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        key_index: u32,
+        opening: Option<EscrowIxKind>,
+        seed: &SwapSeed,
+        pins: &VerifiedPins,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        Self::check_verified_pins(pins, p)?;
+        Self::create(storage, wal_key, role, terms, key_index, opening, seed, p, rng)
+    }
+
+    /// Resumes from the WAL using a verified on-chain [`VerifiedPins`] witness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_verified<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        swap_id: [u8; 32],
+        seed: &SwapSeed,
+        pins: &VerifiedPins,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        Self::check_verified_pins(pins, p)?;
+        Self::resume(storage, wal_key, swap_id, seed, p, rng)
+    }
+
+    /// Restores by seed-only recovery (full terms) using a verified on-chain [`VerifiedPins`] witness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recovered_verified<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        key_index: u32,
+        seed: &SwapSeed,
+        pins: &VerifiedPins,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        Self::check_verified_pins(pins, p)?;
+        Self::recovered(storage, wal_key, role, terms, key_index, seed, p, rng)
+    }
+
+    /// Restores from the on-chain 400-byte state using a verified on-chain [`VerifiedPins`] witness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recovered_from_state_verified<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        full: &EscrowFull,
+        state_address: &Pubkey,
+        key_index: u32,
+        seed: &SwapSeed,
+        pins: &VerifiedPins,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        Self::check_verified_pins(pins, p)?;
+        Self::recovered_from_state(storage, wal_key, role, full, state_address, key_index, seed, p, rng)
+    }
+
     /// Starts a new swap: writes `Negotiated` (terms were checked by
-    /// [`crate::swap::negotiation`] before this call).
+    /// [`crate::swap::negotiation`] before this call). Production callers
+    /// should prefer [`SwapSession::create_verified`].
     #[allow(clippy::too_many_arguments)]
     pub fn create<R: RngCore + CryptoRng>(
         storage: W,
@@ -611,6 +719,7 @@ impl<W: WalStorage> SwapSession<W> {
             last_secret_prepare_ms: None,
             last_height: None,
             last_clocks: None,
+            last_t_claim_deadline: None,
             destination: p.destination.clone(),
             settle_destination: p.settle_destination,
         }
@@ -774,13 +883,11 @@ impl<W: WalStorage> SwapSession<W> {
     /// [`SwapSession::prepare`] accepts.
     pub fn decide<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<Action> {
         self.pending = None;
-        if let Some(h) = obs.quorum_height {
-            self.last_height = Some(h);
-        }
-        if let Some(q) = obs.quorum.as_ref() {
-            // Kept across quorum outages so the fee escalation never drops.
-            self.last_clocks = Some(q.clocks);
-        }
+        // Never carry a stale quorum height or stale clocks across quorum outages:
+        // non-secret signing fails closed when height is None, and deadline-aware
+        // fee escalation treats clocks == None as maximum urgency.
+        self.last_height = obs.quorum_height;
+        self.last_clocks = obs.quorum.as_ref().map(|q| q.clocks);
         self.resolve_in_flight(obs, rng)?;
         let a = self.decide_inner(obs, rng)?;
         if matches!(a, Action::Escrow(_) | Action::Lock | Action::RelayLock | Action::Sweep) {
@@ -795,10 +902,13 @@ impl<W: WalStorage> SwapSession<W> {
         }
         let q = obs.quorum.as_ref();
         if let Some(s) = q.and_then(|q| q.state.as_ref()) {
-            if let EscrowState::Full(f) = s
-                && f.terms_hash != self.addrs.terms_hash
-            {
-                return Err(err!(Refused, "on-chain state does not match the agreed terms"));
+            if let EscrowState::Full(f) = s {
+                if f.terms_hash != self.addrs.terms_hash {
+                    return Err(err!(Refused, "on-chain state does not match the agreed terms"));
+                }
+                if f.status == Status::Ready {
+                    self.last_t_claim_deadline = Some(f.t_claim_deadline);
+                }
             }
             self.check_chain_ahead(s, rng)?;
             let r = s.revealed_scalar();
@@ -861,10 +971,14 @@ impl<W: WalStorage> SwapSession<W> {
                 }
             }
             Role::Bob => {
-                if status == Status::Ready && !self.st.intent_lock && self.st.lock_tx.is_none() {
-                    Some("the chain is Ready but this WAL has no INTENT_TARGET_LOCK")
-                } else if status == Status::Claimed && self.st.secret != Some(SecretKind::Claim) {
+                // Note: `Status::Ready` is signed unilaterally by Alice and MUST NOT
+                // mark an intact Bob WAL as recovered. Only Bob-signed transitions count.
+                if status == Status::Claimed && self.st.secret != Some(SecretKind::Claim) {
                     Some("the chain is Claimed without SECRET_BROADCAST(claim) in this WAL")
+                } else if status == Status::Punished && !signed(EscrowIxKind::Punish) {
+                    Some("the chain is Punished but this WAL never signed punish")
+                } else if status == Status::Cancelled && !self.st.local_aborted {
+                    Some("the chain is Cancelled without LOCAL_ABORTED in this WAL")
                 } else {
                     None
                 }
@@ -903,7 +1017,7 @@ impl<W: WalStorage> SwapSession<W> {
                 if self.st.recovered || self.st.ever_signed.contains(&first) && self.in_flight_of(first) {
                     return Action::Wait("opening in flight");
                 }
-                if c.now_hi.saturating_add(SDK_T0_FLOOR) > self.terms.t0 {
+                if c.now_hi.saturating_add(self.t0_profile.floor_s()) > self.terms.t0 {
                     return Action::Done(Outcome::NeverOpened);
                 }
                 Action::Escrow(first)
@@ -967,11 +1081,14 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
-    /// Bob with `INTENT_TARGET_LOCK` but no sent record: relay the persisted
-    /// blob, adopt a lock that is visible, or reconcile. Never a second lock.
+    /// Bob with `INTENT_TARGET_LOCK` but no sent record: adopt a lock that is
+    /// visible, relay the persisted `tx_metadata` ONLY when `allow_relay` is
+    /// `true` (all lock-time guards hold in `Open`), or reconcile. Never a
+    /// second lock.
     fn intent_without_sent<R: RngCore + CryptoRng>(
         &mut self,
         obs: &Observation,
+        allow_relay: bool,
         rng: &mut R,
     ) -> Result<Option<Action>> {
         if !self.st.intent_lock || self.st.lock_tx.is_some() {
@@ -981,7 +1098,7 @@ impl<W: WalStorage> SwapSession<W> {
             self.record(WalRecord::TargetLockSent { tx_hash: h }, rng)?;
             return Ok(None);
         }
-        if self.st.lock_built.is_some() {
+        if allow_relay && self.st.lock_built.is_some() {
             return Ok(Some(Action::RelayLock));
         }
         Ok(Some(Action::ReconcileLock))
@@ -1045,21 +1162,30 @@ impl<W: WalStorage> SwapSession<W> {
                 if c.now_lo >= self.terms.t2 {
                     return Ok(self.punish_or_wait());
                 }
-                if let Some(a) = self.intent_without_sent(obs, rng)? {
-                    return Ok(a);
-                }
-                if self.st.lock_tx.is_some() || self.st.local_aborted || self.st.recovered || self.st.intent_lock {
-                    return Ok(Action::Wait("waiting for Ready"));
-                }
-                // Items 6 and 10 at lock time: `now_hi <= t0 - 300`, the stored
-                // profile floor `t0 >= now_hi + floor` and `tip - 30 <= zeph_height_hint <= tip`.
+                // Items 6 and 10 at lock time (shared by both `Action::Lock` and `Action::RelayLock`):
+                // `now_hi <= t0 - 300`, stored profile floor `t0 >= now_hi + floor`,
+                // `tip - 30 <= zeph_height_hint <= tip`, `!paused`, sane clocks,
+                // not locally aborted / recovered / partial terms.
                 let floor_ok = self.terms.t0 >= c.now_hi.saturating_add(self.t0_profile.floor_s());
                 let hint_ok = obs.target.as_ref().is_some_and(|t| {
                     !t.paused
                         && t.tip.saturating_sub(SDK_HINT_MAX_AGE) <= self.terms.zeph_height_hint
                         && self.terms.zeph_height_hint <= t.tip
                 });
-                if rules::lock_allowed(&c, self.terms.t0) && floor_ok && hint_ok && sane && !self.partial_terms {
+                let can_lock_now = !self.st.local_aborted
+                    && !self.st.recovered
+                    && !self.partial_terms
+                    && rules::lock_allowed(&c, self.terms.t0)
+                    && floor_ok
+                    && hint_ok
+                    && sane;
+                if let Some(a) = self.intent_without_sent(obs, can_lock_now, rng)? {
+                    return Ok(a);
+                }
+                if self.st.lock_tx.is_some() || self.st.local_aborted || self.st.recovered || self.st.intent_lock {
+                    return Ok(Action::Wait("waiting for Ready"));
+                }
+                if can_lock_now {
                     return Ok(Action::Lock);
                 }
                 Ok(Action::Wait("lock window closed; waiting for refund or t2"))
@@ -1117,7 +1243,8 @@ impl<W: WalStorage> SwapSession<W> {
                 if c.now_lo >= self.terms.t2 {
                     return Ok(self.punish_or_wait());
                 }
-                if let Some(a) = self.intent_without_sent(obs, rng)? {
+                // In `Ready`, never actively relay an unrelayed lock; only reconcile.
+                if let Some(a) = self.intent_without_sent(obs, false, rng)? {
                     return Ok(a);
                 }
                 if rules::initial_claim_allowed(&c, tcd) && sane && !self.other_kind_in_flight(EscrowIxKind::Claim) {
@@ -1174,10 +1301,19 @@ impl<W: WalStorage> SwapSession<W> {
             }
         }
         let sweeper = matches!((self.role, t), (Role::Alice, Status::Claimed) | (Role::Bob, Status::Refunded));
-        if sweeper && self.role == Role::Bob && self.st.intent_lock && self.st.lock_tx.is_none() && !self.st.lock_absent
+        if sweeper
+            && self.role == Role::Bob
+            && (self.st.recovered || self.st.intent_lock)
+            && self.st.lock_tx.is_none()
+            && !self.st.lock_absent
         {
             if let Some(h) = Self::observed_lock(obs) {
                 self.record(WalRecord::TargetLockSent { tx_hash: h }, rng)?;
+            } else if t == Status::Refunded
+                && matches!(obs.target.as_ref().map(|x| &x.lock), Some(LockVerdict::Rejected { .. }))
+            {
+                // In `Refunded`, Bob holds `s_a + s_b`; any balance on `(S, V)`
+                // (even alongside dust/rejected lock verdicts) is his to sweep.
             } else {
                 return Ok(Action::ReconcileLock);
             }
@@ -1223,7 +1359,9 @@ impl<W: WalStorage> SwapSession<W> {
         let c = self.last_clocks?;
         let deadline = match kind {
             EscrowIxKind::Refund => self.terms.t2,
-            EscrowIxKind::Claim => self.terms.t_ready_deadline.saturating_add(self.terms.claim_window as i64),
+            EscrowIxKind::Claim => self
+                .last_t_claim_deadline
+                .unwrap_or_else(|| self.terms.t_ready_deadline.saturating_add(self.terms.claim_window as i64)),
             _ => return Some(i64::MAX),
         };
         Some(deadline.saturating_sub(c.now_hi))
@@ -1339,9 +1477,15 @@ impl<W: WalStorage> SwapSession<W> {
                 Ok(Prepared::Lock { split, amount: t.target_amount })
             }
             Action::RelayLock => {
-                let (tx_hash, blob) =
+                if self.role != Role::Bob || self.st.local_aborted || self.st.recovered || self.partial_terms {
+                    return Err(err!(
+                        Refused,
+                        "relay_lock forbidden (role, LOCAL_ABORTED, recovered or partial terms)"
+                    ));
+                }
+                let (tx_hash, tx_metadata) =
                     self.st.lock_built.clone().ok_or_else(|| err!(Refused, "no persisted lock transaction"))?;
-                Ok(Prepared::RelayLock { tx_hash, blob })
+                Ok(Prepared::RelayLock { tx_hash, tx_metadata })
             }
             Action::Sweep => {
                 let r = self.st.revealed.ok_or_else(|| err!(NotYet, "revealed scalar not yet observed"))?;
@@ -1399,18 +1543,22 @@ impl<W: WalStorage> SwapSession<W> {
                 return Err(err!(Refused, "signed wire bytes do not carry this signature"));
             }
         }
-        match self.last_height {
-            Some(h) if !rules::lvbh_plausible(last_valid_block_height, h.max_block_height) => {
-                return Err(err!(
-                    Refused,
-                    "lastValidBlockHeight {last_valid_block_height} is implausible against the quorum height {}",
-                    h.max_block_height
-                ));
+        // Secret-carrying transactions (post-SECRET_BROADCAST retries) are never
+        // vetoed by quorum-height staleness or outages (ESCROW_ED25519.md Section 6.4 item 5).
+        if !kind.carries_secret() {
+            match self.last_height {
+                Some(h) if !rules::lvbh_plausible(last_valid_block_height, h.max_block_height) => {
+                    return Err(err!(
+                        Refused,
+                        "lastValidBlockHeight {last_valid_block_height} is implausible against the quorum height {}",
+                        h.max_block_height
+                    ));
+                }
+                None => {
+                    return Err(err!(NotYet, "no quorum block height to bound lastValidBlockHeight"));
+                }
+                Some(_) => {}
             }
-            None if !kind.carries_secret() => {
-                return Err(err!(NotYet, "no quorum block height to bound lastValidBlockHeight"));
-            }
-            _ => {}
         }
         self.record(
             WalRecord::TxSigned {
@@ -1423,9 +1571,14 @@ impl<W: WalStorage> SwapSession<W> {
         )
     }
 
-    /// Two-phase lock, phase 1: the signed, not yet relayed lock transaction
-    /// is durable before it is relayed.
-    pub fn mark_lock_built<R: RngCore + CryptoRng>(&mut self, tx_hash: &str, blob: &[u8], rng: &mut R) -> Result<()> {
+    /// Two-phase lock, phase 1: the signed, not yet relayed `tx_metadata`
+    /// is durable (base64-encoded in the WAL) before it is relayed.
+    pub fn mark_lock_built<R: RngCore + CryptoRng>(
+        &mut self,
+        tx_hash: &str,
+        tx_metadata: &[u8],
+        rng: &mut R,
+    ) -> Result<()> {
         if !self.st.intent_lock || self.st.lock_tx.is_some() {
             return Err(err!(Refused, "lock built without INTENT_TARGET_LOCK or after the lock was sent"));
         }
@@ -1435,12 +1588,15 @@ impl<W: WalStorage> SwapSession<W> {
             }
             return Err(err!(Refused, "a different lock transaction is already persisted"));
         }
-        self.record(WalRecord::TargetLockBuilt { tx_hash: tx_hash.into(), blob_hex: hex::encode(blob) }, rng)
+        self.record(
+            WalRecord::TargetLockBuilt { tx_hash: tx_hash.into(), tx_metadata_b64: base64_encode(tx_metadata) },
+            rng,
+        )
     }
 
     /// Records the lock transaction hash (relayed, or sent in one step).
     pub fn mark_lock_sent<R: RngCore + CryptoRng>(&mut self, tx_hash: &str, rng: &mut R) -> Result<()> {
-        if !self.st.intent_lock {
+        if !self.st.intent_lock && !self.st.recovered {
             return Err(err!(Refused, "lock sent without INTENT_TARGET_LOCK"));
         }
         if let Some((h, _)) = &self.st.lock_built
@@ -1454,21 +1610,31 @@ impl<W: WalStorage> SwapSession<W> {
         self.record(WalRecord::TargetLockSent { tx_hash: tx_hash.into() }, rng)
     }
 
-    /// Reconciliation of `INTENT_TARGET_LOCK` without a sent record. A lock
-    /// seen on the target chain or in the sending wallet's own history is
-    /// adopted. Absence never re-enables a new lock: a live swap waits for
-    /// the lock to appear or for expiry; a terminal swap records `LockAbsent`
-    /// only when the sending wallet confirms that no transfer exists, or after
-    /// the absence persisted for [`LOCK_ABSENT_MIN_BLOCKS`] target blocks.
+    /// Reconciliation of `INTENT_TARGET_LOCK` (or seed-recovered Bob) without a
+    /// sent record. A lock seen on the target chain or in the sending wallet's
+    /// own history is adopted. Absence never re-enables a new lock: a live swap
+    /// waits for the lock to appear or for expiry; a terminal swap records
+    /// `LockAbsent` only when the sending wallet confirms that no transfer
+    /// exists (for non-recovered sessions without a built lock), or after the
+    /// absence persisted for [`LOCK_ABSENT_MIN_BLOCKS`] target blocks.
     pub fn reconcile_lock<R: RngCore + CryptoRng>(&mut self, r: &LockReconcile, rng: &mut R) -> Result<()> {
         match (&r.view, &r.own_outgoing) {
             (LockVerdict::Pending { tx_hash, .. } | LockVerdict::Confirmed { tx_hash, .. }, _)
             | (_, OwnOutgoing::Found { tx_hash }) => self.mark_lock_sent(tx_hash, rng),
-            (LockVerdict::Rejected { .. }, _) => Err(err!(Refused, "an unexpected output pays the split address")),
+            (LockVerdict::Rejected { .. }, _) => {
+                if self.st.terminal == Some(Status::Refunded) {
+                    // In `Refunded`, Bob holds `s_a + s_b`; never trap reconciliation
+                    // on a rejected/dust verdict; proceed cleanly to `Action::Sweep`.
+                    Ok(())
+                } else {
+                    Err(err!(Refused, "an unexpected output pays the split address"))
+                }
+            }
             (LockVerdict::NotFound, own) => {
                 let since = *self.absent_since_tip.get_or_insert(r.tip);
                 let persisted = r.tip >= since.saturating_add(LOCK_ABSENT_MIN_BLOCKS);
-                let confirmed_none = *own == OwnOutgoing::NotFound && self.st.lock_built.is_none();
+                let confirmed_none =
+                    *own == OwnOutgoing::NotFound && self.st.lock_built.is_none() && !self.st.recovered;
                 if self.st.terminal.is_some() && (confirmed_none || persisted) && !self.st.lock_absent {
                     self.record(WalRecord::LockAbsent, rng)?;
                 }

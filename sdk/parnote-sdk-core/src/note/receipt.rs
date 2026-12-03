@@ -185,6 +185,9 @@ impl OriginReceipt {
         if r.i != b.len() {
             return Err(err!(Encoding, "trailing bytes after receipt"));
         }
+        if attestation.is_none() && challenge != [0u8; 32] {
+            return Err(err!(Encoding, "unattested receipt must have all-zero challenge"));
+        }
         Ok(OriginReceipt { pool_program, target, target_event, challenge, notes, dummies, attestation })
     }
 }
@@ -508,7 +511,12 @@ pub fn verify(receipt: &OriginReceipt, view: &dyn ReceiptChainView, cx: &VerifyC
             }
             (Some(*k), origins.iter().all(|o| o.depositor == *k))
         }
-        None => (None, false),
+        None => {
+            if receipt.challenge != [0u8; 32] {
+                return Err(err!(Refused, "unattested receipt must have all-zero challenge"));
+            }
+            (None, false)
+        }
     };
     let totals = ReceiptTotals {
         origins_public_in: origins.iter().map(|o| o.public_in as u128).sum(),
@@ -527,17 +535,22 @@ pub fn verify(receipt: &OriginReceipt, view: &dyn ReceiptChainView, cx: &VerifyC
     })
 }
 
-/// Generator-side safety check: refuses to disclose `sk_j` while any note
-/// owned by key `j` is unspent or its spend is not yet finalized
-/// (`spent_finalized(cm)` answers from the local wallet DB and the
-/// mirror-verified nullifier set at `"finalized"`): a rolled-back spend
-/// would hand the note to every receipt holder. On success the index is
-/// burned in `burned`.
+/// Generator-side safety check: refuses to disclose `sk_j` unless `target_cm`
+/// is present among `notes_of_key` and **every** note owned by key `j` is
+/// finalized spent (`spent_finalized(cm)` answers from the local wallet DB and
+/// the mirror-verified nullifier set at `"finalized"`): a rolled-back spend
+/// would hand the note to every receipt holder. Requiring `target_cm` prevents
+/// an empty slice from bypassing the check. On success the index is burned in
+/// `burned`.
 pub fn check_disclosable(
     key_index: u32,
+    target_cm: &[u8; 32],
     notes_of_key: &[([u8; 32], bool)],
     burned: &mut crate::note::burned::BurnedKeys,
 ) -> Result<()> {
+    if !notes_of_key.iter().any(|(cm, _)| cm == target_cm) {
+        return Err(err!(Refused, "target note commitment is missing from notes_of_key for key {key_index}"));
+    }
     if notes_of_key.iter().any(|(_, spent_finalized)| !spent_finalized) {
         return Err(err!(
             Refused,

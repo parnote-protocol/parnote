@@ -418,6 +418,21 @@ fn chunks_and_tail_verify_against_two_operators() {
         ob("b", "https://b.two.example", h.last_slot, [6; 32]),
     ];
     assert!(verify_head(&h, &[], &behind).is_err(), "a forged chunk head with an empty tail fails closed");
+    // R2-C-P1-3: 1 hostile contradicting leg out of 3 NEVER vetoes 2 honest agreeing operators;
+    // 2 diverse contradicting operators (2-vs-2) DO fail closed.
+    let two_honest_one_hostile = [
+        ob("a", "https://a.one.example", last_slot, head_acc),
+        ob("b", "https://b.two.example", last_slot, head_acc),
+        ob("c", "https://c.three.example", last_slot, [7; 32]),
+    ];
+    assert_eq!(verify_head(&h, tail, &two_honest_one_hostile).unwrap(), Verified::Head);
+    let two_vs_two = [
+        ob("a", "https://a.one.example", last_slot, head_acc),
+        ob("b", "https://b.two.example", last_slot, head_acc),
+        ob("c", "https://c.three.example", last_slot, [7; 32]),
+        ob("d", "https://d.four.example", last_slot, [8; 32]),
+    ];
+    assert!(verify_head(&h, tail, &two_vs_two).is_err(), "2 diverse contradicting operators fail closed");
     // A missed event: dropping one tail record breaks the replay.
     let mut hh = h;
     assert!(hh.apply(&tail[1]).is_err());

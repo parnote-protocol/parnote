@@ -301,7 +301,8 @@ fn cfg() -> Wallet2Config {
         daemon_url: "http://d".into(),
         second_daemon_url: None,
         wallet_rpc_url: "http://w".into(),
-        ephemeral_wallet_rpc_url: "http://e".into(),
+        ephemeral_wallet_rpc_url: "http://127.0.0.1:18083".into(),
+        allow_non_loopback_ephemeral_rpc: false,
         asset_type: "ZPH".into(),
     }
 }
@@ -327,7 +328,7 @@ fn wallet2_check_lock_output_uses_daemon_facts_and_closes_the_wallet() {
     let (_, v, a) = split();
     for (in_pool, confirmed) in [(false, true), (true, false)] {
         let d = daemon(in_pool, &a);
-        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("w2"));
+        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("w2")).unwrap();
         let verdict = block_on(w.check_lock_output(&req_for(&a, v))).unwrap();
         assert_eq!(matches!(verdict, LockVerdict::Confirmed { .. }), confirmed, "{verdict:?}");
         let log = d.log.borrow().clone();
@@ -340,7 +341,7 @@ fn wallet2_check_lock_output_uses_daemon_facts_and_closes_the_wallet() {
     }
     // A view key that does not match the address is refused before any RPC.
     let d = daemon(false, &a);
-    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("w2"));
+    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("w2")).unwrap();
     let mut bad = req_for(&a, v + Scalar::ONE);
     bad.target_amount = 1;
     assert!(block_on(w.check_lock_output(&bad)).is_err());
@@ -365,18 +366,18 @@ fn wallet2_identity_trust_and_unique_names() {
     let (_, v, a) = split();
     let d = daemon(false, &a);
     *d.open_address.borrow_mut() = Some("ZEPHYRsomeoneelse".into());
-    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("id"));
+    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("id")).unwrap();
     assert!(block_on(w.check_lock_output(&req_for(&a, v))).is_err(), "wrong open wallet detected");
     assert_eq!(d.log.borrow().last().map(String::as_str), Some("close_wallet"));
     for (status, untrusted) in [(Some("BUSY"), false), (None, true)] {
         let d = Daemon { status, untrusted, ..daemon(false, &a) };
-        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("trust"));
+        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("trust")).unwrap();
         assert!(block_on(w.check_lock_output(&req_for(&a, v))).is_err(), "status {status:?} untrusted {untrusted}");
     }
     // Two "processes" (fresh Wallet2 values, as after a restart) never reuse a name.
     let d = daemon(false, &a);
     for seed in ["boot-1", "boot-2"] {
-        let w = Wallet2::new(&d, cfg(), &mut TestRng::new(seed));
+        let w = Wallet2::new(&d, cfg(), &mut TestRng::new(seed)).unwrap();
         block_on(w.check_lock_output(&req_for(&a, v))).unwrap();
         block_on(w.check_lock_output(&req_for(&a, v))).unwrap();
     }
@@ -391,7 +392,7 @@ fn wallet2_identity_trust_and_unique_names() {
 fn wallet2_serializes_concurrent_ephemeral_sessions() {
     let (_, v, a) = split();
     let d = Daemon { yield_once: true, ..daemon(false, &a) };
-    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("mutex"));
+    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("mutex")).unwrap();
     let (r1, r2) = (req_for(&a, v), req_for(&a, v));
     let mut f1 = std::pin::pin!(w.check_lock_output(&r1));
     let mut f2 = std::pin::pin!(w.check_lock_output(&r2));
@@ -441,11 +442,11 @@ fn wallet2_mempool_entries_are_validated_by_the_daemon() {
     let mut req = req_for(&a, v);
     req.bound = Some(("nothing".into(), "none".into()));
     let ok = mk(0, vec![0]);
-    let w = Wallet2::new(&ok, cfg(), &mut TestRng::new("mp"));
+    let w = Wallet2::new(&ok, cfg(), &mut TestRng::new("mp")).unwrap();
     assert!(matches!(block_on(w.check_lock_output(&req)).unwrap(), LockVerdict::Pending { .. }));
     for (unlock, extra) in [(u64::MAX, vec![0u8]), (0, vec![0u8, 0, 1])] {
         let d = mk(unlock, extra.clone());
-        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("mp-bad"));
+        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("mp-bad")).unwrap();
         assert_eq!(
             block_on(w.check_lock_output(&req)).unwrap(),
             LockVerdict::NotFound,
@@ -462,29 +463,72 @@ fn wallet2_mempool_entries_are_validated_by_the_daemon() {
         pool_txs: vec![pool_tx("mp2", 0, vec![0])],
         ..daemon(false, &a)
     };
-    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("dust"));
+    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("dust")).unwrap();
     assert!(matches!(block_on(w.check_lock_output(&dust)).unwrap(), LockVerdict::Pending { .. }), "item 9 input kept");
 }
 
-/// F-P1-03 / C-P0-4: two distinct transactions paying the split address are
-/// never confirmed (the double-lock signature).
+/// F-P1-03 / C-P0-4: two distinct qualifying transactions paying the split
+/// address are never confirmed (the double-lock signature).
 #[test]
 fn wallet2_rejects_several_paying_transactions() {
     let (_, v, a) = split();
     let d = Daemon {
         extra_incoming: vec![
-            json!({"tx_hash": "lock2", "pubkey": "55".repeat(32), "amount": 7_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true}),
+            json!({"tx_hash": "lock2", "pubkey": "33".repeat(32), "amount": 7_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true}),
         ],
         ..daemon(false, &a)
     };
-    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("double"));
+    let w = Wallet2::new(&d, cfg(), &mut TestRng::new("double")).unwrap();
     assert!(matches!(block_on(w.check_lock_output(&req_for(&a, v))).unwrap(), LockVerdict::Rejected { .. }));
+}
+
+/// R2-C-P1-1: 1-piconero dust mined alongside Bob's valid lock MUST be ignored
+/// (never flipping a valid `Pending` or `Confirmed` lock to `Rejected`),
+/// while two distinct qualifying locks (`>= target_amount`) still reject.
+#[test]
+fn lock_verdict_ignores_one_unit_dust_griefing() {
+    let mut dust = qualifying();
+    dust.tx_hash = "00dust".into();
+    dust.output_key = "dd".into();
+    dust.amount = Some(1);
+
+    let mut real_pending = qualifying();
+    real_pending.tx_hash = "bb_real".into();
+    real_pending.daemon_confirmations = Some(1);
+    real_pending.wallet_unlocked = Some(false);
+
+    // 1-piconero dust + 1-conf real lock -> Pending (never Rejected!).
+    assert_eq!(
+        verdict(&[dust.clone(), real_pending.clone()], "ZPH", 5_000, 15, None),
+        LockVerdict::Pending { tx_hash: "bb_real".into(), confirmations: 1 }
+    );
+    // 1-piconero dust + 15-conf real lock -> Confirmed!
+    let mut real_conf = qualifying();
+    real_conf.tx_hash = "bb_real".into();
+    assert_eq!(
+        verdict(&[dust.clone(), real_conf.clone()], "ZPH", 5_000, 15, None),
+        LockVerdict::Confirmed { tx_hash: "bb_real".into(), output_key: "kk".into(), amount: 5_000 }
+    );
+    // Wrong-asset / bad-extra junk + valid lock -> Confirmed!
+    let mut junk_asset = qualifying();
+    junk_asset.tx_hash = "00zsd".into();
+    junk_asset.wire_asset_type = Some("ZSD".into());
+    junk_asset.wallet_asset_type = Some("ZSD".into());
+    assert!(matches!(verdict(&[junk_asset, real_conf.clone()], "ZPH", 5_000, 15, None), LockVerdict::Confirmed { .. }));
+    // Only dust (zero qualifying locks) -> Rejected.
+    assert!(matches!(verdict(&[dust], "ZPH", 5_000, 15, None), LockVerdict::Rejected { .. }));
+    // Two distinct qualifying locks -> Rejected (double-lock protection).
+    let mut second_real = qualifying();
+    second_real.tx_hash = "cc_second".into();
+    assert!(matches!(verdict(&[real_conf, second_real], "ZPH", 5_000, 15, None), LockVerdict::Rejected { .. }));
 }
 
 /// Scripted user wallet for the two-phase lock and own-history reconciliation.
 struct UserWallet {
     split: String,
     sent: RefCell<bool>,
+    cacheless_out: bool,
+    stored: RefCell<usize>,
     log: RefCell<Vec<Value>>,
 }
 
@@ -495,16 +539,23 @@ impl HttpTransport for &UserWallet {
         let result = match v["method"].as_str().unwrap() {
             "transfer" => {
                 assert_eq!(v["params"]["do_not_relay"], json!(true), "phase 1 never relays");
+                assert_eq!(v["params"]["get_tx_metadata"], json!(true), "R2-F-P1-03: requests tx_metadata");
                 assert_eq!(v["params"]["unlock_time"], json!(0));
-                json!({"tx_hash": "lockhash", "tx_blob": "beef", "fee": 30})
+                json!({"tx_hash": "lockhash", "tx_metadata": "cafebabe", "fee": 30})
+            }
+            "store" => {
+                *self.stored.borrow_mut() += 1;
+                json!({})
             }
             "relay_tx" => {
-                assert_eq!(v["params"]["hex"], json!("beef"), "the persisted blob is relayed as is");
+                assert_eq!(v["params"]["hex"], json!("cafebabe"), "R2-F-P1-03: relay_tx receives tx_metadata");
                 *self.sent.borrow_mut() = true;
                 json!({"tx_hash": "lockhash"})
             }
             "get_transfers" => {
-                if *self.sent.borrow() {
+                if self.cacheless_out {
+                    json!({"out": [{"txid": "other_tx"}]})
+                } else if *self.sent.borrow() {
                     json!({"pending": [{"txid": "lockhash", "destinations": [{"address": self.split, "amount": 7_000}]}]})
                 } else {
                     json!({"failed": [{"txid": "old", "destinations": [{"address": self.split, "amount": 7_000}]}]})
@@ -520,25 +571,226 @@ impl HttpTransport for &UserWallet {
     }
 }
 
-/// F-P1-03 / C-P0-4: build without relaying, persist, relay the same blob;
-/// the sending wallet's own history reports the transfer (failed ones do not count).
+/// F-P1-03 / R2-F-P1-03 / R2-C-P2-4: build without relaying using `get_tx_metadata`,
+/// flush via `store`, relay `tx_metadata`; cacheless wallet returns `OwnOutgoing::Unknown`.
 #[test]
 fn wallet2_two_phase_lock_and_own_history() {
     use parnote_sdk_core::wallet::OwnOutgoing;
     let (_, _, a) = split();
-    let u = UserWallet { split: a.address.clone(), sent: RefCell::new(false), log: RefCell::new(vec![]) };
-    let w = Wallet2::new(&u, cfg(), &mut TestRng::new("two-phase"));
+    let u = UserWallet {
+        split: a.address.clone(),
+        sent: RefCell::new(false),
+        cacheless_out: false,
+        stored: RefCell::new(0),
+        log: RefCell::new(vec![]),
+    };
+    let w = Wallet2::new(&u, cfg(), &mut TestRng::new("two-phase")).unwrap();
     assert_eq!(
         block_on(w.own_outgoing_to_split(&a)).unwrap(),
         OwnOutgoing::NotFound,
         "a failed transfer is not a lock"
     );
     let built = block_on(w.build_split_lock(&a, 7_000)).unwrap().unwrap();
-    assert_eq!((built.tx_hash.as_str(), built.blob.as_slice()), ("lockhash", &[0xbe, 0xef][..]));
+    assert_eq!((built.tx_hash.as_str(), built.tx_metadata.as_slice()), ("lockhash", &[0xca, 0xfe, 0xba, 0xbe][..]));
+    assert!(!format!("{built:?}").contains("cafebabe"), "Debug redacts tx_metadata");
+    assert_eq!(*u.stored.borrow(), 1, "best-effort store after transfer");
     assert_eq!(block_on(w.own_outgoing_to_split(&a)).unwrap(), OwnOutgoing::NotFound);
     let r = block_on(w.relay_lock(&built)).unwrap();
     assert_eq!(r.tx_hash, "lockhash");
     assert_eq!(block_on(w.own_outgoing_to_split(&a)).unwrap(), OwnOutgoing::Found { tx_hash: "lockhash".into() });
+    // R2-C-P2-4: cacheless outgoing transfer (missing destinations) returns Unknown, not NotFound.
+    let u_cacheless = UserWallet {
+        split: a.address.clone(),
+        sent: RefCell::new(false),
+        cacheless_out: true,
+        stored: RefCell::new(0),
+        log: RefCell::new(vec![]),
+    };
+    let w_cl = Wallet2::new(&u_cacheless, cfg(), &mut TestRng::new("cacheless")).unwrap();
+    assert_eq!(block_on(w_cl.own_outgoing_to_split(&a)).unwrap(), OwnOutgoing::Unknown);
+}
+
+/// R2-F-P1-04: loopback-only default on `ephemeral_wallet_rpc_url`, dual-daemon
+/// confirmation clamping / skew rejection, fork `block_hash` detection,
+/// `get_chain_tip` trust & skew checks, and fail-closed `is_chain_paused`.
+#[test]
+fn wallet2_dual_daemon_verification_and_loopback_guard() {
+    let (_, v, a) = split();
+    // Loopback-only enforcement by default.
+    let mut remote_cfg = cfg();
+    remote_cfg.ephemeral_wallet_rpc_url = "https://remote.example:18083".into();
+    let d_dummy = daemon(false, &a);
+    assert!(Wallet2::new(&d_dummy, remote_cfg.clone(), &mut TestRng::new("rem")).is_err());
+    remote_cfg.allow_non_loopback_ephemeral_rpc = true;
+    assert!(Wallet2::new(&d_dummy, remote_cfg, &mut TestRng::new("rem-ok")).is_ok());
+
+    struct DualDaemon {
+        split_address: String,
+        conf_a: u64,
+        conf_b: u64,
+        depth_a: u64,
+        depth_b: u64,
+        hash_a: &'static str,
+        hash_b: &'static str,
+        tip_a: u64,
+        tip_b: u64,
+        untrusted_a: bool,
+        paused_b: bool,
+    }
+    impl HttpTransport for &DualDaemon {
+        async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            let method = v["method"].as_str().unwrap_or(url.rsplit('/').next().unwrap());
+            let is_b = url.starts_with("http://d2");
+            let key = "33".repeat(32);
+            let result = match method {
+                "generate_from_keys" | "refresh" | "close_wallet" => json!({}),
+                "get_address" => json!({"address": self.split_address}),
+                "incoming_transfers" => json!({"transfers": [{
+                    "tx_hash": "lock", "pubkey": key, "amount": 7_000u64, "asset_type": "ZPH",
+                    "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true
+                }]}),
+                "get_transfers" => json!({"pool": []}),
+                "get_transactions" => {
+                    let as_json = json!({"unlock_time": 0, "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}], "extra": [0]}).to_string();
+                    let conf = if is_b { self.conf_b } else { self.conf_a };
+                    let entry = json!({
+                        "tx_hash": "lock", "as_hex": "deadbeef", "as_json": as_json,
+                        "in_pool": false, "double_spend_seen": false,
+                        "block_height": 600_100, "confirmations": conf
+                    });
+                    return Ok(HttpResponse {
+                        status: 200,
+                        retry_after_s: None,
+                        body: serde_json::to_vec(&json!({"txs": [entry], "status": "OK", "untrusted": false})).unwrap(),
+                    });
+                }
+                "get_block_header_by_height" => {
+                    let (hash, depth) = if is_b { (self.hash_b, self.depth_b) } else { (self.hash_a, self.depth_a) };
+                    json!({
+                        "status": "OK", "untrusted": false,
+                        "block_header": {"hash": hash, "depth": depth, "orphan_status": false}
+                    })
+                }
+                "get_info" => {
+                    let tip = if is_b { self.tip_b } else { self.tip_a };
+                    let untrusted = !is_b && self.untrusted_a;
+                    let synced = !(is_b && self.paused_b);
+                    json!({
+                        "height": tip, "synchronized": synced, "busy_syncing": false,
+                        "offline": false, "untrusted": untrusted, "status": "OK"
+                    })
+                }
+                m => panic!("unexpected {m}"),
+            };
+            Ok(HttpResponse {
+                status: 200,
+                retry_after_s: None,
+                body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result})).unwrap(),
+            })
+        }
+    }
+    let dual_cfg =
+        || Wallet2Config { daemon_url: "http://d1".into(), second_daemon_url: Some("http://d2".into()), ..cfg() };
+    let base = || DualDaemon {
+        split_address: a.address.clone(),
+        conf_a: 30,
+        conf_b: 30,
+        depth_a: 29,
+        depth_b: 29,
+        hash_a: "blockhash-main",
+        hash_b: "blockhash-main",
+        tip_a: 600_120,
+        tip_b: 600_120,
+        untrusted_a: false,
+        paused_b: false,
+    };
+    // 1. Both daemons agree -> Confirmed & sweep_confirmed passes.
+    let dd = base();
+    let w = Wallet2::new(&dd, dual_cfg(), &mut TestRng::new("dd-ok")).unwrap();
+    assert!(matches!(block_on(w.check_lock_output(&req_for(&a, v))).unwrap(), LockVerdict::Confirmed { .. }));
+    assert_eq!(block_on(w.sweep_confirmed(&["lock".into()], 10)).unwrap(), Some("lock".into()));
+
+    // 2. Primary inflates confirmations beyond skew (90 vs 1) -> fails closed!
+    let dd_inflate = DualDaemon { conf_a: 90, conf_b: 1, depth_a: 89, depth_b: 0, ..base() };
+    let w_inf = Wallet2::new(&dd_inflate, dual_cfg(), &mut TestRng::new("dd-inf")).unwrap();
+    assert!(block_on(w_inf.check_lock_output(&req_for(&a, v))).is_err());
+    assert!(block_on(w_inf.sweep_confirmed(&["lock".into()], 10)).is_err());
+
+    // 3. Primary reports 31 confs while secondary reports 28 (within skew=5, below min_conf=30) -> clamped to min(31,28)=28 -> Pending!
+    let dd_clamp = DualDaemon { conf_a: 31, conf_b: 28, depth_a: 30, depth_b: 27, ..base() };
+    let w_cl = Wallet2::new(&dd_clamp, dual_cfg(), &mut TestRng::new("dd-clamp")).unwrap();
+    assert_eq!(
+        block_on(w_cl.check_lock_output(&req_for(&a, v))).unwrap(),
+        LockVerdict::Pending { tx_hash: "lock".into(), confirmations: 28 }
+    );
+    assert_eq!(block_on(w_cl.sweep_confirmed(&["lock".into()], 30)).unwrap(), None, "sweep_confirmed uses min(conf)");
+
+    // 4. Fork at block_height (hash_a != hash_b) -> fails closed!
+    let dd_fork = DualDaemon { hash_b: "blockhash-fork", ..base() };
+    let w_fk = Wallet2::new(&dd_fork, dual_cfg(), &mut TestRng::new("dd-fork")).unwrap();
+    assert!(block_on(w_fk.check_lock_output(&req_for(&a, v))).is_err());
+
+    // 5. Untrusted primary get_chain_tip fails; tip skew fails; conservative min returned; paused secondary -> paused!
+    let dd_untrusted = DualDaemon { untrusted_a: true, ..base() };
+    let w_u = Wallet2::new(&dd_untrusted, dual_cfg(), &mut TestRng::new("dd-un")).unwrap();
+    assert!(block_on(w_u.get_chain_tip()).is_err());
+    let dd_skew = DualDaemon { tip_a: 600_120, tip_b: 600_100, ..base() };
+    let w_sk = Wallet2::new(&dd_skew, dual_cfg(), &mut TestRng::new("dd-sk")).unwrap();
+    assert!(block_on(w_sk.get_chain_tip()).is_err());
+    let dd_tip = DualDaemon { tip_a: 600_122, tip_b: 600_120, paused_b: true, ..base() };
+    let w_tp = Wallet2::new(&dd_tip, dual_cfg(), &mut TestRng::new("dd-tp")).unwrap();
+    assert_eq!(block_on(w_tp.get_chain_tip()).unwrap(), 600_120, "returns conservative min tip");
+    assert!(block_on(w_tp.is_chain_paused()).unwrap(), "paused_a || paused_b fails closed");
+}
+
+/// R2-N-P2-09: `sweep_split_output` preserves and returns already-broadcast
+/// `tx_hashes` even if post-broadcast `refresh` or `get_balance` fails.
+#[test]
+fn sweep_split_output_preserves_tx_hashes_when_post_refresh_fails() {
+    let (s, v, a) = split();
+    struct SweepMock {
+        split: String,
+        refresh_calls: RefCell<usize>,
+    }
+    impl HttpTransport for &SweepMock {
+        async fn post(&self, _url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            let result = match v["method"].as_str().unwrap() {
+                "generate_from_keys" | "close_wallet" => json!({}),
+                "get_address" => json!({"address": self.split}),
+                "refresh" => {
+                    let mut c = self.refresh_calls.borrow_mut();
+                    *c += 1;
+                    if *c >= 2 {
+                        return Err(TransportError::Timeout);
+                    }
+                    json!({})
+                }
+                "sweep_all" => json!({"tx_hash_list": ["sweep-tx-1"], "amount_list": [6_970], "fee_list": [30]}),
+                m => panic!("unexpected {m}"),
+            };
+            Ok(HttpResponse {
+                status: 200,
+                retry_after_s: None,
+                body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result})).unwrap(),
+            })
+        }
+    }
+    let m = SweepMock { split: a.address.clone(), refresh_calls: RefCell::new(0) };
+    let w = Wallet2::new(&m, cfg(), &mut TestRng::new("sweep")).unwrap();
+    let req = SweepRequest {
+        split: a,
+        spend_key: s,
+        view_key: v,
+        asset_type: "ZPH".into(),
+        restore_height: 600_000,
+        destination: "dest".into(),
+    };
+    let rcpt = block_on(w.sweep_split_output(&req)).unwrap();
+    assert_eq!(rcpt.tx_hashes, vec!["sweep-tx-1".to_string()]);
+    assert_eq!(rcpt.amount, 6_970);
+    assert_eq!(rcpt.remaining_balance, None, "post-broadcast refresh failure does not discard tx_hashes");
 }
 
 /// Multi-adapter preparation: one wallet per asset tag, selected at run time.
@@ -548,8 +800,11 @@ fn wallet_selector_routes_by_asset_tag() {
     let (_, v, a) = split();
     let d = daemon(false, &a);
     let mut sel = WalletSelector::new();
-    sel.insert("zephyr:ZPH", AnyWallet::Wallet2(Wallet2::new(&d, cfg(), &mut TestRng::new("sel")))).unwrap();
-    assert!(sel.insert("bitcoin:BTC", AnyWallet::Wallet2(Wallet2::new(&d, cfg(), &mut TestRng::new("x")))).is_err());
+    sel.insert("zephyr:ZPH", AnyWallet::Wallet2(Wallet2::new(&d, cfg(), &mut TestRng::new("sel")).unwrap())).unwrap();
+    assert!(
+        sel.insert("bitcoin:BTC", AnyWallet::Wallet2(Wallet2::new(&d, cfg(), &mut TestRng::new("x")).unwrap()))
+            .is_err()
+    );
     assert!(sel.get("monero:XMR").is_err(), "a disabled asset never gets a wallet");
     let w = sel.get("zephyr:ZPH").unwrap();
     assert!(matches!(block_on(w.check_lock_output(&req_for(&a, v))).unwrap(), LockVerdict::Confirmed { .. }));

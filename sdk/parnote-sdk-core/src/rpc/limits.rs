@@ -172,4 +172,10 @@ impl CircuitBreaker {
     pub fn on_rate_limited(&mut self, now_ms: u64, retry_after_s: Option<u64>) {
         self.trip(now_ms, retry_after_s.unwrap_or(0).saturating_mul(1000));
     }
+
+    /// Semantic dishonesty (invalid signature, tampered metadata, accumulator
+    /// mismatch): open the circuit breaker immediately.
+    pub fn on_dishonest(&mut self, now_ms: u64) {
+        self.trip(now_ms, 0);
+    }
 }

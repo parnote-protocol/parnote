@@ -249,6 +249,14 @@ pub struct PoolAccounts {
 }
 
 impl PoolAccounts {
+    /// Constructs [`PoolAccounts`] from a verified on-chain [`crate::pins::VerifiedPins`] witness.
+    /// Production and FFI callers should use this constructor.
+    pub fn from_verified(pins: &crate::pins::VerifiedPins, root_history: Pubkey) -> Self {
+        Self::new(pins.pins().pool().program_id, root_history)
+    }
+
+    /// Raw constructor for tests and devnet harnesses; production callers
+    /// should use [`PoolAccounts::from_verified`].
     pub fn new(program_id: Pubkey, root_history: Pubkey) -> Self {
         PoolAccounts {
             program_id,

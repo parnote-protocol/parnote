@@ -53,8 +53,10 @@ use crate::{
 pub const WAL_AAD_TAG: &[u8] = b"parnote-wal-v2";
 /// Domain tag of the head commitment MAC.
 pub const WAL_HEAD_TAG: &[u8] = b"parnote-wal-head-v1";
-/// Largest frame body (`nonce || ciphertext`).
-pub const MAX_FRAME: usize = 64 * 1024;
+/// Largest frame body (`nonce || ciphertext`). Sized for multi-input target-chain
+/// `tx_metadata` payloads (base64-encoded inside the encrypted frame) while still
+/// enforcing a strict bounded allocation ceiling.
+pub const MAX_FRAME: usize = 512 * 1024;
 /// Smallest frame body: nonce plus the AEAD tag.
 pub const MIN_FRAME: usize = 24 + 16;
 /// Serialized head commitment: `u64_le(count) || prev_hash[32] || mac[32]`.
@@ -81,6 +83,12 @@ pub struct SwapWal<S: WalStorage, R: WalSchema = crate::swap::wal::Ed25519WalRec
     swap_id: [u8; 32],
     seq: u64,
     prev_hash: [u8; 32],
+    /// Durable byte length of the log; used to roll back partial appends on `sync` failure.
+    good_len: usize,
+    /// Set if a `sync()` or `commit_head()` failure leaves the WAL in an
+    /// uncertain state; prevents subsequent in-memory retries from corrupting
+    /// the log until it is reopened and verified.
+    poisoned: bool,
     _r: PhantomData<fn() -> R>,
 }
 
@@ -199,31 +207,40 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
             good_len = i;
         }
         // Head commitment: the log must extend what was last committed.
-        if let Some(h) = storage.read_head()? {
-            if h.len() != HEAD_LEN {
-                return Err(err!(Wal, "malformed WAL head commitment"));
+        // If the backend supports head commitments and the WAL already holds
+        // durable records (`seq > 1`), a missing head fails closed so deleting
+        // `.head` can never bypass rollback protection.
+        match storage.read_head()? {
+            Some(h) => {
+                if h.len() != HEAD_LEN {
+                    return Err(err!(Wal, "malformed WAL head commitment"));
+                }
+                let count = u64::from_le_bytes(h[..8].try_into().expect("8"));
+                let ph: [u8; 32] = h[8..40].try_into().expect("32");
+                let mac: [u8; 32] = h[40..72].try_into().expect("32");
+                if head_mac::<R>(&key, &swap_id, count, &ph) != mac {
+                    return Err(err!(Wal, "WAL head commitment MAC mismatch"));
+                }
+                if seq < count {
+                    return Err(err!(Wal, "WAL rolled back: {seq} frames, head committed {count}"));
+                }
+                if seq > count.saturating_add(1) {
+                    return Err(err!(Wal, "WAL is {seq} frames, more than one past the committed head {count}"));
+                }
+                let at = usize::try_from(count).map_err(|_| err!(Wal, "head count"))?;
+                if hashes.get(at) != Some(&ph) {
+                    return Err(err!(Wal, "WAL diverges from its committed head"));
+                }
             }
-            let count = u64::from_le_bytes(h[..8].try_into().expect("8"));
-            let ph: [u8; 32] = h[8..40].try_into().expect("32");
-            let mac: [u8; 32] = h[40..72].try_into().expect("32");
-            if head_mac::<R>(&key, &swap_id, count, &ph) != mac {
-                return Err(err!(Wal, "WAL head commitment MAC mismatch"));
+            None if storage.supports_head() && seq > 1 => {
+                return Err(err!(Wal, "WAL head commitment missing for non-empty WAL ({seq} frames)"));
             }
-            if seq < count {
-                return Err(err!(Wal, "WAL rolled back: {seq} frames, head committed {count}"));
-            }
-            if seq > count.saturating_add(1) {
-                return Err(err!(Wal, "WAL is {seq} frames, more than one past the committed head {count}"));
-            }
-            let at = usize::try_from(count).map_err(|_| err!(Wal, "head count"))?;
-            if hashes.get(at) != Some(&ph) {
-                return Err(err!(Wal, "WAL diverges from its committed head"));
-            }
+            None => {}
         }
         if good_len < bytes.len() {
             storage.truncate_to(good_len)?;
         }
-        let mut w = SwapWal { storage, key, swap_id, seq, prev_hash, _r: PhantomData };
+        let mut w = SwapWal { storage, key, swap_id, seq, prev_hash, good_len, poisoned: false, _r: PhantomData };
         if seq > 0 {
             w.commit_head()?;
         }
@@ -272,8 +289,13 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
 
     /// Appends one record and `fsync`s it (the header goes with the first
     /// record in the same write). Only after this returns may the caller act
-    /// on the record.
+    /// on the record. On `append`, `sync`, or `commit_head` failure, attempts
+    /// rollback to `good_len` and poisons the handle so an in-memory retry
+    /// cannot append duplicate sequence frames before reopening.
     pub fn append<G: RngCore + CryptoRng>(&mut self, rec: &R, rng: &mut G) -> Result<()> {
+        if self.poisoned {
+            return Err(err!(Wal, "WAL handle poisoned after an earlier I/O or head failure; reopen before appending"));
+        }
         let mut bytes = Vec::new();
         let (mut seq, mut prev) = (self.seq, self.prev_hash);
         if seq == 0 {
@@ -293,11 +315,19 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
         json.zeroize();
         let (f, h) = framed?;
         bytes.extend(f);
-        self.storage.append(&bytes)?;
-        self.storage.sync()?;
+        if let Err(e) = self.storage.append(&bytes).and_then(|()| self.storage.sync()) {
+            let _ = self.storage.truncate_to(self.good_len);
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.good_len = self.good_len.saturating_add(bytes.len());
         self.prev_hash = h;
         self.seq = seq + 1;
-        self.commit_head()
+        if let Err(e) = self.commit_head() {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn storage(&self) -> &S {

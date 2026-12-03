@@ -4,7 +4,7 @@
 use alloc::{string::String, vec::Vec};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -63,13 +63,16 @@ impl Clock for SystemClock {
 ///
 /// The file is locked exclusively for the life of the value
 /// (`File::try_lock`), so two processes can never drive one swap. The head
-/// commitment lives in `<path>.head`, replaced atomically (write a temporary
-/// file, `fsync`, rename, `fsync` the directory). Exclude both files from
-/// device backups: a restored backup is detected as a rollback and fails
-/// closed, which forces the seed-only recovery rules.
+/// commitment lives at `head_path` (defaulting to `<path>.head`, or an
+/// independent non-backed-up path via [`FileWal::open_with_head_path`] for
+/// Phase 3.2 Keychain / backup-excluded storage), replaced atomically (write
+/// a temporary file, `fsync`, rename, `fsync` the directory). Exclude the head
+/// commitment from device backups so a restored WAL backup is always caught as
+/// a rollback and fails closed.
 #[derive(Debug)]
 pub struct FileWal {
     path: PathBuf,
+    head_path: PathBuf,
     file: File,
 }
 
@@ -83,8 +86,21 @@ fn fsync_dir(path: &std::path::Path) -> Result<()> {
 }
 
 impl FileWal {
+    /// Opens a file-backed WAL with the default sibling `<path>.head` commitment path.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        let mut hp = path.clone().into_os_string();
+        hp.push(".head");
+        Self::open_with_head_path(path, PathBuf::from(hp))
+    }
+
+    /// Opens a file-backed WAL storing its MAC-ed head commitment at an
+    /// explicit separate `head_path` (e.g. a non-backed-up directory or
+    /// OS-protected credential store location so a directory backup cannot
+    /// restore the WAL and its head together).
+    pub fn open_with_head_path(path: impl Into<PathBuf>, head_path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let head_path = head_path.into();
         let existed = path.exists();
         let file = OpenOptions::new()
             .create(true)
@@ -97,13 +113,11 @@ impl FileWal {
             // Make the new directory entry durable too (POSIX); best effort elsewhere.
             fsync_dir(&path)?;
         }
-        Ok(FileWal { path, file })
+        Ok(FileWal { path, head_path, file })
     }
 
-    fn head_path(&self) -> PathBuf {
-        let mut p = self.path.clone().into_os_string();
-        p.push(".head");
-        PathBuf::from(p)
+    pub fn head_path(&self) -> &std::path::Path {
+        &self.head_path
     }
 }
 
@@ -115,10 +129,14 @@ impl WalStorage for FileWal {
         self.file.sync_all().map_err(|e| err!(Wal, "fsync: {e}"))
     }
     fn read_all(&self) -> Result<Vec<u8>> {
+        // Read directly from the already-locked `self.file` handle rather than
+        // opening a second handle (which fails with ERROR_LOCK_VIOLATION under
+        // Windows mandatory file locks).
+        let mut f = &self.file;
+        f.seek(SeekFrom::Start(0)).map_err(|e| err!(Wal, "seek {}: {e}", self.path.display()))?;
         let mut v = Vec::new();
-        File::open(&self.path)
-            .and_then(|mut f| f.read_to_end(&mut v))
-            .map_err(|e| err!(Wal, "read {}: {e}", self.path.display()))?;
+        f.read_to_end(&mut v).map_err(|e| err!(Wal, "read {}: {e}", self.path.display()))?;
+        let _ = f.seek(SeekFrom::End(0));
         Ok(v)
     }
     fn truncate_to(&mut self, len: usize) -> Result<()> {
@@ -129,21 +147,21 @@ impl WalStorage for FileWal {
         true
     }
     fn read_head(&self) -> Result<Option<Vec<u8>>> {
-        match std::fs::read(self.head_path()) {
+        match std::fs::read(&self.head_path) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(err!(Wal, "read head: {e}")),
         }
     }
     fn write_head(&mut self, head: &[u8]) -> Result<()> {
-        let hp = self.head_path();
+        let hp = &self.head_path;
         let mut tmp = hp.clone().into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         let mut f = File::create(&tmp).map_err(|e| err!(Wal, "head: {e}"))?;
         f.write_all(head).and_then(|_| f.sync_all()).map_err(|e| err!(Wal, "head: {e}"))?;
-        std::fs::rename(&tmp, &hp).map_err(|e| err!(Wal, "head rename: {e}"))?;
-        fsync_dir(&hp)
+        std::fs::rename(&tmp, hp).map_err(|e| err!(Wal, "head rename: {e}"))?;
+        fsync_dir(hp)
     }
 }
 

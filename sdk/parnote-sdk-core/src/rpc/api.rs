@@ -9,8 +9,8 @@ use crate::{
     error::{Result, err},
     platform::{Clock, HttpTransport},
     rpc::{
-        Route, Router,
-        quorum::{base64_decode, base64_encode, decode_account},
+        Attempt, QuorumLeg, Route, Router,
+        quorum::{base64_decode, base64_encode, decode_account, largest_agreeing},
     },
     solana::{
         compute_budget::PriorityFeePolicy,
@@ -127,8 +127,10 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
 
     /// `getProgramAccounts` from up to two distinct user-configured `gpa`
     /// operators (registry nodes never serve `gpa`), merged as a union by
-    /// account address: one endpoint that omits an account cannot hide it.
-    /// Every candidate still needs a quorum read before it is trusted.
+    /// account address: one endpoint that omits an account, returns poisoned
+    /// data for a real address, or returns malformed JSON cannot hide or abort
+    /// another honest operator's candidates. Every candidate still needs a
+    /// quorum read before it is trusted.
     pub async fn program_accounts_union(
         &self,
         program: &Pubkey,
@@ -146,38 +148,68 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             // Fewer than two gpa operators configured: one leg is all there is.
             Err(crate::Error::Quorum(_)) => {
                 let v = self.call(Route::Gpa, "getProgramAccounts", params).await?;
-                alloc::vec![crate::rpc::QuorumLeg { operator_id: String::new(), url: String::new(), result: v }]
+                alloc::vec![QuorumLeg { operator_id: String::new(), url: String::new(), result: v }]
             }
             Err(e) => return Err(e),
         };
+        let matches_filter = |a: &ProgramAccount| -> bool {
+            a.owner == *program
+                && a.data.len() == data_size
+                && memcmp.is_none_or(|(off, bytes)| a.data.get(off..off + bytes.len()) == Some(bytes))
+        };
+        let mut any_leg_ok = false;
         let mut out: Vec<ProgramAccount> = Vec::new();
         for l in legs {
-            let arr = l.result.as_array().ok_or_else(|| err!(Rpc, "getProgramAccounts result is not an array"))?;
+            let Some(arr) = l.result.as_array() else { continue };
+            any_leg_ok = true;
             for e in arr {
-                let pubkey = Pubkey::from_base58(e["pubkey"].as_str().ok_or_else(|| err!(Rpc, "no pubkey"))?)?;
-                let (data, owner, lamports) =
-                    decode_account(&e["account"])?.ok_or_else(|| err!(Rpc, "null account"))?;
-                if !out.iter().any(|a| a.pubkey == pubkey) {
-                    out.push(ProgramAccount { pubkey, owner, lamports, data });
+                let Some(pk_str) = e.get("pubkey").and_then(Value::as_str) else { continue };
+                let Ok(pubkey) = Pubkey::from_base58(pk_str) else { continue };
+                let (data, owner, lamports) = match decode_account(&e["account"]) {
+                    Ok(Some(v)) => v,
+                    _ => {
+                        // Still preserve candidate pubkey if not already present so a
+                        // poisoned account object never hides the address from quorum re-read.
+                        if !out.iter().any(|a| a.pubkey == pubkey) {
+                            out.push(ProgramAccount { pubkey, owner: Pubkey([0; 32]), lamports: 0, data: Vec::new() });
+                        }
+                        continue;
+                    }
+                };
+                let cand = ProgramAccount { pubkey, owner, lamports, data };
+                if let Some(existing) = out.iter_mut().find(|a| a.pubkey == pubkey) {
+                    // Never let a poisoned first leg keep an invalid entry over a valid one.
+                    if !matches_filter(existing) && matches_filter(&cand) {
+                        *existing = cand;
+                    }
+                } else {
+                    out.push(cand);
                 }
             }
+        }
+        if !any_leg_ok {
+            return Err(err!(Rpc, "no getProgramAccounts leg returned a valid array"));
         }
         Ok(out)
     }
 
-    /// `true` if any of up to two distinct bulk operators reports finalized
-    /// signature history for `address` (the gap-limit "used" test of seed
-    /// recovery: history survives account closure).
+    /// `true` if any of up to two distinct user-configured bulk operators
+    /// (never registry nodes) reports finalized signature history for `address`
+    /// (the closed-account gap-limit check of seed recovery).
     pub async fn address_used(&self, address: &Pubkey) -> Result<bool> {
         let params = json!([address.to_base58(), {"commitment": "finalized", "limit": 1}]);
         let legs = match self.quorum_call_route(Route::Bulk, "getSignaturesForAddress", params.clone(), 2).await {
             Ok(l) => l,
             Err(crate::Error::Quorum(_)) => {
-                let v = self.call(Route::Bulk, "getSignaturesForAddress", params).await?;
-                alloc::vec![crate::rpc::QuorumLeg { operator_id: String::new(), url: String::new(), result: v }]
+                // Never fall back to untrusted community registry nodes.
+                let (v, _) = self.call_tracked(Route::Bulk, "getSignaturesForAddress", params, true).await?;
+                alloc::vec![QuorumLeg { operator_id: String::new(), url: String::new(), result: v }]
             }
             Err(e) => return Err(e),
         };
+        if !legs.iter().any(|l| l.result.is_array()) {
+            return Err(err!(Rpc, "getSignaturesForAddress returned no valid array"));
+        }
         Ok(legs.iter().any(|l| l.result.as_array().is_some_and(|a| !a.is_empty())))
     }
 
@@ -245,6 +277,43 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             .map(|a| a.iter().filter_map(|e| e.get("prioritizationFee").and_then(Value::as_u64)).collect())
             .unwrap_or_default();
         Ok(crate::solana::compute_budget::choose_unit_price(&samples, cu_limit, policy))
+    }
+
+    /// Deadline-bound `getRecentPrioritizationFees` across every reachable
+    /// [`Route::Safety`] endpoint, taking the maximum chosen price across
+    /// responders so a single zero-reporting endpoint can never suppress fees.
+    /// When `escalated` is `true` (retry `attempt > 0` or approaching deadline),
+    /// enforces a non-zero floor via `policy.cap_price(cu_limit)` even when
+    /// samples are empty, zero, or all fee endpoints are temporarily unreachable.
+    pub async fn bounded_unit_price_urgent(
+        &self,
+        writable: &[Pubkey],
+        cu_limit: u32,
+        policy: &PriorityFeePolicy,
+        escalated: bool,
+    ) -> Result<u64> {
+        let keys: Vec<String> = writable.iter().take(128).map(|k| k.to_base58()).collect();
+        let answers = self.call_all(Route::Safety, "getRecentPrioritizationFees", json!([keys])).await;
+        let mut any_ok = false;
+        let mut max_price = 0u64;
+        for (_, r) in answers {
+            if let Ok(v) = r {
+                any_ok = true;
+                let samples: Vec<u64> = v
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|e| e.get("prioritizationFee").and_then(Value::as_u64)).collect())
+                    .unwrap_or_default();
+                let p = crate::solana::compute_budget::choose_unit_price(&samples, cu_limit, policy);
+                max_price = max_price.max(p);
+            }
+        }
+        if escalated {
+            return Ok(max_price.max(policy.cap_price(cu_limit)));
+        }
+        if !any_ok {
+            return Err(err!(NoEndpoint, "no safety endpoint answered getRecentPrioritizationFees"));
+        }
+        Ok(max_price)
     }
 
     /// `sendTransaction` on the safety route (no preflight: the SDK simulated
@@ -317,6 +386,46 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         Ok(Some(s.get("confirmationStatus").and_then(Value::as_str) == Some("finalized") && s["err"].is_null()))
     }
 
+    /// `getSignaturesForAddress` page (newest first), returning the serving endpoint index.
+    pub(crate) async fn signatures_for_address_tracked(
+        &self,
+        address: &Pubkey,
+        before: Option<&str>,
+        until: Option<&str>,
+        limit: usize,
+        skip_registry: bool,
+    ) -> Result<(Vec<(String, u64, bool)>, usize)> {
+        let mut o = json!({"commitment": "finalized", "limit": limit.min(1000)});
+        if let Some(b) = before {
+            o["before"] = json!(b);
+        }
+        if let Some(u) = until {
+            o["until"] = json!(u);
+        }
+        let (v, ep_idx) = self
+            .call_tracked(Route::Bulk, "getSignaturesForAddress", json!([address.to_base58(), o]), skip_registry)
+            .await?;
+        let parsed = (|| -> Result<Vec<(String, u64, bool)>> {
+            let arr = v.as_array().ok_or_else(|| err!(Rpc, "not an array"))?;
+            arr.iter()
+                .map(|e| {
+                    Ok((
+                        e["signature"].as_str().ok_or_else(|| err!(Rpc, "no signature"))?.into(),
+                        u64_of(&e["slot"], "slot")?,
+                        e["err"].is_null(),
+                    ))
+                })
+                .collect()
+        })();
+        match parsed {
+            Ok(p) => Ok((p, ep_idx)),
+            Err(e) => {
+                self.penalize_endpoint(ep_idx);
+                Err(e)
+            }
+        }
+    }
+
     /// `getSignaturesForAddress` page (newest first).
     pub async fn signatures_for_address(
         &self,
@@ -325,53 +434,88 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         until: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, u64, bool)>> {
-        let mut o = json!({"commitment": "finalized", "limit": limit.min(1000)});
-        if let Some(b) = before {
-            o["before"] = json!(b);
-        }
-        if let Some(u) = until {
-            o["until"] = json!(u);
-        }
-        let v = self.call(Route::Bulk, "getSignaturesForAddress", json!([address.to_base58(), o])).await?;
-        let arr = v.as_array().ok_or_else(|| err!(Rpc, "not an array"))?;
-        arr.iter()
-            .map(|e| {
-                Ok((
-                    e["signature"].as_str().ok_or_else(|| err!(Rpc, "no signature"))?.into(),
-                    u64_of(&e["slot"], "slot")?,
-                    e["err"].is_null(),
-                ))
-            })
-            .collect()
+        self.signatures_for_address_tracked(address, before, until, limit, false).await.map(|(v, _)| v)
     }
 
-    fn tx_params(sig: &str) -> Value {
-        json!([sig, {"commitment": "finalized", "encoding": "base64", "maxSupportedTransactionVersion": MAX_SUPPORTED_TX_VERSION}])
+    fn tx_params_version(sig: &str, ver: u64) -> Value {
+        json!([sig, {"commitment": "finalized", "encoding": "base64", "maxSupportedTransactionVersion": ver}])
     }
 
-    fn tx_cache_key(sig: &str) -> String {
+    pub(crate) fn tx_cache_key(sig: &str) -> String {
         alloc::format!("getTransaction:{sig}")
     }
 
-    /// `getTransaction` at `"finalized"`, base64, legacy / v0 / v1. The answer
-    /// is cached only after its first signature equals `sig` and every
-    /// signature verifies strictly against the message (finalized data is
-    /// immutable, but a lying endpoint's answer must never be cached). It is
-    /// still a single-endpoint read: fields outside the pool's sync
+    /// Fetches `getTransaction` at `"finalized"` with automatic `-32602`
+    /// fallback from `maxSupportedTransactionVersion: 1` to `0`, verifying
+    /// signatures and failing over (penalizing dishonest endpoints) on
+    /// invalid signatures. Returns `(value, serving_ep_idx)` where
+    /// `serving_ep_idx` is `None` on a cache hit. Does **not** insert into
+    /// the cache when `insert_cache == false` (used by `sync_tail` so
+    /// tampered `meta` is never permanently cached).
+    pub(crate) async fn fetch_finalized_transaction(
+        &self,
+        sig: &str,
+        skip_registry: bool,
+        insert_cache: bool,
+    ) -> Result<(Value, Option<usize>)> {
+        let key = Self::tx_cache_key(sig);
+        if let Some(v) = self.cache_get(&key) {
+            return Ok((v, None));
+        }
+        let cands = self.candidates_filtered(Route::Bulk, skip_registry);
+        if cands.is_empty() {
+            return Err(err!(NoEndpoint, "no eligible endpoint for getTransaction (Bulk)"));
+        }
+        let p_v1 = Self::tx_params_version(sig, MAX_SUPPORTED_TX_VERSION);
+        let p_v0 = Self::tx_params_version(sig, 0);
+        let mut last_err = None;
+        for (n, i) in cands.into_iter().enumerate() {
+            if n > 0 {
+                self.stats.borrow_mut().failovers += 1;
+            }
+            let v = match self.attempt_raw(i, "getTransaction", &p_v1).await {
+                Attempt::Ok(v) => v,
+                Attempt::Next => continue,
+                // Pre-SIMD-0385 RPCs reject maxSupportedTransactionVersion: 1 with -32602;
+                // fall back to 0 on the same endpoint before failing over.
+                Attempt::RpcError { code: -32602, .. } => match self.attempt_raw(i, "getTransaction", &p_v0).await {
+                    Attempt::Ok(v) => v,
+                    Attempt::Next => continue,
+                    Attempt::RpcError { err: e, .. } => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                },
+                Attempt::RpcError { err: e, .. } => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if v.is_null() {
+                return Ok((v, Some(i)));
+            }
+            if let Err(e) = verify_tx_json(&v, sig) {
+                self.penalize_endpoint(i);
+                last_err = Some(e);
+                continue;
+            }
+            if insert_cache {
+                self.cache_put(key, v.clone());
+            }
+            return Ok((v, Some(i)));
+        }
+        Err(last_err.unwrap_or_else(|| err!(NoEndpoint, "every eligible endpoint failed for getTransaction")))
+    }
+
+    /// `getTransaction` at `"finalized"`, base64, legacy / v0 / v1 (with
+    /// automatic `-32602` fallback to v0). The answer is cached only after its
+    /// first signature equals `sig` and every signature verifies strictly
+    /// against the message; a lying endpoint is penalized and failed over.
+    /// It is still a single-endpoint read: fields outside the pool's sync
     /// accumulator (depositor, amounts) need [`Router::quorum_transaction`]
     /// or a proof check before a verifier relies on them.
     pub async fn finalized_transaction(&self, sig: &str) -> Result<Value> {
-        let key = Self::tx_cache_key(sig);
-        if let Some(v) = self.cache_get(&key) {
-            return Ok(v);
-        }
-        let v = self.call(Route::Bulk, "getTransaction", Self::tx_params(sig)).await?;
-        if v.is_null() {
-            return Ok(v);
-        }
-        verify_tx_json(&v, sig)?;
-        self.cache_put(key, v.clone());
-        Ok(v)
+        self.fetch_finalized_transaction(sig, false, true).await.map(|(v, _)| v)
     }
 
     /// Evicts a cached transaction (after an accumulator mismatch, so the
@@ -380,32 +524,38 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         self.cache_evict(&Self::tx_cache_key(sig))
     }
 
-    /// `getTransaction` from `>= 2` distinct bulk-capable operators and hosts
-    /// (user-configured, never registry nodes) that agree byte for byte on
-    /// the transaction, `meta.err`, `meta.loadedAddresses`,
-    /// `meta.innerInstructions` and the slot. Never cached.
+    /// `getTransaction` from `>= 2` distinct `quorum`-capable operators and hosts
+    /// (preferring `quorum && bulk` before `quorum`-only, never untrusted
+    /// registry nodes) selected via [`largest_agreeing`] byte for byte on the
+    /// transaction, `meta.err`, `meta.loadedAddresses`, `meta.innerInstructions`
+    /// and the slot (excluding `null` legs and failing closed on ties). Never cached.
     pub async fn quorum_transaction(&self, sig: &str) -> Result<Value> {
-        let legs = self.quorum_call_route(Route::Bulk, "getTransaction", Self::tx_params(sig), 2).await?;
-        let proj = |v: &Value| {
-            json!([
-                v["transaction"],
-                v["slot"],
-                v["meta"]["err"],
-                v["meta"]["loadedAddresses"],
-                v["meta"]["innerInstructions"]
-            ])
-        };
-        let mut agree: Vec<&crate::rpc::QuorumLeg> = Vec::new();
-        let first = legs.first().map(|l| proj(&l.result)).ok_or_else(|| err!(Quorum, "no legs"))?;
+        let legs = self
+            .quorum_call_prefer_bulk(
+                "getTransaction",
+                Self::tx_params_version(sig, MAX_SUPPORTED_TX_VERSION),
+                Some(Self::tx_params_version(sig, 0)),
+                2,
+            )
+            .await?;
+        let mut items: Vec<(Vec<u8>, i128, &QuorumLeg)> = Vec::new();
         for l in &legs {
-            if proj(&l.result) == first {
-                agree.push(l);
+            if l.result.is_null() {
+                continue;
+            }
+            let proj = json!([
+                l.result["transaction"],
+                l.result["slot"],
+                l.result["meta"]["err"],
+                l.result["meta"]["loadedAddresses"],
+                l.result["meta"]["innerInstructions"]
+            ]);
+            if let Ok(key) = serde_json::to_vec(&proj) {
+                items.push((key, 0, l));
             }
         }
-        if !crate::rpc::quorum::diverse(&agree) {
-            return Err(err!(Quorum, "getTransaction legs disagree"));
-        }
-        let v = agree[0].result.clone();
+        let (_, win) = largest_agreeing(&items, 0)?;
+        let v = win[0].2.result.clone();
         verify_tx_json(&v, sig)?;
         Ok(v)
     }

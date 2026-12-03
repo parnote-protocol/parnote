@@ -141,6 +141,15 @@ pub fn choose_unit_price(samples: &[u64], cu_limit: u32, policy: &PriorityFeePol
     price
 }
 
+/// [`choose_unit_price`] with a non-zero escalated retry floor
+/// (`policy.cap_price(cu_limit)`) when `escalated` is `true`, so empty or
+/// zero fee samples from an idle account or hostile endpoint never suppress
+/// priority-fee escalation on deadline-bound retries.
+pub fn choose_unit_price_urgent(samples: &[u64], cu_limit: u32, policy: &PriorityFeePolicy, escalated: bool) -> u64 {
+    let sampled = choose_unit_price(samples, cu_limit, policy);
+    if escalated { sampled.max(policy.cap_price(cu_limit)) } else { sampled }
+}
+
 /// Prepends the compute-budget instructions to `ixs`.
 pub fn with_budget(ixs: &[Instruction], cu_limit: u32, unit_price: u64) -> Vec<Instruction> {
     let mut out = alloc::vec![set_compute_unit_limit(cu_limit)];

@@ -26,6 +26,15 @@ pub struct EscrowDeployment {
 }
 
 impl EscrowDeployment {
+    /// Constructs [`EscrowDeployment`] from a verified on-chain
+    /// [`crate::pins::VerifiedPins`] witness. Production and FFI callers
+    /// should use this constructor.
+    pub fn from_verified(pins: &crate::pins::VerifiedPins) -> Result<Self> {
+        pins.escrow_deployment()
+    }
+
+    /// Raw constructor for tests and devnet harnesses; production callers
+    /// should use [`EscrowDeployment::from_verified`].
     pub fn new(program_id: Pubkey, deployer_fee_bps: u16, deployer_fee_recipient: Pubkey) -> Result<Self> {
         if deployer_fee_bps > MAX_DEPLOYER_FEE_BPS {
             return Err(err!(Config, "DEPLOYER_FEE_BPS {deployer_fee_bps} exceeds 200"));

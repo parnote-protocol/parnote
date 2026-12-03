@@ -22,9 +22,10 @@ use crate::{
     error::{Result, err},
     escrow::ix::EscrowDeployment,
     platform::{Clock, HttpTransport},
+    pool::PoolAccounts,
     rpc::{
         QuorumLeg, Router,
-        quorum::{decode_account, diverse},
+        quorum::{decode_account, largest_agreeing},
     },
     solana::pubkey::{Pubkey, well_known},
 };
@@ -136,6 +137,11 @@ impl VerifiedPins {
         &self.pins
     }
 
+    /// The verified `parnote-pool` accounts for `root_history`.
+    pub fn pool_accounts(&self, root_history: Pubkey) -> PoolAccounts {
+        PoolAccounts::new(self.pins.pool().program_id, root_history)
+    }
+
     /// The verified `escrow-ed25519` deployment.
     pub fn escrow_deployment(&self) -> Result<EscrowDeployment> {
         self.pins.escrow_ed25519().map(|(_, d)| *d)
@@ -182,17 +188,12 @@ pub fn parse_program_data(d: &[u8], elf_len: u32) -> Result<ProgramData> {
     Ok(ProgramData { slot, upgrade_authority, elf_sha256: Sha256::digest(&d[PROGRAM_DATA_META_LEN..end]).into() })
 }
 
-/// The legs that pass `ok`, if they come from `>= 2` distinct operators and hosts.
-fn passing(legs: &[QuorumLeg], ok: impl Fn(&QuorumLeg) -> bool) -> Option<Vec<&QuorumLeg>> {
-    let v: Vec<&QuorumLeg> = legs.iter().filter(|l| ok(l)).collect();
-    diverse(&v).then_some(v)
-}
-
 impl<T: HttpTransport, C: Clock> Router<T, C> {
     /// Verifies one pinned program on `>= 2` distinct operators and hosts:
     /// owned by the upgradeable loader, `--final`, the pinned ELF length and
-    /// hash with zero slack. A verified pin is cached (a `--final` program
-    /// never changes).
+    /// hash with zero slack. Uses [`largest_agreeing`] on both steps so a
+    /// single hostile leg at index 0 never vetoes and equal-size ties fail
+    /// closed. A verified pin is cached (a `--final` program never changes).
     pub async fn verify_program_pin(&self, pin: &ProgramPin) -> Result<()> {
         let mut key = pin.program_id.0.to_vec();
         key.extend_from_slice(&pin.elf_len.to_le_bytes());
@@ -202,26 +203,38 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         }
         let loader = well_known::bpf_loader_upgradeable();
         let legs = self.quorum_accounts(&[pin.program_id]).await?;
-        let pd_of = |l: &QuorumLeg| -> Option<Pubkey> {
-            let (data, owner, _) = decode_account(&l.result["value"][0]).ok()??;
-            (owner == loader).then_some(())?;
-            parse_program_account(&data).ok()
-        };
-        let first = legs.iter().find_map(pd_of).ok_or_else(|| err!(Refused, "program account missing"))?;
-        passing(&legs, |l| pd_of(l) == Some(first))
-            .ok_or_else(|| err!(Quorum, "no >= 2 distinct operators agree on the ProgramData address"))?;
-        let legs = self.quorum_accounts(&[first]).await?;
-        let ok = |l: &QuorumLeg| -> bool {
-            let Ok(Some((data, owner, _))) = decode_account(&l.result["value"][0]) else { return false };
-            owner == loader
-                && parse_program_data(&data, pin.elf_len)
-                    .is_ok_and(|p| p.upgrade_authority.is_none() && p.elf_sha256 == pin.elf_sha256)
-        };
-        passing(&legs, ok).ok_or_else(|| {
-            err!(Refused, "program {} is not --final with the pinned ELF on >= 2 operators", pin.program_id)
-        })?;
-        self.mark_pin_verified(key);
-        Ok(())
+        let mut step1: Vec<(Option<Pubkey>, i128, &QuorumLeg)> = Vec::new();
+        for l in &legs {
+            let pd = (|| -> Option<Pubkey> {
+                let (data, owner, _) = decode_account(&l.result["value"][0]).ok()??;
+                (owner == loader).then_some(())?;
+                parse_program_account(&data).ok()
+            })();
+            step1.push((pd, 0, l));
+        }
+        let (agreed_pd, _) = largest_agreeing(&step1, 0)?;
+        let pd = agreed_pd.ok_or_else(|| err!(Refused, "program account missing"))?;
+
+        type Step2Key = Option<(Option<Pubkey>, [u8; 32])>;
+        let legs = self.quorum_accounts(&[pd]).await?;
+        let mut step2: Vec<(Step2Key, i128, &QuorumLeg)> = Vec::new();
+        for l in &legs {
+            let parsed = (|| -> Option<(Option<Pubkey>, [u8; 32])> {
+                let (data, owner, _) = decode_account(&l.result["value"][0]).ok()??;
+                (owner == loader).then_some(())?;
+                let p = parse_program_data(&data, pin.elf_len).ok()?;
+                Some((p.upgrade_authority, p.elf_sha256))
+            })();
+            step2.push((parsed, 0, l));
+        }
+        let (agreed_data, _) = largest_agreeing(&step2, 0)?;
+        match agreed_data {
+            Some((None, hash)) if hash == pin.elf_sha256 => {
+                self.mark_pin_verified(key);
+                Ok(())
+            }
+            _ => Err(err!(Refused, "program {} is not --final with the pinned ELF on >= 2 operators", pin.program_id)),
+        }
     }
 
     /// Verifies the pool and every adapter pin and returns the witness.

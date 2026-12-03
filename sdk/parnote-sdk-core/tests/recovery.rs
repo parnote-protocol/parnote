@@ -132,12 +132,26 @@ struct Gpa {
     history: std::collections::BTreeSet<Pubkey>,
     censor_b: bool,
     fabricate_b: Option<(Pubkey, Pubkey, Vec<u8>)>,
+    /// R2-N-P2-06: operator A returns poisoned account data for real pubkeys.
+    poison_a: bool,
+    /// R2-N-P2-06: operator A returns malformed non-array JSON for `getProgramAccounts`.
+    malformed_a: bool,
     queries: RefCell<usize>,
+    sig_queries: RefCell<usize>,
 }
 
 impl Gpa {
     fn new(accounts: Vec<(Pubkey, Pubkey, Vec<u8>)>, history: std::collections::BTreeSet<Pubkey>) -> Self {
-        Gpa { accounts, history, censor_b: false, fabricate_b: None, queries: RefCell::new(0) }
+        Gpa {
+            accounts,
+            history,
+            censor_b: false,
+            fabricate_b: None,
+            poison_a: false,
+            malformed_a: false,
+            queries: RefCell::new(0),
+            sig_queries: RefCell::new(0),
+        }
     }
 }
 
@@ -160,6 +174,9 @@ impl HttpTransport for &Gpa {
         match v["method"].as_str().unwrap() {
             "getProgramAccounts" => {
                 *self.queries.borrow_mut() += 1;
+                if url == OP_A && self.malformed_a {
+                    return reply(json!({"not": "an array"}));
+                }
                 let program = Pubkey::from_base58(v["params"][0].as_str().unwrap()).unwrap();
                 let filters = v["params"][1]["filters"].as_array().unwrap();
                 let size = filters[0]["dataSize"].as_u64().unwrap() as usize;
@@ -179,11 +196,19 @@ impl HttpTransport for &Gpa {
                     .filter(|(_, owner, d)| {
                         *owner == program && d.len() == size && d.get(off..off + bytes.len()) == Some(&bytes[..])
                     })
-                    .map(|(k, owner, d)| json!({"pubkey": k.to_base58(), "account": acc_json(owner, d)}))
+                    .map(|(k, owner, d)| {
+                        if url == OP_A && self.poison_a {
+                            // Hostile operator A returns the real pubkey `k` with poisoned owner & zero data.
+                            json!({"pubkey": k.to_base58(), "account": acc_json(&Pubkey([0; 32]), &[0u8; 4])})
+                        } else {
+                            json!({"pubkey": k.to_base58(), "account": acc_json(owner, d)})
+                        }
+                    })
                     .collect();
                 reply(json!(res))
             }
             "getSignaturesForAddress" => {
+                *self.sig_queries.borrow_mut() += 1;
                 let k = Pubkey::from_base58(v["params"][0].as_str().unwrap()).unwrap();
                 let censored = url == OP_B && self.censor_b;
                 reply(if self.history.contains(&k) && !censored {
@@ -208,13 +233,51 @@ impl HttpTransport for &Gpa {
     }
 }
 
-/// Every auth key that appears in an account (both roles, both layouts).
+/// Realistic Solana `getSignaturesForAddress` history: inserts an authority key
+/// ONLY when an instruction actually included it in the Solana transaction
+/// account list (never from `SwapTermsV3` instruction data / `Account.data`!).
+/// - `open_swap_public`, `create_swap`, `fund_swap_from_pool`: neither key.
+/// - `set_ready` (`flags & 0x01 != 0`): both `alice_refund_auth` and `bob_claim_auth`.
+/// - `refund(s_a)` (from `Open`): `alice_refund_auth` only (NOT `bob_claim_auth`!).
+/// - `claim`, `punish`, `cancel_mutual`: includes `bob_claim_auth` (and `alice_refund_auth` for `cancel_mutual`).
 fn history_of(accounts: &[(Pubkey, Pubkey, Vec<u8>)]) -> std::collections::BTreeSet<Pubkey> {
     let mut h = std::collections::BTreeSet::new();
-    for (_, _, d) in accounts {
-        let (a, b) = if d.len() == 400 { (40, 72) } else { (24, 56) };
-        h.insert(Pubkey(d[a..a + 32].try_into().unwrap()));
-        h.insert(Pubkey(d[b..b + 32].try_into().unwrap()));
+    for (_, owner, d) in accounts {
+        if *owner != PROGRAM {
+            continue;
+        }
+        let Ok(state) = EscrowState::decode(d) else { continue };
+        let (status, flags, alice, bob) = match state {
+            EscrowState::Full(f) => (f.status, f.flags, f.alice_refund_auth, f.bob_claim_auth),
+            EscrowState::Settled(s) => (s.status, s.flags, s.alice_refund_auth, s.bob_claim_auth),
+            _ => continue,
+        };
+        if (flags & 0x01) != 0 {
+            // `set_ready` included both authority keys.
+            h.insert(alice);
+            h.insert(bob);
+        }
+        match status {
+            Status::Unfunded | Status::Open => {
+                // Neither authority key appeared in any Solana instruction account list.
+            }
+            Status::Ready => {
+                h.insert(alice);
+                h.insert(bob);
+            }
+            Status::Claimed | Status::Punished => {
+                h.insert(bob);
+            }
+            Status::Refunded => {
+                // `refund(s_a)` and Alice-won `settle_*` only include `alice_refund_auth`.
+                h.insert(alice);
+            }
+            Status::Cancelled => {
+                h.insert(alice);
+                h.insert(bob);
+            }
+            _ => {}
+        }
     }
     h
 }
@@ -319,10 +382,101 @@ fn seed_only_recovery_restores_active_and_settled_swaps_without_a_wal() {
             (i, p) => panic!("unexpected Bob plan for index {i}: {p:?}"),
         }
     }
-    // A wrong seed finds nothing, stops after the gap limit, and never queries gpa for unused keys.
+    // A wrong seed finds nothing and stops cleanly at the gap limit (5 indices * 2 roles * 2 layouts * 2 ops = 40 gpa calls).
     let q0 = *gpa.queries.borrow();
     assert!(block_on(recovery::scan(&router, &PROGRAM, &root("stranger"), Some(5))).unwrap().is_empty());
-    assert_eq!(*gpa.queries.borrow() - q0, 0, "no gpa query for keys without signature history");
+    assert_eq!(*gpa.queries.borrow() - q0, 40, "stops after gap_limit unused indices per role");
+}
+
+/// R2-C-P0-1 / R2-F-P1-01: seed-only recovery MUST find `Unfunded`, `Open`,
+/// and Bob's `Open -> Refunded -> Settled` (`flags = 0x02`) swaps with ZERO
+/// Solana signature history on the authority keys, and still scan past `> gap_limit`
+/// closed swaps to reach a subsequent `Open` swap.
+#[test]
+fn recovery_finds_unfunded_open_and_bob_open_refunded_without_signature_history() {
+    let (ra, rb) = (root("r2-p0-alice"), root("r2-p0-bob"));
+    let unfunded = terms(&ra, &rb, 0, 0, 1, AssetChainTag::ZEPHYR_ZPH); // status 7 = Unfunded
+    let open = terms(&ra, &rb, 1, 1, 2, AssetChainTag::ZEPHYR_ZPH); // status 1 = Open
+    let bob_refunded = terms(&ra, &rb, 2, 2, 3, AssetChainTag::ZEPHYR_ZPH); // Open -> Refunded -> Settled, flags 0x02
+    let s_a = scalars(&ra, SwapRole::Alice, &bob_refunded.alice_salt).s.to_bytes();
+    let accounts = vec![
+        (unfunded.addresses(&PROGRAM).state, PROGRAM, full_layout(&unfunded, 7, 0x00, 0, [0; 32])),
+        (open.addresses(&PROGRAM).state, PROGRAM, full_layout(&open, 1, 0x00, 0, [0; 32])),
+        (bob_refunded.addresses(&PROGRAM).state, PROGRAM, settled_layout(&bob_refunded, 4, 0x02, s_a)),
+    ];
+    // Realistic Solana history: empty for Unfunded/Open (both roles) and empty for Bob on Open->Refunded->Settled!
+    let history = history_of(&accounts);
+    assert!(!history.contains(&unfunded.alice_refund_auth));
+    assert!(!history.contains(&open.alice_refund_auth));
+    assert!(!history.contains(&open.bob_claim_auth));
+    assert!(!history.contains(&bob_refunded.bob_claim_auth));
+    let gpa = Gpa::new(accounts, history);
+    let router = two_operator_router(&gpa);
+
+    let found_a = block_on(recovery::scan(&router, &PROGRAM, &ra, Some(5))).unwrap();
+    let idx_a: Vec<(u32, Status)> = found_a.iter().map(|f| (f.key_index, f.state.status())).collect();
+    assert_eq!(idx_a, vec![(0, Status::Unfunded), (1, Status::Open), (2, Status::Refunded)]);
+
+    let found_b = block_on(recovery::scan(&router, &PROGRAM, &rb, Some(5))).unwrap();
+    let idx_b: Vec<(u32, Status)> = found_b.iter().map(|f| (f.key_index, f.state.status())).collect();
+    assert_eq!(idx_b, vec![(0, Status::Unfunded), (1, Status::Open), (2, Status::Refunded)]);
+    // Bob can derive the sweep request from the Open -> Refunded -> Settled swap!
+    let sweep = recovery::plan(&found_b[2], &rb, &PROGRAM, "bob-dest").unwrap();
+    assert!(matches!(sweep, Plan::Sweep(_)), "Bob sweeps target funds after Open->Refunded->Settled");
+
+    // Scanning past > gap_limit (25) closed swaps reaches a subsequent Open swap (with zero history!).
+    let later_open = terms(&ra, &rb, 25, 0, 9, AssetChainTag::ZEPHYR_ZPH);
+    let accounts2 =
+        vec![(later_open.addresses(&PROGRAM).state, PROGRAM, full_layout(&later_open, 1, 0x00, 0, [0; 32]))];
+    let mut history2 = history_of(&accounts2);
+    assert!(!history2.contains(&later_open.alice_refund_auth));
+    for i in 0..25 {
+        history2.insert(address(&ra.alice_refund_auth(i)));
+    }
+    let gpa2 = Gpa::new(accounts2, history2);
+    let router2 = two_operator_router(&gpa2);
+    let found_past = block_on(recovery::scan(&router2, &PROGRAM, &ra, Some(20))).unwrap();
+    assert_eq!(
+        found_past.iter().map(|f| (f.role, f.key_index, f.state.status())).collect::<Vec<_>>(),
+        vec![(Role::Alice, 25, Status::Open)]
+    );
+}
+
+/// R2-N-P2-06: a hostile first `gpa` operator returning poisoned data for the
+/// real pubkey OR malformed non-array JSON never hides or aborts recovery when
+/// an honest second `gpa` operator exists; and `address_used` never falls back
+/// to an untrusted community registry node.
+#[test]
+fn hostile_first_gpa_leg_cannot_censor_or_abort_recovery() {
+    let (ra, rb) = (root("r2-gpa-alice"), root("r2-gpa-bob"));
+    let open = terms(&ra, &rb, 0, 0, 1, AssetChainTag::ZEPHYR_ZPH);
+    let accounts = vec![(open.addresses(&PROGRAM).state, PROGRAM, full_layout(&open, 1, 0x00, 0, [0; 32]))];
+    // Case 1: operator A poisons account owner/data for the real pubkey; operator B is honest.
+    let mut gpa_poison = Gpa::new(accounts.clone(), std::collections::BTreeSet::new());
+    gpa_poison.poison_a = true;
+    let r1 = two_operator_router(&gpa_poison);
+    let f1 = block_on(recovery::scan(&r1, &PROGRAM, &ra, Some(2))).unwrap();
+    assert_eq!(f1.len(), 1);
+    assert_eq!(f1[0].state_address, open.addresses(&PROGRAM).state);
+
+    // Case 2: operator A returns malformed non-array JSON; operator B is honest.
+    let mut gpa_malformed = Gpa::new(accounts, std::collections::BTreeSet::new());
+    gpa_malformed.malformed_a = true;
+    let r2 = two_operator_router(&gpa_malformed);
+    let f2 = block_on(recovery::scan(&r2, &PROGRAM, &ra, Some(2))).unwrap();
+    assert_eq!(f2.len(), 1);
+    assert_eq!(f2[0].state_address, open.addresses(&PROGRAM).state);
+
+    // Case 3: `address_used` with only 1 user bulk node and 1 registry node NEVER calls the registry node.
+    let mut reg_ep = Endpoint::new("https://reg.bulk.example3", "comm", Caps::parse(&["bulk"]).unwrap(), 100);
+    reg_ep.registry = true;
+    let user_ep = Endpoint::new(OP_A, "op-a", Caps::parse(&["quorum", "bulk", "gpa"]).unwrap(), 100);
+    let gpa_reg = Gpa::new(vec![], std::collections::BTreeSet::new());
+    let r3 = Router::new(&gpa_reg, ManualClock::new(0), vec![reg_ep, user_ep], RouterConfig::default()).unwrap();
+    assert!(!block_on(r3.address_used(&open.alice_refund_auth)).unwrap());
+    let calls = r3.calls_per_endpoint();
+    assert_eq!(calls[0].1, 0, "registry bulk node must never be queried by address_used");
+    assert_eq!(calls[1].1, 1, "user bulk node answered address_used");
 }
 
 /// F-P1-06: the gap limit counts unused indices by signature history, which

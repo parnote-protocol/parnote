@@ -139,25 +139,43 @@ impl Drop for SweepRequest {
 
 /// Result of a sweep broadcast. A sweep is complete only once
 /// [`CryptoNoteChainWallet::sweep_confirmed`] reports a confirmed receipt.
+/// `remaining_balance` is `Some(0)` when post-broadcast `refresh`/`get_balance`
+/// confirmed a zero split balance, `Some(n)` when `n > 0` remained (e.g.
+/// locked dust), or `None` if the post-broadcast balance diagnostic failed
+/// (broadcast `tx_hashes` are never discarded).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepReceipt {
     pub tx_hashes: Vec<String>,
     pub amount: u64,
     pub fee: u64,
+    pub remaining_balance: Option<u64>,
 }
 
 /// A signed, not yet relayed lock transaction (two-phase lock).
+/// `tx_metadata` is the `wallet2::pending_tx` metadata passed to `relay_tx`
+/// (it carries wallet accounting and transaction key material, so it is
+/// zeroized on drop and redacted in `Debug`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct BuiltLock {
     pub tx_hash: String,
-    /// The signed transaction blob (relayed as is; idempotent by key images).
-    pub blob: Vec<u8>,
+    /// Raw `tx_metadata` bytes from `transfer(do_not_relay: true, get_tx_metadata: true)`.
+    pub tx_metadata: Vec<u8>,
     pub fee: u64,
+}
+
+impl Drop for BuiltLock {
+    fn drop(&mut self) {
+        self.tx_metadata.zeroize();
+    }
 }
 
 impl core::fmt::Debug for BuiltLock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BuiltLock").field("tx_hash", &self.tx_hash).field("blob_len", &self.blob.len()).finish()
+        f.debug_struct("BuiltLock")
+            .field("tx_hash", &self.tx_hash)
+            .field("tx_metadata_len", &self.tx_metadata.len())
+            .field("fee", &self.fee)
+            .finish()
     }
 }
 

@@ -61,9 +61,10 @@ pub enum Ed25519WalRecord {
     /// `INTENT_TARGET_LOCK` (Bob): written and synced before the target-chain
     /// lock is built or sent.
     IntentTargetLock { address: String, amount: u64 },
-    /// Two-phase lock: the signed, not yet relayed transaction. Re-relaying
-    /// the same blob is idempotent (its key images conflict with themselves).
-    TargetLockBuilt { tx_hash: String, blob_hex: String },
+    /// Two-phase lock: the signed, not yet relayed transaction metadata
+    /// (base64-encoded `tx_metadata` for `wallet-rpc` `relay_tx`). Re-relaying
+    /// the same metadata is idempotent (its key images conflict with themselves).
+    TargetLockBuilt { tx_hash: String, tx_metadata_b64: String },
     /// The lock transaction hash (relayed, or adopted from the target chain).
     TargetLockSent { tx_hash: String },
     /// Reconciliation found no lock on the target chain, confirmed by the

@@ -2,20 +2,24 @@
 //! Seed-only recovery (`ESCROW_ED25519.md` Section 11): no local WAL, only the
 //! wallet root and the chain.
 //!
-//! 1. Derive `alice_refund_auth` / `bob_claim_auth` keys. An index is "used"
-//!    when its key has finalized signature history (`getSignaturesForAddress`
-//!    on up to two distinct operators), which survives account closure; the
-//!    scan stops after `gap_limit` consecutive unused indices.
-//! 2. For every used index query `getProgramAccounts` on up to two distinct
-//!    user-configured `gpa` operators (registry nodes never serve `gpa`) with
-//!    `dataSize = 400` (`memcmp` at 40 / 72) and `dataSize = 216` (`memcmp` at
-//!    24 / 56), and take the union.
-//! 3. Re-read every candidate through the `>= 2` distinct-operator,
-//!    distinct-host quorum before decoding: only the agreed bytes, owned by
-//!    the escrow program, are decoded with the strict layout decoders.
-//! 3. Route by `asset_chain_tag`; an unknown tag aborts.
-//! 4. Dispatch on `(role, status)`.
-//! 5. Sweep branch: every key check before `generate_from_keys`.
+//! 1. Derive `alice_refund_auth` / `bob_claim_auth` keys from index `0`.
+//! 2. For every candidate index, query `getProgramAccounts` on up to two
+//!    distinct user-configured `gpa` operators (registry nodes never serve
+//!    `gpa`) with `dataSize = 400` (`memcmp` at 40 / 72) and `dataSize = 216`
+//!    (`memcmp` at 24 / 56), take the deduplicated candidate pubkey union, and
+//!    re-read every candidate through the `>= 2` distinct-operator,
+//!    distinct-host quorum before decoding: only agreed bytes owned by the
+//!    escrow program, passing the strict layout decoders and matching the role
+//!    key are accepted.
+//! 3. An index is "used" if either (a) a quorum-confirmed live/retained swap
+//!    account matched at that index, or (b) when none matched, at least one of
+//!    up to two distinct user-configured bulk operators (never registry nodes)
+//!    reports finalized signature history (`getSignaturesForAddress`), which
+//!    survives account closure. The scan stops after `gap_limit` consecutive
+//!    unused indices.
+//! 4. Route by `asset_chain_tag`; an unknown tag aborts.
+//! 5. Dispatch on `(role, status)`.
+//! 6. Sweep branch: every key check before `generate_from_keys`.
 
 use alloc::vec::Vec;
 
@@ -71,27 +75,25 @@ pub async fn scan<T: HttpTransport, C: Clock>(
                 Role::Alice => address(&root.alice_refund_auth(i)),
                 Role::Bob => address(&root.bob_claim_auth(i)),
             };
-            let used = router.address_used(&key).await?;
-            if used {
-                for (size, off) in filters(role) {
-                    for acc in router.program_accounts_union(escrow_program, size, Some((off, &key.0))).await? {
-                        if acc.owner != *escrow_program || acc.data.len() != size || acc.data[off..off + 32] != key.0 {
-                            continue;
-                        }
-                        if out.iter().any(|f| f.state_address == acc.pubkey && f.role == role) {
-                            continue;
-                        }
-                        // Quorum re-read: the gpa answer is only a candidate list.
-                        let Ok(legs) = router.quorum_accounts(&[acc.pubkey]).await else { continue };
-                        let Ok(Some(data)) = account_from_legs(&legs, escrow_program) else { continue };
-                        if data.len() != size || data[off..off + 32] != key.0 {
-                            continue;
-                        }
-                        let Ok(state) = EscrowState::decode(&data) else { continue };
-                        out.push(Found { role, key_index: i, auth: key, state_address: acc.pubkey, state });
+            let mut found_here = false;
+            for (size, off) in filters(role) {
+                for acc in router.program_accounts_union(escrow_program, size, Some((off, &key.0))).await? {
+                    if out.iter().any(|f| f.state_address == acc.pubkey && f.role == role) {
+                        found_here = true;
+                        continue;
                     }
+                    // Quorum re-read: the gpa union is only an untrusted candidate pubkey list.
+                    let Ok(legs) = router.quorum_accounts(&[acc.pubkey]).await else { continue };
+                    let Ok(Some(data)) = account_from_legs(&legs, escrow_program) else { continue };
+                    if data.len() != size || data[off..off + 32] != key.0 {
+                        continue;
+                    }
+                    let Ok(state) = EscrowState::decode(&data) else { continue };
+                    found_here = true;
+                    out.push(Found { role, key_index: i, auth: key, state_address: acc.pubkey, state });
                 }
             }
+            let used = found_here || router.address_used(&key).await?;
             unused_run = if used { 0 } else { unused_run + 1 };
             i = i.checked_add(1).ok_or_else(|| err!(Refused, "key index space exhausted"))?;
         }
