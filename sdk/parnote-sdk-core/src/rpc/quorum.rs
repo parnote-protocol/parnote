@@ -362,6 +362,73 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         )
         .await
     }
+
+    /// Quorum finalized `Sysvar::Clock` timestamp bounds `(now_lo, now_hi)`
+    /// agreed across `>= 2` distinct operators and hosts within
+    /// `SDK_RPC_CLOCK_SPREAD_MAX` (`P32-F-P2-08`, `P32-F-I-05`).
+    pub async fn quorum_clocks(&self) -> Result<(i64, i64)> {
+        let legs = self.quorum_accounts(&[well_known::sysvar_clock()]).await?;
+        let mut items: Vec<((), i128, &QuorumLeg)> = Vec::new();
+        for l in &legs {
+            if let Ok(Some((data, _, _))) = decode_account(&l.result["value"][0])
+                && let Ok(ts) = clock_unix_timestamp(&data)
+            {
+                items.push(((), ts as i128, l));
+            }
+        }
+        let (_, win) = largest_agreeing(&items, SDK_RPC_CLOCK_SPREAD_MAX as i128)?;
+        let lo = win.iter().map(|x| x.1).min().unwrap_or(0) as i64;
+        let hi = win.iter().map(|x| x.1).max().unwrap_or(0) as i64;
+        Ok((lo, hi))
+    }
+
+    /// Quorum-verified lamport balances for `keys` via [`Self::quorum_accounts`]
+    /// (`P32-F-P2-07`), never querying untrusted registry nodes.
+    ///
+    /// For each key, selects the highest lamport amount supported by at least
+    /// `SDK_QUORUM_MIN` (`2`) distinct operators and distinct hosts (for 2
+    /// operators: `min(a, b)`; for 3 operators: the median), preventing both a
+    /// single lying endpoint from inflating a balance (bypass) and a single
+    /// lying endpoint out of 3+ from zeroing a balance (veto).
+    pub async fn quorum_balances(&self, keys: &[Pubkey]) -> Result<Vec<u64>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let legs = self.quorum_accounts(keys).await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            let mut per_leg: Vec<(u64, &QuorumLeg)> = Vec::new();
+            for l in &legs {
+                let Some(vals) = l.result.get("value").and_then(Value::as_array) else { continue };
+                let Some(v) = vals.get(i) else { continue };
+                if let Ok(acc) = decode_account(v) {
+                    let lamports = acc.map_or(0, |(_, _, lam)| lam);
+                    per_leg.push((lamports, l));
+                }
+            }
+            let all_legs: Vec<&QuorumLeg> = per_leg.iter().map(|(_, l)| *l).collect();
+            if !diverse(&all_legs) {
+                return Err(err!(
+                    Quorum,
+                    "fewer than {SDK_QUORUM_MIN} distinct operators answered balance for key {i}"
+                ));
+            }
+            // Sort descending by lamports and pick the highest balance `b` such
+            // that the subset of legs reporting `>= b` is diverse (>= 2 distinct
+            // operators and hosts).
+            per_leg.sort_by_key(|a| core::cmp::Reverse(a.0));
+            let mut chosen = 0u64;
+            for idx in 0..per_leg.len() {
+                let subset: Vec<&QuorumLeg> = per_leg[..=idx].iter().map(|(_, l)| *l).collect();
+                if diverse(&subset) {
+                    chosen = per_leg[idx].0;
+                    break;
+                }
+            }
+            out.push(chosen);
+        }
+        Ok(out)
+    }
 }
 
 /// Standard base64 decoding (RFC 4648, padding required).

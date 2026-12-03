@@ -59,6 +59,12 @@ impl ParnoteSwapSession {
         guard_ffi(|| Ok(self.inner.deployer_fee_bps()))
     }
 
+    /// Fetches a finalized blockhash from the router and registers it on this
+    /// session for an upcoming co-sign exchange (`P32-F-I-05`).
+    pub fn fetch_cosign_blockhash(&self) -> FfiResult<String> {
+        guard_ffi(|| self.inner.fetch_cosign_blockhash().map_err(ParnoteError::from))
+    }
+
     /// Runs one complete crash-safe swap driver tick.
     pub fn step(
         &self,

@@ -74,6 +74,26 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     true
 }
 
+/// Strips userinfo, path, query string, and fragment from a URL so error
+/// strings returned to the host never leak RPC API keys (`P32-F-I-08`).
+pub fn redact_url_for_error(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => format!("{}://{h}:{p}/<redacted>", u.scheme()),
+            (Some(h), None) => format!("{}://{h}/<redacted>", u.scheme()),
+            _ => "<redacted-url>".into(),
+        },
+        Err(_) => "<redacted-url>".into(),
+    }
+}
+
+fn scrub_url_in_err(msg: String, raw_url: &str) -> String {
+    if raw_url.is_empty() {
+        return msg;
+    }
+    msg.replace(raw_url, &redact_url_for_error(raw_url))
+}
+
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_ipv4(v4);
@@ -83,11 +103,20 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     }
     let segs = ip.segments();
     // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10,
-    // documentation 2001:db8::/32.
+    // documentation 2001:db8::/32, NAT64 64:ff9b::/96 & 64:ff9b:1::/48,
+    // 6to4 2002::/16, and IPv4-compatible ::/96 (P32-F-I-08).
+    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
     if (segs[0] & 0xfe00) == 0xfc00
         || (segs[0] & 0xffc0) == 0xfe80
         || (segs[0] & 0xffc0) == 0xfec0
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_6to4
+        || is_ipv4_compat
     {
         return false;
     }
@@ -153,7 +182,7 @@ impl BearerUreqTransport {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
             Err(ureq::Error::Transport(t)) => {
-                let s = t.to_string();
+                let s = scrub_url_in_err(t.to_string(), url);
                 return Err(if s.contains("timed out") || s.contains("Timeout") {
                     TransportError::Timeout
                 } else {
@@ -186,7 +215,7 @@ impl HttpTransport for BearerUreqTransport {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
             Err(ureq::Error::Transport(t)) => {
-                let s = t.to_string();
+                let s = scrub_url_in_err(t.to_string(), url);
                 return Err(if s.contains("timed out") || s.contains("Timeout") {
                     TransportError::Timeout
                 } else {
@@ -251,7 +280,9 @@ impl FfiHttpTransport {
                         value: format!("Bearer {}", tok.as_str()),
                     });
                 }
-                let r = cb.get(url.into(), headers).map_err(|e| TransportError::Connect(e.to_string()))?;
+                let r = cb
+                    .get(url.into(), headers)
+                    .map_err(|e| TransportError::Connect(scrub_url_in_err(e.to_string(), url)))?;
                 if r.body.len() > MAX_HTTP_BODY_BYTES {
                     return Err(TransportError::Other("host HTTP response body exceeds 32 MiB cap".into()));
                 }
@@ -275,7 +306,7 @@ impl HttpTransport for FfiHttpTransport {
                     });
                 }
                 let r = cb.post(url.into(), headers, body.to_vec()).map_err(|e| {
-                    let s = e.to_string();
+                    let s = scrub_url_in_err(e.to_string(), url);
                     if s.contains("timeout") || s.contains("Timeout") {
                         TransportError::Timeout
                     } else {
@@ -352,8 +383,9 @@ impl WsConnector for NativeWsConnector {
     type Sub = NativeWsSubscription;
 
     async fn subscribe(&self, url: &str, request: &[u8]) -> Result<Self::Sub, TransportError> {
-        validate_wss_url(url, self.allow_private).map_err(|e| TransportError::Connect(e.to_string()))?;
-        let parsed = url::Url::parse(url).map_err(|e| TransportError::Connect(e.to_string()))?;
+        validate_wss_url(url, self.allow_private)
+            .map_err(|e| TransportError::Connect(scrub_url_in_err(e.to_string(), url)))?;
+        let parsed = url::Url::parse(url).map_err(|e| TransportError::Connect(scrub_url_in_err(e.to_string(), url)))?;
         let host = parsed.host_str().ok_or_else(|| TransportError::Connect("WSS URL missing host".into()))?;
         let port =
             parsed.port_or_known_default().ok_or_else(|| TransportError::Connect("WSS URL missing port".into()))?;

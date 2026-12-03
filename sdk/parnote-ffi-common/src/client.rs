@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ed25519_dalek::Signer;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use parnote_sdk_core::{
     adapters::escrow_ed25519::enabled_asset,
     consts::{CT_LEN, FLAG_BIND_FEE_RECIPIENT, SDK_HINT_RESCAN_MARGIN},
@@ -35,6 +35,7 @@ use parnote_sdk_core::{
     mirror::{
         chunk::{ReplayHead, SyncRecord},
         registry::{RegistryPolicy, endpoints_from_nodes, select_weighted, verify_registry},
+        tail::{DEFAULT_SYNC_TAIL_MAX_SIGNATURES, Verified},
     },
     note::{
         address::ShieldedAddress,
@@ -45,7 +46,7 @@ use parnote_sdk_core::{
         },
     },
     pins::{Pins, VerifiedPins},
-    platform::{Clock, block_on, native::OsRng},
+    platform::{block_on, native::OsRng},
     pool::{
         PayeeBalances, PoolAccounts, PoolState, TransactArgs, TransactKeys, check_plain_transact, pool_state_pda,
         transact_ix,
@@ -58,11 +59,13 @@ use parnote_sdk_core::{
     swap::{
         engine::{SessionParams, SwapSession},
         negotiation, recovery,
+        rules::{Clocks, clock_sane},
         wal::Role,
     },
     wallet::SplitAddress,
 };
-use zeroize::Zeroize;
+use rand_core::RngCore;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(feature = "devnet")]
 use parnote_sdk_core::pins::ProgramPin;
@@ -78,30 +81,47 @@ use parnote_sdk_core::{
         witness::{InputSlot, OutputSlot},
     },
 };
-#[cfg(feature = "prover")]
-use rand_core::RngCore;
 
 use crate::{
     callbacks::{
-        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostWalHeadStore,
-        HostWalletCallback, HostWalletTwoPhaseCallback,
+        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostKeyAllocatorStore,
+        HostWalHeadStore, HostWalletCallback, HostWalletTwoPhaseCallback,
     },
     clock::SharedFfiClock,
     error::{CommonError, CommonResult},
     router_actor::RouterActor,
     session::{CommonSwapSession, SessionInner},
     types::{
-        CommonBroadcastResult, CommonClientConfig, CommonCreateSwapParams, CommonDevnetPinsConfig,
-        CommonEndpointCallCount, CommonFeeDisclosure, CommonFoundSwap, CommonOriginReceiptRequest, CommonOwnedNote,
-        CommonPartyOffer, CommonPartyPoks, CommonReceiptReport, CommonRecoverSwapParams, CommonRecoveryPlan,
-        CommonRegistrySummary, CommonResumeSwapParams, CommonRole, CommonRouterStats, CommonShieldedBalance,
-        CommonSignedTransaction, CommonSplitAddress, CommonSubscriptionMode, CommonSwapTerms, CommonSyncSummary,
-        CommonT0Profile, CommonTailVerified, parse_hex_n, parse_pubkey, parse_sig64_b58,
-        wallet_root_from_mnemonic_or_bytes,
+        CommonBroadcastResult, CommonCheckedTermsToken, CommonClientConfig, CommonCreateSwapParams,
+        CommonDevnetPinsConfig, CommonEndpointCallCount, CommonFeeDisclosure, CommonFoundSwap,
+        CommonOriginReceiptRequest, CommonOwnedNote, CommonPartyOffer, CommonPartyPoks, CommonReceiptReport,
+        CommonRecoverSwapParams, CommonRecoveryPlan, CommonRegistrySummary, CommonResumeSwapParams, CommonRole,
+        CommonRouterStats, CommonShieldedBalance, CommonSignedTransaction, CommonSplitAddress, CommonSubscriptionMode,
+        CommonSwapTerms, CommonSyncSummary, CommonT0Profile, CommonTailVerified, parse_hex_n, parse_pubkey,
+        parse_sig64_b58, wallet_root_from_mnemonic_or_bytes,
     },
     wal_storage::FfiWalStorage,
-    wallet_state::WalletState,
+    wallet_state::{KeyAllocatorManager, WalletState},
 };
+
+const CHECKED_TERMS_TOKEN_DOMAIN: &[u8] = b"parnote-checked-terms-v1";
+
+fn checked_terms_signing_payload(role: CommonRole, profile: CommonT0Profile, terms_hash: &[u8; 32]) -> Vec<u8> {
+    let role_b = match role {
+        CommonRole::Alice => 0u8,
+        CommonRole::Bob => 1u8,
+    };
+    let prof_b = match profile {
+        CommonT0Profile::Standard => 0u8,
+        CommonT0Profile::MakerBobForSolTaker => 1u8,
+    };
+    let mut msg = Vec::with_capacity(CHECKED_TERMS_TOKEN_DOMAIN.len() + 2 + 32);
+    msg.extend_from_slice(CHECKED_TERMS_TOKEN_DOMAIN);
+    msg.push(role_b);
+    msg.push(prof_b);
+    msg.extend_from_slice(terms_hash);
+    msg
+}
 
 /// Shared async-safe, thread-safe Parnote v3 mobile FFI client core.
 pub struct CommonClient {
@@ -112,9 +132,12 @@ pub struct CommonClient {
     clock: Arc<SharedFfiClock>,
     sync_lock: Mutex<()>,
     wallet_state: Mutex<WalletState>,
+    key_allocator: Arc<Mutex<KeyAllocatorManager>>,
+    terms_token_key: SigningKey,
 }
 
 impl CommonClient {
+    #[allow(clippy::too_many_arguments)]
     fn init_with_pins(
         root: WalletRoot,
         cfg: CommonClientConfig,
@@ -122,13 +145,20 @@ impl CommonClient {
         clock_cb: Option<Arc<dyn HostClockCallback>>,
         http_cb: Option<Arc<dyn HostHttpTransportCallback>>,
         burned_keys_store: Option<Arc<dyn HostBurnedKeysStore>>,
+        key_allocator_store: Option<Arc<dyn HostKeyAllocatorStore>>,
     ) -> CommonResult<Self> {
-        // P32-C-P0-1: construct ONE persistent SharedFfiClock for the client's
-        // entire lifetime and share it across RouterActor and every SwapSession.
+        // P32-C-P0-1 / P32-F-P2-03: construct ONE persistent sleep-inclusive
+        // SharedFfiClock for the client's entire lifetime.
         let clock = SharedFfiClock::new(clock_cb);
         let wallet_state = WalletState::new(cfg.burned_keys_path.as_deref(), burned_keys_store)?;
+        let key_allocator =
+            Arc::new(Mutex::new(KeyAllocatorManager::new(cfg.key_allocator_path.as_deref(), key_allocator_store)?));
         let router = Arc::new(RouterActor::spawn(&cfg, Arc::clone(&clock), http_cb)?);
-        let verified_pins = router.exec(move |r, _, _| block_on(r.verify_pins(&pins)).map_err(CommonError::from))?;
+        let verified_pins =
+            router.exec_high(move |r, _, _| block_on(r.verify_pins(&pins)).map_err(CommonError::from))?;
+        let mut token_seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(token_seed.as_mut());
+        let terms_token_key = SigningKey::from_bytes(&token_seed);
         Ok(CommonClient {
             root,
             cfg,
@@ -137,9 +167,12 @@ impl CommonClient {
             clock,
             sync_lock: Mutex::new(()),
             wallet_state: Mutex::new(wallet_state),
+            key_allocator,
+            terms_token_key,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_mainnet(
         mnemonic: Option<String>,
         passphrase: String,
@@ -148,10 +181,11 @@ impl CommonClient {
         clock: Option<Arc<dyn HostClockCallback>>,
         http_transport: Option<Arc<dyn HostHttpTransportCallback>>,
         burned_keys_store: Option<Arc<dyn HostBurnedKeysStore>>,
+        key_allocator_store: Option<Arc<dyn HostKeyAllocatorStore>>,
     ) -> CommonResult<Self> {
         let root = wallet_root_from_mnemonic_or_bytes(mnemonic, passphrase, root_bytes)?;
         let pins = Pins::mainnet().map_err(CommonError::from)?;
-        Self::init_with_pins(root, config, pins, clock, http_transport, burned_keys_store)
+        Self::init_with_pins(root, config, pins, clock, http_transport, burned_keys_store, key_allocator_store)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -164,6 +198,7 @@ impl CommonClient {
         clock: Option<Arc<dyn HostClockCallback>>,
         http_transport: Option<Arc<dyn HostHttpTransportCallback>>,
         burned_keys_store: Option<Arc<dyn HostBurnedKeysStore>>,
+        key_allocator_store: Option<Arc<dyn HostKeyAllocatorStore>>,
     ) -> CommonResult<Self> {
         #[cfg(feature = "devnet")]
         {
@@ -183,11 +218,21 @@ impl CommonClient {
             let esc_dep =
                 EscrowDeployment::new(escrow_id, devnet_pins.deployer_fee_bps, fee_rec).map_err(CommonError::from)?;
             let pins = Pins::devnet_override(pool_pin, escrow_pin, esc_dep).map_err(CommonError::from)?;
-            Self::init_with_pins(root, config, pins, clock, http_transport, burned_keys_store)
+            Self::init_with_pins(root, config, pins, clock, http_transport, burned_keys_store, key_allocator_store)
         }
         #[cfg(not(feature = "devnet"))]
         {
-            let _ = (mnemonic, passphrase, root_bytes, config, devnet_pins, clock, http_transport, burned_keys_store);
+            let _ = (
+                mnemonic,
+                passphrase,
+                root_bytes,
+                config,
+                devnet_pins,
+                clock,
+                http_transport,
+                burned_keys_store,
+                key_allocator_store,
+            );
             Err(CommonError::Config {
                 message: "devnet feature is disabled in production builds; use new_mainnet".into(),
             })
@@ -448,35 +493,36 @@ impl CommonClient {
         address(&sk).to_base58()
     }
 
-    /// Allocates the next deterministic swap `key_index` for `role` (`R3-F-P2-04`),
-    /// reusing abandoned indices and enforcing the recovery gap limit.
+    /// Allocates and durably persists the next deterministic swap `key_index`
+    /// for `role` (`R3-F-P2-04`, `P32-F-P2-02`), reusing abandoned indices and
+    /// enforcing the recovery gap limit.
     pub fn allocate_swap_key_index(&self, role: CommonRole) -> CommonResult<u32> {
-        let mut ws = self
-            .wallet_state
+        let mut alloc = self
+            .key_allocator
             .lock()
-            .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
-        ws.key_alloc_mut(role.into()).allocate().map_err(CommonError::from)
+            .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+        alloc.allocate(role.into())
     }
 
-    /// Marks an abandoned swap `key_index` reusable for future allocations (`R3-F-P2-04`).
+    /// Marks an abandoned swap `key_index` reusable for future allocations and
+    /// persists atomically (`R3-F-P2-04`, `P32-F-P2-02`).
     pub fn mark_swap_key_abandoned(&self, role: CommonRole, key_index: u32) -> CommonResult<()> {
-        let mut ws = self
-            .wallet_state
+        let mut alloc = self
+            .key_allocator
             .lock()
-            .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
-        ws.key_alloc_mut(role.into()).mark_abandoned(key_index);
-        Ok(())
+            .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+        alloc.mark_abandoned(role.into(), key_index)
     }
 
-    /// Records confirmed on-chain evidence for `key_index`, retiring it from reuse
-    /// and advancing the recovery gap window (`R3-F-P2-04`).
+    /// Records confirmed on-chain evidence for `key_index`, retiring it from
+    /// reuse, advancing the recovery gap window, and persisting atomically
+    /// (`R3-F-P2-04`, `P32-F-P2-02`).
     pub fn record_swap_key_on_chain(&self, role: CommonRole, key_index: u32) -> CommonResult<()> {
-        let mut ws = self
-            .wallet_state
+        let mut alloc = self
+            .key_allocator
             .lock()
-            .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
-        ws.key_alloc_mut(role.into()).record_on_chain_evidence(key_index);
-        Ok(())
+            .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+        alloc.record_on_chain_evidence(role.into(), key_index)
     }
 
     pub fn wallet_shielded_address(&self, key_index: u32, view_account: u32) -> CommonResult<String> {
@@ -500,15 +546,12 @@ impl CommonClient {
         self.router.exec(move |router, _, _| block_on(router.balance(&pk)).map_err(CommonError::from))
     }
 
-    /// Serialized, prefix-authenticated, incrementally-cursored wallet sync
-    /// (`P32-C-P1-1`).
-    pub fn sync_wallet(
+    fn sync_wallet_locked(
         &self,
         until_signature: Option<String>,
-        view_accounts: Vec<u32>,
-    ) -> CommonResult<CommonSyncSummary> {
-        let _sync_guard =
-            self.sync_lock.lock().map_err(|_| CommonError::Other { message: "sync lock poisoned".into() })?;
+        view_accounts: &[u32],
+        max_signatures: Option<usize>,
+    ) -> CommonResult<(CommonSyncSummary, Verified)> {
         let pool_prog = self.verified_pins.pins().pool().program_id;
         let (ps_pda, _) = pool_state_pda(&pool_prog);
         let (start_head, effective_until): (ReplayHead, Option<String>) = {
@@ -521,8 +564,14 @@ impl CommonClient {
             (ws.head, cursor)
         };
         let (new_head, recs, verified) = self.router.exec(move |router, _, _| {
-            block_on(router.sync_tail(&pool_prog, &ps_pda, &start_head, effective_until.as_deref()))
-                .map_err(CommonError::from)
+            block_on(router.sync_tail_bounded(
+                &pool_prog,
+                &ps_pda,
+                &start_head,
+                effective_until.as_deref(),
+                max_signatures,
+            ))
+            .map_err(CommonError::from)
         })?;
 
         let mut ws = self
@@ -530,8 +579,8 @@ impl CommonClient {
             .lock()
             .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
         let (applied, new_notes, burned_found) =
-            ws.apply_authenticated_records(&self.root, start_head, new_head, &recs, verified, &view_accounts)?;
-        Ok(CommonSyncSummary {
+            ws.apply_authenticated_records(&self.root, start_head, new_head, &recs, verified, view_accounts)?;
+        let summary = CommonSyncSummary {
             records_applied: applied,
             new_notes_found: new_notes,
             burned_unsafe_found: burned_found,
@@ -540,7 +589,32 @@ impl CommonClient {
             accumulator_hex: hex::encode(&ws.head.acc),
             verified: CommonTailVerified::from(verified),
             last_signature_b58: ws.last_synced_signature.map(|s| bs58::encode(s).into_string()),
-        })
+        };
+        Ok((summary, verified))
+    }
+
+    /// Serialized, prefix-authenticated, incrementally-cursored, bounded wallet
+    /// sync (`P32-C-P1-1`, `P32-F-P2-05`).
+    ///
+    /// Defaults `max_signatures` to `256` (`DEFAULT_SYNC_TAIL_MAX_SIGNATURES`)
+    /// so a single `sync_wallet` call cannot monopolize the router worker
+    /// indefinitely; returns `Verified::Prefix` cleanly when more signatures
+    /// remain. Runs at `RouterPriority::Background`.
+    pub fn sync_wallet(
+        &self,
+        until_signature: Option<String>,
+        view_accounts: Vec<u32>,
+        max_signatures: Option<u32>,
+    ) -> CommonResult<CommonSyncSummary> {
+        let _sync_guard =
+            self.sync_lock.lock().map_err(|_| CommonError::Other { message: "sync lock poisoned".into() })?;
+        let cap = match max_signatures {
+            Some(0) => return Err(CommonError::Refused { message: "max_signatures must be >= 1".into() }),
+            Some(n) => Some(n as usize),
+            None => Some(DEFAULT_SYNC_TAIL_MAX_SIGNATURES),
+        };
+        let (summary, _) = self.sync_wallet_locked(until_signature, &view_accounts, cap)?;
+        Ok(summary)
     }
 
     pub fn shielded_balance(&self) -> CommonResult<CommonShieldedBalance> {
@@ -840,7 +914,7 @@ impl CommonClient {
         let signer = parse_pubkey(&signer_str)?;
         let sdk_pins = self.verified_pins.pins().named_programs();
         let policy = RegistryPolicy { allow_private_urls: self.cfg.allow_private_urls };
-        let now_utc = self.clock.device_utc();
+        let now_utc = self.clock.checked_device_utc()?;
 
         self.router.exec_ctx(move |ctx| {
             let resp = ctx
@@ -866,9 +940,13 @@ impl CommonClient {
         })
     }
 
-    /// Generates a canonical Read-Only Origin Receipt v1 (`P32-C-P1-2`):
-    /// stages `BurnedKeys` updates in a clone and persists them atomically via
-    /// `BurnedKeysBackend::save_atomic` BEFORE committing to in-memory state.
+    /// Generates a canonical Read-Only Origin Receipt v1 (`P32-C-P1-2`,
+    /// `P32-F-P2-06`):
+    /// - Runs a fresh tail sync under `sync_lock` and refuses unless
+    ///   `Verified::Head` is reached so no unsynced on-chain note on `key_index`
+    ///   can be exposed when burning `sk_j`.
+    /// - Stages `BurnedKeys` updates in a clone and persists them atomically via
+    ///   `BurnedKeysBackend::save_atomic` BEFORE committing to in-memory state.
     pub fn generate_origin_receipt(&self, req: CommonOriginReceiptRequest) -> CommonResult<Vec<u8>> {
         let pool_program = self.verified_pins.pins().pool().program_id;
         let target = parse_sig64_b58(&req.target_sig_b58)?;
@@ -885,6 +963,36 @@ impl CommonClient {
             }
             (None, _) => [0u8; 32],
         };
+
+        // P32-F-P2-06: serialize against sync_wallet and require a fresh
+        // Verified::Head sync across all relevant view accounts before burning
+        // any pool spending key.
+        let _sync_guard =
+            self.sync_lock.lock().map_err(|_| CommonError::Other { message: "sync lock poisoned".into() })?;
+        let mut accounts: BTreeSet<u32> = BTreeSet::new();
+        accounts.insert(0);
+        for n in &req.notes {
+            accounts.insert(n.view_account);
+        }
+        let view_accounts: Vec<u32> = accounts.into_iter().collect();
+        let mut reached_head = false;
+        for _ in 0..16 {
+            let (summary, verified) =
+                self.sync_wallet_locked(None, &view_accounts, Some(DEFAULT_SYNC_TAIL_MAX_SIGNATURES))?;
+            if verified == Verified::Head {
+                reached_head = true;
+                break;
+            }
+            if summary.records_applied == 0 {
+                break;
+            }
+        }
+        if !reached_head {
+            return Err(CommonError::Refused {
+                message: "generate_origin_receipt requires a fresh Verified::Head wallet sync before disclosing spending keys"
+                    .into(),
+            });
+        }
 
         let mut ws = self
             .wallet_state
@@ -1026,6 +1134,10 @@ impl CommonClient {
         Ok(CommonPartyPoks::from_core(&poks))
     }
 
+    /// Validates agreed swap terms, profile floors, own keys, and counterparty
+    /// PoK proofs using router quorum clocks (`now_hi`) and safety rent floor
+    /// (`P32-F-P2-08`, `P32-F-I-05`), returning an opaque signed
+    /// [`CommonCheckedTermsToken`] required by [`Self::open_swap_session`].
     pub fn check_agreed_terms(
         &self,
         own_role: CommonRole,
@@ -1033,14 +1145,23 @@ impl CommonClient {
         counterparty_poks: CommonPartyPoks,
         t0_profile: CommonT0Profile,
         target_tip: u64,
-        now_hi: i64,
-    ) -> CommonResult<()> {
+    ) -> CommonResult<CommonCheckedTermsToken> {
         let d = EscrowDeployment::from_verified(&self.verified_pins).map_err(CommonError::from)?;
         let core_terms = terms.to_core()?;
         let cp = counterparty_poks.to_core()?;
-        let rent = self.router.exec(|router, _, _| block_on(router.rent_floor()).map_err(CommonError::from))?;
+        let device_utc = self.clock.checked_device_utc()?;
+        let (clocks, rent) = self.router.exec_high(|router, _, _| {
+            let (now_lo, now_hi) = block_on(router.quorum_clocks()).map_err(CommonError::from)?;
+            let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?;
+            Ok((Clocks { now_lo, now_hi }, rent))
+        })?;
+        if !clock_sane(&clocks, device_utc) {
+            return Err(CommonError::Refused {
+                message: "quorum clock veto in check_agreed_terms (device clock skew exceeds limit)".into(),
+            });
+        }
         let floors = ProfileCheck {
-            now_hi,
+            now_hi: clocks.now_hi,
             target_tip,
             profile: t0_profile.into(),
             deployer_fee_bps: d.deployer_fee_bps,
@@ -1048,7 +1169,38 @@ impl CommonClient {
         };
         let seed = self.root.swap_seed();
         negotiation::check_agreed_terms(own_role.into(), &seed, &core_terms, &d.program_id, &cp, &floors)
-            .map_err(CommonError::from)
+            .map_err(CommonError::from)?;
+        let terms_hash = core_terms.addresses(&d.program_id).terms_hash;
+        let payload = checked_terms_signing_payload(own_role, t0_profile, &terms_hash);
+        let sig = self.terms_token_key.sign(&payload).to_bytes();
+        Ok(CommonCheckedTermsToken {
+            terms_hash_hex: hex::encode(&terms_hash),
+            role: own_role,
+            t0_profile,
+            signature_hex: hex::encode(&sig),
+        })
+    }
+
+    fn verify_checked_terms_token(
+        &self,
+        token: &CommonCheckedTermsToken,
+        role: CommonRole,
+        t0_profile: CommonT0Profile,
+        terms_hash: &[u8; 32],
+    ) -> CommonResult<()> {
+        let expected_hash_hex = hex::encode(terms_hash);
+        if token.terms_hash_hex != expected_hash_hex || token.role != role || token.t0_profile != t0_profile {
+            return Err(CommonError::Refused {
+                message: "checked_terms_token does not match swap terms_hash, role, or t0_profile".into(),
+            });
+        }
+        let sig_bytes: [u8; 64] = parse_hex_n(&token.signature_hex)
+            .map_err(|_| CommonError::Refused { message: "malformed checked_terms_token signature".into() })?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        let payload = checked_terms_signing_payload(role, t0_profile, terms_hash);
+        self.terms_token_key.verifying_key().verify(&payload, &sig).map_err(|_| CommonError::Refused {
+            message: "invalid checked_terms_token; call check_agreed_terms on this client first".into(),
+        })
     }
 
     pub fn open_swap_session(
@@ -1069,32 +1221,68 @@ impl CommonClient {
         )
         .map_err(CommonError::from)?;
         let addrs = core_terms.addresses(&session_params.deployment.program_id);
+        // P32-F-P2-08: require a valid client-issued token from `check_agreed_terms`.
+        self.verify_checked_terms_token(
+            &params.checked_terms_token,
+            params.role,
+            params.t0_profile,
+            &addrs.terms_hash,
+        )?;
+
         let swap_id_hex = hex::encode(&addrs.terms_hash);
-        let storage =
-            FfiWalStorage::open(params.wal_path.as_deref(), params.head_path.as_deref(), swap_id_hex, head_store)
-                .map_err(CommonError::from)?;
+        let role: Role = params.role.into();
+        let key_index = params.key_index;
+
+        // P32-F-P2-02: hold the key allocator lock across reservation + WAL creation
+        // so allocator state is persisted durably and cannot race or leak on error.
+        let mut alloc = self
+            .key_allocator
+            .lock()
+            .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+        alloc.bind_or_reserve_for_open(role, key_index, &swap_id_hex)?;
+
+        let storage = match FfiWalStorage::open(
+            params.wal_path.as_deref(),
+            params.head_path.as_deref(),
+            swap_id_hex.clone(),
+            head_store,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = alloc.mark_abandoned(role, key_index);
+                return Err(CommonError::from(e));
+            }
+        };
         let wal_key = *self.root.wal_key();
         let seed = self.root.swap_seed();
         let opening = params.opening.map(EscrowIxKind::from);
-        let session = SwapSession::create_verified(
+        let session = match SwapSession::create_verified(
             storage,
             wal_key,
-            params.role.into(),
+            role,
             core_terms,
-            params.key_index,
+            key_index,
             opening,
             &seed,
             &self.verified_pins,
             &session_params,
             &mut OsRng,
-        )
-        .map_err(CommonError::from)?;
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = alloc.mark_abandoned(role, key_index);
+                return Err(CommonError::from(e));
+            }
+        };
+        drop(alloc);
         Ok(CommonSwapSession::new(SessionInner {
             session,
             root: self.root.clone(),
             verified_pins: self.verified_pins.clone(),
             router: Arc::clone(&self.router),
             clock: Arc::clone(&self.clock),
+            key_allocator: Arc::clone(&self.key_allocator),
+            key_evidenced_recorded: false,
             recovered_full_terms: false,
             bound_lock: None,
             settle_shielded,
@@ -1102,6 +1290,7 @@ impl CommonClient {
             fee_payer_cb,
             pending_pool_action: None,
             pending_external_action: None,
+            issued_cosign_blockhashes: Vec::new(),
         }))
     }
 
@@ -1120,9 +1309,13 @@ impl CommonClient {
             params.t0_profile.into(),
         )
         .map_err(CommonError::from)?;
-        let storage =
-            FfiWalStorage::open(Some(&params.wal_path), params.head_path.as_deref(), params.swap_id_hex, head_store)
-                .map_err(CommonError::from)?;
+        let storage = FfiWalStorage::open(
+            Some(&params.wal_path),
+            params.head_path.as_deref(),
+            params.swap_id_hex.clone(),
+            head_store,
+        )
+        .map_err(CommonError::from)?;
         let wal_key = *self.root.wal_key();
         let seed = self.root.swap_seed();
         let session = SwapSession::resume_verified(
@@ -1135,6 +1328,15 @@ impl CommonClient {
             &mut OsRng,
         )
         .map_err(CommonError::from)?;
+        // P32-F-P2-02: re-reserve or validate the resumed swap's key index in the
+        // persistent allocator so subsequent allocations never hand it out.
+        {
+            let mut alloc = self
+                .key_allocator
+                .lock()
+                .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+            alloc.reserve_for_resume(session.role(), session.key_index(), &params.swap_id_hex)?;
+        }
         let full_terms = !session.has_partial_terms();
         let forbid_main = params
             .forbid_main_account_linkage
@@ -1145,6 +1347,8 @@ impl CommonClient {
             verified_pins: self.verified_pins.clone(),
             router: Arc::clone(&self.router),
             clock: Arc::clone(&self.clock),
+            key_allocator: Arc::clone(&self.key_allocator),
+            key_evidenced_recorded: false,
             recovered_full_terms: full_terms,
             bound_lock: None,
             settle_shielded: params.settle_shielded,
@@ -1152,6 +1356,7 @@ impl CommonClient {
             fee_payer_cb,
             pending_pool_action: None,
             pending_external_action: None,
+            issued_cosign_blockhashes: Vec::new(),
         }))
     }
 
@@ -1178,11 +1383,14 @@ impl CommonClient {
             }
             Ok(out)
         })?;
-        // R3-F-P2-04: advance KeyIndexAllocator on-chain evidence from recovery scan.
-        if let Ok(mut ws) = self.wallet_state.lock() {
-            for f in &found_with_raw {
-                ws.key_alloc_mut(f.role.into()).record_on_chain_evidence(f.key_index);
-            }
+        // R3-F-P2-04 / P32-F-P2-02: durably advance KeyIndexAllocator on-chain evidence.
+        if !found_with_raw.is_empty() {
+            let items: Vec<(Role, u32)> = found_with_raw.iter().map(|f| (f.role.into(), f.key_index)).collect();
+            let mut alloc = self
+                .key_allocator
+                .lock()
+                .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+            alloc.record_on_chain_evidence_batch(&items)?;
         }
         Ok(found_with_raw)
     }
@@ -1315,6 +1523,14 @@ impl CommonClient {
                 false,
             ),
         };
+        // P32-F-P2-02: durably record on-chain evidence for the recovered swap.
+        {
+            let mut alloc = self
+                .key_allocator
+                .lock()
+                .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+            alloc.record_on_chain_evidence(role, params.found.key_index)?;
+        }
         let forbid_main = params.forbid_main_account_linkage.unwrap_or(params.settle_shielded);
         Ok(CommonSwapSession::new(SessionInner {
             session,
@@ -1322,6 +1538,8 @@ impl CommonClient {
             verified_pins: self.verified_pins.clone(),
             router: Arc::clone(&self.router),
             clock: Arc::clone(&self.clock),
+            key_allocator: Arc::clone(&self.key_allocator),
+            key_evidenced_recorded: true,
             recovered_full_terms,
             bound_lock: None,
             settle_shielded: params.settle_shielded,
@@ -1329,6 +1547,7 @@ impl CommonClient {
             fee_payer_cb,
             pending_pool_action: None,
             pending_external_action: None,
+            issued_cosign_blockhashes: Vec::new(),
         }))
     }
 

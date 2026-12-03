@@ -14,7 +14,7 @@ pub mod types;
 
 pub use callbacks::{
     BurnedKeysStore, CryptoNoteChainWalletCallback, CryptoNoteChainWalletTwoPhaseCallback, FeePayerCallback,
-    HttpTransportCallback, MonotonicClockCallback, WalHeadStore,
+    HttpTransportCallback, KeyAllocatorStore, MonotonicClockCallback, WalHeadStore,
 };
 pub use client::ParnoteClient;
 pub use error::{FfiResult, ParnoteError};
@@ -166,9 +166,12 @@ pub fn check_split_address(
     })
 }
 
-/// Evaluates the full `ESCROW_ED25519.md` Section 10.2 lock predicate (including
-/// `R3-F-P2-03` RingCT v2 wire amount verification) inside `parnote-sdk-core`
-/// (`P32-C-P2-4`).
+/// Single-trusted-daemon lock verdict evaluation (`ESCROW_ED25519.md` Section
+/// 10.2 + `R3-F-P2-03` RingCT v2 `ecdhInfo` wire consistency check).
+///
+/// **Single-trusted-daemon only:** trusts one daemon for chain facts. Mobile
+/// wallets using remote nodes MUST call [`evaluate_lock_verdict_dual`] with
+/// two independent daemons (`P32-F-P1-01`).
 #[uniffi::export]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_lock_verdict(
@@ -186,6 +189,47 @@ pub fn evaluate_lock_verdict(
         parnote_ffi_common::evaluate_lock_verdict(
             incoming_transfers_json,
             daemon_txs_json,
+            split.into(),
+            view_key_hex,
+            asset_type,
+            target_amount,
+            target_min_conf,
+            bound_tx_hash,
+            bound_output_key,
+        )
+        .map(Into::into)
+        .map_err(ParnoteError::from)
+    })
+}
+
+/// Dual-daemon lock verdict evaluation (`P32-F-P1-01`, `ESCROW_ED25519.md`
+/// Section 10.2 + `R3-F-P2-03` RingCT v2 `ecdhInfo` wire consistency check).
+/// Cross-checks two independent daemon `/get_transactions` responses and two
+/// `get_block_header_by_height` responses (fork, orphan, confirmation/depth
+/// skew `<= 5`, conservative minimum confirmations) inside `parnote-sdk-core`.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_lock_verdict_dual(
+    incoming_transfers_json: String,
+    daemon_a_txs_response_json: String,
+    daemon_b_txs_response_json: String,
+    daemon_a_block_headers_json: String,
+    daemon_b_block_headers_json: String,
+    split: FfiSplitAddress,
+    view_key_hex: String,
+    asset_type: String,
+    target_amount: u64,
+    target_min_conf: u32,
+    bound_tx_hash: Option<String>,
+    bound_output_key: Option<String>,
+) -> FfiResult<FfiLockVerdict> {
+    guard_ffi(|| {
+        parnote_ffi_common::evaluate_lock_verdict_dual(
+            incoming_transfers_json,
+            daemon_a_txs_response_json,
+            daemon_b_txs_response_json,
+            daemon_a_block_headers_json,
+            daemon_b_block_headers_json,
             split.into(),
             view_key_hex,
             asset_type,

@@ -77,6 +77,15 @@ impl From<ParnoteError> for CommonError {
     }
 }
 
+/// Converts unexpected foreign Kotlin/Swift exceptions thrown from UniFFI
+/// callback implementations into ordinary `ParnoteError::Other` values so
+/// callbacks never panic in Rust or poison `Mutex<SessionInner>` (`P32-F-P2-04`).
+impl From<uniffi::UnexpectedUniFFICallbackError> for ParnoteError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        ParnoteError::Other { message: format!("unexpected foreign callback exception: {}", e.reason) }
+    }
+}
+
 pub type FfiResult<T> = Result<T, ParnoteError>;
 
 /// Runs a closure inside `std::panic::catch_unwind` so no Rust panic can ever

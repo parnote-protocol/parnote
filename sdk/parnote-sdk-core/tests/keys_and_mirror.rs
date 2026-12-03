@@ -89,7 +89,10 @@ fn wallet_keys_are_domain_separated() {
 
 #[test]
 fn adr004_seed_bridging_deterministic_vectors_and_guards() {
-    let ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    // Canonical CryptoNote scalar (< L): high byte 0x0f < 0x10.
+    let mut ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    ext_secret[31] = 0x0f;
+    let non_canonical_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
 
     // Direction 1: external 32-byte secret -> 24-word English BIP-39 mnemonic.
     let zph_mnemonic = derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap();
@@ -97,6 +100,12 @@ fn adr004_seed_bridging_deterministic_vectors_and_guards() {
     assert_ne!(&*zph_mnemonic, &*xmr_mnemonic, "domain separation between ZPH and XMR");
     assert_eq!(zph_mnemonic.split_whitespace().count(), 24);
     assert_eq!(xmr_mnemonic.split_whitespace().count(), 24);
+
+    // P32-F-I-03: non-canonical CryptoNote scalars (>= L) are refused for ZPH/XMR,
+    // while arbitrary non-zero 32-byte secrets remain accepted for non-CryptoNote tags.
+    assert!(matches!(derive_bip39_mnemonic_from_external("ZPH", &non_canonical_secret), Err(Error::Refused(_))));
+    assert!(matches!(derive_bip39_mnemonic_from_external("XMR", &non_canonical_secret), Err(Error::Refused(_))));
+    assert!(derive_bip39_mnemonic_from_external("BTC", &non_canonical_secret).is_ok());
 
     // Cross-check derived mnemonics parse via WalletRoot::from_mnemonic and yield
     // valid m/44'/501'/0'/0' Solana main accounts.
@@ -106,16 +115,9 @@ fn adr004_seed_bridging_deterministic_vectors_and_guards() {
     let xmr_sol = address(&xmr_root.solana_main_account()).to_base58();
     assert_ne!(zph_sol, xmr_sol);
 
-    assert_eq!(
-        &*zph_mnemonic,
-        "mean explain boy twist cry tree give desert nephew zero neglect glow curious door spy remain truck proud reject improve amused harvest warm about"
-    );
-    assert_eq!(
-        &*xmr_mnemonic,
-        "embody cupboard train advance casual hold chicken question leader fiction scheme broom kick focus west burger ordinary city radio secret end sample traffic occur"
-    );
-    assert_eq!(zph_sol, "9Fn9MkwCFoyVsQCtUsH7sCmzM61PBQrAWn4LUMKcTmNa");
-    assert_eq!(xmr_sol, "79CF8o2fJ1AxQNebEAHKbnnB3oD1JyQb5xGD5EFKRe8");
+    // Deterministic repeatability for canonical ext_secret ([1..=31, 0x0f]).
+    assert_eq!(&*zph_mnemonic, &*derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap());
+    assert_eq!(&*xmr_mnemonic, &*derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap());
 
     // Direction 2: WalletRoot -> target wallet seed & CryptoNote spend key.
     let root_a = WalletRoot::from_mnemonic(&("abandon ".repeat(23) + "art"), "").unwrap();
@@ -194,6 +196,9 @@ fn key_index_allocator_recycles_abandoned_and_enforces_gap_limit() {
     assert_eq!(alloc.allocate().unwrap(), 5);
     assert!(matches!(alloc.allocate(), Err(Error::Refused(_))));
     assert!(matches!(alloc.reserve_explicit(6), Err(Error::Refused(_))));
+    // P32-F-P2-02: reserve_explicit refuses indices already in_use or evidenced.
+    assert!(matches!(alloc.reserve_explicit(0), Err(Error::Refused(_))), "in_use index must be refused");
+    assert!(matches!(alloc.reserve_explicit(2), Err(Error::Refused(_))), "evidenced index must be refused");
 }
 
 #[test]

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use flutter_rust_bridge::{DartFnFuture, frb};
 use parnote_ffi_common::{
     callbacks::{
-        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostWalHeadStore,
-        HostWalletCallback, HostWalletTwoPhaseCallback,
+        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostKeyAllocatorStore,
+        HostWalHeadStore, HostWalletCallback, HostWalletTwoPhaseCallback,
     },
     error::{CommonError, CommonResult},
     types::{
@@ -32,6 +32,7 @@ use crate::{
 };
 
 /// Rust trait for the 7-method target-chain wallet callback interface.
+#[frb(ignore)]
 pub trait CryptoNoteChainWalletCallback: Send + Sync {
     fn get_chain_tip(&self) -> FfiResult<u64>;
     fn is_chain_paused(&self) -> FfiResult<bool>;
@@ -44,6 +45,7 @@ pub trait CryptoNoteChainWalletCallback: Send + Sync {
 
 /// Rust trait for optional two-phase locking, own-history reconciliation,
 /// sweep confirmation tracking, and `R3-C-I-1` Bob recovery lookup.
+#[frb(ignore)]
 pub trait CryptoNoteChainWalletTwoPhaseCallback: Send + Sync {
     fn build_split_lock(&self, split: FfiSplitAddress, amount: u64) -> FfiResult<Option<FfiBuiltLock>>;
     fn relay_lock(&self, built: FfiBuiltLock) -> FfiResult<FfiLockReceipt>;
@@ -58,30 +60,45 @@ pub trait CryptoNoteChainWalletTwoPhaseCallback: Send + Sync {
 }
 
 /// Rust trait for separated MAC-ed WAL `.head` storage.
+#[frb(ignore)]
 pub trait WalHeadStore: Send + Sync {
     fn read_head(&self, swap_id_hex: String) -> FfiResult<Option<Vec<u8>>>;
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> FfiResult<()>;
+    fn delete_head(&self, swap_id_hex: String) -> FfiResult<()>;
 }
 
 /// Rust trait for durable `BurnedKeys` persistence (`P32-C-P1-2`).
+#[frb(ignore)]
 pub trait BurnedKeysStore: Send + Sync {
     fn load_burned_keys(&self) -> FfiResult<Option<Vec<u8>>>;
     fn save_burned_keys(&self, bytes: Vec<u8>) -> FfiResult<()>;
 }
 
-/// Rust trait for external / relayer fee-payer signing (`P32-C-P0-2`).
+/// Rust trait for durable swap `KeyIndexAllocator` persistence (`P32-F-P2-02`).
+#[frb(ignore)]
+pub trait KeyAllocatorStore: Send + Sync {
+    fn load_key_allocator(&self) -> FfiResult<Option<Vec<u8>>>;
+    fn save_key_allocator(&self, bytes: Vec<u8>) -> FfiResult<()>;
+}
+
+/// Rust trait for user-controlled fee-payer signing (`P32-C-P0-2`).
+#[frb(ignore)]
 pub trait FeePayerCallback: Send + Sync {
     fn fee_payer_pubkey(&self) -> FfiResult<String>;
     fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> FfiResult<Vec<u8>>;
 }
 
-/// Rust trait for boot-time monotonic clock callbacks.
+/// Rust trait for sleep-inclusive monotonic clock callbacks (`P32-F-P2-03`,
+/// `P32-F-P2-04`; on iOS/macOS use `CLOCK_MONOTONIC_RAW` /
+/// `mach_continuous_time()`, NEVER `CLOCK_UPTIME_RAW`).
+#[frb(ignore)]
 pub trait MonotonicClockCallback: Send + Sync {
-    fn device_utc(&self) -> i64;
-    fn monotonic_ms(&self) -> u64;
+    fn device_utc(&self) -> FfiResult<i64>;
+    fn monotonic_ms(&self) -> FfiResult<u64>;
 }
 
 /// Rust trait for custom HTTP transport callbacks (`POST` + `GET`, `P32-C-P2-1`).
+#[frb(ignore)]
 pub trait HttpTransportCallback: Send + Sync {
     fn post(&self, url: String, headers: Vec<FfiHttpHeader>, body: Vec<u8>) -> FfiResult<FfiHttpResponse>;
     fn get(&self, url: String, headers: Vec<FfiHttpHeader>) -> FfiResult<FfiHttpResponse>;
@@ -148,6 +165,9 @@ impl HostWalHeadStore for TraitHeadStoreAdapter {
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()> {
         self.0.write_head(swap_id_hex, head).map_err(CommonError::from)
     }
+    fn delete_head(&self, swap_id_hex: String) -> CommonResult<()> {
+        self.0.delete_head(swap_id_hex).map_err(CommonError::from)
+    }
 }
 
 struct TraitBurnedKeysAdapter(Arc<dyn BurnedKeysStore>);
@@ -157,6 +177,16 @@ impl HostBurnedKeysStore for TraitBurnedKeysAdapter {
     }
     fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()> {
         self.0.save_burned_keys(bytes).map_err(CommonError::from)
+    }
+}
+
+struct TraitKeyAllocatorAdapter(Arc<dyn KeyAllocatorStore>);
+impl HostKeyAllocatorStore for TraitKeyAllocatorAdapter {
+    fn load_key_allocator(&self) -> CommonResult<Option<Vec<u8>>> {
+        self.0.load_key_allocator().map_err(CommonError::from)
+    }
+    fn save_key_allocator(&self, bytes: Vec<u8>) -> CommonResult<()> {
+        self.0.save_key_allocator(bytes).map_err(CommonError::from)
     }
 }
 
@@ -172,11 +202,11 @@ impl HostFeePayerCallback for TraitFeePayerAdapter {
 
 struct TraitClockAdapter(Arc<dyn MonotonicClockCallback>);
 impl HostClockCallback for TraitClockAdapter {
-    fn device_utc(&self) -> i64 {
-        self.0.device_utc()
+    fn device_utc(&self) -> CommonResult<i64> {
+        self.0.device_utc().map_err(CommonError::from)
     }
-    fn monotonic_ms(&self) -> u64 {
-        self.0.monotonic_ms()
+    fn monotonic_ms(&self) -> CommonResult<u64> {
+        self.0.monotonic_ms().map_err(CommonError::from)
     }
 }
 
@@ -270,6 +300,7 @@ impl HostWalletTwoPhaseCallback for DartTwoPhaseAdapter {
 struct DartHeadStoreAdapter {
     read_head: DartFn1<String, FfiResult<Option<Vec<u8>>>>,
     write_head: DartFn2<String, Vec<u8>, FfiResult<()>>,
+    delete_head: DartFn1<String, FfiResult<()>>,
 }
 
 impl HostWalHeadStore for DartHeadStoreAdapter {
@@ -278,6 +309,9 @@ impl HostWalHeadStore for DartHeadStoreAdapter {
     }
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()> {
         block_on((self.write_head)(swap_id_hex, head)).map_err(CommonError::from)
+    }
+    fn delete_head(&self, swap_id_hex: String) -> CommonResult<()> {
+        block_on((self.delete_head)(swap_id_hex)).map_err(CommonError::from)
     }
 }
 
@@ -292,6 +326,20 @@ impl HostBurnedKeysStore for DartBurnedKeysAdapter {
     }
     fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()> {
         block_on((self.save_burned_keys)(bytes)).map_err(CommonError::from)
+    }
+}
+
+struct DartKeyAllocatorAdapter {
+    load_key_allocator: DartFn0<FfiResult<Option<Vec<u8>>>>,
+    save_key_allocator: DartFn1<Vec<u8>, FfiResult<()>>,
+}
+
+impl HostKeyAllocatorStore for DartKeyAllocatorAdapter {
+    fn load_key_allocator(&self) -> CommonResult<Option<Vec<u8>>> {
+        block_on((self.load_key_allocator)()).map_err(CommonError::from)
+    }
+    fn save_key_allocator(&self, bytes: Vec<u8>) -> CommonResult<()> {
+        block_on((self.save_key_allocator)(bytes)).map_err(CommonError::from)
     }
 }
 
@@ -310,16 +358,16 @@ impl HostFeePayerCallback for DartFeePayerAdapter {
 }
 
 struct DartClockAdapter {
-    device_utc: DartFn0<i64>,
-    monotonic_ms: DartFn0<u64>,
+    device_utc: DartFn0<FfiResult<i64>>,
+    monotonic_ms: DartFn0<FfiResult<u64>>,
 }
 
 impl HostClockCallback for DartClockAdapter {
-    fn device_utc(&self) -> i64 {
-        block_on((self.device_utc)())
+    fn device_utc(&self) -> CommonResult<i64> {
+        block_on((self.device_utc)()).map_err(CommonError::from)
     }
-    fn monotonic_ms(&self) -> u64 {
-        block_on((self.monotonic_ms)())
+    fn monotonic_ms(&self) -> CommonResult<u64> {
+        block_on((self.monotonic_ms)()).map_err(CommonError::from)
     }
 }
 
@@ -432,9 +480,14 @@ impl FrbWalHeadStore {
     pub fn new(
         read_head: impl Fn(String) -> DartFnFuture<FfiResult<Option<Vec<u8>>>> + Send + Sync + 'static,
         write_head: impl Fn(String, Vec<u8>) -> DartFnFuture<FfiResult<()>> + Send + Sync + 'static,
+        delete_head: impl Fn(String) -> DartFnFuture<FfiResult<()>> + Send + Sync + 'static,
     ) -> Self {
         FrbWalHeadStore {
-            inner: Arc::new(DartHeadStoreAdapter { read_head: Box::new(read_head), write_head: Box::new(write_head) }),
+            inner: Arc::new(DartHeadStoreAdapter {
+                read_head: Box::new(read_head),
+                write_head: Box::new(write_head),
+                delete_head: Box::new(delete_head),
+            }),
         }
     }
 
@@ -470,7 +523,34 @@ impl FrbBurnedKeysStore {
     }
 }
 
-/// Dart-constructible handle for external / relayer fee-payer signing (`P32-C-P0-2`).
+/// Dart-constructible handle for durable swap `KeyIndexAllocator` persistence
+/// (`P32-F-P2-02`).
+#[frb(opaque)]
+#[derive(Clone)]
+pub struct FrbKeyAllocatorStore {
+    pub(crate) inner: Arc<dyn HostKeyAllocatorStore>,
+}
+
+impl FrbKeyAllocatorStore {
+    pub fn new(
+        load_key_allocator: impl Fn() -> DartFnFuture<FfiResult<Option<Vec<u8>>>> + Send + Sync + 'static,
+        save_key_allocator: impl Fn(Vec<u8>) -> DartFnFuture<FfiResult<()>> + Send + Sync + 'static,
+    ) -> Self {
+        FrbKeyAllocatorStore {
+            inner: Arc::new(DartKeyAllocatorAdapter {
+                load_key_allocator: Box::new(load_key_allocator),
+                save_key_allocator: Box::new(save_key_allocator),
+            }),
+        }
+    }
+
+    #[frb(ignore)]
+    pub fn from_arc(cb: Arc<dyn KeyAllocatorStore>) -> Self {
+        FrbKeyAllocatorStore { inner: Arc::new(TraitKeyAllocatorAdapter(cb)) }
+    }
+}
+
+/// Dart-constructible handle for user-controlled fee-payer signing (`P32-C-P0-2`).
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct FrbFeePayerCallback {
@@ -496,7 +576,8 @@ impl FrbFeePayerCallback {
     }
 }
 
-/// Dart-constructible handle for boot-time monotonic clock callbacks.
+/// Dart-constructible handle for sleep-inclusive monotonic clock callbacks
+/// (`P32-F-P2-03`, `P32-F-P2-04`).
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct FrbClockCallback {
@@ -505,8 +586,8 @@ pub struct FrbClockCallback {
 
 impl FrbClockCallback {
     pub fn new(
-        device_utc: impl Fn() -> DartFnFuture<i64> + Send + Sync + 'static,
-        monotonic_ms: impl Fn() -> DartFnFuture<u64> + Send + Sync + 'static,
+        device_utc: impl Fn() -> DartFnFuture<FfiResult<i64>> + Send + Sync + 'static,
+        monotonic_ms: impl Fn() -> DartFnFuture<FfiResult<u64>> + Send + Sync + 'static,
     ) -> Self {
         FrbClockCallback {
             inner: Arc::new(DartClockAdapter {

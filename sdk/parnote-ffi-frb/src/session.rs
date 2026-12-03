@@ -54,13 +54,25 @@ impl ParnoteSwapSession {
         guard_ffi(|| Ok(self.inner.deployer_fee_bps()))
     }
 
+    /// Fetches a finalized blockhash from the router and registers it on this
+    /// session for an upcoming co-sign exchange (`P32-F-I-05`).
+    pub fn fetch_cosign_blockhash(&self) -> FfiResult<String> {
+        guard_ffi(|| self.inner.fetch_cosign_blockhash().map_err(ParnoteError::from))
+    }
+
+    /// Runs one complete crash-safe swap driver tick, taking opaque callback
+    /// handles by reference so Dart handles remain reusable across ticks
+    /// (`P32-F-P2-09`).
     pub fn step(
         &self,
-        wallet: FrbWalletCallback,
-        two_phase: Option<FrbWalletTwoPhaseCallback>,
+        wallet: &FrbWalletCallback,
+        two_phase: Option<&FrbWalletTwoPhaseCallback>,
     ) -> FfiResult<FfiStepResult> {
         guard_ffi(|| {
-            self.inner.step(wallet.inner, two_phase.map(|c| c.inner)).map(Into::into).map_err(ParnoteError::from)
+            self.inner
+                .step(std::sync::Arc::clone(&wallet.inner), two_phase.map(|c| std::sync::Arc::clone(&c.inner)))
+                .map(Into::into)
+                .map_err(ParnoteError::from)
         })
     }
 

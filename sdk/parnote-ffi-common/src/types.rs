@@ -30,7 +30,7 @@ use parnote_sdk_core::{
     },
     wallet::{
         BuiltLock, LockCheckRequest, LockReceipt, LockVerdict, OwnOutgoing, SplitAddress, SweepReceipt, SweepRequest,
-        lock::{collect_facts_verified, verdict as lock_verdict_core},
+        lock::{collect_facts_verified, cross_check_dual_daemon_responses, verdict as lock_verdict_core},
     },
 };
 use serde_json::Value;
@@ -72,8 +72,8 @@ pub fn wallet_root_from_mnemonic_or_bytes(
     passphrase: String,
     root_bytes: Option<Vec<u8>>,
 ) -> CommonResult<WalletRoot> {
-    let mut pass = passphrase;
-    let res = match (mnemonic, root_bytes) {
+    let mut pass = Zeroizing::new(passphrase);
+    let res = (|| match (mnemonic, root_bytes) {
         (Some(mut phrase), None) => {
             let r = WalletRoot::from_mnemonic(&phrase, &pass).map_err(CommonError::from);
             phrase.zeroize();
@@ -103,7 +103,7 @@ pub fn wallet_root_from_mnemonic_or_bytes(
             }
             Err(CommonError::Config { message: "provide either mnemonic or 64-byte root_bytes (not both)".into() })
         }
-    };
+    })();
     pass.zeroize();
     res
 }
@@ -273,10 +273,14 @@ pub fn check_split_address(
     res
 }
 
-/// Evaluates the full `ESCROW_ED25519.md` Section 10.2 lock predicate (including
-/// `R3-F-P2-03` RingCT v2 wire amount verification) directly inside
-/// `parnote-sdk-core` (`P32-C-P2-4`) so mobile hosts do not reimplement lock
-/// validation.
+/// Single-trusted-daemon lock verdict evaluation (`ESCROW_ED25519.md` Section
+/// 10.2 + `R3-F-P2-03` RingCT v2 `ecdhInfo` wire consistency check).
+///
+/// **Single-trusted-daemon only:** this helper accepts one daemon's
+/// `get_transactions` array and therefore trusts that single daemon for
+/// confirmations, `in_pool`, `block_height`, and `as_json`. Mobile wallets
+/// connecting to remote nodes MUST use [`evaluate_lock_verdict_dual`] with two
+/// independent daemons (`P32-F-P1-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_lock_verdict(
     incoming_transfers_json: String,
@@ -304,6 +308,93 @@ pub fn evaluate_lock_verdict(
             .map_err(|e| CommonError::Encoding { message: format!("daemon_txs_json: {e}") })?;
         let facts =
             collect_facts_verified(&incoming, &daemon_txs, Some((&vk, &core_split.spend))).map_err(CommonError::from);
+        vk.zeroize();
+        let facts = facts?;
+        let bound = match (bound_tx_hash, bound_output_key) {
+            (Some(h), Some(k)) => Some((h, k)),
+            _ => None,
+        };
+        let v = lock_verdict_core(&facts, &asset_type, target_amount, target_min_conf, bound.as_ref());
+        Ok(CommonLockVerdict::from(&v))
+    })();
+    vk_str.zeroize();
+    res
+}
+
+fn parse_header_json_list(raw: &str, label: &str) -> CommonResult<Vec<Value>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let v: Value =
+        serde_json::from_str(trimmed).map_err(|e| CommonError::Encoding { message: format!("{label}: {e}") })?;
+    match v {
+        Value::Array(arr) => Ok(arr),
+        Value::Object(_) => Ok(vec![v]),
+        Value::Null => Ok(Vec::new()),
+        _ => Err(CommonError::Encoding { message: format!("{label} must be a JSON object or array of objects") }),
+    }
+}
+
+/// Dual-daemon lock verdict evaluation (`P32-F-P1-01`, `ESCROW_ED25519.md`
+/// Section 10.2 + `R3-F-P2-03` RingCT v2 `ecdhInfo` wire consistency check).
+///
+/// Cross-checks raw `/get_transactions` responses and
+/// `get_block_header_by_height` responses from two independently operated
+/// target-chain daemons (requiring `status == "OK"`, `!untrusted`,
+/// `orphan_status == false`, identical `[tx_hash, in_pool, block_height,
+/// double_spend_seen, as_hex, as_json]`, identical block `hash`, confirmation
+/// and depth skew `<= 5`, and conservative
+/// `min(conf_a, conf_b, min(depth_a, depth_b) + 1)`) before evaluating the
+/// lock predicate.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_lock_verdict_dual(
+    incoming_transfers_json: String,
+    daemon_a_txs_response_json: String,
+    daemon_b_txs_response_json: String,
+    daemon_a_block_headers_json: String,
+    daemon_b_block_headers_json: String,
+    split: CommonSplitAddress,
+    view_key_hex: String,
+    asset_type: String,
+    target_amount: u64,
+    target_min_conf: u32,
+    bound_tx_hash: Option<String>,
+    bound_output_key: Option<String>,
+) -> CommonResult<CommonLockVerdict> {
+    let mut vk_str = view_key_hex;
+    let res = (|| {
+        let core_split = split.to_core()?;
+        let mut vk = scalar_from_hex(&vk_str)?;
+        if let Err(e) = core_split.check(&vk, None).map_err(CommonError::from) {
+            vk.zeroize();
+            return Err(e);
+        }
+        let incoming: Vec<Value> = serde_json::from_str(&incoming_transfers_json)
+            .map_err(|e| CommonError::Encoding { message: format!("incoming_transfers_json: {e}") })?;
+        let txs_resp_a: Value = serde_json::from_str(&daemon_a_txs_response_json)
+            .map_err(|e| CommonError::Encoding { message: format!("daemon_a_txs_response_json: {e}") })?;
+        let txs_resp_b: Value = serde_json::from_str(&daemon_b_txs_response_json)
+            .map_err(|e| CommonError::Encoding { message: format!("daemon_b_txs_response_json: {e}") })?;
+        let headers_a = parse_header_json_list(&daemon_a_block_headers_json, "daemon_a_block_headers_json")?;
+        let headers_b = parse_header_json_list(&daemon_b_block_headers_json, "daemon_b_block_headers_json")?;
+
+        let mut expected_hashes: Vec<String> =
+            incoming.iter().filter_map(|o| o.get("tx_hash").and_then(Value::as_str).map(String::from)).collect();
+        expected_hashes.sort();
+        expected_hashes.dedup();
+        let expected_opt = (!expected_hashes.is_empty()).then_some(expected_hashes.as_slice());
+
+        let agreed_txs =
+            match cross_check_dual_daemon_responses(&txs_resp_a, &txs_resp_b, &headers_a, &headers_b, expected_opt) {
+                Ok(txs) => txs,
+                Err(e) => {
+                    vk.zeroize();
+                    return Err(CommonError::from(e));
+                }
+            };
+        let facts =
+            collect_facts_verified(&incoming, &agreed_txs, Some((&vk, &core_split.spend))).map_err(CommonError::from);
         vk.zeroize();
         let facts = facts?;
         let bound = match (bound_tx_hash, bound_output_key) {
@@ -404,6 +495,10 @@ pub struct CommonClientConfig {
     pub max_cache_entries: u32,
     /// Optional durable file path for persisting `BurnedKeys` (`P32-C-P1-2`).
     pub burned_keys_path: Option<String>,
+    /// Optional durable file path for persisting swap `KeyIndexAllocator` state
+    /// (`P32-F-P2-02`, mutually exclusive with `HostKeyAllocatorStore`;
+    /// required in production builds unless `feature = "devnet"`).
+    pub key_allocator_path: Option<String>,
 }
 
 impl CommonClientConfig {
@@ -1339,6 +1434,17 @@ impl From<CommonUserConfirmation> for UserConfirmation {
     }
 }
 
+/// Opaque token returned by `check_agreed_terms` (`P32-F-P2-08`) binding
+/// `open_swap_session` to quorum-clock-validated terms and counterparty PoK
+/// proofs for `(role, t0_profile, terms_hash)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonCheckedTermsToken {
+    pub terms_hash_hex: String,
+    pub role: CommonRole,
+    pub t0_profile: CommonT0Profile,
+    pub signature_hex: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonCreateSwapParams {
     pub role: CommonRole,
@@ -1357,6 +1463,9 @@ pub struct CommonCreateSwapParams {
     /// (`P32-C-P0-2`). Defaults to `true` when `opening == Some(CreateSwapShielded)`
     /// or `settle_shielded == true`.
     pub forbid_main_account_linkage: Option<bool>,
+    /// Mandatory token returned by `check_agreed_terms` for these exact terms,
+    /// role, and `t0_profile` (`P32-F-P2-08`).
+    pub checked_terms_token: CommonCheckedTermsToken,
 }
 
 impl CommonCreateSwapParams {
@@ -1465,12 +1574,12 @@ impl From<&Prepared> for CommonPreparedStep {
     }
 }
 
+/// Request for co-signing a counterparty-initiated `cancel_mutual` or early
+/// `close_settled_state` (`P32-F-I-05`: quorum clocks and finalized blockhash
+/// are fetched inside the SDK rather than host-asserted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonCosignRequest {
     pub message_bytes: Vec<u8>,
-    pub own_blockhash_b58: String,
-    pub now_lo: i64,
-    pub now_hi: i64,
     pub max_fee_lamports: u64,
     pub conflicting_self_spend_confirmations: Option<u64>,
 }

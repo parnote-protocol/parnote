@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Persistent, strictly monotonic shared clock (`P32-C-P0-1`).
+//! Persistent, sleep-inclusive, strictly monotonic shared clock
+//! (`P32-C-P0-1`, `P32-F-P2-03`, `R2-P32-C-P2-1`, `P32-F-P2-04`).
 //!
 //! Constructed ONCE per `CommonClient` and shared across `RouterActor`,
 //! `CommonClient`, and every `CommonSwapSession` so `monotonic_ms()` never
-//! resets to `0` on Android/Linux (`clock = None`) and enforces monotonic
-//! clamping (`fetch_max`) on both `System` and `Host` clocks.
+//! resets to `0` on Android/Linux (`clock = None`), keeps counting across OS
+//! suspend/Doze on Linux/Android via `/proc/uptime` (`boottime_ms()`), and
+//! enforces monotonic clamping (`fetch_max`) on both `System` and `Host` clocks.
 
 use std::{
     sync::{
@@ -16,15 +18,27 @@ use std::{
 
 use parnote_sdk_core::platform::Clock;
 
-use crate::callbacks::HostClockCallback;
+use crate::{callbacks::HostClockCallback, error::CommonResult};
+
+fn boottime_ms() -> Option<u64> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return None;
+    }
+    let s = std::fs::read_to_string("/proc/uptime").ok()?;
+    let first = s.split_whitespace().next()?;
+    let (whole, frac) = first.split_once('.').unwrap_or((first, "0"));
+    let ms = whole.parse::<u64>().ok()?.checked_mul(1000)?;
+    let frac_ms = frac.chars().chain(core::iter::repeat('0')).take(3).collect::<String>().parse::<u64>().ok()?;
+    ms.checked_add(frac_ms)
+}
 
 enum ClockKind {
-    System { origin: Instant },
+    System { origin: Instant, boot_origin_ms: Option<u64> },
     Host(Arc<dyn HostClockCallback>),
 }
 
-/// Process-lifetime persistent monotonic clock shared by all components of a
-/// client (`Send + Sync`).
+/// Process-lifetime persistent sleep-inclusive monotonic clock shared by all
+/// components of a client (`Send + Sync`).
 pub struct SharedFfiClock {
     kind: ClockKind,
     last_ms: AtomicU64,
@@ -34,6 +48,7 @@ impl core::fmt::Debug for SharedFfiClock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedFfiClock")
             .field("host_supplied", &matches!(self.kind, ClockKind::Host(_)))
+            .field("boottime_active", &matches!(self.kind, ClockKind::System { boot_origin_ms: Some(_), .. }))
             .field("last_ms", &self.last_ms.load(Ordering::Relaxed))
             .finish()
     }
@@ -43,26 +58,54 @@ impl SharedFfiClock {
     pub fn new(host: Option<Arc<dyn HostClockCallback>>) -> Arc<Self> {
         let kind = match host {
             Some(cb) => ClockKind::Host(cb),
-            None => ClockKind::System { origin: Instant::now() },
+            None => ClockKind::System { origin: Instant::now(), boot_origin_ms: boottime_ms() },
         };
         Arc::new(SharedFfiClock { kind, last_ms: AtomicU64::new(0) })
+    }
+
+    /// Returns `true` if `ClockKind::System` is actively tracking Linux/Android
+    /// `/proc/uptime` suspend-inclusive boot time.
+    pub fn has_boottime_source(&self) -> bool {
+        matches!(self.kind, ClockKind::System { boot_origin_ms: Some(_), .. })
+    }
+
+    /// Fallible device UTC read propagating host callback errors cleanly
+    /// without panicking (`P32-F-P2-04`).
+    pub fn checked_device_utc(&self) -> CommonResult<i64> {
+        match &self.kind {
+            ClockKind::System { .. } => {
+                Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
+            }
+            ClockKind::Host(h) => h.device_utc(),
+        }
+    }
+
+    /// Fallible sleep-inclusive monotonic millisecond read, combining
+    /// `Instant::elapsed()` with Linux/Android `/proc/uptime` boot-time delta
+    /// and clamping backwards jumps via `AtomicU64::fetch_max`.
+    pub fn checked_monotonic_ms(&self) -> CommonResult<u64> {
+        let v = match &self.kind {
+            ClockKind::System { origin, boot_origin_ms } => {
+                let inst = origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let boot = boot_origin_ms.and_then(|o| boottime_ms().map(|n| n.saturating_sub(o))).unwrap_or(0);
+                inst.max(boot)
+            }
+            ClockKind::Host(h) => h.monotonic_ms()?,
+        };
+        Ok(self.last_ms.fetch_max(v, Ordering::Relaxed).max(v))
     }
 }
 
 impl Clock for SharedFfiClock {
     fn device_utc(&self) -> i64 {
-        match &self.kind {
-            ClockKind::System { .. } => SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
-            ClockKind::Host(h) => h.device_utc(),
-        }
+        // Fail closed (epoch 0 triggers clock skew veto) if a host callback
+        // returns an error when queried through the infallible `Clock` trait.
+        self.checked_device_utc().unwrap_or(0)
     }
 
     fn monotonic_ms(&self) -> u64 {
-        let v = match &self.kind {
-            ClockKind::System { origin } => origin.elapsed().as_millis().min(u64::MAX as u128) as u64,
-            ClockKind::Host(h) => h.monotonic_ms(),
-        };
-        self.last_ms.fetch_max(v, Ordering::Relaxed).max(v)
+        // Never panic or move backwards on a transient host callback error.
+        self.checked_monotonic_ms().unwrap_or_else(|_| self.last_ms.load(Ordering::Relaxed))
     }
 }
 

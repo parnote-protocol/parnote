@@ -19,6 +19,9 @@ use crate::{
     solana::{message::decode_transaction, pubkey::Pubkey},
 };
 
+/// Default per-call signature cap for bounded mobile/FFI tail sync (`P32-F-P2-05`).
+pub const DEFAULT_SYNC_TAIL_MAX_SIGNATURES: usize = 256;
+
 /// `(program_id_index, account indices, data)` of one inner instruction.
 type InnerIx = (u8, Vec<u8>, Vec<u8>);
 
@@ -369,11 +372,7 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
     /// `until_signature`, replay it from `start`, and verify the result
     /// against fresh two-operator accumulator observations.
     ///
-    /// Transactions are cached only after `parse_transacts` and `verify_head`
-    /// succeed. On a tampered `meta` or accumulator mismatch (`Error::Mirror`,
-    /// `Error::Rpc`, `Error::Encoding`), the serving bulk endpoint's circuit
-    /// breaker is tripped immediately, cached tail entries are evicted, and
-    /// subsequent passes prefer non-registry bulk endpoints (up to 4 passes).
+    /// Equivalent to [`Self::sync_tail_bounded`] with `max_signatures = None`.
     pub async fn sync_tail(
         &self,
         pool_program: &Pubkey,
@@ -381,6 +380,30 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         start: &ReplayHead,
         until_signature: Option<&str>,
     ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
+        self.sync_tail_bounded(pool_program, pool_state, start, until_signature, None).await
+    }
+
+    /// Bounded tail sync (`P32-F-P2-05`): like [`Self::sync_tail`], with an
+    /// optional `max_signatures` per-call cap so one sync job cannot monopolize
+    /// a shared router worker indefinitely. When more finalized signatures
+    /// remain after `max_signatures`, returns `Verified::Prefix(...)` cleanly.
+    ///
+    /// Transactions are cached only after `parse_transacts` and `verify_head`
+    /// succeed. On a tampered `meta` or accumulator mismatch (`Error::Mirror`,
+    /// `Error::Rpc`, `Error::Encoding`), the serving bulk endpoint's circuit
+    /// breaker is tripped immediately, cached tail entries are evicted, and
+    /// subsequent passes prefer non-registry bulk endpoints (up to 4 passes).
+    pub async fn sync_tail_bounded(
+        &self,
+        pool_program: &Pubkey,
+        pool_state: &Pubkey,
+        start: &ReplayHead,
+        until_signature: Option<&str>,
+        max_signatures: Option<usize>,
+    ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
+        if max_signatures == Some(0) {
+            return Err(err!(Refused, "max_signatures must be >= 1 when specified"));
+        }
         struct SavedPrefix {
             head: ReplayHead,
             records: Vec<SyncRecord>,
@@ -417,13 +440,22 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                 break;
             }
             let skip_registry = saved_prefix.is_some() || (pass > 0 && non_reg_available);
-            let (sigs, sig_eps) = match self.tail_signatures_tracked(pool_state, until_signature, skip_registry).await {
-                Ok(v) => v,
-                Err(e @ (crate::Error::Rpc(_) | crate::Error::Encoding(_) | crate::Error::NoEndpoint(_))) => {
-                    last_err = Some(e);
-                    continue;
-                }
-                Err(e) => return Err(e),
+            let (mut sigs, sig_eps) =
+                match self.tail_signatures_tracked(pool_state, until_signature, skip_registry).await {
+                    Ok(v) => v,
+                    Err(e @ (crate::Error::Rpc(_) | crate::Error::Encoding(_) | crate::Error::NoEndpoint(_))) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+            let truncated = if let Some(cap) = max_signatures
+                && sigs.len() > cap
+            {
+                sigs.truncate(cap);
+                true
+            } else {
+                false
             };
             let mut tx_eps: BTreeSet<usize> = BTreeSet::new();
             let mut fetched: Vec<(String, Value, usize)> = Vec::new();
@@ -465,7 +497,10 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                 // R3-F-I-04: quorum read errors (including `observations_from_legs`)
                 // originate in the quorum layer and must NOT penalize bulk endpoints.
                 let obs = self.accumulator_observations(pool_program, pool_state).await.map_err(AttemptErr::Quorum)?;
-                let verified = verify_head_at(start, &records, &obs, covered_slot).map_err(AttemptErr::Bulk)?;
+                let mut verified = verify_head_at(start, &records, &obs, covered_slot).map_err(AttemptErr::Bulk)?;
+                if truncated && matches!(verified, Verified::Head) {
+                    verified = Verified::Prefix(records.len());
+                }
                 Ok::<_, AttemptErr>((head, records, verified, obs))
             }
             .await;
@@ -476,6 +511,7 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                         obs.iter().filter(|o| o.slot > head_slot && o.acc != head.acc).map(|o| o.slot).min();
                     if pass == 0
                         && !skip_registry
+                        && !truncated
                         && let Some(first_pass_min_ahead_slot) = min_ahead_slot
                         && matches!(verified, Verified::Prefix(_))
                         && sig_eps.iter().any(|&ep| self.is_registry_endpoint(ep))

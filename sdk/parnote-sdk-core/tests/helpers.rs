@@ -406,6 +406,19 @@ fn wal_append_rolls_back_and_poisons_on_sync_or_head_failure() {
     disk.fail_head = false;
     let (_, recs_first) = W::open(disk, key, id).unwrap();
     assert_eq!(recs_first, vec![WalRecord::LocalAborted], "first record recovered cleanly after .head crash");
+
+    // P32-F-I-02: `SwapWal::create` adopts an existing header-only WAL matching
+    // the same `swap_id` (crash between header commit and writing `Negotiated`),
+    // while refusing a non-empty WAL or a different `swap_id`.
+    let hdr_only = W::create(FaultWal::default(), key, id, &mut rng).unwrap();
+    let disk_hdr = hdr_only.storage().clone();
+    let mut adopted = W::create(disk_hdr.clone(), key, id, &mut rng).unwrap();
+    assert!(adopted.is_empty());
+    adopted.append(&WalRecord::LocalAborted, &mut rng).unwrap();
+    // Different swap_id must refuse header-only adoption.
+    assert!(W::create(disk_hdr, key, [0x99u8; 32], &mut rng).is_err());
+    // Non-empty WAL (>= 1 record) must still be refused by create.
+    assert!(W::create(adopted.storage().clone(), key, id, &mut rng).is_err());
 }
 
 /// R2-N-P2-04: `FileWal::open_with_head_path` stores the head commitment in an

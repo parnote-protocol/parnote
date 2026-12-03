@@ -5,10 +5,12 @@
 //! Scanning and sweeping stay delegated to `wallet2`, which handles
 //! `tx_extra` tag `0x04` correctly; the SDK adds the Section 9.5 key checks
 //! before every `generate_from_keys`, takes every chain fact from the
-//! daemon (`/get_transactions`), and independently cross-checks RingCT v2
-//! output amounts from the daemon-agreed `as_json` (`rct_signatures.ecdhInfo`)
-//! whenever present (`R3-F-P2-03`). Normative deployment requirement:
-//! `ephemeral_wallet_rpc_url` MUST sync from a trusted user-operated daemon.
+//! daemon (`/get_transactions`), and runs a RingCT v2 wire consistency check
+//! on `rct_signatures.ecdhInfo` against the daemon-agreed `as_json`
+//! (`R3-F-P2-03`, `P32-F-P2-01`; does not verify Pedersen commitments `outPk`).
+//! Normative deployment requirement: `ephemeral_wallet_rpc_url` MUST sync from
+//! a trusted user-operated daemon, paired with an independent secondary daemon
+//! for dual-daemon verification.
 //!
 //! Hardening:
 //!
@@ -53,13 +55,16 @@ use crate::{
     wallet::{
         BuiltLock, CryptoNoteChainWallet, LockCheckRequest, LockReceipt, LockVerdict, OwnOutgoing, SplitAddress,
         SweepReceipt, SweepRequest,
-        lock::{collect_facts_verified, is_pending_pool_lock_verified, verdict},
+        lock::{
+            collect_facts_verified, cross_check_daemon_txs_with_headers, is_pending_pool_lock_verified,
+            parse_block_header_response, parse_daemon_txs_response, verdict,
+        },
     },
 };
 
 /// Maximum permitted confirmation/depth skew between primary and secondary
 /// target-chain daemons before failing closed.
-pub const MAX_DAEMON_CONF_SKEW: u64 = 5;
+pub use super::lock::MAX_DAEMON_CONF_SKEW;
 /// Maximum permitted chain-tip height skew between primary and secondary
 /// target-chain daemons before failing closed.
 pub const MAX_DAEMON_TIP_SKEW: u64 = 5;
@@ -263,127 +268,38 @@ impl<T: HttpTransport> Wallet2<T> {
         let v = self
             .post(&alloc::format!("{daemon}/get_transactions"), json!({"txs_hashes": hashes, "decode_as_json": true}))
             .await?;
-        if v.get("status").and_then(Value::as_str) != Some("OK") {
-            return Err(err!(Wallet, "{daemon}: get_transactions status is not OK"));
-        }
-        if v.get("untrusted").and_then(Value::as_bool) == Some(true) {
-            return Err(err!(Wallet, "{daemon}: answer from an untrusted (bootstrap) daemon"));
-        }
-        let txs = v.get("txs").and_then(Value::as_array).cloned().unwrap_or_default();
-        for t in &txs {
-            let h = t.get("tx_hash").and_then(Value::as_str).unwrap_or("");
-            if !hashes.iter().any(|x| x == h) {
-                return Err(err!(Wallet, "{daemon}: returned a transaction that was not requested"));
-            }
-        }
-        Ok(txs)
+        parse_daemon_txs_response(&v, Some(hashes), daemon)
     }
 
     async fn block_header_at(&self, daemon: &str, height: u64) -> Result<(String, u64)> {
         let v = self.rpc(daemon, "get_block_header_by_height", json!({"height": height})).await?;
-        if v.get("status").and_then(Value::as_str) != Some("OK") {
-            return Err(err!(Wallet, "{daemon}: get_block_header_by_height status is not OK"));
-        }
-        if v.get("untrusted").and_then(Value::as_bool) == Some(true) {
-            return Err(err!(Wallet, "{daemon}: get_block_header_by_height from an untrusted daemon"));
-        }
-        let hdr = v.get("block_header").ok_or_else(|| err!(Wallet, "{daemon}: missing block_header"))?;
-        if hdr.get("orphan_status").and_then(Value::as_bool) != Some(false) {
-            return Err(err!(Wallet, "{daemon}: block at height {height} is orphaned or orphan_status missing"));
-        }
-        let hash = hdr
-            .get("hash")
-            .and_then(Value::as_str)
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| err!(Wallet, "{daemon}: missing block hash at height {height}"))?;
-        let depth = hdr
-            .get("depth")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| err!(Wallet, "{daemon}: missing block depth at height {height}"))?;
-        Ok((hash.to_string(), depth))
+        let (hash, depth, _) = parse_block_header_response(&v, Some(height), daemon)?;
+        Ok((hash, depth))
     }
 
-    /// Daemon facts, cross-checked with the optional second daemon:
-    /// compares `[tx_hash, in_pool, block_height, double_spend_seen, as_hex, as_json]`,
-    /// requires `confirmations` on both daemons for mined txs within
-    /// [`MAX_DAEMON_CONF_SKEW`], cross-checks `get_block_header_by_height`
-    /// (`status == "OK"`, `!untrusted`, `!orphan_status`, identical `hash`,
-    /// bounded `depth`), and replaces returned `confirmations` with the
-    /// conservative `min(conf_a, conf_b, min(depth_a, depth_b) + 1)`.
+    /// Daemon facts, cross-checked with the optional second daemon using the
+    /// pure dual-daemon verification routine in [`crate::wallet::lock`].
     async fn daemon_txs(&self, hashes: &[String]) -> Result<Vec<Value>> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut a = self.daemon_txs_at(&self.cfg.daemon_url, hashes).await?;
+        let a = self.daemon_txs_at(&self.cfg.daemon_url, hashes).await?;
         if let Some(second) = &self.cfg.second_daemon_url {
-            let mut b = self.daemon_txs_at(second, hashes).await?;
-            if a.len() != b.len() {
-                return Err(err!(Wallet, "the two daemons returned different transaction counts"));
+            let b = self.daemon_txs_at(second, hashes).await?;
+            let mut heights: Vec<u64> = a
+                .iter()
+                .filter(|t| t.get("in_pool").and_then(Value::as_bool) == Some(false))
+                .filter_map(|t| t.get("block_height").and_then(Value::as_u64).filter(|h| *h > 0))
+                .collect();
+            heights.sort_unstable();
+            heights.dedup();
+            let mut headers_a: BTreeMap<u64, (String, u64)> = BTreeMap::new();
+            let mut headers_b: BTreeMap<u64, (String, u64)> = BTreeMap::new();
+            for bh in heights {
+                headers_a.insert(bh, self.block_header_at(&self.cfg.daemon_url, bh).await?);
+                headers_b.insert(bh, self.block_header_at(second, bh).await?);
             }
-            a.sort_by_key(|x| x.get("tx_hash").and_then(Value::as_str).unwrap_or("").to_string());
-            b.sort_by_key(|x| x.get("tx_hash").and_then(Value::as_str).unwrap_or("").to_string());
-            let mut checked_headers: BTreeMap<u64, u64> = BTreeMap::new();
-            for (ea, eb) in a.iter_mut().zip(b.iter()) {
-                let proj = |t: &Value| {
-                    json!([
-                        t.get("tx_hash"),
-                        t.get("in_pool"),
-                        t.get("block_height"),
-                        t.get("double_spend_seen"),
-                        t.get("as_hex"),
-                        t.get("as_json"),
-                    ])
-                };
-                if proj(ea) != proj(eb) {
-                    return Err(err!(Wallet, "the two daemons disagree on the transaction facts"));
-                }
-                if ea.get("in_pool").and_then(Value::as_bool) == Some(false) {
-                    let ca = ea
-                        .get("confirmations")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| err!(Wallet, "primary daemon omitted confirmations for mined tx"))?;
-                    let cb = eb
-                        .get("confirmations")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| err!(Wallet, "secondary daemon omitted confirmations for mined tx"))?;
-                    if ca.abs_diff(cb) > MAX_DAEMON_CONF_SKEW {
-                        return Err(err!(
-                            Wallet,
-                            "daemon confirmation skew exceeds {}: primary {ca}, secondary {cb}",
-                            MAX_DAEMON_CONF_SKEW
-                        ));
-                    }
-                    let bh = ea
-                        .get("block_height")
-                        .and_then(Value::as_u64)
-                        .filter(|h| *h > 0)
-                        .ok_or_else(|| err!(Wallet, "mined tx missing positive block_height"))?;
-                    let min_depth = if let Some(&d) = checked_headers.get(&bh) {
-                        d
-                    } else {
-                        let (ha, da) = self.block_header_at(&self.cfg.daemon_url, bh).await?;
-                        let (hb, db) = self.block_header_at(second, bh).await?;
-                        if ha != hb {
-                            return Err(err!(
-                                Wallet,
-                                "the two daemons disagree on block hash at height {bh} (fork detected)"
-                            ));
-                        }
-                        if da.abs_diff(db) > MAX_DAEMON_CONF_SKEW {
-                            return Err(err!(
-                                Wallet,
-                                "daemon block depth skew exceeds {} at height {bh}: {da} vs {db}",
-                                MAX_DAEMON_CONF_SKEW
-                            ));
-                        }
-                        let md = da.min(db);
-                        checked_headers.insert(bh, md);
-                        md
-                    };
-                    let conservative_conf = ca.min(cb).min(min_depth.saturating_add(1));
-                    ea["confirmations"] = json!(conservative_conf);
-                }
-            }
+            return cross_check_daemon_txs_with_headers(&a, &b, &headers_a, &headers_b);
         }
         Ok(a)
     }

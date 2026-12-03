@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Single-threaded worker actor owning `parnote-sdk-core`'s `!Send` `Router`.
+//! Priority-scheduled worker actor owning `parnote-sdk-core`'s `!Send` `Router`.
 //!
-//! Uses ONE persistent `Arc<SharedFfiClock>` (`P32-C-P0-1`) and detects
-//! re-entrant calls from foreign callbacks running on the worker thread
-//! (`P32-C-P2-3`), failing fast with `CommonError::Refused` instead of deadlocking.
+//! Uses ONE persistent `Arc<SharedFfiClock>` (`P32-C-P0-1`), prioritizes
+//! deadline-bound swap-session jobs (`RouterPriority::High`) strictly ahead of
+//! wallet sync / recovery scans (`RouterPriority::Background`, `P32-F-P2-05`),
+//! and detects re-entrant calls from foreign callbacks running on the worker
+//! thread (`P32-C-P2-3`), failing fast with `CommonError::Refused` instead of
+//! deadlocking.
 
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, mpsc},
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle, ThreadId},
     time::Duration,
 };
@@ -24,6 +27,18 @@ use crate::{
 };
 
 pub type CoreRouter = Router<FfiHttpTransport, SharedClockHandle>;
+
+/// Scheduling priority for jobs submitted to [`RouterActor`] (`P32-F-P2-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterPriority {
+    /// Deadline-bound swap-session operations (`step`, cosign, funding gate,
+    /// broadcast, `check_agreed_terms`). Always drained before any queued
+    /// `Background` job.
+    High,
+    /// Non-deadline operations (`sync_wallet`, `scan_seed_only_recovery`,
+    /// registry fetch, diagnostics).
+    Background,
+}
 
 pub struct WorkerCtx {
     pub router: CoreRouter,
@@ -72,17 +87,25 @@ impl WorkerCtx {
 
 type Job = Box<dyn FnOnce(&mut WorkerCtx) + Send + 'static>;
 
-/// `Send + Sync` handle to a dedicated worker thread running `CoreRouter`.
+struct PriorityJobQueue {
+    high: VecDeque<Job>,
+    background: VecDeque<Job>,
+    closed: bool,
+}
+
+/// `Send + Sync` handle to a dedicated worker thread running `CoreRouter` with
+/// strict two-tier priority scheduling (`High` before `Background`).
 pub struct RouterActor {
     worker_thread_id: ThreadId,
-    tx: Mutex<Option<mpsc::Sender<Job>>>,
+    queue: Arc<(Mutex<PriorityJobQueue>, Condvar)>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for RouterActor {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.tx.lock() {
-            let _ = guard.take();
+        if let Ok(mut q) = self.queue.0.lock() {
+            q.closed = true;
+            self.queue.1.notify_all();
         }
         if thread::current().id() != self.worker_thread_id
             && let Ok(mut j) = self.join.lock()
@@ -116,7 +139,11 @@ impl RouterActor {
         let timeout = Duration::from_millis(timeout_ms);
         let allow_private = cfg.allow_private_urls;
 
-        let (tx, rx) = mpsc::channel::<Job>();
+        let queue = Arc::new((
+            Mutex::new(PriorityJobQueue { high: VecDeque::new(), background: VecDeque::new(), closed: false }),
+            Condvar::new(),
+        ));
+        let worker_queue = Arc::clone(&queue);
         let (init_tx, init_rx) = mpsc::sync_channel::<CommonResult<ThreadId>>(1);
 
         let handle = thread::Builder::new()
@@ -153,16 +180,32 @@ impl RouterActor {
                     clock,
                     http_cb,
                 };
-                while let Ok(job) = rx.recv() {
-                    job(&mut ctx);
+                loop {
+                    let next_job = {
+                        let mut q = worker_queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(j) = q.high.pop_front() {
+                                break Some(j);
+                            }
+                            if let Some(j) = q.background.pop_front() {
+                                break Some(j);
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            q = worker_queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match next_job {
+                        Some(job) => job(&mut ctx),
+                        None => break,
+                    }
                 }
             })
             .map_err(|e| CommonError::Other { message: format!("spawn router worker: {e}") })?;
 
         match init_rx.recv() {
-            Ok(Ok(worker_thread_id)) => {
-                Ok(RouterActor { worker_thread_id, tx: Mutex::new(Some(tx)), join: Mutex::new(Some(handle)) })
-            }
+            Ok(Ok(worker_thread_id)) => Ok(RouterActor { worker_thread_id, queue, join: Mutex::new(Some(handle)) }),
             Ok(Err(e)) => {
                 let _ = handle.join();
                 Err(e)
@@ -174,15 +217,49 @@ impl RouterActor {
         }
     }
 
+    pub fn worker_thread_id(&self) -> ThreadId {
+        self.worker_thread_id
+    }
+
+    /// Returns `(high_queued, background_queued)` counts currently waiting in
+    /// the priority queue.
+    pub fn pending_counts(&self) -> (usize, usize) {
+        let q = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        (q.high.len(), q.background.len())
+    }
+
     pub fn exec<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut CoreRouter, &NativeWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
     ) -> CommonResult<R> {
-        self.exec_ctx(move |ctx| f(&mut ctx.router, &ctx.ws, &ctx.reg_http))
+        self.exec_with_priority(RouterPriority::Background, f)
+    }
+
+    pub fn exec_high<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CoreRouter, &NativeWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_with_priority(RouterPriority::High, f)
+    }
+
+    pub fn exec_with_priority<R: Send + 'static>(
+        &self,
+        priority: RouterPriority,
+        f: impl FnOnce(&mut CoreRouter, &NativeWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_ctx_with_priority(priority, move |ctx| f(&mut ctx.router, &ctx.ws, &ctx.reg_http))
     }
 
     pub fn exec_ctx<R: Send + 'static>(
         &self,
+        f: impl FnOnce(&mut WorkerCtx) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_ctx_with_priority(RouterPriority::Background, f)
+    }
+
+    pub fn exec_ctx_with_priority<R: Send + 'static>(
+        &self,
+        priority: RouterPriority,
         f: impl FnOnce(&mut WorkerCtx) -> CommonResult<R> + Send + 'static,
     ) -> CommonResult<R> {
         // P32-C-P2-3: fail fast instead of deadlocking if a host callback invoked
@@ -201,9 +278,19 @@ impl RouterActor {
             let _ = res_tx.send(out);
         });
         {
-            let guard = self.tx.lock().map_err(|_| CommonError::Other { message: "router mutex poisoned".into() })?;
-            let sender = guard.as_ref().ok_or_else(|| CommonError::Other { message: "router stopped".into() })?;
-            sender.send(job).map_err(|_| CommonError::Other { message: "router worker channel closed".into() })?;
+            let mut q = self
+                .queue
+                .0
+                .lock()
+                .map_err(|_| CommonError::Other { message: "router queue mutex poisoned".into() })?;
+            if q.closed {
+                return Err(CommonError::Other { message: "router stopped".into() });
+            }
+            match priority {
+                RouterPriority::High => q.high.push_back(job),
+                RouterPriority::Background => q.background.push_back(job),
+            }
+            self.queue.1.notify_one();
         }
         res_rx.recv().map_err(|_| CommonError::Other { message: "router worker dropped response".into() })?
     }

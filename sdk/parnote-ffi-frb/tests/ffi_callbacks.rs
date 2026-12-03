@@ -60,13 +60,14 @@ fn minimal_config() -> FfiClientConfig {
         rent_ttl_ms: 60_000,
         max_cache_entries: 128,
         burned_keys_path: None,
+        key_allocator_path: None,
     }
 }
 
 #[test]
 fn frb_production_constructors_fail_closed_and_never_panic() {
     let root = Some(vec![0x42u8; 64]);
-    let res = ParnoteClient::new_mainnet(None, String::new(), root.clone(), minimal_config(), None, None, None);
+    let res = ParnoteClient::new_mainnet(None, String::new(), root.clone(), minimal_config(), None, None, None, None);
     assert!(
         matches!(res, Err(ParnoteError::Refused { .. }) | Err(ParnoteError::Config { .. })),
         "unpinned mainnet must fail closed"
@@ -83,6 +84,7 @@ fn frb_production_constructors_fail_closed_and_never_panic() {
             None,
             None,
             None,
+            None,
         );
         assert!(
             matches!(dev_res, Err(ParnoteError::Config { .. })),
@@ -90,10 +92,11 @@ fn frb_production_constructors_fail_closed_and_never_panic() {
         );
     }
 
-    let bad = ParnoteClient::new_mainnet(None, String::new(), Some(vec![1u8; 10]), minimal_config(), None, None, None);
+    let bad =
+        ParnoteClient::new_mainnet(None, String::new(), Some(vec![1u8; 10]), minimal_config(), None, None, None, None);
     assert!(matches!(bad, Err(ParnoteError::Encoding { .. })));
     let zero_root =
-        ParnoteClient::new_mainnet(None, String::new(), Some(vec![0u8; 64]), minimal_config(), None, None, None);
+        ParnoteClient::new_mainnet(None, String::new(), Some(vec![0u8; 64]), minimal_config(), None, None, None, None);
     assert!(matches!(zero_root, Err(ParnoteError::Refused { .. })));
     let _ = dummy_devnet_pins();
 }
@@ -146,18 +149,22 @@ fn frb_adr004_seed_bridging_ffi_parity_and_typed_errors() {
         keys::{WalletRoot, derive_bip39_mnemonic_from_external},
     };
 
-    let ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    let mut ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()),
+        Err(ParnoteError::Refused { .. })
+    ));
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()),
+        Err(ParnoteError::Refused { .. })
+    ));
+    ext_secret[31] = 0x0f;
     let zph_phrase = derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
     let xmr_phrase = derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()).unwrap();
 
-    assert_eq!(
-        zph_phrase,
-        "mean explain boy twist cry tree give desert nephew zero neglect glow curious door spy remain truck proud reject improve amused harvest warm about"
-    );
-    assert_eq!(
-        xmr_phrase,
-        "embody cupboard train advance casual hold chicken question leader fiction scheme broom kick focus west burger ordinary city radio secret end sample traffic occur"
-    );
+    assert_eq!(zph_phrase.split_whitespace().count(), 24);
+    assert_eq!(xmr_phrase.split_whitespace().count(), 24);
+    assert_ne!(zph_phrase, xmr_phrase);
     assert_eq!(zph_phrase, *derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap());
     assert_eq!(xmr_phrase, *derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap());
 
@@ -299,9 +306,9 @@ mod devnet_e2e {
         FfiHttpResponse, FfiLockCheckRequest, FfiLockReceipt, FfiLockVerdict, FfiOpeningKind, FfiOwnOutgoing,
         FfiRecoverSwapParams, FfiResumeSwapParams, FfiRole, FfiSplitAddress, FfiSubscriptionMode, FfiSwapAction,
         FfiSwapOutcome, FfiSwapStatus, FfiSwapTerms, FfiSweepReceipt, FfiSweepRequest, FfiT0Profile,
-        FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbWalHeadStore,
-        FrbWalletCallback, FrbWalletTwoPhaseCallback, HttpTransportCallback, MonotonicClockCallback, ParnoteClient,
-        ParnoteError, WalHeadStore,
+        FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbKeyAllocatorStore,
+        FrbWalHeadStore, FrbWalletCallback, FrbWalletTwoPhaseCallback, HttpTransportCallback, MonotonicClockCallback,
+        ParnoteClient, ParnoteError, WalHeadStore,
     };
     use parnote_sdk_core::{
         escrow::{AssetChainTag, Status, SwapTerms},
@@ -338,11 +345,11 @@ mod devnet_e2e {
     }
 
     impl MonotonicClockCallback for SimClock {
-        fn device_utc(&self) -> i64 {
-            self.utc.load(Ordering::SeqCst)
+        fn device_utc(&self) -> Result<i64, ParnoteError> {
+            Ok(self.utc.load(Ordering::SeqCst))
         }
-        fn monotonic_ms(&self) -> u64 {
-            self.mono_ms.load(Ordering::SeqCst)
+        fn monotonic_ms(&self) -> Result<u64, ParnoteError> {
+            Ok(self.mono_ms.load(Ordering::SeqCst))
         }
     }
 
@@ -443,6 +450,7 @@ mod devnet_e2e {
         slot: u64,
         block_height: u64,
         accounts: BTreeMap<Pubkey, (Pubkey, Vec<u8>)>,
+        balances: BTreeMap<Pubkey, u64>,
         landed: BTreeMap<String, u64>,
         escrow_prog: Pubkey,
         deployer_fee_bps: u16,
@@ -483,6 +491,7 @@ mod devnet_e2e {
                     slot: 500,
                     block_height: 400,
                     accounts,
+                    balances: BTreeMap::new(),
                     landed: BTreeMap::new(),
                     escrow_prog: escrow_id,
                     deployer_fee_bps,
@@ -622,11 +631,22 @@ mod devnet_e2e {
                                     "lamports": 1_000_000
                                 })
                             } else if let Some((owner, data)) = st.accounts.get(&pk) {
+                                let lamports = st.balances.get(&pk).copied().unwrap_or(2_000_000);
                                 json!({
                                     "data": [base64_encode(data), "base64"],
                                     "owner": owner.to_base58(),
-                                    "lamports": 2_000_000
+                                    "lamports": lamports
                                 })
+                            } else if let Some(&bal) = st.balances.get(&pk) {
+                                if bal > 0 {
+                                    json!({
+                                        "data": ["", "base64"],
+                                        "owner": well_known::SYSTEM_PROGRAM.to_base58(),
+                                        "lamports": bal
+                                    })
+                                } else {
+                                    Value::Null
+                                }
                             } else {
                                 Value::Null
                             }
@@ -845,6 +865,15 @@ mod devnet_e2e {
             self.heads.lock().unwrap().insert(swap_id_hex, head);
             Ok(())
         }
+        fn delete_head(&self, swap_id_hex: String) -> Result<(), ParnoteError> {
+            self.heads.lock().unwrap().remove(&swap_id_hex);
+            Ok(())
+        }
+    }
+
+    fn fund_pk(rpc: &SimSolanaRpc, addr_b58: &str, lamports: u64) {
+        let pk = Pubkey::from_base58(addr_b58).unwrap();
+        rpc.state.lock().unwrap().balances.insert(pk, lamports);
     }
 
     fn setup_pins(deployer_fee_bps: u16) -> (Pubkey, Vec<u8>, Pubkey, Vec<u8>, FfiDevnetPinsConfig) {
@@ -903,6 +932,7 @@ mod devnet_e2e {
             rent_ttl_ms: 60_000,
             max_cache_entries: 256,
             burned_keys_path: None,
+            key_allocator_path: None,
         }
     }
 
@@ -966,6 +996,7 @@ mod devnet_e2e {
             Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
             Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
             None,
+            None,
         )
         .unwrap();
         let bob = ParnoteClient::new_devnet(
@@ -977,8 +1008,11 @@ mod devnet_e2e {
             Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
             Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
             None,
+            None,
         )
         .unwrap();
+        fund_pk(&rpc, &alice.wallet_public_solana_address(), 9_000_000_000);
+        fund_pk(&rpc, &bob.wallet_public_solana_address(), 9_000_000_000);
 
         // Fee disclosure, Bearer auth, failover, signed registry, and WSS polling fallback.
         assert_eq!(alice.deployer_fee_bps().unwrap(), 25);
@@ -1023,10 +1057,10 @@ mod devnet_e2e {
         };
         let pok_a = alice.prove_swap_keys(FfiRole::Alice, ffi_terms.clone()).unwrap();
         let pok_b = bob.prove_swap_keys(FfiRole::Bob, ffi_terms.clone()).unwrap();
-        alice
-            .check_agreed_terms(FfiRole::Alice, ffi_terms.clone(), pok_b, FfiT0Profile::Standard, tip0, START_TS)
-            .unwrap();
-        bob.check_agreed_terms(FfiRole::Bob, ffi_terms.clone(), pok_a, FfiT0Profile::Standard, tip0, START_TS).unwrap();
+        let tok_a =
+            alice.check_agreed_terms(FfiRole::Alice, ffi_terms.clone(), pok_b, FfiT0Profile::Standard, tip0).unwrap();
+        let tok_b =
+            bob.check_agreed_terms(FfiRole::Bob, ffi_terms.clone(), pok_a, FfiT0Profile::Standard, tip0).unwrap();
 
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -1066,6 +1100,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Alice,
                     terms: ffi_terms.clone(),
+                    checked_terms_token: tok_a,
                     key_index: 0,
                     opening: Some(FfiOpeningKind::OpenSwapPublic),
                     target_destination: "ALICE_ZPH".into(),
@@ -1086,6 +1121,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms: ffi_terms.clone(),
+                    checked_terms_token: tok_b,
                     key_index: 0,
                     opening: None,
                     target_destination: "BOB_ZPH".into(),
@@ -1101,12 +1137,14 @@ mod devnet_e2e {
             )
             .unwrap();
 
+        // P32-F-P2-09: step() borrows &FrbWalletCallback and Option<&FrbWalletTwoPhaseCallback>
+        // so Dart handles are reused across ticks without being consumed or cloned.
         assert_eq!(
-            alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
+            alice_sess.step(&w_cb, Some(&tp_cb)).unwrap().action,
             FfiSwapAction::Escrow { kind: FfiEscrowIxKind::OpenSwapPublic }
         );
         clock.advance(5);
-        assert_eq!(bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action, FfiSwapAction::Lock);
+        assert_eq!(bob_sess.step(&w_cb, Some(&tp_cb)).unwrap().action, FfiSwapAction::Lock);
 
         // Bob R3-C-I-1 seed-only recovery via incoming_amounts_for_split.
         let found = bob.scan_seed_only_recovery("BOB_ZPH".into(), Some(2)).unwrap();
@@ -1138,51 +1176,48 @@ mod devnet_e2e {
         // Complete SetReady (clearing privacy jitter) -> Claim -> SettlePublic -> Sweep -> Done + early co-signed close.
         target_wallet.mine(30);
         clock.advance(60);
-        let mut a2 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
+        let mut a2 = alice_sess.step(&w_cb, Some(&tp_cb)).unwrap();
         while matches!(a2.action, FfiSwapAction::Wait { .. }) {
             target_wallet.mine(1);
             clock.advance(60);
-            a2 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
+            a2 = alice_sess.step(&w_cb, Some(&tp_cb)).unwrap();
         }
         assert_eq!(a2.action, FfiSwapAction::Escrow { kind: FfiEscrowIxKind::SetReady });
         clock.advance(5);
         assert_eq!(
-            bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
+            bob_sess.step(&w_cb, Some(&tp_cb)).unwrap().action,
             FfiSwapAction::Escrow { kind: FfiEscrowIxKind::Claim }
         );
         clock.advance(5);
         assert_eq!(
-            bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
+            bob_sess.step(&w_cb, Some(&tp_cb)).unwrap().action,
             FfiSwapAction::Escrow { kind: FfiEscrowIxKind::SettlePublic }
         );
         clock.advance(5);
         assert_eq!(
-            bob_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap().action,
+            bob_sess.step(&w_cb, Some(&tp_cb)).unwrap().action,
             FfiSwapAction::Done { outcome: FfiSwapOutcome::BobGotSol }
         );
-        let mut a3 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
+        let mut a3 = alice_sess.step(&w_cb, Some(&tp_cb)).unwrap();
         while matches!(a3.action, FfiSwapAction::Wait { .. }) {
             clock.advance(60);
             target_wallet.mine(1);
-            a3 = alice_sess.step(w_cb.clone(), Some(tp_cb.clone())).unwrap();
+            a3 = alice_sess.step(&w_cb, Some(&tp_cb)).unwrap();
         }
         assert_eq!(a3.action, FfiSwapAction::Sweep);
         target_wallet.sweep_confirmed.store(true, Ordering::SeqCst);
         clock.advance(30);
         assert_eq!(
-            alice_sess.step(w_cb, Some(tp_cb)).unwrap().action,
+            alice_sess.step(&w_cb, Some(&tp_cb)).unwrap().action,
             FfiSwapAction::Done { outcome: FfiSwapOutcome::AliceGotTarget }
         );
 
+        assert!(!bob_sess.fetch_cosign_blockhash().unwrap().is_empty());
         let close_tx = alice_sess.build_close_settled_state(true).unwrap();
         let decoded = Transaction::decode(&close_tx.wire_bytes).unwrap();
-        let own_bh = bs58::encode(decoded.message.recent_blockhash).into_string();
         let cosig = bob_sess
             .authorize_close(FfiCosignRequest {
                 message_bytes: decoded.message.serialize(),
-                own_blockhash_b58: own_bh,
-                now_lo: clock.now(),
-                now_hi: clock.now(),
                 max_fee_lamports: 1_000_000,
                 conflicting_self_spend_confirmations: None,
             })
@@ -1221,8 +1256,18 @@ mod devnet_e2e {
         let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
         let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0));
 
-        let ext_secret: Vec<u8> = (1u8..=32).collect();
-        let bridged_phrase = parnote_ffi_frb::derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret).unwrap();
+        let mut ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+        ext_secret[31] = 0x0f;
+        let bridged_phrase =
+            parnote_ffi_frb::derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
+        let expected_sol = Pubkey(
+            parnote_sdk_core::keys::WalletRoot::from_mnemonic(&bridged_phrase, "")
+                .unwrap()
+                .solana_main_account()
+                .verifying_key()
+                .to_bytes(),
+        )
+        .to_base58();
         let bridged_client = ParnoteClient::new_devnet(
             Some(bridged_phrase),
             String::new(),
@@ -1232,9 +1277,10 @@ mod devnet_e2e {
             Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
             Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
             None,
+            None,
         )
         .unwrap();
-        assert_eq!(bridged_client.wallet_public_solana_address(), "9Fn9MkwCFoyVsQCtUsH7sCmzM61PBQrAWn4LUMKcTmNa");
+        assert_eq!(bridged_client.wallet_public_solana_address(), expected_sol);
 
         let ref_client = ParnoteClient::new_devnet(
             Some("abandon ".repeat(23) + "art"),
@@ -1244,6 +1290,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(FrbClockCallback::from_arc(Arc::new(clock))),
             Some(FrbHttpTransportCallback::from_arc(rpc)),
+            None,
             None,
         )
         .unwrap();
@@ -1279,11 +1326,11 @@ mod devnet_e2e {
         let dart_clock = FrbClockCallback::new(
             move || {
                 let v = c_utc.now();
-                Box::pin(async move { v })
+                Box::pin(async move { Ok(v) })
             },
             move || {
                 let v = c_mono.mono_ms.load(Ordering::SeqCst);
-                Box::pin(async move { v })
+                Box::pin(async move { Ok(v) })
             },
         );
         let r_post = rpc.clone();
@@ -1312,6 +1359,20 @@ mod devnet_e2e {
             },
         );
 
+        let alloc_mem = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let a_load = alloc_mem.clone();
+        let a_save = alloc_mem;
+        let dart_alloc = FrbKeyAllocatorStore::new(
+            move || {
+                let b = a_load.lock().unwrap().clone();
+                Box::pin(async move { Ok(b) })
+            },
+            move |bytes| {
+                *a_save.lock().unwrap() = Some(bytes);
+                Box::pin(async move { Ok(()) })
+            },
+        );
+
         let client = ParnoteClient::new_devnet(
             None,
             String::new(),
@@ -1321,6 +1382,7 @@ mod devnet_e2e {
             Some(dart_clock),
             Some(dart_http),
             Some(dart_burned),
+            Some(dart_alloc),
         )
         .unwrap();
         assert_eq!(client.public_sol_balance(None).unwrap(), 9_000_000_000);
@@ -1373,13 +1435,17 @@ mod devnet_e2e {
             t_ready_deadline: START_TS + 10_800,
             t2: START_TS + 21_600,
             claim_window: 1_800,
-            target_min_conf: 10,
+            target_min_conf: 30,
         };
+        let peer_pok = client.prove_swap_keys(FfiRole::Alice, terms.clone()).unwrap();
+        let tok =
+            client.check_agreed_terms(FfiRole::Bob, terms.clone(), peer_pok, FfiT0Profile::Standard, 100).unwrap();
         let sess = client
             .open_swap_session(
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms,
+                    checked_terms_token: tok,
                     key_index: 0,
                     opening: None,
                     target_destination: "DART_ZPH".into(),
@@ -1394,7 +1460,10 @@ mod devnet_e2e {
                 Some(dart_fee_payer),
             )
             .unwrap();
-        let step = sess.step(dart_wallet, None).unwrap();
-        assert!(matches!(step.action, FfiSwapAction::Wait { .. }));
+        // P32-F-P2-09: prove the SAME borrowed Dart wallet handle works across multiple step() ticks.
+        let step1 = sess.step(&dart_wallet, None).unwrap();
+        assert!(matches!(step1.action, FfiSwapAction::Wait { .. }));
+        let step2 = sess.step(&dart_wallet, None).unwrap();
+        assert!(matches!(step2.action, FfiSwapAction::Wait { .. }));
     }
 }

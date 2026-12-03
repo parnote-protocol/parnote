@@ -20,7 +20,8 @@ pub use parnote_sdk_core::keys::generate_mnemonic;
 pub use types::{
     check_split_address, decode_shielded_address, derive_cryptonote_spend_key_from_mnemonic,
     derive_external_signer_root, derive_external_signer_root_checked, derive_parnote_mnemonic_from_external,
-    derive_target_wallet_seed_from_mnemonic, evaluate_lock_verdict, external_signer_derivation_message,
+    derive_target_wallet_seed_from_mnemonic, evaluate_lock_verdict, evaluate_lock_verdict_dual,
+    external_signer_derivation_message,
 };
 
 /// Validates a WebSocket endpoint URL (`wss://` only, rejecting private hosts

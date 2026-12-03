@@ -58,12 +58,12 @@ const TARGET_WALLET_SEED_TAG: &[u8] = b"parnote-target-wallet-seed-v1";
 
 type HmacSha512 = Hmac<Sha512>;
 
-fn hmac512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+fn hmac512(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
     let mut m = HmacSha512::new_from_slice(key).expect("any key length");
     for p in parts {
         m.update(p);
     }
-    m.finalize().into_bytes().into()
+    Zeroizing::new(m.finalize().into_bytes().into())
 }
 
 fn is_all_zero(bytes: &[u8]) -> bool {
@@ -116,7 +116,12 @@ pub fn derive_bip39_mnemonic_from_external(chain_tag: &str, external_secret: &[u
     if is_all_zero(external_secret) {
         return Err(err!(Refused, "external_secret must not be all-zero"));
     }
-    let mac = Zeroizing::new(hmac512(BIP39_FROM_EXTERNAL_TAG, &[chain_tag.as_bytes(), &[0u8], external_secret]));
+    if matches!(chain_tag, "ZPH" | "XMR")
+        && Option::<Scalar>::from(Scalar::from_canonical_bytes(*external_secret)).is_none()
+    {
+        return Err(err!(Refused, "CryptoNote external_secret must be a canonical Ed25519 scalar (< L)"));
+    }
+    let mac = hmac512(BIP39_FROM_EXTERNAL_TAG, &[chain_tag.as_bytes(), &[0u8], external_secret]);
     let mut entropy = Zeroizing::new([0u8; 32]);
     entropy.copy_from_slice(&mac[..32]);
     let mut mnemonic =
@@ -156,14 +161,11 @@ impl WalletRoot {
             let (k, c) = i.split_at(32);
             let child = idx | HARDENED;
             let next = hmac512(c, &[&[0u8], k, &child.to_be_bytes()]);
-            i.zeroize();
             i = next;
         }
-        let mut k: [u8; 32] = i[..32].try_into().expect("32");
-        i.zeroize();
-        let sk = SigningKey::from_bytes(&k);
-        k.zeroize();
-        sk
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&i[..32]);
+        SigningKey::from_bytes(&k)
     }
 
     /// `m/44'/501'/20558'/role'/index'`.
@@ -190,18 +192,15 @@ impl WalletRoot {
 
     /// `seed_X` of `ESCROW_ED25519.md` Section 9.2.
     pub fn swap_seed(&self) -> SwapSeed {
-        let mut h = hmac512(b"parnote-swap-seed-v3", &[&self.0]);
-        let s = SwapSeed(h[..32].try_into().expect("32"));
-        h.zeroize();
-        s
+        let h = hmac512(b"parnote-swap-seed-v3", &[&self.0]);
+        SwapSeed(h[..32].try_into().expect("32"))
     }
 
     /// Pool spending key `sk_j` (BN254 scalar, big-endian, never zero),
     /// zeroized on drop.
     pub fn pool_sk(&self, j: u32) -> Result<Zeroizing<[u8; 32]>> {
-        let mut h = hmac512(b"parnote-pool-sk-v3", &[&self.0, &j.to_be_bytes()]);
+        let h = hmac512(b"parnote-pool-sk-v3", &[&self.0, &j.to_be_bytes()]);
         let f: Fr = fr_from_wide(&h);
-        h.zeroize();
         if f == Fr::from(0u64) {
             return Err(err!(Crypto, "pool sk_{j} is zero"));
         }
@@ -219,20 +218,16 @@ impl WalletRoot {
     pub fn note_view_secret_for(&self, account: u32) -> x25519_dalek::StaticSecret {
         let be = account.to_be_bytes();
         let parts: [&[u8]; 2] = [&self.0, &be];
-        let mut h = hmac512(b"parnote-note-view-v3", if account == 0 { &parts[..1] } else { &parts[..] });
-        let mut k: [u8; 32] = h[..32].try_into().expect("32");
-        h.zeroize();
-        let s = x25519_dalek::StaticSecret::from(k);
-        k.zeroize();
-        s
+        let h = hmac512(b"parnote-note-view-v3", if account == 0 { &parts[..1] } else { &parts[..] });
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&h[..32]);
+        x25519_dalek::StaticSecret::from(*k)
     }
 
     /// Key of the encrypted write-ahead log, zeroized on drop.
     pub fn wal_key(&self) -> Zeroizing<[u8; 32]> {
-        let mut h = hmac512(b"parnote-wal-key-v3", &[&self.0]);
-        let k = Zeroizing::new(h[..32].try_into().expect("32"));
-        h.zeroize();
-        k
+        let h = hmac512(b"parnote-wal-key-v3", &[&self.0]);
+        Zeroizing::new(h[..32].try_into().expect("32"))
     }
 
     /// Generic 32-byte deterministic target-chain wallet seed (ADR-004).
@@ -241,7 +236,7 @@ impl WalletRoot {
     /// and rejects an all-zero output.
     pub fn derive_target_wallet_seed(&self, chain_tag: &str) -> Result<Zeroizing<[u8; 32]>> {
         validate_chain_tag(chain_tag)?;
-        let raw = Zeroizing::new(hmac512(TARGET_WALLET_SEED_TAG, &[&self.0, &[0u8], chain_tag.as_bytes()]));
+        let raw = hmac512(TARGET_WALLET_SEED_TAG, &[&self.0, &[0u8], chain_tag.as_bytes()]);
         let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&raw[..32]);
         if is_all_zero(&seed[..]) {
@@ -257,7 +252,7 @@ impl WalletRoot {
     /// wide output modulo the Ed25519 group order `L` and rejects zero.
     pub fn derive_cryptonote_spend_key(&self, chain_tag: &str) -> Result<Zeroizing<[u8; 32]>> {
         validate_chain_tag(chain_tag)?;
-        let raw = Zeroizing::new(hmac512(TARGET_WALLET_SEED_TAG, &[&self.0, &[0u8], chain_tag.as_bytes()]));
+        let raw = hmac512(TARGET_WALLET_SEED_TAG, &[&self.0, &[0u8], chain_tag.as_bytes()]);
         let mut scalar = Scalar::from_bytes_mod_order_wide(&raw);
         let bytes = Zeroizing::new(scalar.to_bytes());
         scalar.zeroize();
@@ -346,6 +341,10 @@ impl KeyIndexAllocator {
         self.highest_evidenced
     }
 
+    pub fn evidenced(&self) -> &BTreeSet<u32> {
+        &self.evidenced
+    }
+
     pub fn in_use(&self) -> &BTreeSet<u32> {
         &self.in_use
     }
@@ -398,9 +397,17 @@ impl KeyIndexAllocator {
         Ok(idx)
     }
 
-    /// Validates and reserves a caller-chosen `key_index` against the gap window.
+    /// Validates and reserves a caller-chosen `key_index` against the gap window,
+    /// refusing any index already `in_use` or permanently retired (`evidenced`)
+    /// (`P32-F-P2-02`).
     pub fn reserve_explicit(&mut self, index: u32) -> Result<()> {
-        if !self.evidenced.contains(&index) && index > self.max_allocatable() {
+        if self.in_use.contains(&index) {
+            return Err(err!(Refused, "explicit key index {index} is already in use"));
+        }
+        if self.evidenced.contains(&index) {
+            return Err(err!(Refused, "explicit key index {index} already has on-chain evidence and cannot be reused"));
+        }
+        if index > self.max_allocatable() {
             return Err(err!(
                 Refused,
                 "explicit key index {index} exceeds recovery gap limit {} beyond highest on-chain evidenced index {:?}",

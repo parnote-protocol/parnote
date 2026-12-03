@@ -20,15 +20,16 @@ use parnote_ffi_common::{
     clock::SharedFfiClock,
     derive_external_signer_root_checked,
     error::{CommonError, CommonResult},
-    evaluate_lock_verdict, external_signer_derivation_message,
-    transport::{FfiHttpTransport, is_public_ip},
+    evaluate_lock_verdict, evaluate_lock_verdict_dual, external_signer_derivation_message,
+    router_actor::{RouterActor, RouterPriority},
+    transport::{FfiHttpTransport, is_public_ip, redact_url_for_error},
     types::{
-        CommonBuiltLock, CommonDisclosedDummyInput, CommonDisclosedNoteInput, CommonEndpointConfig, CommonHttpHeader,
-        CommonHttpResponse, CommonLockCheckRequest, CommonLockVerdict, CommonNetwork, CommonPreparedStep,
-        CommonSplitAddress, CommonSweepRequest, wallet_root_from_mnemonic_or_bytes,
+        CommonBuiltLock, CommonClientConfig, CommonDisclosedDummyInput, CommonDisclosedNoteInput, CommonEndpointConfig,
+        CommonHttpHeader, CommonHttpResponse, CommonLockCheckRequest, CommonLockVerdict, CommonNetwork,
+        CommonPreparedStep, CommonSplitAddress, CommonSweepRequest, wallet_root_from_mnemonic_or_bytes,
     },
     wal_storage::FfiWalStorage,
-    wallet_state::{BurnedKeysBackend, WalletState},
+    wallet_state::{BurnedKeysBackend, KeyAllocatorManager, WalletState},
 };
 use parnote_sdk_core::{
     hex,
@@ -38,6 +39,7 @@ use parnote_sdk_core::{
         tail::Verified,
     },
     platform::Clock,
+    swap::wal::Role,
     wallet::SplitAddress,
 };
 use serde_json::json;
@@ -49,6 +51,9 @@ impl HostWalHeadStore for DummyHeadStore {
         Ok(None)
     }
     fn write_head(&self, _swap_id_hex: String, _head: Vec<u8>) -> CommonResult<()> {
+        Ok(())
+    }
+    fn delete_head(&self, _swap_id_hex: String) -> CommonResult<()> {
         Ok(())
     }
 }
@@ -80,7 +85,19 @@ fn p32_c_p2_1_is_public_ip_and_transport_caps() {
     assert!(!is_public_ip(IpAddr::V6("fd12:3456::1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("::ffff:10.0.0.1".parse().unwrap())));
+    // P32-F-I-08: NAT64, 6to4, and IPv4-compatible IPv6 must also be rejected.
+    assert!(!is_public_ip(IpAddr::V6("64:ff9b::127.0.0.1".parse().unwrap())));
+    assert!(!is_public_ip(IpAddr::V6("64:ff9b:1::10.0.0.1".parse().unwrap())));
+    assert!(!is_public_ip(IpAddr::V6("2002:7f00:0001::1".parse().unwrap())));
+    assert!(!is_public_ip(IpAddr::V6("::1.2.3.4".parse().unwrap())));
     assert!(is_public_ip(IpAddr::V6("2606:4700:4700::1111".parse().unwrap())));
+
+    // P32-F-I-08: URL redaction must strip API keys in path, query, and userinfo.
+    let redacted = redact_url_for_error("https://user:pass@rpc.example.com:8443/v1/secret_key?api-key=TOPSECRET#frag");
+    assert_eq!(redacted, "https://rpc.example.com:8443/<redacted>");
+    assert!(!redacted.contains("TOPSECRET"));
+    assert!(!redacted.contains("secret_key"));
+    assert!(!redacted.contains("pass"));
 
     // Host transport must route fetch_get through `get(...)` and enforce the 32 MiB cap.
     struct MockHostHttp {
@@ -275,6 +292,8 @@ fn p32_c_p2_2_redacted_debug_and_checked_external_signer() {
 #[test]
 fn p32_c_p0_1_shared_clock_advances_and_clamps_backwards() {
     let sys = SharedFfiClock::new(None);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(sys.has_boottime_source(), "Linux/Android SharedFfiClock must track /proc/uptime boottime");
     let t0 = sys.monotonic_ms();
     std::thread::sleep(Duration::from_millis(15));
     let t1 = sys.monotonic_ms();
@@ -282,17 +301,39 @@ fn p32_c_p0_1_shared_clock_advances_and_clamps_backwards() {
 
     struct BackwardsClock(AtomicU64);
     impl HostClockCallback for BackwardsClock {
-        fn device_utc(&self) -> i64 {
-            1_900_000_000
+        fn device_utc(&self) -> CommonResult<i64> {
+            Ok(1_900_000_000)
         }
-        fn monotonic_ms(&self) -> u64 {
+        fn monotonic_ms(&self) -> CommonResult<u64> {
             let n = self.0.fetch_add(1, Ordering::SeqCst);
-            if n == 0 { 50_000 } else { 10_000 }
+            if n == 0 { Ok(50_000) } else { Ok(10_000) }
         }
     }
     let host = SharedFfiClock::new(Some(Arc::new(BackwardsClock(AtomicU64::new(0)))));
     assert_eq!(host.monotonic_ms(), 50_000);
     assert_eq!(host.monotonic_ms(), 50_000, "backwards host clock jump must be clamped monotonically");
+
+    // P32-F-P2-04: failing HostClockCallback must propagate errors via checked_*
+    // and never panic or move backwards through infallible Clock trait.
+    struct FailingClock(AtomicU64);
+    impl HostClockCallback for FailingClock {
+        fn device_utc(&self) -> CommonResult<i64> {
+            Err(CommonError::Other { message: "clock exception".into() })
+        }
+        fn monotonic_ms(&self) -> CommonResult<u64> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(42_000)
+            } else {
+                Err(CommonError::Other { message: "clock exception".into() })
+            }
+        }
+    }
+    let failing = SharedFfiClock::new(Some(Arc::new(FailingClock(AtomicU64::new(0)))));
+    assert_eq!(failing.checked_monotonic_ms().unwrap(), 42_000);
+    assert!(matches!(failing.checked_device_utc(), Err(CommonError::Other { .. })));
+    assert!(matches!(failing.checked_monotonic_ms(), Err(CommonError::Other { .. })));
+    assert_eq!(failing.device_utc(), 0);
+    assert_eq!(failing.monotonic_ms(), 42_000);
 }
 
 #[test]
@@ -408,10 +449,177 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         })).unwrap()
     }])
     .to_string();
-    let bad_verdict =
-        evaluate_lock_verdict(incoming, daemon_bad, common_split, vk_hex, "ZEPH".into(), amount, 30, None, None)
-            .unwrap();
+    let bad_verdict = evaluate_lock_verdict(
+        incoming.clone(),
+        daemon_bad,
+        common_split.clone(),
+        vk_hex.clone(),
+        "ZEPH".into(),
+        amount,
+        30,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(matches!(bad_verdict, CommonLockVerdict::Rejected { .. }), "tampered RingCT v2 amount must be Rejected");
+
+    // P32-F-P2-01: absent rct_signatures.ecdhInfo on non-coinbase must fail closed as Rejected!
+    let daemon_no_ecdh = json!([{
+        "tx_hash": tx_hash,
+        "in_pool": false,
+        "double_spend_seen": false,
+        "block_height": 1000,
+        "confirmations": 30,
+        "as_json": serde_json::to_string(&json!({
+            "version": 3,
+            "unlock_time": 0,
+            "extra": extra,
+            "vout": [{
+                "amount": 0,
+                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+            }]
+        })).unwrap()
+    }])
+    .to_string();
+    let no_ecdh_verdict = evaluate_lock_verdict(
+        incoming.clone(),
+        daemon_no_ecdh,
+        common_split.clone(),
+        vk_hex.clone(),
+        "ZEPH".into(),
+        amount,
+        30,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(no_ecdh_verdict, CommonLockVerdict::Rejected { .. }),
+        "absent rct_signatures.ecdhInfo on non-coinbase must be Rejected"
+    );
+
+    // P32-F-P1-01: dual-daemon cross-check (agreement, conservative clamping, skew/fork rejection).
+    let make_daemon_resp = |confs: u64, blk_hash: &str| {
+        let tx_resp = json!({
+            "status": "OK",
+            "txs": [{
+                "tx_hash": tx_hash,
+                "in_pool": false,
+                "double_spend_seen": false,
+                "block_height": 1000,
+                "confirmations": confs,
+                "as_json": serde_json::to_string(&json!({
+                    "version": 3,
+                    "unlock_time": 0,
+                    "extra": extra,
+                    "vout": [{
+                        "amount": 0,
+                        "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+                    }],
+                    "rct_signatures": {
+                        "type": 6,
+                        "ecdhInfo": [{ "amount": hex::encode(&enc_amt) }]
+                    }
+                })).unwrap()
+            }]
+        })
+        .to_string();
+        let hdr_resp = json!([
+            {
+                "result": {
+                    "status": "OK",
+                    "block_header": {
+                        "height": 1000,
+                        "hash": blk_hash,
+                        "depth": confs.saturating_sub(1),
+                        "orphan_status": false
+                    }
+                }
+            }
+        ])
+        .to_string();
+        (tx_resp, hdr_resp)
+    };
+    let (p_tx, p_hdr) = make_daemon_resp(32, "11".repeat(32).as_str());
+    let (s_tx_ok, s_hdr_ok) = make_daemon_resp(30, "11".repeat(32).as_str());
+    let dual_ok = evaluate_lock_verdict_dual(
+        incoming.clone(),
+        p_tx.clone(),
+        s_tx_ok,
+        p_hdr.clone(),
+        s_hdr_ok,
+        common_split.clone(),
+        vk_hex.clone(),
+        "ZEPH".into(),
+        amount,
+        30,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dual_ok,
+        CommonLockVerdict::Confirmed { tx_hash: tx_hash.clone(), output_key: hex::encode(&out_key), amount }
+    );
+
+    // Conservative min(32, 29) = 29 < 30 -> still Pending.
+    let (s_tx_low, s_hdr_low) = make_daemon_resp(29, "11".repeat(32).as_str());
+    let dual_low = evaluate_lock_verdict_dual(
+        incoming.clone(),
+        p_tx.clone(),
+        s_tx_low,
+        p_hdr.clone(),
+        s_hdr_low,
+        common_split.clone(),
+        vk_hex.clone(),
+        "ZEPH".into(),
+        amount,
+        30,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(dual_low, CommonLockVerdict::Pending { confirmations: 29, .. }));
+
+    // Skew > 5 (32 vs 40) -> Err!
+    let (s_tx_skew, s_hdr_skew) = make_daemon_resp(40, "11".repeat(32).as_str());
+    assert!(
+        evaluate_lock_verdict_dual(
+            incoming.clone(),
+            p_tx.clone(),
+            s_tx_skew,
+            p_hdr.clone(),
+            s_hdr_skew,
+            common_split.clone(),
+            vk_hex.clone(),
+            "ZEPH".into(),
+            amount,
+            30,
+            None,
+            None,
+        )
+        .is_err()
+    );
+
+    // Forked block hash at height 1000 -> Err!
+    let (s_tx_fork, s_hdr_fork) = make_daemon_resp(32, "22".repeat(32).as_str());
+    assert!(
+        evaluate_lock_verdict_dual(
+            incoming,
+            p_tx,
+            s_tx_fork,
+            p_hdr,
+            s_hdr_fork,
+            common_split,
+            vk_hex,
+            "ZEPH".into(),
+            amount,
+            30,
+            None,
+            None,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -490,4 +698,148 @@ fn p32_c_p1_1_wallet_state_prefix_zero_and_partial_prefix_cursor() {
     let mut expected_head = start;
     expected_head.apply(&rec0).unwrap();
     assert_eq!(ws.head, expected_head);
+}
+
+#[test]
+fn p32_f_p2_05_router_actor_high_priority_preempts_queued_background_jobs() {
+    use std::sync::{Barrier, Mutex};
+
+    let cfg = CommonClientConfig {
+        endpoints: vec![
+            CommonEndpointConfig {
+                url: "https://op1.example.com".into(),
+                wss_url: None,
+                operator_id: "op1".into(),
+                caps: vec!["quorum".into()],
+                rps_cap: 100,
+                daily_budget: None,
+                monthly_budget: None,
+                bearer_token: None,
+            },
+            CommonEndpointConfig {
+                url: "https://op2.example.com".into(),
+                wss_url: None,
+                operator_id: "op2".into(),
+                caps: vec!["quorum".into()],
+                rps_cap: 100,
+                daily_budget: None,
+                monthly_budget: None,
+                bearer_token: None,
+            },
+        ],
+        registry_url: None,
+        registry_signer_pubkey: None,
+        safety_allow_registry: false,
+        allow_private_urls: false,
+        http_timeout_ms: 5_000,
+        rent_ttl_ms: 60_000,
+        max_cache_entries: 128,
+        burned_keys_path: None,
+        key_allocator_path: None,
+    };
+    let actor = Arc::new(RouterActor::spawn(&cfg, SharedFfiClock::new(None), None).unwrap());
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    // Occupy the worker thread with a blocker job so subsequent submissions queue up.
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let actor_b0 = Arc::clone(&actor);
+    let started_c = Arc::clone(&started);
+    let release_c = Arc::clone(&release);
+    let order_b0 = Arc::clone(&order);
+    let t_b0 = std::thread::spawn(move || {
+        actor_b0
+            .exec_with_priority(RouterPriority::Background, move |_, _, _| {
+                started_c.wait();
+                release_c.wait();
+                order_b0.lock().unwrap().push("bg0");
+                Ok(())
+            })
+            .unwrap();
+    });
+    started.wait();
+
+    // Queue a background job first, then a high-priority swap job.
+    let actor_b1 = Arc::clone(&actor);
+    let order_b1 = Arc::clone(&order);
+    let t_b1 = std::thread::spawn(move || {
+        actor_b1
+            .exec_with_priority(RouterPriority::Background, move |_, _, _| {
+                order_b1.lock().unwrap().push("bg1");
+                Ok(())
+            })
+            .unwrap();
+    });
+    while actor.pending_counts().1 < 1 {
+        std::thread::yield_now();
+    }
+
+    let actor_hi = Arc::clone(&actor);
+    let order_hi = Arc::clone(&order);
+    let t_hi = std::thread::spawn(move || {
+        actor_hi
+            .exec_high(move |_, _, _| {
+                order_hi.lock().unwrap().push("high");
+                Ok(())
+            })
+            .unwrap();
+    });
+    while actor.pending_counts().0 < 1 {
+        std::thread::yield_now();
+    }
+
+    // Release bg0: worker must run `high` strictly before `bg1`.
+    release.wait();
+    t_b0.join().unwrap();
+    t_hi.join().unwrap();
+    t_b1.join().unwrap();
+
+    assert_eq!(*order.lock().unwrap(), vec!["bg0", "high", "bg1"]);
+}
+
+#[test]
+fn p32_f_p2_02_key_allocator_manager_persists_and_enforces_exclusivity() {
+    let dir = std::env::temp_dir().join(format!(
+        "parnote_key_alloc_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("key_alloc.json");
+    let path_str = path.to_string_lossy().to_string();
+
+    // Production builds refuse missing key_allocator backend.
+    #[cfg(not(feature = "devnet"))]
+    assert!(matches!(KeyAllocatorManager::new(None, None), Err(CommonError::Config { .. })));
+
+    {
+        let mut mgr = KeyAllocatorManager::new(Some(&path_str), None).unwrap();
+        assert_eq!(mgr.allocate(Role::Alice).unwrap(), 0);
+        assert_eq!(mgr.allocate(Role::Alice).unwrap(), 1);
+        mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_a").unwrap();
+        // Re-using in-use index 0 for a different swap must fail.
+        assert!(matches!(mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_b"), Err(CommonError::Refused { .. })));
+        // Recording on-chain evidence on index 0 permanently prevents reuse even after mark_abandoned.
+        mgr.record_on_chain_evidence(Role::Alice, 0).unwrap();
+        mgr.mark_abandoned(Role::Alice, 0).unwrap();
+        assert!(matches!(mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_b2"), Err(CommonError::Refused { .. })));
+        // Evidenced index 0 can still be resumed by its swap.
+        mgr.reserve_for_resume(Role::Alice, 0, "swap_a").unwrap();
+        // Unused index 1 can be abandoned and returned for reuse.
+        mgr.mark_abandoned(Role::Alice, 1).unwrap();
+    }
+
+    // Reload from disk: next allocation must NOT restart at 0 (evidenced), must
+    // reuse abandoned index 1, and then advance to 2.
+    {
+        let mut reloaded = KeyAllocatorManager::new(Some(&path_str), None).unwrap();
+        assert!(matches!(
+            reloaded.bind_or_reserve_for_open(Role::Alice, 0, "swap_c"),
+            Err(CommonError::Refused { .. })
+        ));
+        assert_eq!(reloaded.allocate(Role::Alice).unwrap(), 1);
+        assert_eq!(reloaded.allocate(Role::Alice).unwrap(), 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

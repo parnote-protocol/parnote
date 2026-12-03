@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use parnote_ffi_common::{
     callbacks::{
-        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostWalHeadStore,
-        HostWalletCallback, HostWalletTwoPhaseCallback,
+        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostKeyAllocatorStore,
+        HostWalHeadStore, HostWalletCallback, HostWalletTwoPhaseCallback,
     },
     client::CommonClient,
 };
@@ -15,15 +15,17 @@ use crate::{
     callbacks::{
         BurnedKeysAdapter, BurnedKeysStore, ClockAdapter, CryptoNoteChainWalletCallback,
         CryptoNoteChainWalletTwoPhaseCallback, FeePayerAdapter, FeePayerCallback, HeadStoreAdapter, HttpAdapter,
-        HttpTransportCallback, MonotonicClockCallback, TwoPhaseAdapter, WalHeadStore, WalletAdapter,
+        HttpTransportCallback, KeyAllocatorAdapter, KeyAllocatorStore, MonotonicClockCallback, TwoPhaseAdapter,
+        WalHeadStore, WalletAdapter,
     },
     error::{FfiResult, ParnoteError, guard_ffi},
     session::ParnoteSwapSession,
     types::{
-        FfiBroadcastResult, FfiClientConfig, FfiCreateSwapParams, FfiDevnetPinsConfig, FfiEndpointCallCount,
-        FfiFeeDisclosure, FfiFoundSwap, FfiOriginReceiptRequest, FfiOwnedNote, FfiPartyOffer, FfiPartyPoks,
-        FfiReceiptReport, FfiRecoverSwapParams, FfiRegistrySummary, FfiResumeSwapParams, FfiRole, FfiRouterStats,
-        FfiShieldedBalance, FfiSignedTransaction, FfiSubscriptionMode, FfiSwapTerms, FfiSyncSummary, FfiT0Profile,
+        FfiBroadcastResult, FfiCheckedTermsToken, FfiClientConfig, FfiCreateSwapParams, FfiDevnetPinsConfig,
+        FfiEndpointCallCount, FfiFeeDisclosure, FfiFoundSwap, FfiOriginReceiptRequest, FfiOwnedNote, FfiPartyOffer,
+        FfiPartyPoks, FfiReceiptReport, FfiRecoverSwapParams, FfiRegistrySummary, FfiResumeSwapParams, FfiRole,
+        FfiRouterStats, FfiShieldedBalance, FfiSignedTransaction, FfiSubscriptionMode, FfiSwapTerms, FfiSyncSummary,
+        FfiT0Profile,
     },
 };
 
@@ -48,13 +50,16 @@ impl ParnoteClient {
         clock: Option<Arc<dyn MonotonicClockCallback>>,
         http_transport: Option<Arc<dyn HttpTransportCallback>>,
         burned_keys_store: Option<Arc<dyn BurnedKeysStore>>,
+        key_allocator_store: Option<Arc<dyn KeyAllocatorStore>>,
     ) -> FfiResult<Arc<Self>> {
         guard_ffi(|| {
             let c: Option<Arc<dyn HostClockCallback>> = clock.map(|x| Arc::new(ClockAdapter(x)) as _);
             let h: Option<Arc<dyn HostHttpTransportCallback>> = http_transport.map(|x| Arc::new(HttpAdapter(x)) as _);
             let b: Option<Arc<dyn HostBurnedKeysStore>> =
                 burned_keys_store.map(|x| Arc::new(BurnedKeysAdapter(x)) as _);
-            let inner = CommonClient::new_mainnet(mnemonic, passphrase, root_bytes, config.into(), c, h, b)
+            let ka: Option<Arc<dyn HostKeyAllocatorStore>> =
+                key_allocator_store.map(|x| Arc::new(KeyAllocatorAdapter(x)) as _);
+            let inner = CommonClient::new_mainnet(mnemonic, passphrase, root_bytes, config.into(), c, h, b, ka)
                 .map_err(ParnoteError::from)?;
             Ok(Arc::new(ParnoteClient { inner }))
         })
@@ -73,15 +78,27 @@ impl ParnoteClient {
         clock: Option<Arc<dyn MonotonicClockCallback>>,
         http_transport: Option<Arc<dyn HttpTransportCallback>>,
         burned_keys_store: Option<Arc<dyn BurnedKeysStore>>,
+        key_allocator_store: Option<Arc<dyn KeyAllocatorStore>>,
     ) -> FfiResult<Arc<Self>> {
         guard_ffi(|| {
             let c: Option<Arc<dyn HostClockCallback>> = clock.map(|x| Arc::new(ClockAdapter(x)) as _);
             let h: Option<Arc<dyn HostHttpTransportCallback>> = http_transport.map(|x| Arc::new(HttpAdapter(x)) as _);
             let b: Option<Arc<dyn HostBurnedKeysStore>> =
                 burned_keys_store.map(|x| Arc::new(BurnedKeysAdapter(x)) as _);
-            let inner =
-                CommonClient::new_devnet(mnemonic, passphrase, root_bytes, config.into(), devnet_pins.into(), c, h, b)
-                    .map_err(ParnoteError::from)?;
+            let ka: Option<Arc<dyn HostKeyAllocatorStore>> =
+                key_allocator_store.map(|x| Arc::new(KeyAllocatorAdapter(x)) as _);
+            let inner = CommonClient::new_devnet(
+                mnemonic,
+                passphrase,
+                root_bytes,
+                config.into(),
+                devnet_pins.into(),
+                c,
+                h,
+                b,
+                ka,
+            )
+            .map_err(ParnoteError::from)?;
             Ok(Arc::new(ParnoteClient { inner }))
         })
     }
@@ -133,8 +150,18 @@ impl ParnoteClient {
         guard_ffi(|| self.inner.public_sol_balance(pubkey_b58).map_err(ParnoteError::from))
     }
 
-    pub fn sync_wallet(&self, until_signature: Option<String>, view_accounts: Vec<u32>) -> FfiResult<FfiSyncSummary> {
-        guard_ffi(|| self.inner.sync_wallet(until_signature, view_accounts).map(Into::into).map_err(ParnoteError::from))
+    pub fn sync_wallet(
+        &self,
+        until_signature: Option<String>,
+        view_accounts: Vec<u32>,
+        max_signatures: Option<u32>,
+    ) -> FfiResult<FfiSyncSummary> {
+        guard_ffi(|| {
+            self.inner
+                .sync_wallet(until_signature, view_accounts, max_signatures)
+                .map(Into::into)
+                .map_err(ParnoteError::from)
+        })
     }
 
     pub fn shielded_balance(&self) -> FfiResult<FfiShieldedBalance> {
@@ -334,8 +361,7 @@ impl ParnoteClient {
         counterparty_poks: FfiPartyPoks,
         t0_profile: FfiT0Profile,
         target_tip: u64,
-        now_hi: i64,
-    ) -> FfiResult<()> {
+    ) -> FfiResult<FfiCheckedTermsToken> {
         guard_ffi(|| {
             self.inner
                 .check_agreed_terms(
@@ -344,8 +370,8 @@ impl ParnoteClient {
                     counterparty_poks.into(),
                     t0_profile.into(),
                     target_tip,
-                    now_hi,
                 )
+                .map(Into::into)
                 .map_err(ParnoteError::from)
         })
     }

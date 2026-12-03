@@ -2001,3 +2001,73 @@ fn rolled_back_bob_treats_target_lock_as_chain_ahead_across_open_ready_refunded(
     };
     assert_eq!(bob_ref.decide(&o_sweep, &mut rng).unwrap(), Action::Sweep);
 }
+
+/// P32-F-P2-03 & R2-P32-C-P2-1: if Alice first observes `Ready` early enough
+/// that `first == true` leaves `needs_user = false`, and OS sleep later causes
+/// `monotonic_ms` to lag behind cluster `now_hi` so the remaining unelapsed
+/// timer `(claim_window + 60) * 1000 - elapsed` can no longer finish before
+/// `t2 - 900`, the subsequent `Ready` tick MUST transition to `NeedsUser`.
+#[test]
+fn lagged_monotonic_timer_on_subsequent_ready_tick_triggers_needs_user() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("p32-sleep-lag-needs-user");
+    let mut alice = SwapSession::create(
+        MemWal::default(),
+        w.wal_key_a,
+        Role::Alice,
+        w.terms.clone(),
+        0,
+        Some(EscrowIxKind::OpenSwapPublic),
+        &w.alice.root.swap_seed(),
+        &w.params_a,
+        &mut rng,
+    )
+    .unwrap();
+
+    let mut ready_full = open_full(&w);
+    ready_full.status = Status::Ready;
+    ready_full.t_claim_deadline = START + w.terms.claim_window as i64;
+
+    // Tick 1 (first Ready observation): plenty of time before t2 - 900 -> Wait, needs_user = false.
+    let o1 = obs_at(&w, &w.alice, Some(EscrowState::Full(ready_full.clone())), START, 10_000);
+    assert_eq!(alice.decide(&o1, &mut rng).unwrap(), Action::Wait("waiting for claim or the refund window"));
+
+    // Simulate long device suspend: cluster `now_hi` advances to `t2 - 1_500`
+    // (only 600 s left before `t2 - 900`), while monotonic_ms only advanced by
+    // 60 s (leaving 1_800 s > 600 s unelapsed on the 1_860 s timer).
+    let o2 = obs_at(&w, &w.alice, Some(EscrowState::Full(ready_full)), w.terms.t2 - 1_500, 70_000);
+    assert!(
+        matches!(alice.decide(&o2, &mut rng).unwrap(), Action::NeedsUser(_)),
+        "lagged monotonic timer on subsequent Ready tick must transition to NeedsUser"
+    );
+}
+
+/// P32-F-I-01: for Bob in `Refunded` with no WAL lock evidence and
+/// `obs.target.is_none()`, return `Action::Wait` rather than immediately
+/// declaring `Done(BobNeverLocked)`.
+#[test]
+fn bob_refunded_without_wal_evidence_waits_when_target_view_missing() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("p32-f-i-01-bob-wait");
+    let mut bob = SwapSession::create(
+        MemWal::default(),
+        w.wal_key_b,
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        None,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    let mut ref_full = open_full(&w);
+    ref_full.status = Status::Refunded;
+    ref_full.flags = 0x02;
+    let mut obs = obs_at(&w, &w.bob, Some(EscrowState::Full(ref_full)), START + 20_000, 0);
+    obs.target = None;
+    assert!(
+        matches!(bob.decide(&obs, &mut rng).unwrap(), Action::Wait(_)),
+        "Bob in Refunded without target view must Wait instead of Done(BobNeverLocked)"
+    );
+}

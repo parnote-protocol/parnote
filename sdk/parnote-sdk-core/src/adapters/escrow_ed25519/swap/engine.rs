@@ -1258,10 +1258,9 @@ impl<W: WalStorage> SwapSession<W> {
                 if self.st.secret == Some(SecretKind::Refund) {
                     return Ok(self.refund_retry(Some(c.now_lo), obs.monotonic_ms));
                 }
-                let first = self.ready_timer_ms.is_none();
                 let start = *self.ready_timer_ms.get_or_insert(obs.monotonic_ms);
                 let elapsed = obs.monotonic_ms.saturating_sub(start);
-                if first && rules::fresh_timer_needs_user(&c, self.terms.claim_window, self.terms.t2) {
+                if rules::remaining_timer_needs_user(&c, self.terms.claim_window, self.terms.t2, elapsed) {
                     self.needs_user = true;
                 }
                 let confirmed = self.st.user_confirmed.contains(&UserConfirmation::RefundFromReadyWithoutFullTimer);
@@ -1370,6 +1369,13 @@ impl<W: WalStorage> SwapSession<W> {
             }
         }
         let has_target = self.has_target();
+        // P32-F-I-01: for Bob in `Refunded` with no WAL lock evidence, do not
+        // declare `Done(BobNeverLocked)` while the target-chain view is unavailable;
+        // wait for a target-chain view so a rolled-back Bob can still discover and
+        // sweep his lock.
+        if self.role == Role::Bob && t == Status::Refunded && !has_target && obs.target.is_none() {
+            return Ok(Action::Wait("target chain view unavailable; cannot confirm Bob never locked"));
+        }
         if sweeper && has_target {
             if self.st.revealed.is_none() {
                 return Ok(Action::Wait("revealed scalar not yet observed"));
@@ -1803,6 +1809,32 @@ impl<W: WalStorage> SwapSession<W> {
         Ok(())
     }
 
+    /// Verifies the Section 6.4 item 12 preconditions for an early co-signed
+    /// `close_settled_state` (shared by both the initiator in
+    /// `build_close_settled_state(true)` and the co-signer in
+    /// [`Self::authorize_close`], `P32-F-I-05`).
+    pub fn check_early_close_preconditions(
+        &self,
+        quorum_settled: bool,
+        clocks: &Clocks,
+        device_utc: i64,
+    ) -> Result<()> {
+        if !quorum_settled {
+            return Err(err!(Refused, "vault_settled not confirmed at finalized on >= 2 RPCs"));
+        }
+        let Some(terminal) = self.st.terminal else {
+            return Err(err!(Refused, "no terminal state recorded: never sign the early close"));
+        };
+        if !rules::clock_sane(clocks, device_utc) {
+            return Err(err!(Refused, "clock veto on the early close"));
+        }
+        let sweeper = matches!((self.role, terminal), (Role::Alice, Status::Claimed) | (Role::Bob, Status::Refunded));
+        if sweeper && self.has_target() && self.st.sweep_tx.is_none() {
+            return Err(err!(Refused, "never sign the early close before the own sweep confirms"));
+        }
+        Ok(())
+    }
+
     /// Early `close_settled_state` co-sign (item 12): only after a recorded
     /// terminal state, a quorum-confirmed settlement, sane clocks and, for the
     /// sweeping party, a confirmed own sweep.
@@ -1812,19 +1844,7 @@ impl<W: WalStorage> SwapSession<W> {
         quorum_settled: bool,
         rng: &mut R,
     ) -> Result<()> {
-        if !quorum_settled {
-            return Err(err!(Refused, "vault_settled not confirmed at finalized on >= 2 RPCs"));
-        }
-        let Some(terminal) = self.st.terminal else {
-            return Err(err!(Refused, "no terminal state recorded: never co-sign the early close"));
-        };
-        if !rules::clock_sane(req.clocks, req.device_utc) {
-            return Err(err!(Refused, "clock veto on the early close"));
-        }
-        let sweeper = matches!((self.role, terminal), (Role::Alice, Status::Claimed) | (Role::Bob, Status::Refunded));
-        if sweeper && self.has_target() && self.st.sweep_tx.is_none() {
-            return Err(err!(Refused, "never co-sign the early close before the own sweep confirms"));
-        }
+        self.check_early_close_preconditions(quorum_settled, req.clocks, req.device_utc)?;
         let own = self.auth();
         rules::inspect_cosign_message(req.msg, &self.cosign_context(EscrowIxKind::CloseSettledState, req, &own))?;
         if !self.st.close_cosigned {

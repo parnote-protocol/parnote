@@ -195,6 +195,35 @@ fn split_address_checks_before_generate_from_keys() {
     assert!(StdAddress::decode(&chars.into_iter().collect::<String>()).is_err(), "checksum");
 }
 
+/// Builds a valid RingCT v2 stealth output key, `tx_extra` (`0x01 || R`), and
+/// `ecdhInfo[0].amount` hex for `(split_spend, view_key, amount, vout_index)` so
+/// scripted mock daemons satisfy the fail-closed RingCT v2 wire consistency check.
+fn make_mock_rct_v2(split: &SplitAddress, v: Scalar, amount: u64, vout_index: usize) -> (String, Vec<u8>, String) {
+    use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, edwards::CompressedEdwardsY};
+    use parnote_sdk_core::{
+        crypto::ed25519::{h_s, keccak256},
+        hex,
+    };
+    let s_pt = CompressedEdwardsY(split.spend).decompress().unwrap();
+    let tx_sec = Scalar::from(777u64 + vout_index as u64);
+    let tx_pub = mul_base(&tx_sec);
+    let r_pt = CompressedEdwardsY(tx_pub).decompress().unwrap();
+    let deriv = (r_pt * v).mul_by_cofactor().compress().to_bytes();
+    let mut idx_bytes = Vec::new();
+    write_varint(&mut idx_bytes, vout_index as u64);
+    let hs = h_s(&[&deriv, &idx_bytes]);
+    let out_pub = (ED25519_BASEPOINT_TABLE * &hs + s_pt).compress().to_bytes();
+    let mask = keccak256(&[b"amount", hs.as_bytes()]);
+    let amt_le = amount.to_le_bytes();
+    let mut enc = [0u8; 8];
+    for i in 0..8 {
+        enc[i] = amt_le[i] ^ mask[i];
+    }
+    let mut extra = vec![0x01u8];
+    extra.extend_from_slice(&tx_pub);
+    (hex::encode(&out_pub), extra, hex::encode(&enc))
+}
+
 /// Scripted daemon + wallet-rpc.
 #[derive(Default)]
 struct Daemon {
@@ -203,6 +232,10 @@ struct Daemon {
     /// What `get_address` of the open ephemeral wallet answers (`None`: the split address).
     open_address: RefCell<Option<String>>,
     split_address: String,
+    /// Precomputed RingCT v2 output key, `tx_extra`, and encrypted `ecdhInfo` amount for 7_000.
+    output_key: String,
+    tx_extra: Vec<u8>,
+    enc_amount_hex: String,
     /// `get_transactions` status / untrusted flags.
     status: Option<&'static str>,
     untrusted: bool,
@@ -240,7 +273,7 @@ impl HttpTransport for &Daemon {
         let v: Value = serde_json::from_slice(body).unwrap();
         let method = v["method"].as_str().unwrap_or(url.rsplit('/').next().unwrap()).to_string();
         self.log.borrow_mut().push(method.clone());
-        let key = "33".repeat(32);
+        let key = self.output_key.clone();
         let result = match method.as_str() {
             "generate_from_keys" => {
                 self.names.borrow_mut().push((
@@ -262,7 +295,13 @@ impl HttpTransport for &Daemon {
             }
             "get_transfers" => json!({"pool": self.pool}),
             "get_transactions" => {
-                let as_json = json!({"unlock_time": 0, "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}], "extra": [0]}).to_string();
+                let as_json = json!({
+                    "unlock_time": 0,
+                    "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}],
+                    "extra": self.tx_extra,
+                    "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": self.enc_amount_hex}] }
+                })
+                .to_string();
                 let mut e =
                     json!({"tx_hash": "lock", "as_json": as_json, "in_pool": self.in_pool, "double_spend_seen": false});
                 if !self.in_pool {
@@ -310,7 +349,9 @@ fn cfg() -> Wallet2Config {
 }
 
 fn daemon(in_pool: bool, a: &SplitAddress) -> Daemon {
-    Daemon { in_pool, split_address: a.address.clone(), ..Default::default() }
+    let (_, v, _) = split();
+    let (output_key, tx_extra, enc_amount_hex) = make_mock_rct_v2(a, v, 7_000, 0);
+    Daemon { in_pool, split_address: a.address.clone(), output_key, tx_extra, enc_amount_hex, ..Default::default() }
 }
 
 fn req_for(a: &SplitAddress, v: Scalar) -> LockCheckRequest {
@@ -429,24 +470,33 @@ fn wallet2_serializes_concurrent_ephemeral_sessions() {
 #[test]
 fn wallet2_mempool_entries_are_validated_by_the_daemon() {
     let (_, v, a) = split();
+    let (key_7k, extra_7k, enc_7k) = make_mock_rct_v2(&a, v, 7_000, 0);
+    let (key_2m, extra_2m, enc_2m) = make_mock_rct_v2(&a, v, 2_000_000, 0);
     let pool_entry = |txid: &str| json!({"txid": txid, "amount": 7_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "double_spend_seen": false});
-    let pool_tx = |txid: &str, unlock: u64, extra: Vec<u8>| {
+    let pool_tx = |txid: &str, unlock: u64, key: &str, extra: Vec<u8>, enc: &str| {
         json!({"tx_hash": txid, "in_pool": true, "double_spend_seen": false,
-               "as_json": json!({"unlock_time": unlock, "vout": [{"target": {"tagged_key": {"key": "44".repeat(32), "asset_type": "ZPH"}}}], "extra": extra}).to_string()})
+               "as_json": json!({
+                   "unlock_time": unlock,
+                   "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}],
+                   "extra": extra,
+                   "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": enc}] }
+               }).to_string()})
     };
     // No mined output: only the mempool lock exists.
     let mk = |unlock: u64, extra: Vec<u8>| Daemon {
         pool: vec![pool_entry("mp")],
-        pool_txs: vec![pool_tx("mp", unlock, extra)],
+        pool_txs: vec![pool_tx("mp", unlock, &key_7k, extra, &enc_7k)],
         ..daemon(false, &a)
     };
     // Reuse the scripted daemon but hide the mined lock by binding to another output.
     let mut req = req_for(&a, v);
     req.bound = Some(("nothing".into(), "none".into()));
-    let ok = mk(0, vec![0]);
+    let ok = mk(0, extra_7k.clone());
     let w = Wallet2::new(&ok, cfg(), &mut TestRng::new("mp")).unwrap();
     assert!(matches!(block_on(w.check_lock_output(&req)).unwrap(), LockVerdict::Pending { .. }));
-    for (unlock, extra) in [(u64::MAX, vec![0u8]), (0, vec![0u8, 0, 1])] {
+    let mut padded_extra = vec![0u8, 0];
+    padded_extra.extend_from_slice(&extra_7k);
+    for (unlock, extra) in [(u64::MAX, extra_7k.clone()), (0, padded_extra)] {
         let d = mk(unlock, extra.clone());
         let w = Wallet2::new(&d, cfg(), &mut TestRng::new("mp-bad")).unwrap();
         assert_eq!(
@@ -462,7 +512,7 @@ fn wallet2_mempool_entries_are_validated_by_the_daemon() {
         pool: vec![
             json!({"txid": "mp2", "amount": 2_000_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "double_spend_seen": false}),
         ],
-        pool_txs: vec![pool_tx("mp2", 0, vec![0])],
+        pool_txs: vec![pool_tx("mp2", 0, &key_2m, extra_2m, &enc_2m)],
         ..daemon(false, &a)
     };
     let w = Wallet2::new(&d, cfg(), &mut TestRng::new("dust")).unwrap();
@@ -474,11 +524,12 @@ fn wallet2_mempool_entries_are_validated_by_the_daemon() {
 #[test]
 fn wallet2_rejects_several_paying_transactions() {
     let (_, v, a) = split();
+    let base_d = daemon(false, &a);
     let d = Daemon {
         extra_incoming: vec![
-            json!({"tx_hash": "lock2", "pubkey": "33".repeat(32), "amount": 7_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true}),
+            json!({"tx_hash": "lock2", "pubkey": base_d.output_key.clone(), "amount": 7_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true}),
         ],
-        ..daemon(false, &a)
+        ..base_d
     };
     let w = Wallet2::new(&d, cfg(), &mut TestRng::new("double")).unwrap();
     assert!(matches!(block_on(w.check_lock_output(&req_for(&a, v))).unwrap(), LockVerdict::Rejected { .. }));
@@ -628,6 +679,9 @@ fn wallet2_dual_daemon_verification_and_loopback_guard() {
 
     struct DualDaemon {
         split_address: String,
+        output_key: String,
+        tx_extra: Vec<u8>,
+        enc_amount_hex: String,
         conf_a: u64,
         conf_b: u64,
         depth_a: u64,
@@ -644,7 +698,7 @@ fn wallet2_dual_daemon_verification_and_loopback_guard() {
             let v: Value = serde_json::from_slice(body).unwrap();
             let method = v["method"].as_str().unwrap_or(url.rsplit('/').next().unwrap());
             let is_b = url.starts_with("http://d2");
-            let key = "33".repeat(32);
+            let key = self.output_key.clone();
             let result = match method {
                 "generate_from_keys" | "refresh" | "close_wallet" => json!({}),
                 "get_address" => json!({"address": self.split_address}),
@@ -654,7 +708,13 @@ fn wallet2_dual_daemon_verification_and_loopback_guard() {
                 }]}),
                 "get_transfers" => json!({"pool": []}),
                 "get_transactions" => {
-                    let as_json = json!({"unlock_time": 0, "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}], "extra": [0]}).to_string();
+                    let as_json = json!({
+                        "unlock_time": 0,
+                        "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}],
+                        "extra": self.tx_extra,
+                        "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": self.enc_amount_hex}] }
+                    })
+                    .to_string();
                     let conf = if is_b { self.conf_b } else { self.conf_a };
                     let entry = json!({
                         "tx_hash": "lock", "as_hex": "deadbeef", "as_json": as_json,
@@ -692,10 +752,14 @@ fn wallet2_dual_daemon_verification_and_loopback_guard() {
             })
         }
     }
+    let (dd_key, dd_extra, dd_enc) = make_mock_rct_v2(&a, v, 7_000, 0);
     let dual_cfg =
         || Wallet2Config { daemon_url: "http://d1".into(), second_daemon_url: Some("http://d2".into()), ..cfg() };
     let base = || DualDaemon {
         split_address: a.address.clone(),
+        output_key: dd_key.clone(),
+        tx_extra: dd_extra.clone(),
+        enc_amount_hex: dd_enc.clone(),
         conf_a: 30,
         conf_b: 30,
         depth_a: 29,
@@ -939,4 +1003,124 @@ fn ringct_v2_wire_amount_decryption_and_tampered_amount_rejection() {
     let facts_04 = collect_facts_verified(&incoming_04, &daemon_04, Some((&v, &split_addr.spend))).unwrap();
     assert_eq!(facts_04[0].wire_amount_ok, Some(true));
     assert!(matches!(verdict(&facts_04, "ZPH", 7_000, 30, None), LockVerdict::Confirmed { amount: 7_000, .. }));
+}
+
+/// P32-F-P1-01 & P32-F-P2-01: pure dual-daemon response cross-check
+/// (`cross_check_dual_daemon_responses`) enforces agreement, conservative
+/// confirmation clamping, skew/fork/orphan rejection, and absent-`ecdhInfo`
+/// fail-closed rejection on non-coinbase (`unlock_time == 0`) transactions.
+#[test]
+fn dual_daemon_pure_cross_check_and_absent_ecdh_rejection() {
+    use parnote_sdk_core::wallet::lock::{collect_facts_verified, cross_check_dual_daemon_responses};
+
+    let (_, v, split_addr) = split();
+    let (out_key, extra, enc_amt) = make_mock_rct_v2(&split_addr, v, 5_000, 0);
+    let as_json_ok = json!({
+        "unlock_time": 0,
+        "vout": [{"target": {"tagged_key": {"key": out_key, "asset_type": "ZPH"}}}],
+        "extra": extra,
+        "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": enc_amt}] }
+    })
+    .to_string();
+    let incoming = vec![json!({
+        "tx_hash": "tx-dual-1",
+        "pubkey": out_key,
+        "amount": 5_000u64,
+        "asset_type": "ZPH",
+        "subaddr_index": {"major": 0, "minor": 0},
+        "frozen": false,
+        "unlocked": true
+    })];
+    let mk_txs_resp = |conf: u64, as_json: &str, untrusted: bool| {
+        json!({
+            "status": "OK",
+            "untrusted": untrusted,
+            "txs": [{
+                "tx_hash": "tx-dual-1",
+                "as_hex": "deadbeef",
+                "as_json": as_json,
+                "in_pool": false,
+                "double_spend_seen": false,
+                "block_height": 700_000,
+                "confirmations": conf
+            }]
+        })
+    };
+    let mk_hdr = |hash: &str, depth: u64, orphan: bool| {
+        json!({
+            "status": "OK",
+            "untrusted": false,
+            "block_header": { "height": 700_000, "hash": hash, "depth": depth, "orphan_status": orphan }
+        })
+    };
+
+    // 1. Agreement with conservative clamping min(32, 30, min(29, 28) + 1) = 29 -> Pending (< 30).
+    let agreed = cross_check_dual_daemon_responses(
+        &mk_txs_resp(32, &as_json_ok, false),
+        &mk_txs_resp(30, &as_json_ok, false),
+        &[mk_hdr("h-main", 29, false)],
+        &[mk_hdr("h-main", 28, false)],
+        Some(&["tx-dual-1".to_string()]),
+    )
+    .unwrap();
+    let facts = collect_facts_verified(&incoming, &agreed, Some((&v, &split_addr.spend))).unwrap();
+    assert_eq!(facts[0].daemon_confirmations, Some(29));
+    assert_eq!(
+        verdict(&facts, "ZPH", 5_000, 30, None),
+        LockVerdict::Pending { tx_hash: "tx-dual-1".into(), confirmations: 29 }
+    );
+    assert!(matches!(verdict(&facts, "ZPH", 5_000, 29, None), LockVerdict::Confirmed { amount: 5_000, .. }));
+
+    // 2. Confirmation skew > 5 rejected.
+    assert!(
+        cross_check_dual_daemon_responses(
+            &mk_txs_resp(40, &as_json_ok, false),
+            &mk_txs_resp(30, &as_json_ok, false),
+            &[mk_hdr("h-main", 39, false)],
+            &[mk_hdr("h-main", 29, false)],
+            Some(&["tx-dual-1".to_string()]),
+        )
+        .is_err()
+    );
+
+    // 3. Fork (block hash mismatch) and orphan_status == true rejected.
+    assert!(
+        cross_check_dual_daemon_responses(
+            &mk_txs_resp(30, &as_json_ok, false),
+            &mk_txs_resp(30, &as_json_ok, false),
+            &[mk_hdr("h-main", 29, false)],
+            &[mk_hdr("h-fork", 29, false)],
+            Some(&["tx-dual-1".to_string()]),
+        )
+        .is_err()
+    );
+    assert!(
+        cross_check_dual_daemon_responses(
+            &mk_txs_resp(30, &as_json_ok, false),
+            &mk_txs_resp(30, &as_json_ok, false),
+            &[mk_hdr("h-main", 29, false)],
+            &[mk_hdr("h-main", 29, true)],
+            Some(&["tx-dual-1".to_string()]),
+        )
+        .is_err()
+    );
+
+    // 4. P32-F-P2-01: absent rct_signatures.ecdhInfo on unlock_time == 0 fails closed.
+    let as_json_no_ecdh = json!({
+        "unlock_time": 0,
+        "vout": [{"target": {"tagged_key": {"key": out_key, "asset_type": "ZPH"}}}],
+        "extra": extra
+    })
+    .to_string();
+    let agreed_no_ecdh = cross_check_dual_daemon_responses(
+        &mk_txs_resp(30, &as_json_no_ecdh, false),
+        &mk_txs_resp(30, &as_json_no_ecdh, false),
+        &[mk_hdr("h-main", 29, false)],
+        &[mk_hdr("h-main", 29, false)],
+        Some(&["tx-dual-1".to_string()]),
+    )
+    .unwrap();
+    let facts_no_ecdh = collect_facts_verified(&incoming, &agreed_no_ecdh, Some((&v, &split_addr.spend))).unwrap();
+    assert_eq!(facts_no_ecdh[0].wire_amount_ok, Some(false), "absent ecdhInfo on unlock_time == 0 must fail closed");
+    assert!(matches!(verdict(&facts_no_ecdh, "ZPH", 5_000, 30, None), LockVerdict::Rejected { .. }));
 }

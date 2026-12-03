@@ -107,6 +107,62 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         RentFloor::from_rpc(lamports, epoch.get("epoch").and_then(Value::as_u64).unwrap_or(0))
     }
 
+    /// Like [`Self::rent_floor`], but strictly excludes untrusted registry
+    /// endpoints (`skip_registry = true`, `P32-F-P2-07`), reading from `>= 2`
+    /// distinct quorum operators when available and falling back to a
+    /// non-registry `Route::Generic` endpoint otherwise (never a registry node).
+    pub async fn rent_floor_safety(&self) -> Result<RentFloor> {
+        let lamports = match self
+            .quorum_call(
+                "getMinimumBalanceForRentExemption",
+                json!([0, {"commitment": "finalized"}]),
+                crate::consts::SDK_QUORUM_MIN,
+            )
+            .await
+        {
+            Ok(legs) => {
+                let items: Vec<(u64, i128, &QuorumLeg)> =
+                    legs.iter().filter_map(|l| l.result.as_u64().map(|v| (v, 0i128, l))).collect();
+                largest_agreeing(&items, 0)?.0
+            }
+            Err(crate::Error::Quorum(_)) => {
+                let (v, _) = self
+                    .call_tracked(
+                        Route::Generic,
+                        "getMinimumBalanceForRentExemption",
+                        json!([0, {"commitment": "finalized"}]),
+                        true,
+                    )
+                    .await?;
+                u64_of(&v, "rent")?
+            }
+            Err(e) => return Err(e),
+        };
+        let epoch = match self
+            .quorum_call("getEpochInfo", json!([{"commitment": "finalized"}]), crate::consts::SDK_QUORUM_MIN)
+            .await
+        {
+            Ok(legs) => {
+                let items: Vec<((), i128, &QuorumLeg)> = legs
+                    .iter()
+                    .filter_map(|l| l.result.get("epoch").and_then(Value::as_u64).map(|e| ((), e as i128, l)))
+                    .collect();
+                largest_agreeing(&items, 1)
+                    .ok()
+                    .and_then(|(_, w)| w.iter().map(|x| x.1).min())
+                    .map(|e| e.max(0) as u64)
+                    .unwrap_or(0)
+            }
+            Err(_) => {
+                let (v, _) = self
+                    .call_tracked(Route::Generic, "getEpochInfo", json!([{"commitment": "finalized"}]), true)
+                    .await?;
+                v.get("epoch").and_then(Value::as_u64).unwrap_or(0)
+            }
+        };
+        RentFloor::from_rpc(lamports, epoch)
+    }
+
     /// Balance at `"confirmed"` (only used for SIMD-0392 destination checks).
     pub async fn balance(&self, key: &Pubkey) -> Result<u64> {
         let v = self.call(Route::Generic, "getBalance", json!([key.to_base58(), {"commitment": "confirmed"}])).await?;

@@ -66,6 +66,20 @@ pub fn fresh_timer_needs_user(c: &Clocks, claim_window: u32, t2: i64) -> bool {
         > t2.saturating_sub(SDK_REFUND_CUTOFF)
 }
 
+/// Generalized item 2 timer rule (`P32-F-P2-03` / `R2-P32-C-P2-1`): returns
+/// `true` whenever the unelapsed portion of the monotonic `Ready` refund timer
+/// `(claim_window + 60) * 1000 - elapsed_ms` cannot finish before `t2 - 900`,
+/// catching both fresh restarts and OS sleep lag on subsequent ticks.
+pub fn remaining_timer_needs_user(c: &Clocks, claim_window: u32, t2: i64, elapsed_ms: u64) -> bool {
+    let required_ms = (claim_window as u64 + SDK_REFUND_START_DELAY as u64).saturating_mul(1000);
+    let remaining_ms = required_ms.saturating_sub(elapsed_ms);
+    if remaining_ms == 0 {
+        return false;
+    }
+    let remaining_s = i64::try_from(remaining_ms.div_ceil(1000)).unwrap_or(i64::MAX);
+    c.now_hi.saturating_add(remaining_s) > t2.saturating_sub(SDK_REFUND_CUTOFF)
+}
+
 /// Item 4 (from `Open`) with item 9: `t0 <= now_lo`, `now_hi <= t2 - 900`, and
 /// no qualifying lock visible while `now_lo <= t_ready_deadline`.
 pub fn initial_refund_from_open_allowed(

@@ -152,8 +152,20 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
     /// it, and committing its `.head` (`count = 1`) before any record is
     /// appended. This eliminates any unopenable crash window between `fsync`
     /// and `.head` on the first record append (`R3-F-I-01`).
+    ///
+    /// If the storage already holds a valid header-only WAL matching the exact
+    /// same `swap_id`, adapter, and schema version (`seq == 1`, zero records;
+    /// for example after a crash between header commit and writing `Negotiated`,
+    /// `P32-F-I-02`), adopts and returns it cleanly. Any non-empty WAL (`>= 1`
+    /// records) or mismatched/corrupt header is refused.
     pub fn create<G: RngCore + CryptoRng>(storage: S, key: [u8; 32], swap_id: [u8; 32], rng: &mut G) -> Result<Self> {
-        if !storage.read_all()?.is_empty() || storage.read_head()?.is_some() {
+        let existing_bytes = storage.read_all()?;
+        let existing_head = storage.read_head()?;
+        if !existing_bytes.is_empty() || existing_head.is_some() {
+            let (wal, recs) = Self::open(storage, key, swap_id)?;
+            if recs.is_empty() && wal.seq == 1 {
+                return Ok(wal);
+            }
             return Err(err!(Wal, "WAL storage is not empty; use SwapWal::open"));
         }
         let mut w = SwapWal {

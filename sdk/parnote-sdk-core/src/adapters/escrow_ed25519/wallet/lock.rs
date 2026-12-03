@@ -17,8 +17,12 @@ use curve25519_dalek::{
     scalar::Scalar,
     traits::Identity,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
+
+/// Maximum permitted confirmation/depth skew between primary and secondary
+/// target-chain daemons before failing closed.
+pub const MAX_DAEMON_CONF_SKEW: u64 = 5;
 
 use crate::{
     crypto::ed25519::{decode_checked, h_s, keccak256},
@@ -55,11 +59,17 @@ pub struct OutputFacts {
     pub outputs_to_split_in_tx: usize,
     /// `tx_extra` parsed cleanly.
     pub extra_ok: bool,
-    /// Wire RingCT v2 (`rct_signatures.ecdhInfo[vout].amount`) verification
-    /// against the dual-daemon-agreed `as_json` (`R3-F-P2-03`):
-    /// `Some(true)` = decrypted wire amount matched `amount`,
-    /// `Some(false)` = mismatch or undecryptable (fails closed),
-    /// `None` = not evaluated (`ecdhInfo` absent or no view context provided).
+    /// Wire RingCT v2 (`rct_signatures.ecdhInfo[vout].amount`) consistency
+    /// check against the daemon-agreed `as_json` (`R3-F-P2-03`, `P32-F-P2-01`):
+    /// `Some(true)` = decrypted wire `ecdhInfo` amount matched `amount`,
+    /// `Some(false)` = mismatch, absent `ecdhInfo` on a non-coinbase tx, or
+    /// undecryptable (fails closed),
+    /// `None` = not evaluated (no view context provided).
+    ///
+    /// Note: this checks wire consistency between the view wallet and the
+    /// daemon-agreed `ecdhInfo` field; it does not verify Pedersen commitments
+    /// (`outPk`) and operates alongside normative trusted-daemon / dual-daemon
+    /// verification.
     pub wire_amount_ok: Option<bool>,
 }
 
@@ -161,13 +171,17 @@ pub fn decrypt_rct_v2_amount(
     Some(u64::from_le_bytes(plain))
 }
 
-/// Verifies `rct_signatures.ecdhInfo[vout_index].amount` against `expected_amount`
+/// Performs the RingCT v2 wire consistency check on
+/// `rct_signatures.ecdhInfo[vout_index].amount` against `expected_amount`
 /// using the candidate pubkeys in `tx_extra` (`0x01` and `0x04[vout_index]`)
 /// whose one-time output key reproduces `output_key_hex == Hs(8*v*R || vout)*G + S`.
 ///
-/// Returns `None` if `rct_signatures.ecdhInfo` is absent in `dec`, `Some(true)`
-/// if present and decrypted amount matches `expected_amount`, and `Some(false)`
-/// on any mismatch or malformed/missing entry (fail closed).
+/// Treats absent `rct_signatures.ecdhInfo` on non-coinbase transactions
+/// (`unlock_time == 0`) as `Some(false)` (fail-closed, `P32-F-P2-01`).
+/// Returns `Some(true)` if present and decrypted amount matches
+/// `expected_amount`, `Some(false)` on any mismatch, missing/malformed entry,
+/// or absent `ecdhInfo` when `unlock_time == 0`, and `None` only when
+/// `ecdhInfo` is absent on a non-zero `unlock_time` transaction.
 fn verify_wire_rct_amount(
     dec: &Value,
     vout_index: usize,
@@ -177,7 +191,11 @@ fn verify_wire_rct_amount(
     view_key: &Scalar,
     split_spend: &[u8; 32],
 ) -> Option<bool> {
-    let ecdh_val = dec.pointer("/rct_signatures/ecdhInfo")?;
+    let Some(ecdh_val) = dec.pointer("/rct_signatures/ecdhInfo") else {
+        // P32-F-P2-01: non-coinbase transactions (`unlock_time == 0`) must carry
+        // `rct_signatures.ecdhInfo`; fail closed when absent.
+        return if dec.get("unlock_time").and_then(Value::as_u64) == Some(0) { Some(false) } else { None };
+    };
     let Some(ecdh_arr) = ecdh_val.as_array() else {
         return Some(false);
     };
@@ -310,7 +328,7 @@ pub fn collect_facts_verified(
                     if let Some(expected_amt) = f.amount {
                         f.wire_amount_ok =
                             verify_wire_rct_amount(&dec, matches[0].0, output_key, expected_amt, tx_extra, vk, spend);
-                    } else if dec.pointer("/rct_signatures/ecdhInfo").is_some() {
+                    } else if dec.pointer("/rct_signatures/ecdhInfo").is_some() || f.unlock_time == Some(0) {
                         f.wire_amount_ok = Some(false);
                     }
                 }
@@ -445,9 +463,7 @@ pub fn is_pending_pool_lock_verified(
         return false;
     };
     let Some(vouts) = dec.get("vout").and_then(Value::as_array) else { return false };
-    if let Some((vk, spend)) = view_ctx
-        && dec.pointer("/rct_signatures/ecdhInfo").is_some()
-    {
+    if let Some((vk, spend)) = view_ctx {
         return vouts.iter().enumerate().any(|(idx, vo)| {
             vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset)
                 && vo.pointer("/target/tagged_key/key").and_then(Value::as_str).is_some_and(|key_hex| {
@@ -456,4 +472,193 @@ pub fn is_pending_pool_lock_verified(
         });
     }
     vouts.iter().any(|vo| vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset))
+}
+
+/// Validates a daemon `/get_transactions` JSON response: requires
+/// `status == "OK"`, `untrusted != true`, and (when `expected_hashes` is
+/// supplied) that every returned `tx_hash` was requested (`P32-F-P1-01`).
+pub fn parse_daemon_txs_response(resp: &Value, expected_hashes: Option<&[String]>, label: &str) -> Result<Vec<Value>> {
+    if resp.get("status").and_then(Value::as_str) != Some("OK") {
+        return Err(err!(Wallet, "{label}: get_transactions status is not OK"));
+    }
+    if resp.get("untrusted").and_then(Value::as_bool) == Some(true) {
+        return Err(err!(Wallet, "{label}: answer from an untrusted (bootstrap) daemon"));
+    }
+    let txs = resp.get("txs").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(hashes) = expected_hashes {
+        for t in &txs {
+            let h = t.get("tx_hash").and_then(Value::as_str).unwrap_or("");
+            if !hashes.iter().any(|x| x == h) {
+                return Err(err!(Wallet, "{label}: returned a transaction that was not requested"));
+            }
+        }
+    }
+    Ok(txs)
+}
+
+/// Validates a daemon `get_block_header_by_height` JSON response (accepting
+/// either the bare `result` object or a full JSON-RPC envelope): requires
+/// `status == "OK"`, `untrusted != true`, `orphan_status == false`, non-empty
+/// block `hash`, and `u64` `depth`, returning `(hash, depth, optional_height)`
+/// (`P32-F-P1-01`).
+pub fn parse_block_header_response(
+    resp: &Value,
+    expected_height: Option<u64>,
+    label: &str,
+) -> Result<(String, u64, Option<u64>)> {
+    let body = resp.get("result").filter(|r| r.is_object()).unwrap_or(resp);
+    if body.get("status").and_then(Value::as_str) != Some("OK") {
+        return Err(err!(Wallet, "{label}: get_block_header_by_height status is not OK"));
+    }
+    if body.get("untrusted").and_then(Value::as_bool) == Some(true) {
+        return Err(err!(Wallet, "{label}: get_block_header_by_height from an untrusted daemon"));
+    }
+    let hdr = body.get("block_header").ok_or_else(|| err!(Wallet, "{label}: missing block_header"))?;
+    if hdr.get("orphan_status").and_then(Value::as_bool) != Some(false) {
+        return Err(err!(Wallet, "{label}: block is orphaned or orphan_status missing"));
+    }
+    let header_height = hdr.get("height").and_then(Value::as_u64);
+    if let (Some(want), Some(got)) = (expected_height, header_height)
+        && got != want
+    {
+        return Err(err!(Wallet, "{label}: block_header height {got} != expected {want}"));
+    }
+    let hash = hdr
+        .get("hash")
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| err!(Wallet, "{label}: missing block hash"))?;
+    let depth = hdr.get("depth").and_then(Value::as_u64).ok_or_else(|| err!(Wallet, "{label}: missing block depth"))?;
+    Ok((hash.to_string(), depth, header_height))
+}
+
+/// Pure dual-daemon cross-check over already-parsed transaction arrays and
+/// pre-validated per-height `(block_hash, depth)` header maps (`P32-F-P1-01`):
+///
+/// - Identical transaction count and sorted `[tx_hash, in_pool, block_height,
+///   double_spend_seen, as_hex, as_json]`.
+/// - For mined transactions (`in_pool == false`): requires `confirmations` on
+///   both daemons within [`MAX_DAEMON_CONF_SKEW`], positive `block_height`,
+///   matching non-orphan block `hash` in `headers_a` and `headers_b`, bounded
+///   `depth` skew `<= MAX_DAEMON_CONF_SKEW`, and replaces returned
+///   `confirmations` with conservative
+///   `min(conf_a, conf_b, min(depth_a, depth_b) + 1)`.
+pub fn cross_check_daemon_txs_with_headers(
+    txs_a: &[Value],
+    txs_b: &[Value],
+    headers_a: &BTreeMap<u64, (String, u64)>,
+    headers_b: &BTreeMap<u64, (String, u64)>,
+) -> Result<Vec<Value>> {
+    if txs_a.len() != txs_b.len() {
+        return Err(err!(Wallet, "the two daemons returned different transaction counts"));
+    }
+    let mut a = txs_a.to_vec();
+    let mut b = txs_b.to_vec();
+    a.sort_by_key(|x| x.get("tx_hash").and_then(Value::as_str).unwrap_or("").to_string());
+    b.sort_by_key(|x| x.get("tx_hash").and_then(Value::as_str).unwrap_or("").to_string());
+
+    for (ea, eb) in a.iter_mut().zip(b.iter()) {
+        let proj = |t: &Value| {
+            json!([
+                t.get("tx_hash"),
+                t.get("in_pool"),
+                t.get("block_height"),
+                t.get("double_spend_seen"),
+                t.get("as_hex"),
+                t.get("as_json"),
+            ])
+        };
+        if proj(ea) != proj(eb) {
+            return Err(err!(Wallet, "the two daemons disagree on the transaction facts"));
+        }
+        if ea.get("in_pool").and_then(Value::as_bool) == Some(false) {
+            let ca = ea
+                .get("confirmations")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err!(Wallet, "primary daemon omitted confirmations for mined tx"))?;
+            let cb = eb
+                .get("confirmations")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err!(Wallet, "secondary daemon omitted confirmations for mined tx"))?;
+            if ca.abs_diff(cb) > MAX_DAEMON_CONF_SKEW {
+                return Err(err!(
+                    Wallet,
+                    "daemon confirmation skew exceeds {}: primary {ca}, secondary {cb}",
+                    MAX_DAEMON_CONF_SKEW
+                ));
+            }
+            let bh = ea
+                .get("block_height")
+                .and_then(Value::as_u64)
+                .filter(|h| *h > 0)
+                .ok_or_else(|| err!(Wallet, "mined tx missing positive block_height"))?;
+            let (ha, da) = headers_a
+                .get(&bh)
+                .ok_or_else(|| err!(Wallet, "primary daemon missing block header for height {bh}"))?;
+            let (hb, db) = headers_b
+                .get(&bh)
+                .ok_or_else(|| err!(Wallet, "secondary daemon missing block header for height {bh}"))?;
+            if ha != hb {
+                return Err(err!(Wallet, "the two daemons disagree on block hash at height {bh} (fork detected)"));
+            }
+            if da.abs_diff(*db) > MAX_DAEMON_CONF_SKEW {
+                return Err(err!(
+                    Wallet,
+                    "daemon block depth skew exceeds {} at height {bh}: {da} vs {db}",
+                    MAX_DAEMON_CONF_SKEW
+                ));
+            }
+            let min_depth = (*da).min(*db);
+            let conservative_conf = ca.min(cb).min(min_depth.saturating_add(1));
+            ea["confirmations"] = json!(conservative_conf);
+        }
+    }
+    Ok(a)
+}
+
+/// Pure dual-daemon cross-check directly from raw `/get_transactions` and
+/// `get_block_header_by_height` JSON responses from two independent daemons
+/// (`P32-F-P1-01`). Used by mobile FFI `evaluate_lock_verdict_dual`.
+pub fn cross_check_dual_daemon_responses(
+    txs_resp_a: &Value,
+    txs_resp_b: &Value,
+    header_resps_a: &[Value],
+    header_resps_b: &[Value],
+    expected_hashes: Option<&[String]>,
+) -> Result<Vec<Value>> {
+    let txs_a = parse_daemon_txs_response(txs_resp_a, expected_hashes, "primary daemon")?;
+    let txs_b = parse_daemon_txs_response(txs_resp_b, expected_hashes, "secondary daemon")?;
+
+    let mut mined_heights: Vec<u64> = txs_a
+        .iter()
+        .filter(|t| t.get("in_pool").and_then(Value::as_bool) == Some(false))
+        .filter_map(|t| t.get("block_height").and_then(Value::as_u64).filter(|h| *h > 0))
+        .collect();
+    mined_heights.sort_unstable();
+    mined_heights.dedup();
+    let single_height = (mined_heights.len() == 1).then(|| mined_heights[0]);
+
+    let build_headers = |resps: &[Value], label: &str| -> Result<BTreeMap<u64, (String, u64)>> {
+        let mut map = BTreeMap::new();
+        for r in resps {
+            let (hash, depth, opt_h) = parse_block_header_response(r, None, label)?;
+            let h = match opt_h {
+                Some(h) => h,
+                None if resps.len() == 1 => {
+                    single_height.ok_or_else(|| err!(Wallet, "{label}: block_header missing height"))?
+                }
+                None => return Err(err!(Wallet, "{label}: block_header missing height")),
+            };
+            if let Some((prev_hash, prev_depth)) = map.insert(h, (hash.clone(), depth))
+                && (prev_hash != hash || prev_depth != depth)
+            {
+                return Err(err!(Wallet, "{label}: conflicting duplicate block_header for height {h}"));
+            }
+        }
+        Ok(map)
+    };
+
+    let headers_a = build_headers(header_resps_a, "primary daemon")?;
+    let headers_b = build_headers(header_resps_b, "secondary daemon")?;
+    cross_check_daemon_txs_with_headers(&txs_a, &txs_b, &headers_a, &headers_b)
 }

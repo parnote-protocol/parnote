@@ -7,17 +7,17 @@ use parnote_ffi_common::client::CommonClient;
 
 use crate::{
     callbacks::{
-        FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbWalHeadStore,
-        FrbWalletCallback, FrbWalletTwoPhaseCallback,
+        FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbKeyAllocatorStore,
+        FrbWalHeadStore, FrbWalletCallback, FrbWalletTwoPhaseCallback,
     },
     error::{FfiResult, ParnoteError, guard_ffi},
     session::ParnoteSwapSession,
     types::{
-        FfiBroadcastResult, FfiClientConfig, FfiCreateSwapParams, FfiDecodedShieldedAddress, FfiDevnetPinsConfig,
-        FfiEndpointCallCount, FfiFeeDisclosure, FfiFoundSwap, FfiLockVerdict, FfiNetwork, FfiOriginReceiptRequest,
-        FfiOwnedNote, FfiPartyOffer, FfiPartyPoks, FfiReceiptReport, FfiRecoverSwapParams, FfiRegistrySummary,
-        FfiResumeSwapParams, FfiRole, FfiRouterStats, FfiShieldedBalance, FfiSignedTransaction, FfiSplitAddress,
-        FfiSubscriptionMode, FfiSwapTerms, FfiSyncSummary, FfiT0Profile,
+        FfiBroadcastResult, FfiCheckedTermsToken, FfiClientConfig, FfiCreateSwapParams, FfiDecodedShieldedAddress,
+        FfiDevnetPinsConfig, FfiEndpointCallCount, FfiFeeDisclosure, FfiFoundSwap, FfiLockVerdict, FfiNetwork,
+        FfiOriginReceiptRequest, FfiOwnedNote, FfiPartyOffer, FfiPartyPoks, FfiReceiptReport, FfiRecoverSwapParams,
+        FfiRegistrySummary, FfiResumeSwapParams, FfiRole, FfiRouterStats, FfiShieldedBalance, FfiSignedTransaction,
+        FfiSplitAddress, FfiSubscriptionMode, FfiSwapTerms, FfiSyncSummary, FfiT0Profile,
     },
 };
 
@@ -141,6 +141,8 @@ pub fn check_split_address(
     })
 }
 
+/// Single-trusted-daemon lock verdict evaluation (remote-node mobile wallets
+/// MUST use [`evaluate_lock_verdict_dual`], `P32-F-P1-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_lock_verdict(
     incoming_transfers_json: String,
@@ -170,6 +172,42 @@ pub fn evaluate_lock_verdict(
     })
 }
 
+/// Dual-daemon lock verdict evaluation (`P32-F-P1-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_lock_verdict_dual(
+    incoming_transfers_json: String,
+    daemon_a_txs_response_json: String,
+    daemon_b_txs_response_json: String,
+    daemon_a_block_headers_json: String,
+    daemon_b_block_headers_json: String,
+    split: FfiSplitAddress,
+    view_key_hex: String,
+    asset_type: String,
+    target_amount: u64,
+    target_min_conf: u32,
+    bound_tx_hash: Option<String>,
+    bound_output_key: Option<String>,
+) -> FfiResult<FfiLockVerdict> {
+    guard_ffi(|| {
+        parnote_ffi_common::evaluate_lock_verdict_dual(
+            incoming_transfers_json,
+            daemon_a_txs_response_json,
+            daemon_b_txs_response_json,
+            daemon_a_block_headers_json,
+            daemon_b_block_headers_json,
+            split.into(),
+            view_key_hex,
+            asset_type,
+            target_amount,
+            target_min_conf,
+            bound_tx_hash,
+            bound_output_key,
+        )
+        .map(Into::into)
+        .map_err(ParnoteError::from)
+    })
+}
+
 /// Main opaque FRB v2 Parnote client handle.
 #[frb(opaque)]
 pub struct ParnoteClient {
@@ -186,6 +224,7 @@ impl ParnoteClient {
         clock: Option<FrbClockCallback>,
         http_transport: Option<FrbHttpTransportCallback>,
         burned_keys_store: Option<FrbBurnedKeysStore>,
+        key_allocator_store: Option<FrbKeyAllocatorStore>,
     ) -> FfiResult<Self> {
         guard_ffi(|| {
             let inner = CommonClient::new_mainnet(
@@ -196,6 +235,7 @@ impl ParnoteClient {
                 clock.map(|c| c.inner),
                 http_transport.map(|h| h.inner),
                 burned_keys_store.map(|b| b.inner),
+                key_allocator_store.map(|k| k.inner),
             )
             .map_err(ParnoteError::from)?;
             Ok(ParnoteClient { inner })
@@ -212,6 +252,7 @@ impl ParnoteClient {
         clock: Option<FrbClockCallback>,
         http_transport: Option<FrbHttpTransportCallback>,
         burned_keys_store: Option<FrbBurnedKeysStore>,
+        key_allocator_store: Option<FrbKeyAllocatorStore>,
     ) -> FfiResult<Self> {
         guard_ffi(|| {
             let inner = CommonClient::new_devnet(
@@ -223,6 +264,7 @@ impl ParnoteClient {
                 clock.map(|c| c.inner),
                 http_transport.map(|h| h.inner),
                 burned_keys_store.map(|b| b.inner),
+                key_allocator_store.map(|k| k.inner),
             )
             .map_err(ParnoteError::from)?;
             Ok(ParnoteClient { inner })
@@ -279,8 +321,18 @@ impl ParnoteClient {
         guard_ffi(|| self.inner.public_sol_balance(pubkey_b58).map_err(ParnoteError::from))
     }
 
-    pub fn sync_wallet(&self, until_signature: Option<String>, view_accounts: Vec<u32>) -> FfiResult<FfiSyncSummary> {
-        guard_ffi(|| self.inner.sync_wallet(until_signature, view_accounts).map(Into::into).map_err(ParnoteError::from))
+    pub fn sync_wallet(
+        &self,
+        until_signature: Option<String>,
+        view_accounts: Vec<u32>,
+        max_signatures: Option<u32>,
+    ) -> FfiResult<FfiSyncSummary> {
+        guard_ffi(|| {
+            self.inner
+                .sync_wallet(until_signature, view_accounts, max_signatures)
+                .map(Into::into)
+                .map_err(ParnoteError::from)
+        })
     }
 
     pub fn shielded_balance(&self) -> FfiResult<FfiShieldedBalance> {
@@ -480,8 +532,7 @@ impl ParnoteClient {
         counterparty_poks: FfiPartyPoks,
         t0_profile: FfiT0Profile,
         target_tip: u64,
-        now_hi: i64,
-    ) -> FfiResult<()> {
+    ) -> FfiResult<FfiCheckedTermsToken> {
         guard_ffi(|| {
             self.inner
                 .check_agreed_terms(
@@ -490,8 +541,8 @@ impl ParnoteClient {
                     counterparty_poks.into(),
                     t0_profile.into(),
                     target_tip,
-                    now_hi,
                 )
+                .map(Into::into)
                 .map_err(ParnoteError::from)
         })
     }

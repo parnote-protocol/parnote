@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use parnote_ffi_common::{
     callbacks::{
-        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostWalHeadStore,
-        HostWalletCallback, HostWalletTwoPhaseCallback,
+        HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostKeyAllocatorStore,
+        HostWalHeadStore, HostWalletCallback, HostWalletTwoPhaseCallback,
     },
     error::{CommonError, CommonResult},
     types::{
@@ -60,6 +60,7 @@ pub trait CryptoNoteChainWalletTwoPhaseCallback: Send + Sync {
 pub trait WalHeadStore: Send + Sync {
     fn read_head(&self, swap_id_hex: String) -> FfiResult<Option<Vec<u8>>>;
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> FfiResult<()>;
+    fn delete_head(&self, swap_id_hex: String) -> FfiResult<()>;
 }
 
 /// Persistent storage callback for `BurnedKeys` (`P32-C-P1-2`,
@@ -70,20 +71,33 @@ pub trait BurnedKeysStore: Send + Sync {
     fn save_burned_keys(&self, bytes: Vec<u8>) -> FfiResult<()>;
 }
 
-/// Optional external / relayer fee-payer callback for shielded swaps so
-/// `solana_main_account` is never linked to shielded swap authorities (`P32-C-P0-2`).
+/// Persistent storage callback for deterministic swap `KeyIndexAllocator` state
+/// (`P32-F-P2-02`, `MIRROR_AND_REGISTRY.md` Section 8.3).
+#[uniffi::export(with_foreign)]
+pub trait KeyAllocatorStore: Send + Sync {
+    fn load_key_allocator(&self) -> FfiResult<Option<Vec<u8>>>;
+    fn save_key_allocator(&self, bytes: Vec<u8>) -> FfiResult<()>;
+}
+
+/// Optional user-controlled fee-payer callback for shielded swaps so
+/// `solana_main_account` is never linked to shielded swap authorities
+/// (`P32-C-P0-2`, `P32-F-I-09`: must be user-controlled, never an untrusted
+/// remote relayer).
 #[uniffi::export(with_foreign)]
 pub trait FeePayerCallback: Send + Sync {
     fn fee_payer_pubkey(&self) -> FfiResult<String>;
     fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> FfiResult<Vec<u8>>;
 }
 
-/// Optional boot-time monotonic clock callback so iOS/macOS hosts can supply
-/// `CLOCK_UPTIME_RAW` / `mach_continuous_time`.
+/// Optional sleep-inclusive monotonic clock callback so iOS/macOS hosts can
+/// supply `CLOCK_MONOTONIC_RAW` / `mach_continuous_time()` (NEVER
+/// `CLOCK_UPTIME_RAW`, which pauses during sleep, `P32-F-P2-03` /
+/// `R2-P32-C-P2-1`). Fallible so unexpected host exceptions never panic
+/// (`P32-F-P2-04`).
 #[uniffi::export(with_foreign)]
 pub trait MonotonicClockCallback: Send + Sync {
-    fn device_utc(&self) -> i64;
-    fn monotonic_ms(&self) -> u64;
+    fn device_utc(&self) -> FfiResult<i64>;
+    fn monotonic_ms(&self) -> FfiResult<u64>;
 }
 
 /// Optional custom HTTP transport callback supporting both `POST` (JSON-RPC)
@@ -154,6 +168,9 @@ impl HostWalHeadStore for HeadStoreAdapter {
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()> {
         self.0.write_head(swap_id_hex, head).map_err(CommonError::from)
     }
+    fn delete_head(&self, swap_id_hex: String) -> CommonResult<()> {
+        self.0.delete_head(swap_id_hex).map_err(CommonError::from)
+    }
 }
 
 pub(crate) struct BurnedKeysAdapter(pub Arc<dyn BurnedKeysStore>);
@@ -164,6 +181,17 @@ impl HostBurnedKeysStore for BurnedKeysAdapter {
     }
     fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()> {
         self.0.save_burned_keys(bytes).map_err(CommonError::from)
+    }
+}
+
+pub(crate) struct KeyAllocatorAdapter(pub Arc<dyn KeyAllocatorStore>);
+
+impl HostKeyAllocatorStore for KeyAllocatorAdapter {
+    fn load_key_allocator(&self) -> CommonResult<Option<Vec<u8>>> {
+        self.0.load_key_allocator().map_err(CommonError::from)
+    }
+    fn save_key_allocator(&self, bytes: Vec<u8>) -> CommonResult<()> {
+        self.0.save_key_allocator(bytes).map_err(CommonError::from)
     }
 }
 
@@ -181,11 +209,11 @@ impl HostFeePayerCallback for FeePayerAdapter {
 pub(crate) struct ClockAdapter(pub Arc<dyn MonotonicClockCallback>);
 
 impl HostClockCallback for ClockAdapter {
-    fn device_utc(&self) -> i64 {
-        self.0.device_utc()
+    fn device_utc(&self) -> CommonResult<i64> {
+        self.0.device_utc().map_err(CommonError::from)
     }
-    fn monotonic_ms(&self) -> u64 {
-        self.0.monotonic_ms()
+    fn monotonic_ms(&self) -> CommonResult<u64> {
+        self.0.monotonic_ms().map_err(CommonError::from)
     }
 }
 

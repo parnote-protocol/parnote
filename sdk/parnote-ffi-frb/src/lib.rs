@@ -14,8 +14,9 @@ pub mod types;
 pub use api::*;
 pub use callbacks::{
     BurnedKeysStore, CryptoNoteChainWalletCallback, CryptoNoteChainWalletTwoPhaseCallback, FeePayerCallback,
-    FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbWalHeadStore,
-    FrbWalletCallback, FrbWalletTwoPhaseCallback, HttpTransportCallback, MonotonicClockCallback, WalHeadStore,
+    FrbBurnedKeysStore, FrbClockCallback, FrbFeePayerCallback, FrbHttpTransportCallback, FrbKeyAllocatorStore,
+    FrbWalHeadStore, FrbWalletCallback, FrbWalletTwoPhaseCallback, HttpTransportCallback, KeyAllocatorStore,
+    MonotonicClockCallback, WalHeadStore,
 };
 pub use error::{FfiResult, ParnoteError};
 pub use session::ParnoteSwapSession;

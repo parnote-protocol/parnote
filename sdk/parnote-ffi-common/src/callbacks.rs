@@ -49,6 +49,7 @@ pub trait HostWalletTwoPhaseCallback: Send + Sync {
 pub trait HostWalHeadStore: Send + Sync {
     fn read_head(&self, swap_id_hex: String) -> CommonResult<Option<Vec<u8>>>;
     fn write_head(&self, swap_id_hex: String, head: Vec<u8>) -> CommonResult<()>;
+    fn delete_head(&self, swap_id_hex: String) -> CommonResult<()>;
 }
 
 /// Persistent storage callback for `BurnedKeys` (`P32-C-P1-2`, `MIRROR_AND_REGISTRY.md` Section 9.1).
@@ -57,17 +58,28 @@ pub trait HostBurnedKeysStore: Send + Sync {
     fn save_burned_keys(&self, bytes: Vec<u8>) -> CommonResult<()>;
 }
 
-/// Optional external / relayer fee-payer callback for shielded swaps so
+/// Persistent storage callback for deterministic swap `KeyIndexAllocator` state
+/// (`P32-F-P2-02`, `MIRROR_AND_REGISTRY.md` Section 8.3).
+pub trait HostKeyAllocatorStore: Send + Sync {
+    fn load_key_allocator(&self) -> CommonResult<Option<Vec<u8>>>;
+    fn save_key_allocator(&self, bytes: Vec<u8>) -> CommonResult<()>;
+}
+
+/// Optional user-controlled fee-payer callback for shielded swaps so
 /// `solana_main_account` is never linked to shielded swap authorities (`P32-C-P0-2`).
+/// Must be user-controlled (never an untrusted remote relayer) because `claim`
+/// and `refund` messages carry secret scalars.
 pub trait HostFeePayerCallback: Send + Sync {
     fn fee_payer_pubkey(&self) -> CommonResult<String>;
     fn sign_fee_payer(&self, message_bytes: Vec<u8>) -> CommonResult<Vec<u8>>;
 }
 
-/// Optional boot-time monotonic clock callback (e.g. iOS `CLOCK_UPTIME_RAW`).
+/// Optional sleep-inclusive monotonic clock callback (on iOS/macOS, back with
+/// `CLOCK_MONOTONIC_RAW` / `mach_continuous_time()`, NEVER `CLOCK_UPTIME_RAW`).
+/// Fallible so foreign callback errors never panic across the FFI boundary (`P32-F-P2-04`).
 pub trait HostClockCallback: Send + Sync {
-    fn device_utc(&self) -> i64;
-    fn monotonic_ms(&self) -> u64;
+    fn device_utc(&self) -> CommonResult<i64>;
+    fn monotonic_ms(&self) -> CommonResult<u64>;
 }
 
 /// Optional custom HTTP transport callback supporting both `POST` (JSON-RPC)

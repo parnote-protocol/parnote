@@ -1,21 +1,26 @@
 # `parnote-ffi-frb` (Flutter / Dart FFI)
 
-Thin, zero-business-logic `flutter_rust_bridge` v2 crate (`MIT OR Apache-2.0`, 100% pure permissive dependency tree) exposing `parnote-sdk-core` to Flutter / Dart wallets.
+Thin, zero-business-logic `flutter_rust_bridge` v2 crate (`MIT OR Apache-2.0`, 100% pure permissive dependency tree, zero `MPL-2.0`) exposing `parnote-ffi-common` and `parnote-sdk-core` to Flutter / Dart wallets.
 
 ## API Surface
 
-`src/api.rs` mirrors `parnote-ffi-uniffi`:
+`src/api.rs` and `src/session.rs` mirror `parnote-ffi-uniffi` with 100% behavioral parity through `parnote-ffi-common`:
 
 - **`VerifiedPins`-gated construction:** `ParnoteClient::new_mainnet` (and `new_devnet` only when compiled with `--features devnet`) verify every pinned program (`--final`, ELF length, ELF SHA-256) on chain before returning.
-- **Separated WAL `.head` anti-rollback storage:** `wal_path` + optional `head_path` (`FileWal::open_with_head_path`) and/or host-provided `WalHeadStore`.
-- **Native pure-Rust WSS + Bearer HTTP transport:** `ureq` + `tungstenite` + `rustls` (`ring`, zero OpenSSL), per-endpoint `Authorization: Bearer` headers, automatic polling fallback, and custom signed registry URL verification.
-- **Boot-time monotonic clock hook:** `SystemClock` (`/proc/uptime` on Linux/Android) by default, or optional host `MonotonicClockCallback` for iOS/macOS.
-- **`CryptoNoteChainWalletCallback`:** 7 core target-chain methods plus optional `CryptoNoteChainWalletTwoPhaseCallback` (`get_tx_metadata`/`relay_tx`, own-history, sweep confirmation, and `R3-C-I-1` Bob seed-only recovery candidate lookup).
-- **Shielded pool and Origin Receipts:** mirror tail sync, shielded/public balances, `transact` deposit/transfer/withdraw, and Read-Only Origin Receipt generation and quorum verification.
+- **Separated WAL `.head` anti-rollback storage:** `wal_path` plus **either** `head_path` (`FileWal::open_with_head_path`, excluded from device backups) **or** host-provided `FrbWalHeadStore` (mutually exclusive, never both; required in production builds).
+- **Durable `BurnedKeys` and `KeyIndexAllocator` persistence:** configure either file paths (`burned_keys_path`, `key_allocator_path`) or callbacks (`FrbBurnedKeysStore`, `FrbKeyAllocatorStore`), mutually exclusive per store and required in production builds.
+- **Dual-daemon mobile lock verification:** `evaluate_lock_verdict_dual(...)` cross-checks two independent target-chain daemons (`get_transactions` + `get_block_header_by_height`); `evaluate_lock_verdict(...)` is strictly for single-trusted-daemon deployments.
+- **Agreed-terms binding:** `check_agreed_terms(...)` validates terms and counterparty PoK proofs using router quorum clocks and returns `FfiCheckedTermsToken`, which `open_swap_session(...)` requires.
+- **Native pure-Rust WSS + Bearer HTTP transport:** `ureq` + `tungstenite` + `rustls` (`ring`, zero OpenSSL), `.redirects(0)`, public-IP DNS-rebinding checks, per-endpoint `Authorization: Bearer` headers, automatic polling fallback, and custom signed registry URL verification.
+- **Sleep-inclusive monotonic clock hook:** `SharedFfiClock` tracks Linux/Android `/proc/uptime` boot time by default (continuing across kernel suspend/Doze). On iOS and macOS, pass a fallible `FrbClockCallback` backed by `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)` or `mach_continuous_time()` so timers keep advancing across sleep. **Never** use `CLOCK_UPTIME_RAW` (or `mach_absolute_time`), which pauses during iOS sleep.
+- **Reusable Dart callback handles:** `ParnoteSwapSession::step(&self, wallet: &FrbWalletCallback, two_phase: Option<&FrbWalletTwoPhaseCallback>)` borrows opaque handles by reference so Dart callback objects remain reusable across ticks.
+- **Shielded pool and Origin Receipts:** bounded mirror tail sync (`max_signatures`, defaulting to `256`), shielded/public balances, `transact` deposit/transfer/withdraw, and `Verified::Head`-gated Read-Only Origin Receipt generation and quorum verification.
 
-## Generating Dart Bindings in a Flutter Workspace
+## Generating Dart Bindings in a Flutter Workspace (Condition `D4`)
 
-Install `flutter_rust_bridge_codegen` matching `2.13.0` and run:
+This crate contains the Rust FRB v2 API surface and `flutter_rust_bridge.yaml` configuration; the generated Dart/Rust bridge files (`frb_generated.rs` / Dart bindings) are produced by `flutter_rust_bridge_codegen` matching `2.13.0` inside the consuming Flutter workspace or CI pipeline (offline Rust-only build environments without `flutter_rust_bridge_codegen` do not commit generated bridge artifacts).
+
+Before clearing Flutter builds for Devnet or Mainnet (`D4`), run code generation in CI and execute a Dart integration test that drives `ParnoteSwapSession.step(...)` with async `DartFnFuture` callbacks, including a callback that throws a Dart exception:
 
 ```bash
 cd sdk/parnote-ffi-frb

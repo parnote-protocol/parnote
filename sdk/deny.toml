@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Dependency policy of the Parnote host SDK workspace (sdk/). Everything here
-# is MIT OR Apache-2.0 and is statically linked into iOS, Android and web
-# wallets, so the whole dependency tree, with every optional feature
-# enabled, must be permissive: no GPL, LGPL, AGPL, MPL, EUPL or SSPL.
+# Dependency policy of the Parnote host SDK workspace (sdk/). Every crate
+# authored here is MIT OR Apache-2.0. `parnote-sdk-core`, `parnote-ffi-common`,
+# and `parnote-ffi-frb` maintain a 100% pure permissive dependency tree (zero
+# GPL, LGPL, AGPL, MPL, EUPL, or SSPL). `MPL-2.0` is never added globally and
+# is permitted strictly via explicit per-crate exceptions for the 9 Mozilla
+# `uniffi*` crates linked exclusively by `parnote-ffi-uniffi`.
 #
 #   cargo deny check   (advisories, bans, licenses, sources)
 

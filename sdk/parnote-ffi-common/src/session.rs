@@ -18,7 +18,11 @@
 //!   `vault_address`, `deployer_fee_bps`) outside `Mutex<SessionInner>` so host
 //!   callbacks can safely inspect them without deadlocking.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::{Deref, DerefMut},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    thread::{self, ThreadId},
+};
 
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_sdk_core::{
@@ -30,13 +34,12 @@ use parnote_sdk_core::{
     hex,
     keys::WalletRoot,
     pins::VerifiedPins,
-    platform::{Clock, block_on, native::OsRng},
+    platform::{block_on, native::OsRng},
     pool::{PoolAccounts, TransactArgs},
-    rpc::Route,
     solana::{
         build::{TxParams, unsigned},
         compute_budget::{PriorityFeePolicy, default_limit},
-        message::Message,
+        message::{Message, decode_transaction},
         pubkey::Pubkey,
         rent::check_credit,
     },
@@ -61,6 +64,7 @@ use crate::{
         CommonSignedTransaction, CommonStepResult, CommonSwapAction, CommonUserConfirmation, parse_hex_n, parse_pubkey,
     },
     wal_storage::FfiWalStorage,
+    wallet_state::KeyAllocatorManager,
 };
 
 const BASE_SIGNATURE_FEE_LAMPORTS: u64 = 5_000;
@@ -86,6 +90,8 @@ pub struct SessionInner {
     pub verified_pins: VerifiedPins,
     pub router: Arc<RouterActor>,
     pub clock: Arc<SharedFfiClock>,
+    pub key_allocator: Arc<Mutex<KeyAllocatorManager>>,
+    pub key_evidenced_recorded: bool,
     pub recovered_full_terms: bool,
     pub bound_lock: Option<(String, String)>,
     pub settle_shielded: bool,
@@ -93,6 +99,38 @@ pub struct SessionInner {
     pub fee_payer_cb: Option<Arc<dyn HostFeePayerCallback>>,
     pub pending_pool_action: Option<EscrowIxKind>,
     pub pending_external_action: Option<EscrowIxKind>,
+    pub issued_cosign_blockhashes: Vec<[u8; 32]>,
+}
+
+struct SessionOwnerGuard<'a> {
+    owner: &'a Mutex<Option<ThreadId>>,
+}
+
+impl Drop for SessionOwnerGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.owner.lock() {
+            *g = None;
+        }
+    }
+}
+
+struct LockedSession<'a> {
+    // Field drop order: clear `active_owner_thread` BEFORE unlocking `inner`.
+    _owner_guard: SessionOwnerGuard<'a>,
+    inner: MutexGuard<'a, SessionInner>,
+}
+
+impl Deref for LockedSession<'_> {
+    type Target = SessionInner;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for LockedSession<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
 }
 
 /// Thread-safe shared swap session used by both `parnote-ffi-uniffi` and
@@ -104,6 +142,10 @@ pub struct CommonSwapSession {
     state_address: String,
     vault_address: String,
     deployer_fee_bps: u16,
+    // P32-F-I-04: track owning thread and router worker thread to refuse
+    // re-entrant non-cached calls from host callbacks instead of deadlocking.
+    router_worker_thread_id: ThreadId,
+    active_owner_thread: Mutex<Option<ThreadId>>,
     inner: Mutex<SessionInner>,
 }
 
@@ -113,7 +155,55 @@ impl CommonSwapSession {
         let state_address = inner.session.addresses().state.to_base58();
         let vault_address = inner.session.addresses().vault.to_base58();
         let deployer_fee_bps = inner.session.deployment().deployer_fee_bps;
-        CommonSwapSession { swap_id_hex, state_address, vault_address, deployer_fee_bps, inner: Mutex::new(inner) }
+        let router_worker_thread_id = inner.router.worker_thread_id();
+        CommonSwapSession {
+            swap_id_hex,
+            state_address,
+            vault_address,
+            deployer_fee_bps,
+            router_worker_thread_id,
+            active_owner_thread: Mutex::new(None),
+            inner: Mutex::new(inner),
+        }
+    }
+
+    fn lock_inner(&self) -> CommonResult<LockedSession<'_>> {
+        let tid = thread::current().id();
+        {
+            let owner = self
+                .active_owner_thread
+                .lock()
+                .map_err(|_| CommonError::Other { message: "session owner mutex poisoned".into() })?;
+            if *owner == Some(tid) {
+                return Err(CommonError::Refused {
+                    message: "re-entrant call into ParnoteSwapSession from host callback is forbidden".into(),
+                });
+            }
+        }
+        let guard = if tid == self.router_worker_thread_id {
+            match self.inner.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::WouldBlock) => {
+                    return Err(CommonError::Refused {
+                        message: "re-entrant call into ParnoteSwapSession from router worker callback is forbidden"
+                            .into(),
+                    });
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(CommonError::Other { message: "session lock poisoned".into() });
+                }
+            }
+        } else {
+            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?
+        };
+        {
+            let mut owner = self
+                .active_owner_thread
+                .lock()
+                .map_err(|_| CommonError::Other { message: "session owner mutex poisoned".into() })?;
+            *owner = Some(tid);
+        }
+        Ok(LockedSession { _owner_guard: SessionOwnerGuard { owner: &self.active_owner_thread }, inner: guard })
     }
 
     fn auth_signing_key(inner: &SessionInner) -> SigningKey {
@@ -135,6 +225,7 @@ impl CommonSwapSession {
                 | EscrowIxKind::SetReady
                 | EscrowIxKind::Refund
                 | EscrowIxKind::CloseSettledState
+                | EscrowIxKind::CloseUnfunded
         )
     }
 
@@ -155,19 +246,20 @@ impl CommonSwapSession {
         }
     }
 
-    /// Selects the fee payer for `kind` (`P32-C-P0-2`), enforcing:
-    /// 1. Prefer `auth_sk` for `Claim`/`Punish`/`SettlePublic`/`SettleToPool`/
-    ///    `SetReady`/`Refund`/`CloseSettledState` whenever
+    /// Selects the fee payer for `kind` (`P32-C-P0-2`, `P32-F-P2-07`), enforcing:
+    /// 1. Reads rent floor via `rent_floor_safety()` (`skip_registry = true`)
+    ///    and candidate balances via `router.quorum_balances(...)` (backed by
+    ///    `quorum_accounts`, never a single untrusted `Route::Generic` registry node).
+    /// 2. Prefers `auth_sk` for `Claim`/`Punish`/`SettlePublic`/`SettleToPool`/
+    ///    `SetReady`/`Refund`/`CloseSettledState`/`CloseUnfunded` whenever
     ///    `auth_balance >= rent_floor + 5_000 + fee_policy.max_total_lamports`.
-    /// 2. Otherwise use `fee_payer_cb` if provided.
-    /// 3. Otherwise fall back to `solana_main_account` ONLY if
+    /// 3. Otherwise uses `fee_payer_cb` if provided.
+    /// 4. Otherwise falls back to `solana_main_account` ONLY if
     ///    `!forbid_main_account_linkage`.
-    /// 4. When `require_funded` is `true` (e.g. initial `Claim`/`Refund` before
-    ///    writing `SECRET_BROADCAST`), refuse if the selected payer cannot cover
-    ///    `rent_floor + 5_000 + fee_policy.max_total_lamports`.
-    ///
-    /// Also returns an optional fee cap override when a post-`SECRET_BROADCAST`
-    /// zero-SOL-main retry uses a partially-funded `auth_sk`.
+    /// 5. For `Refund`, NEVER refuses when any allowed payer covers
+    ///    `rent_floor + 5_000` (capping the priority fee to available balance).
+    ///    For other `require_funded` actions (initial `Claim`), refuses before
+    ///    writing `SECRET_BROADCAST` if no allowed payer covers full `needed`.
     fn select_fee_payer(
         inner: &SessionInner,
         kind: EscrowIxKind,
@@ -185,64 +277,80 @@ impl CommonSwapSession {
         let main_pk = parnote_sdk_core::keys::address(&main_sk);
         let forbid_main = inner.forbid_main_account_linkage;
         let ext_pk_opt = ext_info.as_ref().map(|(pk, _)| *pk);
+        let query_main = !forbid_main && ext_pk_opt.is_none();
 
-        let (rent_lamports, auth_bal, ext_bal, main_bal) = inner.router.exec(move |router, _, _| {
-            let rent = block_on(router.rent_floor()).map_err(CommonError::from)?.lamports();
-            let ab = if check_auth {
-                if require_funded {
-                    block_on(router.balance(&auth_pk)).map_err(CommonError::from)?
-                } else {
-                    block_on(router.balance(&auth_pk)).unwrap_or(0)
-                }
+        let (rent_lamports, auth_bal, ext_bal, main_bal) = inner.router.exec_high(move |router, _, _| {
+            let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?.lamports();
+            let mut keys = Vec::with_capacity(3);
+            let auth_idx = if check_auth {
+                let idx = keys.len();
+                keys.push(auth_pk);
+                Some(idx)
             } else {
-                0
+                None
             };
-            let eb = match ext_pk_opt {
-                Some(epk) => {
-                    if require_funded {
-                        block_on(router.balance(&epk)).map_err(CommonError::from)?
-                    } else {
-                        block_on(router.balance(&epk)).unwrap_or(0)
-                    }
-                }
-                None => 0,
-            };
-            let mb = if !forbid_main && ext_pk_opt.is_none() {
-                if require_funded {
-                    block_on(router.balance(&main_pk)).map_err(CommonError::from)?
-                } else {
-                    block_on(router.balance(&main_pk)).unwrap_or(0)
-                }
+            let ext_idx = ext_pk_opt.map(|epk| {
+                let idx = keys.len();
+                keys.push(epk);
+                idx
+            });
+            let main_idx = if query_main {
+                let idx = keys.len();
+                keys.push(main_pk);
+                Some(idx)
             } else {
-                0
+                None
             };
+            let bals = if keys.is_empty() {
+                Vec::new()
+            } else if require_funded {
+                block_on(router.quorum_balances(&keys)).map_err(CommonError::from)?
+            } else {
+                block_on(router.quorum_balances(&keys)).unwrap_or_else(|_| vec![0; keys.len()])
+            };
+            let ab = auth_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+            let eb = ext_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+            let mb = main_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
             Ok((rent, ab, eb, mb))
         })?;
 
         let min_keep_and_base = rent_lamports.saturating_add(BASE_SIGNATURE_FEE_LAMPORTS);
         let needed = min_keep_and_base.saturating_add(fee_policy.max_total_lamports);
+        let cap_for = |bal: u64| -> PriorityFeePolicy {
+            let mut capped = *fee_policy;
+            capped.max_total_lamports = capped.max_total_lamports.min(bal.saturating_sub(min_keep_and_base));
+            capped
+        };
 
         if check_auth && auth_bal >= needed {
             return Ok((SelectedFeePayer::AuthKey(auth_sk), *fee_policy));
         }
 
         if let Some((ext_pk, cb)) = ext_info {
-            if require_funded && ext_bal < needed {
-                return Err(CommonError::Refused {
-                    message: format!(
-                        "external fee payer {ext_pk} balance ({ext_bal}) below required {needed} lamports for {kind:?}"
-                    ),
-                });
+            if ext_bal >= needed || !require_funded {
+                let policy = if ext_bal >= needed { *fee_policy } else { cap_for(ext_bal) };
+                return Ok((SelectedFeePayer::External { pubkey: ext_pk, cb }, policy));
             }
-            return Ok((SelectedFeePayer::External { pubkey: ext_pk, cb }, *fee_policy));
+            if kind == EscrowIxKind::Refund {
+                if check_auth && auth_bal >= min_keep_and_base {
+                    return Ok((SelectedFeePayer::AuthKey(auth_sk), cap_for(auth_bal)));
+                }
+                if ext_bal >= min_keep_and_base {
+                    return Ok((SelectedFeePayer::External { pubkey: ext_pk, cb }, cap_for(ext_bal)));
+                }
+            }
+            return Err(CommonError::Refused {
+                message: format!(
+                    "external fee payer {ext_pk} balance ({ext_bal}) below required {needed} lamports for {kind:?}"
+                ),
+            });
         }
 
         if forbid_main {
-            // If retrying after SECRET_BROADCAST and auth_sk still has rent+base, cap priority fee and retry via auth_sk.
-            if !require_funded && check_auth && auth_bal >= min_keep_and_base {
-                let mut capped = *fee_policy;
-                capped.max_total_lamports = capped.max_total_lamports.min(auth_bal.saturating_sub(min_keep_and_base));
-                return Ok((SelectedFeePayer::AuthKey(auth_sk), capped));
+            // For Refund or post-SECRET_BROADCAST retry, never refuse when
+            // auth_sk covers rent + base fee: cap priority fee to balance.
+            if (kind == EscrowIxKind::Refund || !require_funded) && check_auth && auth_bal >= min_keep_and_base {
+                return Ok((SelectedFeePayer::AuthKey(auth_sk), cap_for(auth_bal)));
             }
             return Err(CommonError::Refused {
                 message: format!(
@@ -251,7 +359,22 @@ impl CommonSwapSession {
             });
         }
 
-        if require_funded && main_bal < needed {
+        if main_bal >= needed {
+            return Ok((SelectedFeePayer::MainAccount(main_sk), *fee_policy));
+        }
+
+        // P32-F-P2-07: for Refund, never refuse when any allowed payer covers
+        // rent + 5_000; cap priority fee to available balance.
+        if kind == EscrowIxKind::Refund {
+            if check_auth && auth_bal >= min_keep_and_base {
+                return Ok((SelectedFeePayer::AuthKey(auth_sk), cap_for(auth_bal)));
+            }
+            if main_bal >= min_keep_and_base {
+                return Ok((SelectedFeePayer::MainAccount(main_sk), cap_for(main_bal)));
+            }
+        }
+
+        if require_funded {
             return Err(CommonError::Refused {
                 message: format!(
                     "underfunded fee payer for {kind:?}: auth balance ({auth_bal}) and main account balance ({main_bal}) are both below required {needed} lamports; refusing before SECRET_BROADCAST"
@@ -262,10 +385,8 @@ impl CommonSwapSession {
         // Post-SECRET_BROADCAST zero-SOL-main retry fallback: if main account has
         // less than rent+base while auth_sk can still pay base fee, stay on auth_sk
         // with capped priority fee rather than failing on an empty main account.
-        if !require_funded && check_auth && main_bal < min_keep_and_base && auth_bal >= min_keep_and_base {
-            let mut capped = *fee_policy;
-            capped.max_total_lamports = capped.max_total_lamports.min(auth_bal.saturating_sub(min_keep_and_base));
-            return Ok((SelectedFeePayer::AuthKey(auth_sk), capped));
+        if check_auth && main_bal < min_keep_and_base && auth_bal >= min_keep_and_base {
+            return Ok((SelectedFeePayer::AuthKey(auth_sk), cap_for(auth_bal)));
         }
 
         Ok((SelectedFeePayer::MainAccount(main_sk), *fee_policy))
@@ -333,11 +454,11 @@ impl CommonSwapSession {
         let state_addr = inner.session.addresses().state;
         let escrow_prog = inner.session.deployment().program_id;
         let in_flight_sigs: Vec<[u8; 64]> = inner.session.wal_state().in_flight.iter().map(|f| f.sig).collect();
-        // P32-C-P0-1: use the persistent shared clock (never construct a fresh SystemClock).
-        let device_utc = inner.clock.device_utc();
-        let monotonic_ms = inner.clock.monotonic_ms();
+        // P32-C-P0-1 / P32-F-P2-04: use persistent shared clock and propagate callback errors cleanly.
+        let device_utc = inner.clock.checked_device_utc()?;
+        let monotonic_ms = inner.clock.checked_monotonic_ms()?;
 
-        let (quorum_height, quorum_obs, landed) = inner.router.exec(move |router, _, _| {
+        let (quorum_height, quorum_obs, landed) = inner.router.exec_high(move |router, _, _| {
             let (qh, qobs) = match block_on(router.observe_escrow(&state_addr, &escrow_prog)) {
                 Ok((h, v)) => {
                     let qh = QuorumHeight {
@@ -368,21 +489,22 @@ impl CommonSwapSession {
 
         let bound = inner.bound_lock.clone();
         let sweep_sent = inner.session.wal_state().sweep_sent.clone();
-        let lock_req = inner.session.lock_check_request(bound).ok();
-        let target = block_on(async {
-            let tip = wallet.get_chain_tip().await.ok()?;
-            let paused = wallet.is_chain_paused().await.ok()?;
-            let lock = match &lock_req {
-                Some(req) => wallet.check_lock_output(req).await.ok()?,
-                None => LockVerdict::NotFound,
-            };
-            let sweep_confirmed = if sweep_sent.is_empty() {
-                None
-            } else {
-                wallet.sweep_confirmed(&sweep_sent, SWEEP_MIN_CONF).await.ok().flatten()
-            };
-            Some(TargetObs { tip, paused, lock, sweep_confirmed })
-        });
+        // P32-F-I-07: when `lock_check_request` cannot be built, report
+        // `target = None` rather than synthesizing `LockVerdict::NotFound`.
+        let target = match inner.session.lock_check_request(bound).ok() {
+            Some(req) => block_on(async {
+                let tip = wallet.get_chain_tip().await.ok()?;
+                let paused = wallet.is_chain_paused().await.ok()?;
+                let lock = wallet.check_lock_output(&req).await.ok()?;
+                let sweep_confirmed = if sweep_sent.is_empty() {
+                    None
+                } else {
+                    wallet.sweep_confirmed(&sweep_sent, SWEEP_MIN_CONF).await.ok().flatten()
+                };
+                Some(TargetObs { tip, paused, lock, sweep_confirmed })
+            }),
+            None => None,
+        };
         if let Some(TargetObs { lock: LockVerdict::Confirmed { ref tx_hash, ref output_key, .. }, .. }) = target {
             inner.bound_lock = Some((tx_hash.clone(), output_key.clone()));
         }
@@ -409,12 +531,11 @@ impl CommonSwapSession {
         let payer_pk = payer.pubkey();
         let auth_sk = Self::auth_signing_key(inner);
         let urgent = escalated || kind.carries_secret() || kind == EscrowIxKind::Punish;
-        let is_retry = inner.session.wal_state().ever_signed.contains(&kind);
         let state_addr = inner.session.addresses().state;
         let prefer_private = kind == EscrowIxKind::OpenSwapPublic;
 
         let ixs_for_rpc = ixs.clone();
-        let (bh, resolved_cu, unit_price) = inner.router.exec(move |router, _, _| {
+        let (bh, resolved_cu, unit_price) = inner.router.exec_high(move |router, _, _| {
             let bh = block_on(router.finalized_blockhash()).map_err(CommonError::from)?;
             let cu = match cu_limit {
                 Some(fixed) => fixed,
@@ -437,9 +558,11 @@ impl CommonSwapSession {
                     }
                 }
             };
+            // P32-F-I-09: apply `cap_price` on the first escalated attempt as
+            // well as retries, never falling back to 0 on an urgent fee query.
             let price = if urgent {
-                block_on(router.bounded_unit_price_urgent(&[state_addr], cu, &fee_policy, is_retry))
-                    .unwrap_or_else(|_| if is_retry { fee_policy.cap_price(cu) } else { 0 })
+                block_on(router.bounded_unit_price_urgent(&[state_addr], cu, &fee_policy, true))
+                    .unwrap_or_else(|_| fee_policy.cap_price(cu))
             } else {
                 block_on(router.bounded_unit_price(&[state_addr], cu, &fee_policy)).unwrap_or(0)
             };
@@ -466,7 +589,7 @@ impl CommonSwapSession {
             .mark_signed(kind, &sig, bh.last_valid_block_height, &wire, &mut OsRng)
             .map_err(CommonError::from)?;
 
-        inner.router.exec(move |router, _, _| {
+        inner.router.exec_high(move |router, _, _| {
             if prefer_private {
                 let _ = block_on(router.send_private_first(&tx));
             } else {
@@ -494,13 +617,28 @@ impl CommonSwapSession {
     }
 
     pub fn is_recovered(&self) -> CommonResult<bool> {
-        let inner = self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let inner = self.lock_inner()?;
         Ok(inner.session.is_recovered())
     }
 
     pub fn has_full_terms(&self) -> CommonResult<bool> {
-        let inner = self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let inner = self.lock_inner()?;
         Ok(!inner.session.has_partial_terms())
+    }
+
+    /// Fetches a finalized blockhash from the router and remembers it on this
+    /// session for upcoming co-sign requests (`P32-F-I-05`).
+    pub fn fetch_cosign_blockhash(&self) -> CommonResult<String> {
+        let mut inner = self.lock_inner()?;
+        let bh =
+            inner.router.exec_high(|router, _, _| block_on(router.finalized_blockhash()).map_err(CommonError::from))?;
+        if !inner.issued_cosign_blockhashes.contains(&bh.blockhash) {
+            if inner.issued_cosign_blockhashes.len() >= 16 {
+                inner.issued_cosign_blockhashes.remove(0);
+            }
+            inner.issued_cosign_blockhashes.push(bh.blockhash);
+        }
+        Ok(bs58::encode(bh.blockhash).into_string())
     }
 
     pub fn step(
@@ -508,10 +646,29 @@ impl CommonSwapSession {
         wallet: Arc<dyn HostWalletCallback>,
         two_phase: Option<Arc<dyn HostWalletTwoPhaseCallback>>,
     ) -> CommonResult<CommonStepResult> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
+        // R2-P32-C-I-1 / P32-F-I-06: clear stale pool decision latch at the top
+        // of every step so an earlier FundSwapFromPool/SettleToPool never survives
+        // across Wait/NeedsUser/Done.
+        inner.pending_pool_action = None;
+
         let bridge = CommonWalletBridge { core: wallet, two_phase };
         let obs = Self::observe_world(&mut inner, &bridge)?;
+
+        // P32-F-P2-02: automatically record durable on-chain evidence in the
+        // KeyIndexAllocator whenever the quorum observes an on-chain escrow state.
+        if !inner.key_evidenced_recorded && obs.quorum.as_ref().and_then(|q| q.state.as_ref()).is_some() {
+            let role = inner.session.role();
+            let key_index = inner.session.key_index();
+            let mut alloc = inner
+                .key_allocator
+                .lock()
+                .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
+            alloc.record_on_chain_evidence(role, key_index)?;
+            drop(alloc);
+            inner.key_evidenced_recorded = true;
+        }
+
         let action = inner.session.decide(&obs, &mut OsRng).map_err(CommonError::from)?;
         let mut ffi_action = CommonSwapAction::from(&action);
         let recovered_full_terms = inner.recovered_full_terms;
@@ -524,7 +681,7 @@ impl CommonSwapSession {
             Action::Wait(_) | Action::NeedsUser(_) | Action::Done(_) => {}
             Action::Rebroadcast { txs, .. } => {
                 let txs_owned = txs.clone();
-                inner.router.exec(move |router, _, _| {
+                inner.router.exec_high(move |router, _, _| {
                     for wire in txs_owned {
                         let _ = block_on(router.broadcast_all(&wire));
                     }
@@ -543,7 +700,6 @@ impl CommonSwapSession {
                 ffi_action = CommonSwapAction::Escrow { kind: CommonEscrowIxKind::SettleToPool };
             }
             Action::Escrow(kind) => {
-                inner.pending_pool_action = None;
                 let is_initial_secret = kind.carries_secret() && inner.session.wal_state().secret.is_none();
                 let attempt = inner.session.wal_state().ever_signed.iter().filter(|k| *k == kind).count() as u32;
                 let preview_policy = if kind.carries_secret() || *kind == EscrowIxKind::Punish {
@@ -646,8 +802,7 @@ impl CommonSwapSession {
         transact_args_bytes: Vec<u8>,
         cu_limit: Option<u32>,
     ) -> CommonResult<CommonSignedTransaction> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         if inner.pending_pool_action != Some(EscrowIxKind::FundSwapFromPool) {
             return Err(CommonError::Refused {
                 message: "submit_fund_swap_from_pool requires a latched FundSwapFromPool decision from step()".into(),
@@ -665,9 +820,9 @@ impl CommonSwapSession {
         let args = TransactArgs::decode(&transact_args_bytes).map_err(CommonError::from)?;
         if args.fee > 0 {
             let fee_amt = args.fee;
-            inner.router.exec(move |router, _, _| {
-                let rent = block_on(router.rent_floor()).map_err(CommonError::from)?;
-                let bal = block_on(router.balance(&pool_fee_recipient)).map_err(CommonError::from)?;
+            inner.router.exec_high(move |router, _, _| {
+                let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?;
+                let bal = block_on(router.quorum_balances(&[pool_fee_recipient])).map_err(CommonError::from)?[0];
                 check_credit("pool_fee_recipient", bal, fee_amt, &rent).map_err(CommonError::from)
             })?;
         }
@@ -699,8 +854,7 @@ impl CommonSwapSession {
         transact_args_bytes: Vec<u8>,
         cu_limit: Option<u32>,
     ) -> CommonResult<CommonSignedTransaction> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         if inner.pending_pool_action != Some(EscrowIxKind::SettleToPool) {
             return Err(CommonError::Refused {
                 message: "submit_settle_to_pool requires a latched SettleToPool decision from step()".into(),
@@ -718,9 +872,9 @@ impl CommonSwapSession {
         let args = TransactArgs::decode(&transact_args_bytes).map_err(CommonError::from)?;
         if args.fee > 0 {
             let fee_amt = args.fee;
-            inner.router.exec(move |router, _, _| {
-                let rent = block_on(router.rent_floor()).map_err(CommonError::from)?;
-                let bal = block_on(router.balance(&pool_fee_recipient)).map_err(CommonError::from)?;
+            inner.router.exec_high(move |router, _, _| {
+                let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?;
+                let bal = block_on(router.quorum_balances(&[pool_fee_recipient])).map_err(CommonError::from)?[0];
                 check_credit("pool_fee_recipient", bal, fee_amt, &rent).map_err(CommonError::from)
             })?;
         }
@@ -756,9 +910,28 @@ impl CommonSwapSession {
     }
 
     pub fn build_close_settled_state(&self, cosigned: bool) -> CommonResult<CommonSignedTransaction> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         let deployment = EscrowDeployment::from_verified(&inner.verified_pins).map_err(CommonError::from)?;
+        let state_addr = inner.session.addresses().state;
+        let escrow_prog = inner.session.deployment().program_id;
+        // P32-F-I-05: apply all `authorize_close` Section 6.4 item 12
+        // preconditions to the initiator when building an early co-signed close.
+        if cosigned {
+            let device_utc = inner.clock.checked_device_utc()?;
+            let (quorum_settled, clocks) = inner.router.exec_high(move |router, _, _| {
+                let view =
+                    block_on(router.finalized_view_at(&state_addr, &escrow_prog, None)).map_err(CommonError::from)?;
+                let state = view.data.as_deref().and_then(|d| EscrowState::decode(d).ok());
+                Ok((
+                    matches!(state, Some(EscrowState::Settled(_))),
+                    Clocks { now_lo: view.now_lo, now_hi: view.now_hi },
+                ))
+            })?;
+            inner
+                .session
+                .check_early_close_preconditions(quorum_settled, &clocks, device_utc)
+                .map_err(CommonError::from)?;
+        }
         let terms = inner.session.terms();
         let addrs = inner.session.addresses();
         let ix = eix::close_settled_state(
@@ -772,7 +945,8 @@ impl CommonSwapSession {
             Self::select_fee_payer(&inner, EscrowIxKind::CloseSettledState, &PriorityFeePolicy::default(), false)?;
         let payer_pk = payer.pubkey();
         let auth_sk = Self::auth_signing_key(&inner);
-        let bh = inner.router.exec(|router, _, _| block_on(router.finalized_blockhash()).map_err(CommonError::from))?;
+        let bh =
+            inner.router.exec_high(|router, _, _| block_on(router.finalized_blockhash()).map_err(CommonError::from))?;
         let tx_params = TxParams {
             fee_payer: payer_pk,
             recent_blockhash: bh.blockhash,
@@ -788,12 +962,24 @@ impl CommonSwapSession {
     }
 
     pub fn authorize_cancel(&self, req: CommonCosignRequest) -> CommonResult<CommonCosignResult> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         let msg = Message::decode(&req.message_bytes).map_err(CommonError::from)?;
-        let own_bh = parse_pubkey(&req.own_blockhash_b58)?.0;
-        let clocks = Clocks { now_lo: req.now_lo, now_hi: req.now_hi };
-        let device_utc = inner.clock.device_utc();
+        let device_utc = inner.clock.checked_device_utc()?;
+        let state_addr = inner.session.addresses().state;
+        let escrow_prog = inner.session.deployment().program_id;
+        let need_bh = !inner.issued_cosign_blockhashes.contains(&msg.recent_blockhash);
+        // P32-F-I-05: fetch quorum clocks and finalized blockhash inside the SDK.
+        let (clocks, fetched_bh) = inner.router.exec_high(move |router, _, _| {
+            let view =
+                block_on(router.finalized_view_at(&state_addr, &escrow_prog, None)).map_err(CommonError::from)?;
+            let bh = if need_bh {
+                Some(block_on(router.finalized_blockhash()).map_err(CommonError::from)?.blockhash)
+            } else {
+                None
+            };
+            Ok((Clocks { now_lo: view.now_lo, now_hi: view.now_hi }, bh))
+        })?;
+        let own_bh = fetched_bh.unwrap_or(msg.recent_blockhash);
         let dead = lock_provably_dead(req.conflicting_self_spend_confirmations, inner.session.terms().target_min_conf);
         let creq = CosignRequest {
             msg: &msg,
@@ -813,22 +999,30 @@ impl CommonSwapSession {
     }
 
     pub fn authorize_close(&self, req: CommonCosignRequest) -> CommonResult<CommonCosignResult> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         let msg = Message::decode(&req.message_bytes).map_err(CommonError::from)?;
-        let own_bh = parse_pubkey(&req.own_blockhash_b58)?.0;
-        let clocks = Clocks { now_lo: req.now_lo, now_hi: req.now_hi };
-        let device_utc = inner.clock.device_utc();
-
+        let device_utc = inner.clock.checked_device_utc()?;
         let state_addr = inner.session.addresses().state;
         let escrow_prog = inner.session.deployment().program_id;
-        let quorum_settled = inner.router.exec(move |router, _, _| {
+        let need_bh = !inner.issued_cosign_blockhashes.contains(&msg.recent_blockhash);
+        // P32-F-I-05: fetch quorum settled state, quorum clocks, and finalized
+        // blockhash directly inside the SDK.
+        let (quorum_settled, clocks, fetched_bh) = inner.router.exec_high(move |router, _, _| {
             let view =
                 block_on(router.finalized_view_at(&state_addr, &escrow_prog, None)).map_err(CommonError::from)?;
             let state = view.data.as_deref().and_then(|d| EscrowState::decode(d).ok());
-            Ok(matches!(state, Some(EscrowState::Settled(_))))
+            let bh = if need_bh {
+                Some(block_on(router.finalized_blockhash()).map_err(CommonError::from)?.blockhash)
+            } else {
+                None
+            };
+            Ok((
+                matches!(state, Some(EscrowState::Settled(_))),
+                Clocks { now_lo: view.now_lo, now_hi: view.now_hi },
+                bh,
+            ))
         })?;
-
+        let own_bh = fetched_bh.unwrap_or(msg.recent_blockhash);
         let creq = CosignRequest {
             msg: &msg,
             own_blockhash: &own_bh,
@@ -847,8 +1041,7 @@ impl CommonSwapSession {
     }
 
     pub fn confirm_user(&self, confirmation: CommonUserConfirmation) -> CommonResult<()> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         inner.session.confirm_user(confirmation.into(), &mut OsRng).map_err(CommonError::from)
     }
 
@@ -858,8 +1051,7 @@ impl CommonSwapSession {
         own_outgoing: CommonOwnOutgoing,
         tip: u64,
     ) -> CommonResult<()> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         inner
             .session
             .reconcile_lock(&LockReconcile { view: view.into(), own_outgoing: own_outgoing.into(), tip }, &mut OsRng)
@@ -867,18 +1059,16 @@ impl CommonSwapSession {
     }
 
     pub fn mark_sweep_confirmed(&self, tx_hash: String) -> CommonResult<()> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         inner.session.mark_sweep_confirmed(&tx_hash, &mut OsRng).map_err(CommonError::from)
     }
 
     pub fn on_open_failed(&self, kind: CommonEscrowIxKind, custom_code: Option<u32>) -> CommonResult<()> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         let core_kind = EscrowIxKind::try_from(kind)?;
         let state_addr = inner.session.addresses().state;
         let escrow_prog = inner.session.deployment().program_id;
-        let observed = inner.router.exec(move |router, _, _| {
+        let observed = inner.router.exec_high(move |router, _, _| {
             let view =
                 block_on(router.finalized_view_at(&state_addr, &escrow_prog, None)).map_err(CommonError::from)?;
             let state = match view.data.as_deref() {
@@ -897,8 +1087,7 @@ impl CommonSwapSession {
         last_valid_block_height: u64,
         wire: Vec<u8>,
     ) -> CommonResult<()> {
-        let mut inner =
-            self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
+        let mut inner = self.lock_inner()?;
         let core_kind = EscrowIxKind::try_from(kind)?;
         if wire.is_empty() {
             return Err(CommonError::Refused {
@@ -915,6 +1104,30 @@ impl CommonSwapSession {
             });
         }
         let sig: [u8; 64] = parse_hex_n(&sig_hex)?;
+        // P32-F-I-06: decode wire bytes and verify they contain the expected
+        // escrow instruction for this swap's state PDA and carry `sig`.
+        let decoded = decode_transaction(&wire).map_err(CommonError::from)?;
+        if decoded.signatures.first() != Some(&sig) {
+            return Err(CommonError::Refused {
+                message: "mark_signed_external wire bytes do not match sig_hex".into(),
+            });
+        }
+        let escrow_prog = inner.session.deployment().program_id;
+        let state_addr = inner.session.addresses().state;
+        let has_expected_ix = decoded.instructions.iter().any(|ix| {
+            let prog_ok = decoded.static_keys.get(ix.program_id_index as usize) == Some(&escrow_prog);
+            let disc_ok = ix.data.first().and_then(|&d| EscrowIxKind::from_disc(d)) == Some(core_kind);
+            let state_ok =
+                ix.accounts.iter().any(|&a_idx| decoded.static_keys.get(a_idx as usize) == Some(&state_addr));
+            prog_ok && disc_ok && state_ok
+        });
+        if !has_expected_ix {
+            return Err(CommonError::Refused {
+                message: format!(
+                    "mark_signed_external wire bytes do not contain a {core_kind:?} instruction for this swap"
+                ),
+            });
+        }
         inner
             .session
             .mark_signed(core_kind, &sig, last_valid_block_height, &wire, &mut OsRng)
@@ -928,11 +1141,12 @@ impl CommonSwapSession {
         Ok(())
     }
 
+    /// Broadcasts a raw signed transaction via `router.broadcast_all` (all
+    /// safety-route endpoints) at `RouterPriority::High`.
     pub fn broadcast_raw(&self, wire: Vec<u8>) -> CommonResult<Vec<String>> {
-        let inner = self.inner.lock().map_err(|_| CommonError::Other { message: "session lock poisoned".into() })?;
-        inner.router.exec(move |router, _, _| {
+        let inner = self.lock_inner()?;
+        inner.router.exec_high(move |router, _, _| {
             let b = block_on(router.broadcast_all(&wire)).map_err(CommonError::from)?;
-            let _ = Route::Safety;
             Ok(b.acks)
         })
     }

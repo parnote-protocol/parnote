@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Wallet sync state, authenticated prefix application (`P32-C-P1-1`),
-//! durable `BurnedKeys` persistence (`P32-C-P1-2`), and deterministic swap
-//! `KeyIndexAllocator` tracking (`R3-F-P2-04`).
+//! Wallet sync state, staged atomic prefix application (`P32-C-P1-1`,
+//! `P32-F-I-10`), durable `BurnedKeys` persistence (`P32-C-P1-2`), and
+//! durable enforced swap `KeyIndexAllocator` persistence (`P32-F-P2-02`,
+//! `R3-F-P2-04`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -25,6 +26,7 @@ use parnote_sdk_core::{
     },
     swap::wal::Role,
 };
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "witnesscalc")]
 use parnote_sdk_core::prover::witnesscalc::CircomWitnessCalc;
@@ -32,11 +34,12 @@ use parnote_sdk_core::prover::witnesscalc::CircomWitnessCalc;
 use parnote_sdk_core::prover::{Prover, ProverKey};
 
 use crate::{
-    callbacks::HostBurnedKeysStore,
+    callbacks::{HostBurnedKeysStore, HostKeyAllocatorStore},
     error::{CommonError, CommonResult},
     types::{CommonOwnedNote, CommonShieldedBalance},
 };
 
+#[derive(Clone)]
 pub struct TrackedNote {
     pub note: OwnedNote,
     pub safety: NoteSafety,
@@ -96,7 +99,257 @@ impl BurnedKeysBackend {
     }
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> CommonResult<()> {
+/// Persisted snapshot of both Alice and Bob `KeyIndexAllocator` instances plus
+/// pending-allocation / bound-swap ownership maps (`P32-F-P2-02`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedKeyAllocators {
+    pub alice: KeyIndexAllocator,
+    pub bob: KeyIndexAllocator,
+    #[serde(default)]
+    pub alice_pending_alloc: BTreeSet<u32>,
+    #[serde(default)]
+    pub bob_pending_alloc: BTreeSet<u32>,
+    #[serde(default)]
+    pub alice_bound_swaps: BTreeMap<u32, String>,
+    #[serde(default)]
+    pub bob_bound_swaps: BTreeMap<u32, String>,
+}
+
+impl PersistedKeyAllocators {
+    fn role_parts_mut(
+        &mut self,
+        role: Role,
+    ) -> (&mut KeyIndexAllocator, &mut BTreeSet<u32>, &mut BTreeMap<u32, String>) {
+        match role {
+            Role::Alice => (&mut self.alice, &mut self.alice_pending_alloc, &mut self.alice_bound_swaps),
+            _ => (&mut self.bob, &mut self.bob_pending_alloc, &mut self.bob_bound_swaps),
+        }
+    }
+
+    fn role_alloc(&self, role: Role) -> &KeyIndexAllocator {
+        match role {
+            Role::Alice => &self.alice,
+            _ => &self.bob,
+        }
+    }
+}
+
+pub enum KeyAllocatorBackend {
+    File(PathBuf),
+    Store(Arc<dyn HostKeyAllocatorStore>),
+    None,
+}
+
+impl KeyAllocatorBackend {
+    pub fn load(&self) -> CommonResult<PersistedKeyAllocators> {
+        let raw_opt = match self {
+            KeyAllocatorBackend::File(p) => {
+                if !p.exists() {
+                    None
+                } else {
+                    Some(fs::read(p).map_err(|e| CommonError::Config {
+                        message: format!("read key_allocator {}: {e}", p.display()),
+                    })?)
+                }
+            }
+            KeyAllocatorBackend::Store(s) => s.load_key_allocator()?,
+            KeyAllocatorBackend::None => None,
+        };
+        match raw_opt {
+            Some(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes)
+                .map_err(|e| CommonError::Encoding { message: format!("decode key_allocator state: {e}") }),
+            _ => Ok(PersistedKeyAllocators::default()),
+        }
+    }
+
+    pub fn save_atomic(&self, state: &PersistedKeyAllocators) -> CommonResult<()> {
+        let bytes = serde_json::to_vec(state)
+            .map_err(|e| CommonError::Encoding { message: format!("encode key_allocator state: {e}") })?;
+        match self {
+            KeyAllocatorBackend::File(p) => atomic_write_file(p, &bytes),
+            KeyAllocatorBackend::Store(s) => s.save_key_allocator(bytes),
+            KeyAllocatorBackend::None => {
+                #[cfg(not(feature = "devnet"))]
+                {
+                    Err(CommonError::Config {
+                        message: "key_allocator_path or KeyAllocatorStore is required in production builds".into(),
+                    })
+                }
+                #[cfg(feature = "devnet")]
+                {
+                    let _ = bytes;
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Durable, staged-commit manager for Alice and Bob `KeyIndexAllocator`
+/// instances (`P32-F-P2-02`, lifting Phase 3.1 `C2`).
+pub struct KeyAllocatorManager {
+    state: PersistedKeyAllocators,
+    backend: KeyAllocatorBackend,
+}
+
+impl KeyAllocatorManager {
+    pub fn new(
+        key_allocator_path: Option<&str>,
+        key_allocator_store: Option<Arc<dyn HostKeyAllocatorStore>>,
+    ) -> CommonResult<Self> {
+        if key_allocator_path.is_some() && key_allocator_store.is_some() {
+            return Err(CommonError::Config {
+                message: "provide either key_allocator_path or key_allocator_store, not both".into(),
+            });
+        }
+        let backend = match (key_allocator_path, key_allocator_store) {
+            (Some(p), None) => KeyAllocatorBackend::File(PathBuf::from(p)),
+            (None, Some(s)) => KeyAllocatorBackend::Store(s),
+            (None, None) => {
+                #[cfg(not(feature = "devnet"))]
+                {
+                    return Err(CommonError::Config {
+                        message: "key_allocator_path or KeyAllocatorStore is required in production builds".into(),
+                    });
+                }
+                #[cfg(feature = "devnet")]
+                {
+                    KeyAllocatorBackend::None
+                }
+            }
+            (Some(_), Some(_)) => unreachable!(),
+        };
+        let state = backend.load()?;
+        Ok(KeyAllocatorManager { state, backend })
+    }
+
+    /// Allocates and durably persists the next deterministic swap `key_index`.
+    pub fn allocate(&mut self, role: Role) -> CommonResult<u32> {
+        let mut staged = self.state.clone();
+        let (alloc, pending, _) = staged.role_parts_mut(role);
+        let idx = alloc.allocate().map_err(CommonError::from)?;
+        pending.insert(idx);
+        self.backend.save_atomic(&staged)?;
+        self.state = staged;
+        Ok(idx)
+    }
+
+    /// Enforces allocator reservation when opening a new swap session:
+    /// - If `key_index` was previously returned by [`Self::allocate`] and not yet
+    ///   bound to any swap, binds it to `swap_id_hex`.
+    /// - Otherwise calls `KeyIndexAllocator::reserve_explicit(key_index)` (which
+    ///   rejects in-use, evidenced, or out-of-gap-window indices) and binds it.
+    ///
+    /// Persists atomically before committing in memory.
+    pub fn bind_or_reserve_for_open(&mut self, role: Role, key_index: u32, swap_id_hex: &str) -> CommonResult<()> {
+        let mut staged = self.state.clone();
+        let (alloc, pending, bound) = staged.role_parts_mut(role);
+        if pending.remove(&key_index) {
+            if alloc.evidenced().contains(&key_index) {
+                return Err(CommonError::Refused {
+                    message: format!("key index {key_index} already has on-chain evidence and cannot be reused"),
+                });
+            }
+            if let Some(prev) = bound.get(&key_index) {
+                return Err(CommonError::Refused {
+                    message: format!("key index {key_index} is already bound to swap {prev}"),
+                });
+            }
+            bound.insert(key_index, swap_id_hex.to_string());
+        } else {
+            alloc.reserve_explicit(key_index).map_err(CommonError::from)?;
+            bound.insert(key_index, swap_id_hex.to_string());
+        }
+        self.backend.save_atomic(&staged)?;
+        self.state = staged;
+        Ok(())
+    }
+
+    /// Re-reserves or validates `key_index` when resuming an existing swap WAL.
+    pub fn reserve_for_resume(&mut self, role: Role, key_index: u32, swap_id_hex: &str) -> CommonResult<()> {
+        let mut staged = self.state.clone();
+        let (alloc, pending, bound) = staged.role_parts_mut(role);
+        if let Some(existing) = bound.get(&key_index)
+            && existing != swap_id_hex
+        {
+            return Err(CommonError::Refused {
+                message: format!("key index {key_index} is bound to another swap ({existing})"),
+            });
+        }
+        let mut changed = false;
+        if alloc.evidenced().contains(&key_index) {
+            if bound.get(&key_index).map(String::as_str) != Some(swap_id_hex) {
+                bound.insert(key_index, swap_id_hex.to_string());
+                changed = true;
+            }
+        } else if bound.get(&key_index).map(String::as_str) == Some(swap_id_hex) && alloc.in_use().contains(&key_index)
+        {
+            // Already reserved and bound to this exact swap.
+        } else if pending.remove(&key_index) {
+            bound.insert(key_index, swap_id_hex.to_string());
+            changed = true;
+        } else {
+            alloc.reserve_explicit(key_index).map_err(CommonError::from)?;
+            bound.insert(key_index, swap_id_hex.to_string());
+            changed = true;
+        }
+        if changed {
+            self.backend.save_atomic(&staged)?;
+            self.state = staged;
+        }
+        Ok(())
+    }
+
+    /// Marks an abandoned swap `key_index` reusable and persists atomically.
+    pub fn mark_abandoned(&mut self, role: Role, key_index: u32) -> CommonResult<()> {
+        let mut staged = self.state.clone();
+        let (alloc, pending, bound) = staged.role_parts_mut(role);
+        pending.remove(&key_index);
+        if !alloc.evidenced().contains(&key_index) {
+            bound.remove(&key_index);
+        }
+        alloc.mark_abandoned(key_index);
+        self.backend.save_atomic(&staged)?;
+        self.state = staged;
+        Ok(())
+    }
+
+    /// Records confirmed on-chain evidence for `key_index` and persists atomically.
+    pub fn record_on_chain_evidence(&mut self, role: Role, key_index: u32) -> CommonResult<()> {
+        if self.state.role_alloc(role).evidenced().contains(&key_index) {
+            return Ok(());
+        }
+        let mut staged = self.state.clone();
+        let (alloc, pending, _) = staged.role_parts_mut(role);
+        pending.remove(&key_index);
+        alloc.record_on_chain_evidence(key_index);
+        self.backend.save_atomic(&staged)?;
+        self.state = staged;
+        Ok(())
+    }
+
+    /// Records confirmed on-chain evidence for a batch of `(role, key_index)`
+    /// entries with one atomic write.
+    pub fn record_on_chain_evidence_batch(&mut self, items: &[(Role, u32)]) -> CommonResult<()> {
+        let mut staged = self.state.clone();
+        let mut changed = false;
+        for &(role, idx) in items {
+            let (alloc, pending, _) = staged.role_parts_mut(role);
+            if !alloc.evidenced().contains(&idx) {
+                pending.remove(&idx);
+                alloc.record_on_chain_evidence(idx);
+                changed = true;
+            }
+        }
+        if changed {
+            self.backend.save_atomic(&staged)?;
+            self.state = staged;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> CommonResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -135,8 +388,6 @@ pub struct WalletState {
     pub notes: Vec<TrackedNote>,
     pub spent_nfs: BTreeSet<[u8; 32]>,
     pub highest_used_key: u32,
-    pub alice_key_alloc: KeyIndexAllocator,
-    pub bob_key_alloc: KeyIndexAllocator,
     #[cfg(feature = "prover")]
     pub prover: Option<Prover>,
     #[cfg(feature = "witnesscalc")]
@@ -170,8 +421,6 @@ impl WalletState {
             notes: Vec::new(),
             spent_nfs: BTreeSet::new(),
             highest_used_key: 0,
-            alice_key_alloc: KeyIndexAllocator::with_default_gap(),
-            bob_key_alloc: KeyIndexAllocator::with_default_gap(),
             #[cfg(feature = "prover")]
             prover: None,
             #[cfg(feature = "witnesscalc")]
@@ -179,20 +428,16 @@ impl WalletState {
         })
     }
 
-    pub fn key_alloc_mut(&mut self, role: Role) -> &mut KeyIndexAllocator {
-        match role {
-            Role::Alice => &mut self.alice_key_alloc,
-            _ => &mut self.bob_key_alloc,
-        }
-    }
-
-    /// Applies ONLY the quorum-authenticated records (`P32-C-P1-1`):
+    /// Applies ONLY the quorum-authenticated records (`P32-C-P1-1`), staging
+    /// all mutations into clones and committing atomically on success
+    /// (`P32-F-I-10`) so a mid-batch error never leaves partially-applied state:
     /// - On `Verified::Head`: applies all `recs` and advances `self.head = new_head`.
     /// - On `Verified::Prefix(p)`: slices `&recs[..p]` (0 records when `p == 0`),
     ///   recomputes `auth_head` from `start_head`, and never applies unverified
     ///   suffix records `recs[p..]`.
     ///
-    /// Updates `last_synced_signature` from the last applied authenticated record.
+    /// Caches derived pool owner keys across the batch and updates
+    /// `last_synced_signature` from the last applied authenticated record.
     pub fn apply_authenticated_records(
         &mut self,
         root: &WalletRoot,
@@ -223,30 +468,48 @@ impl WalletState {
             return Ok((0, 0, 0));
         }
 
+        // P32-F-I-10: stage all mutations into clones and commit only if the
+        // entire authenticated batch succeeds.
+        let mut staged_tree = self.tree.clone();
+        let mut staged_spent_nfs = self.spent_nfs.clone();
+        let mut staged_notes = self.notes.clone();
+        let mut staged_records = self.records.clone();
+        let mut staged_highest_key = self.highest_used_key;
+
         let mut new_notes = 0u64;
         let mut burned_found = 0u64;
         let accounts: Vec<u32> = if view_accounts.is_empty() { vec![0] } else { view_accounts.to_vec() };
         let secrets: Vec<_> = accounts.iter().map(|&a| root.note_view_secret_for(a)).collect();
 
+        // Cache derived (key_index, owner_pk) pairs across the batch, extending
+        // only when `staged_highest_key` advances.
+        let mut owner_keys: Vec<(u32, [u8; 32])> = Vec::new();
+        let ensure_owner_keys = |limit: u32, cache: &mut Vec<(u32, [u8; 32])>| -> CommonResult<()> {
+            let start_j = cache.len() as u32;
+            for j in start_j..=limit {
+                let sk = root.pool_sk(j).map_err(CommonError::from)?;
+                let pk = owner_pk(&sk).map_err(CommonError::from)?;
+                cache.push((j, pk));
+            }
+            Ok(())
+        };
+
         for r in auth_recs {
-            self.spent_nfs.insert(r.nf_0);
-            self.spent_nfs.insert(r.nf_1);
+            staged_spent_nfs.insert(r.nf_0);
+            staged_spent_nfs.insert(r.nf_1);
             if r.inserted {
-                let (leaf_idx, _new_root) = self.tree.insert_pair(r.cm_0, r.cm_1).map_err(CommonError::from)?;
-                let scan_limit = self.highest_used_key.saturating_add(DEFAULT_GAP_LIMIT);
-                let mut owner_keys = Vec::with_capacity(scan_limit as usize + 1);
-                for j in 0..=scan_limit {
-                    let sk = root.pool_sk(j).map_err(CommonError::from)?;
-                    let pk = owner_pk(&sk).map_err(CommonError::from)?;
-                    owner_keys.push((j, pk));
-                }
+                let (leaf_idx, _new_root) = staged_tree.insert_pair(r.cm_0, r.cm_1).map_err(CommonError::from)?;
+                let scan_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT);
+                ensure_owner_keys(scan_limit, &mut owner_keys)?;
                 for (slot_off, (cm, ct)) in [(0u64, (&r.cm_0, &r.ct_0)), (1u64, (&r.cm_1, &r.ct_1))] {
                     for sec in &secrets {
                         if let Some(scanned) =
                             scan_output_checked(sec, &owner_keys, cm, ct, leaf_idx + slot_off, &self.burned)
                         {
-                            if scanned.note.key_index >= self.highest_used_key {
-                                self.highest_used_key = scanned.note.key_index.saturating_add(1);
+                            if scanned.note.key_index >= staged_highest_key {
+                                staged_highest_key = scanned.note.key_index.saturating_add(1);
+                                let next_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT);
+                                ensure_owner_keys(next_limit, &mut owner_keys)?;
                             }
                             let sk = root.pool_sk(scanned.note.key_index).map_err(CommonError::from)?;
                             let nf = real_nullifier(&sk, &scanned.note.cm, scanned.note.leaf_index)
@@ -255,14 +518,25 @@ impl WalletState {
                                 NoteSafety::Credited => new_notes += 1,
                                 _ => burned_found += 1,
                             }
-                            self.notes.push(TrackedNote { note: scanned.note, safety: scanned.safety, nullifier: nf });
+                            staged_notes.push(TrackedNote {
+                                note: scanned.note,
+                                safety: scanned.safety,
+                                nullifier: nf,
+                            });
                             break;
                         }
                     }
                 }
             }
-            self.records.push(r.clone());
+            staged_records.push(r.clone());
         }
+
+        // Commit staged state atomically.
+        self.tree = staged_tree;
+        self.spent_nfs = staged_spent_nfs;
+        self.notes = staged_notes;
+        self.records = staged_records;
+        self.highest_used_key = staged_highest_key;
         if let Some(last) = auth_recs.last() {
             self.last_synced_signature = Some(last.signature);
         }

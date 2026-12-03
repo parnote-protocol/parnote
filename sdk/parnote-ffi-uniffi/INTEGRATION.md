@@ -1,6 +1,6 @@
 # Parnote Android (Kotlin/Java) and iOS (Swift) Integration Guide
 
-`parnote-ffi-uniffi` exposes `parnote-ffi-common` and `parnote-sdk-core` (`MIT OR Apache-2.0`) through UniFFI with zero duplicated protocol logic. Every cryptographic check, quorum rule, pin verification, encrypted WAL invariant, and swap state transition executes inside `parnote-sdk-core`.
+`parnote-ffi-uniffi` exposes `parnote-ffi-common` and `parnote-sdk-core` (`MIT OR Apache-2.0`, with Mozilla `uniffi*` crates linked under `MPL-2.0`; see `LICENSING.md`) through UniFFI with zero duplicated protocol logic. Every cryptographic check, quorum rule, pin verification, encrypted WAL invariant, and swap state transition executes inside `parnote-sdk-core`.
 
 ## 1. Building `libparnote_ffi_uniffi.so` and Bindings
 
@@ -31,20 +31,26 @@ cargo run -p parnote-ffi-uniffi --features cli --bin uniffi-bindgen -- \
   --language swift --out-dir target/bindings/swift
 ```
 
-Place `libparnote_ffi_uniffi.so` under `app/src/main/jniLibs/arm64-v8a/` and copy the generated `parnote_ffi_uniffi.kt` into your Kotlin source tree (with `net.java.dev.jna:jna:5.14.0@aar`).
+Place `libparnote_ffi_uniffi.so` under `app/src/main/jniLibs/arm64-v8a/` and copy the generated `parnote_ffi_uniffi.kt` into your Kotlin source tree (with `net.java.dev.jna:jna:5.14.0@aar`). Note that default builds omit `witnesscalc` (so `buildTransactDeposit`, `buildTransactTransfer`, and `buildTransactWithdraw` return `ParnoteError.Prover` unless compiled with `--features witnesscalc`).
 
 ## 2. Wiring the 7 `CryptoNoteChainWalletCallback` Methods (Kotlin)
 
 An Android wallet backed by a native `wallet2` JNI wrapper only needs to implement the 7 methods of `CryptoNoteChainWalletCallback` (plus optional `CryptoNoteChainWalletTwoPhaseCallback` for two-phase `get_tx_metadata` / `relay_tx` locks and `R3-C-I-1` recovery).
 
-Do **not** reimplement `ESCROW_ED25519.md` Section 9.5 or Section 10.2 lock validation in Kotlin or Swift. Instead, validate the split address with `checkSplitAddress(...)` and delegate full lock verification (including `req.boundTxHash` / `req.boundOutputKey`, dual-daemon `as_json` checks, and `R3-F-P2-03` RingCT v2 encrypted wire amount decryption) directly to `evaluateLockVerdict(...)`:
+Do **not** reimplement `ESCROW_ED25519.md` Section 9.5 or Section 10.2 lock validation in Kotlin or Swift. Validate the split address with `checkSplitAddress(...)` and delegate lock verification to `evaluateLockVerdictDual(...)` using **two independently operated target-chain daemons** (cross-checking `/get_transactions` and `get_block_header_by_height` for identical tx facts, non-orphan matching block hashes, confirmation/depth skew `<= 5`, conservative minimum confirmations, `boundTxHash` / `boundOutputKey`, and a RingCT v2 `rct_signatures.ecdhInfo` wire consistency check alongside the normative trusted-daemon / dual-daemon verification).
+
+Only call single-daemon `evaluateLockVerdict(...)` when the wallet syncs exclusively from a single trusted user-operated local daemon (never for untrusted remote mobile nodes):
 
 ```kotlin
 import uniffi.parnote_ffi_uniffi.*
 
-class NativeWallet2Adapter(private val w2: Wallet2Jni) : CryptoNoteChainWalletCallback {
-    override fun getChainTip(): ULong = w2.daemonHeight().toULong()
-    override fun isChainPaused(): Boolean = w2.isConversionOrDaemonPaused()
+class NativeWallet2Adapter(
+    private val w2: Wallet2Jni,
+    private val daemonA: DaemonHttpClient,
+    private val daemonB: DaemonHttpClient,
+) : CryptoNoteChainWalletCallback {
+    override fun getChainTip(): ULong = minOf(daemonA.height(), daemonB.height()).toULong()
+    override fun isChainPaused(): Boolean = daemonA.isPaused() || daemonB.isPaused()
     override fun getReceiveAddress(): String = w2.primaryAddress()
     override fun estimateFee(amount: ULong): ULong = w2.estimateFee(amount.toLong()).toULong()
     override fun sendToSplitAddress(split: FfiSplitAddress, amount: ULong) =
@@ -54,14 +60,23 @@ class NativeWallet2Adapter(private val w2: Wallet2Jni) : CryptoNoteChainWalletCa
         // Section 9.5: verify (S, V) matches viewKeyHex before scanning.
         checkSplitAddress(req.split, req.viewKeyHex, spendKeyHex = null)
         // Fetch incoming transfers from the view wallet (synced against a trusted
-        // user-operated daemon) and matching raw daemon transactions (`as_json`).
+        // daemon) and raw /get_transactions + get_block_header_by_height JSON
+        // from TWO independent daemons.
         val incomingJson = w2.incomingTransfersJson(req.split.address, req.viewKeyHex, req.zephHeightHint.toLong())
-        val daemonTxsJson = w2.daemonTransactionsJson(incomingJson)
-        // Section 10.2 + R3-F-P2-03: delegate lock predicate, boundTxHash /
-        // boundOutputKey binding, and RingCT v2 amount decryption to parnote-sdk-core.
-        return evaluateLockVerdict(
+        val txHashes = extractTxHashes(incomingJson)
+        val txsRespA = daemonA.getTransactionsJson(txHashes, decodeAsJson = true)
+        val txsRespB = daemonB.getTransactionsJson(txHashes, decodeAsJson = true)
+        val minedHeights = extractMinedHeights(txsRespA)
+        val headersA = daemonA.getBlockHeadersByHeightJsonArray(minedHeights)
+        val headersB = daemonB.getBlockHeadersByHeightJsonArray(minedHeights)
+        // Section 10.2 + P32-F-P1-01 dual-daemon verification + R3-F-P2-03
+        // RingCT v2 ecdhInfo wire consistency check inside parnote-sdk-core.
+        return evaluateLockVerdictDual(
             incomingTransfersJson = incomingJson,
-            daemonTxsJson = daemonTxsJson,
+            daemonATxsResponseJson = txsRespA,
+            daemonBTxsResponseJson = txsRespB,
+            daemonABlockHeadersJson = headersA,
+            daemonBBlockHeadersJson = headersB,
             split = req.split,
             viewKeyHex = req.viewKeyHex,
             assetType = req.assetType,
@@ -82,32 +97,51 @@ class NativeWallet2Adapter(private val w2: Wallet2Jni) : CryptoNoteChainWalletCa
 }
 ```
 
-**Callback Non-Reentrancy Rule:** Host callbacks (`CryptoNoteChainWalletCallback`, `WalHeadStore`, `BurnedKeysStore`, `FeePayerCallback`, `HttpTransportCallback`, `MonotonicClockCallback`) may safely read cached session metadata (`session.swapIdHex()`, `session.stateAddress()`, `session.vaultAddress()`, `session.deployerFeeBps()`), but **must never** call back into `ParnoteClient` router methods (`syncWallet`, `routerStats`, `publicSolBalance`, etc.) or `session.step()` re-entrantly. Re-entrant router calls fail fast with `ParnoteError.Refused`.
+**Callback Non-Reentrancy Rule:** Host callbacks (`CryptoNoteChainWalletCallback`, `WalHeadStore`, `BurnedKeysStore`, `KeyAllocatorStore`, `FeePayerCallback`, `HttpTransportCallback`, `MonotonicClockCallback`) may safely read cached session metadata (`session.swapIdHex()`, `session.stateAddress()`, `session.vaultAddress()`, `session.deployerFeeBps()`), but **must never** call back into `ParnoteClient` router methods (`syncWallet`, `routerStats`, `publicSolBalance`, etc.) or non-cached `ParnoteSwapSession` methods (`step`, `isRecovered`, `hasFullTerms`, etc.) re-entrantly. Re-entrant calls fail fast with `ParnoteError.Refused`. Unexpected foreign exceptions thrown by callbacks are converted to `ParnoteError.Other` and do not poison the session mutex.
 
-## 3. Separated WAL `.head` and Durable `BurnedKeys` Storage
+**Custom `HttpTransportCallback` Security Duties:** When `httpTransport = null`, the SDK uses its built-in pure-Rust `ureq` + `rustls` (`ring`) transport enforcing `.redirects(0)`, public-IP DNS-rebinding checks (blocking private IPv4/IPv6, NAT64, 6to4, IPv4-mapped/compatible), strict timeouts, and a 32 MiB body cap. If you supply a custom `HttpTransportCallback`, your host implementation is responsible for enforcing TLS certificate validation, disabling HTTP redirects, blocking non-public IP addresses on DNS resolution (unless `allowPrivateUrls = true`), enforcing request timeouts, and capping response body sizes.
+
+**`FeePayerCallback` Trust Boundary:** `FeePayerCallback.signFeePayer` receives the full transaction message, which for `claim(s_b)` and `refund(s_a)` contains the revealed swap secret scalar after `SECRET_BROADCAST` is durable. Any `FeePayerCallback` MUST be user-controlled (for example, a separate user-owned funded Solana keypair or hardware signer), never an untrusted third-party remote relayer.
+
+## 3. Separated WAL `.head`, Durable `BurnedKeys`, and Persistent `KeyIndexAllocator`
 
 In production builds (`not(feature = "devnet")`):
 
-1. **WAL Anti-Rollback Head (`headPath` vs `headStore`):** `walPath` is mandatory, and you must supply **either** `headPath` (for example under `context.noBackupFilesDir`) **or** `headStore` (Android Keystore / `EncryptedSharedPreferences` / iOS Keychain excluded from backups), **never both**. Passing both is rejected with `ParnoteError.Config` so `headPath` is never silently left unwritten.
-2. **Durable `BurnedKeys` (`burnedKeysPath` vs `burnedKeysStore`):** Configure either `FfiClientConfig.burnedKeysPath` (file path) or pass a `BurnedKeysStore` callback to `ParnoteClient.newMainnet(...)` (never both). Generating an Origin Receipt atomically persists `BurnedKeys` before returning and fails closed in production if no durable store is configured.
+1. **WAL Anti-Rollback Head (`headPath` vs `headStore`):** Store WAL files under `context.noBackupFilesDir` (never under cloud-backed `context.filesDir`), and supply **either** a separate `headPath` **or** `headStore` (Android Keystore / `EncryptedSharedPreferences` / iOS Keychain excluded from backups), **never both**. Passing both is rejected with `ParnoteError.Config` so `headPath` is never silently left unwritten.
+2. **Durable `BurnedKeys` (`burnedKeysPath` vs `burnedKeysStore`):** Configure either `FfiClientConfig.burnedKeysPath` (under `noBackupFilesDir`) or pass a `BurnedKeysStore` callback to `ParnoteClient.newMainnet(...)` (never both). Generating an Origin Receipt runs a fresh `Verified::Head` tail sync and atomically persists `BurnedKeys` before returning, failing closed in production if no durable store is configured.
+3. **Durable `KeyIndexAllocator` (`keyAllocatorPath` vs `keyAllocatorStore`):** Configure either `FfiClientConfig.keyAllocatorPath` (under `noBackupFilesDir`) or pass a `KeyAllocatorStore` callback (never both; mandatory in production). The SDK persists Alice and Bob swap key allocations atomically across restarts, enforces allocator reservations in `openSwapSession` / `resumeSwapSession`, and automatically records on-chain evidence during `step()` whenever the quorum observes the swap account.
 
 ```kotlin
 class KeystoreHeadStore(private val prefs: SharedPreferences) : WalHeadStore {
     override fun readHead(swapIdHex: String): ByteArray? =
         prefs.getString("wal_head_$swapIdHex", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
+
     override fun writeHead(swapIdHex: String, head: ByteArray) {
-        prefs.edit().putString("wal_head_$swapIdHex", Base64.encodeToString(head, Base64.NO_WRAP)).commit()
+        val ok = prefs.edit()
+            .putString("wal_head_$swapIdHex", Base64.encodeToString(head, Base64.NO_WRAP))
+            .commit()
+        if (!ok) {
+            throw ParnoteException.Wal("failed to commit WAL head to SharedPreferences")
+        }
+    }
+
+    override fun deleteHead(swapIdHex: String) {
+        val ok = prefs.edit().remove("wal_head_$swapIdHex").commit()
+        if (!ok) {
+            throw ParnoteException.Wal("failed to delete WAL head from SharedPreferences")
+        }
     }
 }
 ```
 
-## 4. End-to-End Swap Loop, Shielded Isolation, and `NeedsUser` Prompting
+## 4. End-to-End Swap Loop, Agreed-Terms Binding, and Error Handling
 
-Configure at least two distinct quorum operators (supporting optional `Authorization: Bearer` tokens for scoped gateways). For shielded swaps (`opening = FfiOpeningKind.CREATE_SWAP_SHIELDED` or `settleShielded = true`), `forbidMainAccountLinkage` defaults to `true`: the SDK pays fees from `bob_claim_auth` / `alice_refund_auth` when funded or delegates to an optional `FeePayerCallback`, and never falls back to `solana_main_account`.
+Configure at least two distinct quorum operators (supporting optional `Authorization: Bearer` tokens for scoped gateways). For shielded swaps (`opening = FfiOpeningKind.CREATE_SWAP_SHIELDED` or `settleShielded = true`), `forbidMainAccountLinkage` defaults to `true`: the SDK pays fees from `bob_claim_auth` / `alice_refund_auth` when funded or delegates to an optional user-controlled `FeePayerCallback`, and never falls back to `solana_main_account`.
 
 Note that `probeWssSubscription(...)` only probes whether a pure-Rust TLS WebSocket handshake succeeds; it does **not** hold a live push stream, so hosts must continue polling on a timer.
 
 ```kotlin
+val noBackupDir = context.noBackupFilesDir.absolutePath
 val config = FfiClientConfig(
     endpoints = listOf(
         FfiEndpointConfig("https://sol-dev.parnote.org", "wss://sol-dev.parnote.org", "parnote-dev", listOf("quorum", "bulk", "gpa", "wss"), 20u, null, null, bearerToken = devnetToken),
@@ -115,29 +149,57 @@ val config = FfiClientConfig(
     ),
     registryUrl = null, registrySignerPubkey = null, safetyAllowRegistry = false,
     allowPrivateUrls = false, httpTimeoutMs = 15_000uL, rentTtlMs = 600_000uL, maxCacheEntries = 4096u,
-    burnedKeysPath = "${context.filesDir}/burned_keys.bin",
+    burnedKeysPath = "$noBackupDir/burned_keys.bin",
+    keyAllocatorPath = "$noBackupDir/key_allocator.json",
 )
 // Production builds use ParnoteClient.newMainnet(...); Devnet soak builds enable feature `devnet`.
-val client = ParnoteClient.newDevnet(mnemonic, "", null, config, devnetPins, null, null, burnedKeysStore = null)
+val client = ParnoteClient.newDevnet(
+    mnemonic, "", null, config, devnetPins,
+    clock = null, httpTransport = null, burnedKeysStore = null, keyAllocatorStore = null,
+)
 val fee = client.deployerFeeDisclosure(terms.payoutAmount) // Display DEPLOYER_FEE_BPS before signing.
 val keyIndex = client.allocateSwapKeyIndex(FfiRole.BOB)
+// Mandatory pre-signing validation: verifies profile floors, own keys, and
+// counterparty PoK proofs using router quorum clocks, returning a signed token
+// required by openSwapSession(...).
+val checkedToken = client.checkAgreedTerms(
+    ownRole = FfiRole.BOB,
+    terms = terms,
+    counterpartyPoks = counterpartyPoks,
+    t0Profile = FfiT0Profile.STANDARD,
+    targetTip = walletAdapter.getChainTip(),
+)
 val session = client.openSwapSession(
     FfiCreateSwapParams(
         role = FfiRole.BOB, terms = terms, keyIndex = keyIndex, opening = null,
         t0Profile = FfiT0Profile.STANDARD, targetDestination = walletAdapter.getReceiveAddress(),
         settleDestination = client.walletPublicSolanaAddress(),
-        walPath = "${context.filesDir}/swap_${swapId}.wal",
+        walPath = "$noBackupDir/swap_${swapId}.wal",
         headPath = null, // Supply EITHER headStore OR headPath, never both.
         settleShielded = false,
         forbidMainAccountLinkage = null,
+        checkedTermsToken = checkedToken,
     ),
     headStore = KeystoreHeadStore(encryptedPrefs),
     feePayer = null,
 )
 while (true) {
-    val step = session.step(walletAdapter, twoPhase = null)
+    val step = try {
+        session.step(walletAdapter, twoPhase = null)
+    } catch (e: ParnoteException) {
+        // Transient RPC/wallet callback errors leave the session intact; log
+        // and retry after backoff. Only if a fatal WAL error occurs should the
+        // host drop `session` and reopen via `resumeSwapSession(...)`.
+        logTransientSwapError(e)
+        delay(4_000)
+        continue
+    }
     when (val action = step.action) {
-        is FfiSwapAction.Done -> break
+        is FfiSwapAction.Done -> {
+            // Note: on `BobNeverLocked`, only treat as final after confirming a
+            // healthy target-chain lock check observed no outgoing lock.
+            break
+        }
         is FfiSwapAction.NeedsUser -> {
             // NEVER auto-confirm NeedsUser! Pause the loop, show action.reason
             // alongside device UTC and cluster RPC timestamps, and only call
@@ -154,9 +216,12 @@ while (true) {
 }
 ```
 
-## 5. iOS (Swift) Boot-Time Monotonic Clock
+## 5. Android and iOS (Swift) Sleep-Inclusive Monotonic Clock
 
-`ParnoteClient` creates one persistent `SharedFfiClock` for the entire lifetime of the client and shares it across the router and every swap session. On iOS and macOS, pass a `MonotonicClockCallback` backed by `CLOCK_UPTIME_RAW` (or `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)`) to `ParnoteClient.newMainnet(...)` / `newDevnet(...)` so timers keep advancing across device sleep.
+`ParnoteClient` creates one persistent `SharedFfiClock` for the entire lifetime of the client and shares it across the router and every swap session.
+
+- **Linux / Android (`clock = null`):** `SharedFfiClock` automatically combines `Instant::elapsed()` with Linux/Android `/proc/uptime` boot time (`CLOCK_BOOTTIME`), so monotonic timers keep advancing during Android Doze / kernel suspend.
+- **iOS / macOS:** Pass a fallible `MonotonicClockCallback` backed by **`clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)`** or **`mach_continuous_time()`** so monotonic timers keep advancing across iOS device sleep. **NEVER** use `CLOCK_UPTIME_RAW` (or `mach_absolute_time()`), because `CLOCK_UPTIME_RAW` pauses while the device is asleep and can delay Alice's automatic `Ready` refund timer until past `t2 - 900`.
 
 ## 6. Seed-Only Recovery (`R3-C-I-1` Bob Helper)
 
@@ -193,12 +258,12 @@ for (swap in found) {
 
 ## 7. Single-Seed Backup and Recovery Export (ADR-004)
 
-An Android Zephyr wallet backed by `wallet2` can derive a full deterministic Parnote and Solana wallet from its canonical 32-byte private spend key (`spendKey32`), so users only need to back up their existing Zephyr seed (whether 25-word CryptoNote or 16-word Polyseed):
+An Android Zephyr wallet backed by `wallet2` can derive a full deterministic Parnote and Solana wallet from its canonical 32-byte private spend key (`spendKey32`, which must be a canonical non-zero Ed25519 scalar `< L` for `"ZPH"` and `"XMR"`), so users only need to back up their existing Zephyr seed (whether 25-word CryptoNote or 16-word Polyseed):
 
 ```kotlin
 import uniffi.parnote_ffi_uniffi.*
 
-// Derive the one-way 24-word English BIP-39 mnemonic from wallet2's 32-byte private spend key.
+// Derive the one-way 24-word English BIP-39 mnemonic from wallet2's canonical 32-byte private spend key.
 val spendKey32: ByteArray = w2.secretSpendKeyBytes()
 val parnoteMnemonic: String = try {
     deriveParnoteMnemonicFromExternal(chainTag = "ZPH", externalSecret32 = spendKey32)
@@ -216,6 +281,7 @@ val client = ParnoteClient.newMainnet(
     clock = null,
     httpTransport = null,
     burnedKeysStore = null,
+    keyAllocatorStore = null,
 )
 ```
 

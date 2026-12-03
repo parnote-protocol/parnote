@@ -209,6 +209,7 @@ pub struct FfiClientConfig {
     pub rent_ttl_ms: u64,
     pub max_cache_entries: u32,
     pub burned_keys_path: Option<String>,
+    pub key_allocator_path: Option<String>,
 }
 
 impl From<FfiClientConfig> for CommonClientConfig {
@@ -223,6 +224,7 @@ impl From<FfiClientConfig> for CommonClientConfig {
             rent_ttl_ms: c.rent_ttl_ms,
             max_cache_entries: c.max_cache_entries,
             burned_keys_path: c.burned_keys_path,
+            key_allocator_path: c.key_allocator_path,
         }
     }
 }
@@ -304,6 +306,15 @@ impl From<FfiT0Profile> for CommonT0Profile {
         match p {
             FfiT0Profile::Standard => CommonT0Profile::Standard,
             FfiT0Profile::MakerBobForSolTaker => CommonT0Profile::MakerBobForSolTaker,
+        }
+    }
+}
+
+impl From<CommonT0Profile> for FfiT0Profile {
+    fn from(p: CommonT0Profile) -> Self {
+        match p {
+            CommonT0Profile::Standard => FfiT0Profile::Standard,
+            CommonT0Profile::MakerBobForSolTaker => FfiT0Profile::MakerBobForSolTaker,
         }
     }
 }
@@ -1274,6 +1285,36 @@ impl From<FfiUserConfirmation> for CommonUserConfirmation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCheckedTermsToken {
+    pub terms_hash_hex: String,
+    pub role: FfiRole,
+    pub t0_profile: FfiT0Profile,
+    pub signature_hex: String,
+}
+
+impl From<CommonCheckedTermsToken> for FfiCheckedTermsToken {
+    fn from(t: CommonCheckedTermsToken) -> Self {
+        FfiCheckedTermsToken {
+            terms_hash_hex: t.terms_hash_hex,
+            role: t.role.into(),
+            t0_profile: t.t0_profile.into(),
+            signature_hex: t.signature_hex,
+        }
+    }
+}
+
+impl From<FfiCheckedTermsToken> for CommonCheckedTermsToken {
+    fn from(t: FfiCheckedTermsToken) -> Self {
+        CommonCheckedTermsToken {
+            terms_hash_hex: t.terms_hash_hex,
+            role: t.role.into(),
+            t0_profile: t.t0_profile.into(),
+            signature_hex: t.signature_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiCreateSwapParams {
     pub role: FfiRole,
     pub terms: FfiSwapTerms,
@@ -1286,6 +1327,7 @@ pub struct FfiCreateSwapParams {
     pub head_path: Option<String>,
     pub settle_shielded: bool,
     pub forbid_main_account_linkage: Option<bool>,
+    pub checked_terms_token: FfiCheckedTermsToken,
 }
 
 impl From<FfiCreateSwapParams> for CommonCreateSwapParams {
@@ -1302,6 +1344,7 @@ impl From<FfiCreateSwapParams> for CommonCreateSwapParams {
             head_path: p.head_path,
             settle_shielded: p.settle_shielded,
             forbid_main_account_linkage: p.forbid_main_account_linkage,
+            checked_terms_token: p.checked_terms_token.into(),
         }
     }
 }
@@ -1468,9 +1511,6 @@ impl From<CommonPreparedStep> for FfiPreparedStep {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiCosignRequest {
     pub message_bytes: Vec<u8>,
-    pub own_blockhash_b58: String,
-    pub now_lo: i64,
-    pub now_hi: i64,
     pub max_fee_lamports: u64,
     pub conflicting_self_spend_confirmations: Option<u64>,
 }
@@ -1479,9 +1519,6 @@ impl From<FfiCosignRequest> for CommonCosignRequest {
     fn from(r: FfiCosignRequest) -> Self {
         CommonCosignRequest {
             message_bytes: r.message_bytes,
-            own_blockhash_b58: r.own_blockhash_b58,
-            now_lo: r.now_lo,
-            now_hi: r.now_hi,
             max_fee_lamports: r.max_fee_lamports,
             conflicting_self_spend_confirmations: r.conflicting_self_spend_confirmations,
         }

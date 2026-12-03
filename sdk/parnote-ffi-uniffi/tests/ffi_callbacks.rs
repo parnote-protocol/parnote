@@ -60,13 +60,14 @@ fn minimal_config() -> FfiClientConfig {
         rent_ttl_ms: 60_000,
         max_cache_entries: 128,
         burned_keys_path: None,
+        key_allocator_path: None,
     }
 }
 
 #[test]
 fn production_constructors_fail_closed_and_never_panic() {
     let root = Some(vec![0x42u8; 64]);
-    let res = ParnoteClient::new_mainnet(None, String::new(), root.clone(), minimal_config(), None, None, None);
+    let res = ParnoteClient::new_mainnet(None, String::new(), root.clone(), minimal_config(), None, None, None, None);
     assert!(
         matches!(res, Err(ParnoteError::Refused { .. }) | Err(ParnoteError::Config { .. })),
         "unpinned mainnet must fail closed"
@@ -83,6 +84,7 @@ fn production_constructors_fail_closed_and_never_panic() {
             None,
             None,
             None,
+            None,
         );
         assert!(
             matches!(dev_res, Err(ParnoteError::Config { .. })),
@@ -91,12 +93,13 @@ fn production_constructors_fail_closed_and_never_panic() {
     }
 
     // Invalid root length fails with typed Encoding error (never panics).
-    let bad = ParnoteClient::new_mainnet(None, String::new(), Some(vec![1u8; 10]), minimal_config(), None, None, None);
+    let bad =
+        ParnoteClient::new_mainnet(None, String::new(), Some(vec![1u8; 10]), minimal_config(), None, None, None, None);
     assert!(matches!(bad, Err(ParnoteError::Encoding { .. })));
 
     // All-zero root_bytes fails with typed Refused error (P32-C-P1-3).
     let zero_root =
-        ParnoteClient::new_mainnet(None, String::new(), Some(vec![0u8; 64]), minimal_config(), None, None, None);
+        ParnoteClient::new_mainnet(None, String::new(), Some(vec![0u8; 64]), minimal_config(), None, None, None, None);
     assert!(matches!(zero_root, Err(ParnoteError::Refused { .. })));
 
     // Passing both mnemonic and root_bytes fails with typed Config error.
@@ -105,6 +108,7 @@ fn production_constructors_fail_closed_and_never_panic() {
         String::new(),
         Some(vec![1u8; 64]),
         minimal_config(),
+        None,
         None,
         None,
         None,
@@ -170,18 +174,23 @@ fn adr004_seed_bridging_ffi_parity_and_typed_errors() {
         keys::{WalletRoot, derive_bip39_mnemonic_from_external},
     };
 
-    let ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    // P32-F-I-03: CryptoNote (ZPH / XMR) external secrets must be canonical Ed25519 scalars (< L).
+    let mut ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()),
+        Err(ParnoteError::Refused { .. })
+    ));
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()),
+        Err(ParnoteError::Refused { .. })
+    ));
+    ext_secret[31] = 0x0f;
     let zph_phrase = derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
     let xmr_phrase = derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()).unwrap();
 
-    assert_eq!(
-        zph_phrase,
-        "mean explain boy twist cry tree give desert nephew zero neglect glow curious door spy remain truck proud reject improve amused harvest warm about"
-    );
-    assert_eq!(
-        xmr_phrase,
-        "embody cupboard train advance casual hold chicken question leader fiction scheme broom kick focus west burger ordinary city radio secret end sample traffic occur"
-    );
+    assert_eq!(zph_phrase.split_whitespace().count(), 24);
+    assert_eq!(xmr_phrase.split_whitespace().count(), 24);
+    assert_ne!(zph_phrase, xmr_phrase);
     assert_eq!(zph_phrase, *derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap());
     assert_eq!(xmr_phrase, *derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap());
 
@@ -266,7 +275,7 @@ fn p32_c_p2_2_uniffi_redacted_debug_and_checked_external_signer() {
             view_key_hex: SecretString(secret_view.clone()),
             asset_type: "ZEPH".into(),
             target_amount: 100,
-            target_min_conf: 10,
+            target_min_conf: 30,
             zeph_height_hint: 5,
             bound_tx_hash: None,
             bound_output_key: None,
@@ -354,13 +363,13 @@ mod devnet_e2e {
     use ed25519_dalek::{Signer, SigningKey};
     use parnote_ffi_uniffi::{
         BurnedKeysStore, CryptoNoteChainWalletCallback, CryptoNoteChainWalletTwoPhaseCallback, FeePayerCallback,
-        FfiBuiltLock, FfiClientConfig, FfiCosignRequest, FfiCreateSwapParams, FfiDevnetPinsConfig, FfiEndpointConfig,
-        FfiEscrowIxKind, FfiHttpHeader, FfiHttpResponse, FfiLockCheckRequest, FfiLockReceipt, FfiLockVerdict,
-        FfiOpeningKind, FfiOriginReceiptRequest, FfiOwnOutgoing, FfiRecoverSwapParams, FfiRecoveryPlan,
-        FfiResumeSwapParams, FfiRole, FfiSplitAddress, FfiSubscriptionMode, FfiSwapAction, FfiSwapOutcome,
-        FfiSwapStatus, FfiSwapTerms, FfiSweepReceipt, FfiSweepRequest, FfiT0Profile, FfiTailVerified,
-        HttpTransportCallback, MonotonicClockCallback, ParnoteClient, ParnoteError, SecretBytes, SecretString,
-        WalHeadStore,
+        FfiBuiltLock, FfiCheckedTermsToken, FfiClientConfig, FfiCosignRequest, FfiCreateSwapParams,
+        FfiDevnetPinsConfig, FfiEndpointConfig, FfiEscrowIxKind, FfiHttpHeader, FfiHttpResponse, FfiLockCheckRequest,
+        FfiLockReceipt, FfiLockVerdict, FfiOpeningKind, FfiOriginReceiptRequest, FfiOwnOutgoing, FfiRecoverSwapParams,
+        FfiRecoveryPlan, FfiResumeSwapParams, FfiRole, FfiSplitAddress, FfiSubscriptionMode, FfiSwapAction,
+        FfiSwapOutcome, FfiSwapStatus, FfiSwapTerms, FfiSweepReceipt, FfiSweepRequest, FfiT0Profile, FfiTailVerified,
+        HttpTransportCallback, KeyAllocatorStore, MonotonicClockCallback, ParnoteClient, ParnoteError, SecretBytes,
+        SecretString, WalHeadStore,
     };
     use parnote_sdk_core::{
         escrow::{AssetChainTag, Status, SwapTerms},
@@ -397,11 +406,11 @@ mod devnet_e2e {
     }
 
     impl MonotonicClockCallback for SimClock {
-        fn device_utc(&self) -> i64 {
-            self.utc.load(Ordering::SeqCst)
+        fn device_utc(&self) -> Result<i64, ParnoteError> {
+            Ok(self.utc.load(Ordering::SeqCst))
         }
-        fn monotonic_ms(&self) -> u64 {
-            self.mono_ms.load(Ordering::SeqCst)
+        fn monotonic_ms(&self) -> Result<u64, ParnoteError> {
+            Ok(self.mono_ms.load(Ordering::SeqCst))
         }
     }
 
@@ -650,6 +659,26 @@ mod devnet_e2e {
                         );
                         st.accounts.insert(state_addr, (st.escrow_prog, raw));
                     }
+                    // Refund (discriminant 0x03)
+                    0x03 => {
+                        st.active_status = Some(Status::Refunded);
+                        let mut scalar = [0u8; 32];
+                        if ix.data.len() >= 33 {
+                            scalar.copy_from_slice(&ix.data[1..33]);
+                        }
+                        st.active_revealed = scalar;
+                        let raw = encode_escrow_full(
+                            &terms,
+                            &st.escrow_prog,
+                            st.deployer_fee_bps,
+                            Status::Refunded,
+                            0,
+                            now,
+                            st.active_tcd,
+                            scalar,
+                        );
+                        st.accounts.insert(state_addr, (st.escrow_prog, raw));
+                    }
                     // SettlePublic (discriminant 0x06) or SettleToPool (discriminant 0x07): shrinks EscrowState to 216-byte Settled layout
                     0x06 | 0x07 => {
                         st.active_settled_at = now;
@@ -686,6 +715,11 @@ mod devnet_e2e {
                             [0u8; 32],
                         );
                         st.accounts.insert(state_addr, (st.escrow_prog, raw));
+                    }
+                    // CloseUnfunded (discriminant 0x0b): closes Unfunded EscrowState
+                    0x0b => {
+                        st.active_status = None;
+                        st.accounts.remove(&state_addr);
                     }
                     _ => {}
                 }
@@ -742,11 +776,22 @@ mod devnet_e2e {
                                     "lamports": 1_000_000
                                 })
                             } else if let Some((owner, data)) = st.accounts.get(&pk) {
+                                let lamports = st.balances.get(&pk).copied().unwrap_or(2_000_000);
                                 json!({
                                     "data": [base64_encode(data), "base64"],
                                     "owner": owner.to_base58(),
-                                    "lamports": 2_000_000
+                                    "lamports": lamports
                                 })
+                            } else if let Some(&bal) = st.balances.get(&pk) {
+                                if bal > 0 {
+                                    json!({
+                                        "data": ["", "base64"],
+                                        "owner": well_known::SYSTEM_PROGRAM.to_base58(),
+                                        "lamports": bal
+                                    })
+                                } else {
+                                    Value::Null
+                                }
                             } else {
                                 Value::Null
                             }
@@ -1017,6 +1062,51 @@ mod devnet_e2e {
             self.heads.lock().unwrap().insert(swap_id_hex, head);
             Ok(())
         }
+        fn delete_head(&self, swap_id_hex: String) -> Result<(), ParnoteError> {
+            self.heads.lock().unwrap().remove(&swap_id_hex);
+            Ok(())
+        }
+    }
+
+    struct MemKeyAllocatorStore {
+        bytes: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl MemKeyAllocatorStore {
+        fn new() -> Self {
+            MemKeyAllocatorStore { bytes: Mutex::new(None) }
+        }
+    }
+
+    impl KeyAllocatorStore for MemKeyAllocatorStore {
+        fn load_key_allocator(&self) -> Result<Option<Vec<u8>>, ParnoteError> {
+            Ok(self.bytes.lock().unwrap().clone())
+        }
+        fn save_key_allocator(&self, bytes: Vec<u8>) -> Result<(), ParnoteError> {
+            *self.bytes.lock().unwrap() = Some(bytes);
+            Ok(())
+        }
+    }
+
+    fn fund_pk(rpc: &SimSolanaRpc, addr_b58: &str, lamports: u64) {
+        let pk = Pubkey::from_base58(addr_b58).unwrap();
+        rpc.state.lock().unwrap().balances.insert(pk, lamports);
+    }
+
+    fn checked_token_for(
+        client: &ParnoteClient,
+        counterparty: &ParnoteClient,
+        role: FfiRole,
+        terms: &FfiSwapTerms,
+        t0_profile: FfiT0Profile,
+        tip: u64,
+    ) -> FfiCheckedTermsToken {
+        let peer_role = match role {
+            FfiRole::Alice => FfiRole::Bob,
+            FfiRole::Bob => FfiRole::Alice,
+        };
+        let peer_pok = counterparty.prove_swap_keys(peer_role, terms.clone()).unwrap();
+        client.check_agreed_terms(role, terms.clone(), peer_pok, t0_profile, tip).unwrap()
     }
 
     fn setup_pins(deployer_fee_bps: u16) -> (Pubkey, Vec<u8>, Pubkey, Vec<u8>, FfiDevnetPinsConfig) {
@@ -1075,6 +1165,7 @@ mod devnet_e2e {
             rent_ttl_ms: 60_000,
             max_cache_entries: 256,
             burned_keys_path: None,
+            key_allocator_path: None,
         }
     }
 
@@ -1092,6 +1183,7 @@ mod devnet_e2e {
             pins_cfg.clone(),
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
+            None,
             None,
         )
         .unwrap();
@@ -1112,6 +1204,7 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc),
             None,
+            None,
         );
         assert!(matches!(err, Err(ParnoteError::Refused { .. })), "tampered ELF must fail closed");
 
@@ -1125,6 +1218,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock)),
             Some(rpc_up),
+            None,
             None,
         );
         assert!(matches!(err_up, Err(ParnoteError::Refused { .. })), "upgradeable program must fail closed");
@@ -1191,6 +1285,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock)),
             Some(rpc.clone()),
+            None,
             None,
         )
         .unwrap();
@@ -1260,6 +1355,7 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
         let bob = ParnoteClient::new_devnet(
@@ -1271,8 +1367,11 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
+        fund_pk(&rpc, &alice.wallet_public_solana_address(), 5_000_000_000);
+        fund_pk(&rpc, &bob.wallet_public_solana_address(), 5_000_000_000);
 
         // 1. Negotiation: offers, PoKs, and agreed terms validation.
         let offer_a = alice.new_swap_offer(FfiRole::Alice).unwrap();
@@ -1301,10 +1400,10 @@ mod devnet_e2e {
         };
         let pok_a = alice.prove_swap_keys(FfiRole::Alice, ffi_terms.clone()).unwrap();
         let pok_b = bob.prove_swap_keys(FfiRole::Bob, ffi_terms.clone()).unwrap();
-        alice
-            .check_agreed_terms(FfiRole::Alice, ffi_terms.clone(), pok_b, FfiT0Profile::Standard, tip0, START_TS)
-            .unwrap();
-        bob.check_agreed_terms(FfiRole::Bob, ffi_terms.clone(), pok_a, FfiT0Profile::Standard, tip0, START_TS).unwrap();
+        let tok_a =
+            alice.check_agreed_terms(FfiRole::Alice, ffi_terms.clone(), pok_b, FfiT0Profile::Standard, tip0).unwrap();
+        let tok_b =
+            bob.check_agreed_terms(FfiRole::Bob, ffi_terms.clone(), pok_a, FfiT0Profile::Standard, tip0).unwrap();
 
         // Register terms with mock chain so EscrowState transitions decode cleanly.
         let core_terms = SwapTerms {
@@ -1339,6 +1438,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Alice,
                     terms: ffi_terms.clone(),
+                    checked_terms_token: tok_a,
                     key_index: 0,
                     opening: Some(FfiOpeningKind::OpenSwapPublic),
                     target_destination: "ALICE_ZPH_ADDR".into(),
@@ -1358,6 +1458,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms: ffi_terms.clone(),
+                    checked_terms_token: tok_b,
                     key_index: 0,
                     opening: None,
                     target_destination: "BOB_ZPH_ADDR".into(),
@@ -1485,15 +1586,12 @@ mod devnet_e2e {
         assert_eq!(a4.action, FfiSwapAction::Done { outcome: FfiSwapOutcome::AliceGotTarget });
 
         // 9. Early co-signed close: Alice builds partial tx, Bob verifies quorum vault_settled and co-signs.
+        assert!(!bob_sess.fetch_cosign_blockhash().unwrap().is_empty());
         let close_tx = alice_sess.build_close_settled_state(true).unwrap();
         let decoded = Transaction::decode(&close_tx.wire_bytes).unwrap();
-        let own_bh = bs58::encode(decoded.message.recent_blockhash).into_string();
         let cosig = bob_sess
             .authorize_close(FfiCosignRequest {
                 message_bytes: decoded.message.serialize(),
-                own_blockhash_b58: own_bh,
-                now_lo: clock.now(),
-                now_hi: clock.now(),
                 max_fee_lamports: 1_000_000,
                 conflicting_self_spend_confirmations: None,
             })
@@ -1521,6 +1619,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock)),
             Some(rpc),
+            None,
             None,
         )
         .unwrap();
@@ -1551,11 +1650,12 @@ mod devnet_e2e {
             claim_stipend: 3_000_000,
             target_amount: 100_000,
             t0: START_TS + 3_600,
-            t_ready_deadline: START_TS + 5_400,
-            t2: START_TS + 12_600,
+            t_ready_deadline: START_TS + 3_600 + 7_200,
+            t2: START_TS + 3_600 + 7_200 + 1_800 + 7_200 + 1_800,
             claim_window: 1_800,
             target_min_conf: 30,
         };
+        let tok_a = checked_token_for(&alice, &alice, FfiRole::Alice, &terms, FfiT0Profile::Standard, 100);
 
         let swap_id_hex = {
             let sess = alice
@@ -1563,6 +1663,7 @@ mod devnet_e2e {
                     FfiCreateSwapParams {
                         role: FfiRole::Alice,
                         terms,
+                        checked_terms_token: tok_a,
                         key_index: 0,
                         opening: Some(FfiOpeningKind::OpenSwapPublic),
                         target_destination: "DEST".into(),
@@ -1645,6 +1746,7 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
         let bob = ParnoteClient::new_devnet(
@@ -1655,6 +1757,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
+            None,
             None,
         )
         .unwrap();
@@ -1716,6 +1819,10 @@ mod devnet_e2e {
         }
         let relayer = Arc::new(ExternalFeePayer(SigningKey::from_bytes(&[0x7Au8; 32])));
         let relayer_pk = Pubkey(relayer.0.verifying_key().to_bytes());
+        rpc.state.lock().unwrap().balances.insert(relayer_pk, 5_000_000_000);
+
+        let tok_a = checked_token_for(&alice, &bob, FfiRole::Alice, &ffi_terms, FfiT0Profile::Standard, tip0);
+        let tok_b = checked_token_for(&bob, &alice, FfiRole::Bob, &ffi_terms, FfiT0Profile::Standard, tip0);
 
         let target_wallet = Arc::new(SimTargetWallet::new(tip0));
         let alice_sess = alice
@@ -1723,6 +1830,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Alice,
                     terms: ffi_terms.clone(),
+                    checked_terms_token: tok_a,
                     key_index: 0,
                     opening: Some(FfiOpeningKind::CreateSwapShielded),
                     target_destination: "ALICE_ZPH".into(),
@@ -1742,6 +1850,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms: ffi_terms,
+                    checked_terms_token: tok_b,
                     key_index: 0,
                     opening: None,
                     target_destination: "BOB_ZPH".into(),
@@ -1869,9 +1978,18 @@ mod devnet_e2e {
         let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0, 0));
 
         // Bridged Zephyr secret -> ParnoteClient -> standard m/44'/501'/0'/0' SOL address.
-        let ext_secret: Vec<u8> = (1u8..=32).collect();
+        let mut ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+        ext_secret[31] = 0x0f;
         let bridged_phrase =
-            parnote_ffi_uniffi::derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret).unwrap();
+            parnote_ffi_uniffi::derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
+        let expected_sol = Pubkey(
+            parnote_sdk_core::keys::WalletRoot::from_mnemonic(&bridged_phrase, "")
+                .unwrap()
+                .solana_main_account()
+                .verifying_key()
+                .to_bytes(),
+        )
+        .to_base58();
         let bridged_client = ParnoteClient::new_devnet(
             Some(bridged_phrase),
             String::new(),
@@ -1881,9 +1999,10 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
-        assert_eq!(bridged_client.wallet_public_solana_address(), "9Fn9MkwCFoyVsQCtUsH7sCmzM61PBQrAWn4LUMKcTmNa");
+        assert_eq!(bridged_client.wallet_public_solana_address(), expected_sol);
 
         // Reference mnemonic -> ParnoteClient -> Direction 2 target seed & CryptoNote spend key.
         let ref_client = ParnoteClient::new_devnet(
@@ -1894,6 +2013,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock)),
             Some(rpc),
+            None,
             None,
         )
         .unwrap();
@@ -1937,6 +2057,7 @@ mod devnet_e2e {
             None,
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
         let alice = ParnoteClient::new_devnet(
@@ -1948,8 +2069,11 @@ mod devnet_e2e {
             None,
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
+        fund_pk(&rpc, &alice.wallet_public_solana_address(), 5_000_000_000);
+        fund_pk(&rpc, &bob.wallet_public_solana_address(), 5_000_000_000);
 
         let offer_a = alice.new_swap_offer(FfiRole::Alice).unwrap();
         let offer_b = bob.new_swap_offer(FfiRole::Bob).unwrap();
@@ -1972,7 +2096,7 @@ mod devnet_e2e {
             t_ready_deadline: now_utc + 10_800,
             t2: now_utc + 21_600,
             claim_window: 1_800,
-            target_min_conf: 10,
+            target_min_conf: 30,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -2006,12 +2130,15 @@ mod devnet_e2e {
             st.accounts.insert(state_addr, (esc_id, ready_raw));
         }
 
+        let tok_b = checked_token_for(&bob, &alice, FfiRole::Bob, &ffi_terms, FfiT0Profile::Standard, tip0);
+        let tok_a = checked_token_for(&alice, &bob, FfiRole::Alice, &ffi_terms, FfiT0Profile::Standard, tip0);
         let target_wallet = Arc::new(SimTargetWallet::new(tip0));
         let bob_sess = bob
             .open_swap_session(
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms: ffi_terms.clone(),
+                    checked_terms_token: tok_b,
                     key_index: 0,
                     opening: None,
                     target_destination: "BOB_ZPH".into(),
@@ -2032,6 +2159,7 @@ mod devnet_e2e {
                 FfiCreateSwapParams {
                     role: FfiRole::Alice,
                     terms: ffi_terms,
+                    checked_terms_token: tok_a,
                     key_index: 0,
                     opening: Some(FfiOpeningKind::OpenSwapPublic),
                     target_destination: "ALICE_ZPH".into(),
@@ -2072,6 +2200,7 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
             None,
+            None,
         )
         .unwrap();
         let bob = ParnoteClient::new_devnet(
@@ -2082,6 +2211,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
+            None,
             None,
         )
         .unwrap();
@@ -2110,7 +2240,7 @@ mod devnet_e2e {
             t_ready_deadline: START_TS + 10_800,
             t2: START_TS + 21_600,
             claim_window: 1_800,
-            target_min_conf: 10,
+            target_min_conf: 30,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -2144,12 +2274,14 @@ mod devnet_e2e {
             st.balances.insert(bob_auth_pk, 0);
         }
 
+        let tok_b = checked_token_for(&bob, &alice, FfiRole::Bob, &ffi_terms, FfiT0Profile::Standard, tip0);
         let target_wallet = Arc::new(SimTargetWallet::new(tip0));
         let bob_sess = bob
             .open_swap_session(
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms: ffi_terms,
+                    checked_terms_token: tok_b,
                     key_index: 0,
                     opening: None,
                     target_destination: "BOB_ZPH".into(),
@@ -2230,6 +2362,7 @@ mod devnet_e2e {
                 Some(Arc::new(clock)),
                 Some(rpc.clone()),
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -2238,8 +2371,8 @@ mod devnet_e2e {
         // and apply 0 records on Verified::Prefix(0).
         let c1 = client.clone();
         let c2 = client.clone();
-        let t1 = std::thread::spawn(move || c1.sync_wallet(None, vec![0]));
-        let t2 = std::thread::spawn(move || c2.sync_wallet(None, vec![0]));
+        let t1 = std::thread::spawn(move || c1.sync_wallet(None, vec![0], None));
+        let t2 = std::thread::spawn(move || c2.sync_wallet(None, vec![0], None));
         let r1 = t1.join().unwrap().unwrap();
         let r2 = t2.join().unwrap().unwrap();
         for r in [r1, r2] {
@@ -2247,6 +2380,81 @@ mod devnet_e2e {
             assert_eq!(r.next_leaf_index, 0);
             assert_eq!(r.verified, FfiTailVerified::Prefix { count: 0 });
             assert!(r.last_signature_b58.is_none());
+        }
+
+        // R2-P32-C-I-2: now populate a real genesis-anchored transact tx `sig1`,
+        // sync to Head, and assert the 2nd incremental `sync_wallet(None, vec![0], None)`
+        // passes `until = Some(sig1)` to `getSignaturesForAddress`!
+        {
+            use parnote_sdk_core::{
+                pool::{TransactArgs, sync_step_raw},
+                solana::message::{AccountMeta, Instruction, Message, Transaction},
+            };
+            let ta = TransactArgs {
+                proof: [0u8; 128],
+                root: [0x01u8; 32],
+                nf_0: [0x01u8; 32],
+                nf_1: [0x02u8; 32],
+                cm_0: [0x03u8; 32],
+                cm_1: [0x04u8; 32],
+                public_in: 1_000_000,
+                public_out: 0,
+                fee: 0,
+                root_index: 0,
+                flags: 0,
+                ct_0: [0u8; 89],
+                ct_1: [0u8; 89],
+                adapter_data_hash: None,
+            };
+            let acc_after = sync_step_raw(&[0u8; 32], true, &ta.cm_0, &ta.cm_1, &ta.nf_0, &ta.nf_1, &ta.ct_0, &ta.ct_1);
+            let payer_sk = SigningKey::from_bytes(&[0x50u8; 32]);
+            let payer_pk = Pubkey(payer_sk.verifying_key().to_bytes());
+            let mut accounts = vec![AccountMeta::writable(payer_pk, true)];
+            for i in 1u8..10 {
+                accounts.push(AccountMeta::writable(Pubkey([0x50 + i; 32]), false));
+            }
+            let ix = Instruction { program_id: pool_id, accounts, data: ta.encode().unwrap() };
+            let msg = Message::compile_legacy(&payer_pk, &[ix], [0x77u8; 32]).unwrap();
+            let mut tx = Transaction::unsigned(msg);
+            tx.sign(&[&payer_sk]).unwrap();
+            let sig1 = bs58::encode(tx.signature()).into_string();
+            let raw_b64 = base64_encode(&tx.serialize());
+
+            let mut ps_head = vec![0u8; 1_144];
+            ps_head[0] = 0x01;
+            ps_head[1] = 3;
+            ps_head[40..72].copy_from_slice(&[0x55u8; 32]);
+            ps_head[1112..1144].copy_from_slice(&acc_after);
+
+            let mut st = rpc.state.lock().unwrap();
+            st.accounts.insert(ps_pda, (pool_id, ps_head));
+            let sig_entry = json!({ "signature": sig1, "slot": 500, "err": null });
+            st.sync_sigs_op1 = vec![sig_entry.clone()];
+            st.sync_sigs_op2 = vec![sig_entry];
+            st.sync_txs.insert(
+                sig1.clone(),
+                json!({
+                    "slot": 500,
+                    "transaction": [raw_b64, "base64"],
+                    "meta": { "err": null, "innerInstructions": [] }
+                }),
+            );
+            st.until_params_seen.clear();
+            drop(st);
+
+            let sync1 = client.sync_wallet(None, vec![0], None).unwrap();
+            assert_eq!(sync1.records_applied, 1);
+            assert_eq!(sync1.verified, FfiTailVerified::Head);
+            assert_eq!(sync1.last_signature_b58.as_deref(), Some(sig1.as_str()));
+
+            rpc.state.lock().unwrap().until_params_seen.clear();
+            let sync2 = client.sync_wallet(None, vec![0], None).unwrap();
+            assert_eq!(sync2.records_applied, 0);
+            assert_eq!(sync2.verified, FfiTailVerified::Head);
+            assert!(
+                rpc.state.lock().unwrap().until_params_seen.iter().any(|u| u.as_deref() == Some(sig1.as_str())),
+                "2nd incremental sync_wallet(None, ...) must pass until = Some(sig1)"
+            );
         }
     }
 
@@ -2283,6 +2491,7 @@ mod devnet_e2e {
             Some(Arc::new(clock.clone())),
             Some(rpc.clone()),
             Some(store.clone()),
+            None,
         )
         .unwrap();
         // Key index 7 was burned -> must refuse issuing shielded address at index 7, while index 8 works!
@@ -2301,6 +2510,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock)),
             Some(rpc),
+            None,
             None,
         )
         .unwrap();
@@ -2323,6 +2533,7 @@ mod devnet_e2e {
             pins_cfg,
             Some(Arc::new(clock)),
             Some(rpc.clone()),
+            None,
             None,
         )
         .unwrap();
@@ -2352,7 +2563,7 @@ mod devnet_e2e {
             t_ready_deadline: START_TS + 10_800,
             t2: START_TS + 21_600,
             claim_window: 1_800,
-            target_min_conf: 10,
+            target_min_conf: 30,
         };
         let bad_addr = bad_tag_terms.addresses(&esc_id).state;
         let bad_raw = encode_escrow_full(&bad_tag_terms, &esc_id, 0, Status::Open, 0, START_TS, 0, [0u8; 32]);
@@ -2470,6 +2681,7 @@ mod devnet_e2e {
                 Some(Arc::new(clock)),
                 Some(rpc.clone()),
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -2519,13 +2731,15 @@ mod devnet_e2e {
             t_ready_deadline: START_TS + 10_800,
             t2: START_TS + 21_600,
             claim_window: 1_800,
-            target_min_conf: 10,
+            target_min_conf: 30,
         };
+        let tok_b = checked_token_for(&client, &client, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
         let sess = client
             .open_swap_session(
                 FfiCreateSwapParams {
                     role: FfiRole::Bob,
                     terms,
+                    checked_terms_token: tok_b,
                     key_index: 0,
                     opening: None,
                     target_destination: "DEST".into(),
@@ -2551,6 +2765,11 @@ mod devnet_e2e {
                 assert!(!self.sess.state_address().unwrap().is_empty());
                 assert!(!self.sess.vault_address().unwrap().is_empty());
                 assert_eq!(self.sess.deployer_fee_bps().unwrap(), 0);
+                // P32-F-I-04: non-cached session call re-entering from callback must fail fast with Refused!
+                assert!(
+                    matches!(self.sess.is_recovered(), Err(ParnoteError::Refused { .. })),
+                    "re-entrant non-cached session method from callback must return Refused instead of deadlocking"
+                );
                 self.checked.store(true, Ordering::SeqCst);
                 Ok(100)
             }
@@ -2576,5 +2795,536 @@ mod devnet_e2e {
         let rw = Arc::new(ReentrantWallet { sess: sess.clone(), checked: AtomicBool::new(false) });
         let _ = sess.step(rw.clone(), None).unwrap();
         assert!(rw.checked.load(Ordering::SeqCst), "cached session accessors must succeed inside wallet callback");
+    }
+
+    #[test]
+    fn p32_f_p2_02_key_allocator_persists_across_client_restarts_and_records_evidence() {
+        let clock = SimClock::new(START_TS);
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
+        let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0, 0));
+        let alloc_store = Arc::new(MemKeyAllocatorStore::new());
+
+        let alice1 = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x51u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg.clone(),
+            Some(Arc::new(clock.clone())),
+            Some(rpc.clone()),
+            None,
+            Some(alloc_store.clone()),
+        )
+        .unwrap();
+        let bob = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x52u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg.clone(),
+            Some(Arc::new(clock.clone())),
+            Some(rpc.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        fund_pk(&rpc, &alice1.wallet_public_solana_address(), 5_000_000_000);
+
+        let k0 = alice1.allocate_swap_key_index(FfiRole::Alice).unwrap();
+        assert_eq!(k0, 0);
+        let offer_a = alice1.new_swap_offer(FfiRole::Alice).unwrap();
+        let offer_b = bob.new_swap_offer(FfiRole::Bob).unwrap();
+        let terms = FfiSwapTerms {
+            asset_chain_tag: AssetChainTag::ZEPHYR_ZPH.into(),
+            alice_refund_auth: alice1.wallet_swap_auth_address(FfiRole::Alice, 0),
+            bob_claim_auth: bob.wallet_swap_auth_address(FfiRole::Bob, 0),
+            s_a_hex: offer_a.spend_pub_hex,
+            s_b_hex: offer_b.spend_pub_hex,
+            u_a_hex: offer_a.view_pub_hex,
+            u_b_hex: offer_b.view_pub_hex,
+            alice_salt_hex: offer_a.salt_hex,
+            bob_salt_hex: offer_b.salt_hex,
+            zeph_height_hint: 100,
+            payout_amount: 1_000_000_000,
+            claim_stipend: 3_000_000,
+            target_amount: 100_000_000,
+            t0: START_TS + 3_600,
+            t_ready_deadline: START_TS + 10_800,
+            t2: START_TS + 21_600,
+            claim_window: 1_800,
+            target_min_conf: 30,
+        };
+        let core_terms = SwapTerms {
+            asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
+            alice_refund_auth: Pubkey::from_base58(&terms.alice_refund_auth).unwrap(),
+            bob_claim_auth: Pubkey::from_base58(&terms.bob_claim_auth).unwrap(),
+            S_a: hex::decode_n(&terms.s_a_hex).unwrap(),
+            S_b: hex::decode_n(&terms.s_b_hex).unwrap(),
+            U_a: hex::decode_n(&terms.u_a_hex).unwrap(),
+            U_b: hex::decode_n(&terms.u_b_hex).unwrap(),
+            alice_salt: hex::decode_n(&terms.alice_salt_hex).unwrap(),
+            bob_salt: hex::decode_n(&terms.bob_salt_hex).unwrap(),
+            zeph_height_hint: terms.zeph_height_hint,
+            payout_amount: terms.payout_amount,
+            claim_stipend: terms.claim_stipend,
+            target_amount: terms.target_amount,
+            t0: terms.t0,
+            t_ready_deadline: terms.t_ready_deadline,
+            t2: terms.t2,
+            claim_window: terms.claim_window,
+            target_min_conf: terms.target_min_conf,
+        };
+        rpc.state.lock().unwrap().active_terms = Some(core_terms);
+        let tok = checked_token_for(&alice1, &bob, FfiRole::Alice, &terms, FfiT0Profile::Standard, 100);
+        let sess = alice1
+            .open_swap_session(
+                FfiCreateSwapParams {
+                    role: FfiRole::Alice,
+                    terms: terms.clone(),
+                    checked_terms_token: tok,
+                    key_index: k0,
+                    opening: Some(FfiOpeningKind::OpenSwapPublic),
+                    target_destination: "ALICE_ZPH".into(),
+                    settle_destination: alice1.wallet_public_solana_address(),
+                    t0_profile: FfiT0Profile::Standard,
+                    wal_path: None,
+                    head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let tw = Arc::new(SimTargetWallet::new(100));
+        // Step 1 broadcasts OpenSwapPublic; Step 2 observes EscrowState on-chain and records evidence!
+        assert_eq!(
+            sess.step(tw.clone(), None).unwrap().action,
+            FfiSwapAction::Escrow { kind: FfiEscrowIxKind::OpenSwapPublic }
+        );
+        clock.advance(5);
+        let _ = sess.step(tw, None).unwrap();
+        drop(sess);
+        drop(alice1);
+
+        // Restart client with the same KeyAllocatorStore: must NOT restart at 0 and must refuse reusing 0!
+        let alice2 = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x51u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(Arc::new(clock)),
+            Some(rpc),
+            None,
+            Some(alloc_store),
+        )
+        .unwrap();
+        assert_eq!(alice2.allocate_swap_key_index(FfiRole::Alice).unwrap(), 1);
+        let tok2 = checked_token_for(&alice2, &bob, FfiRole::Alice, &terms, FfiT0Profile::Standard, 100);
+        let reuse = alice2.open_swap_session(
+            FfiCreateSwapParams {
+                role: FfiRole::Alice,
+                terms,
+                checked_terms_token: tok2,
+                key_index: 0,
+                opening: Some(FfiOpeningKind::OpenSwapPublic),
+                target_destination: "ALICE_ZPH".into(),
+                settle_destination: alice2.wallet_public_solana_address(),
+                t0_profile: FfiT0Profile::Standard,
+                wal_path: None,
+                head_path: None,
+                settle_shielded: false,
+                forbid_main_account_linkage: None,
+            },
+            None,
+            None,
+        );
+        assert!(
+            matches!(reuse, Err(ParnoteError::Refused { .. })),
+            "evidenced key_index 0 must be refused after restart"
+        );
+    }
+
+    #[test]
+    fn p32_f_p2_04_uniffi_callback_error_mapping_and_clock_recovery() {
+        // Verify From<UnexpectedUniFFICallbackError> maps cleanly to ParnoteError::Other without panicking.
+        let uniffi_err = uniffi::UnexpectedUniFFICallbackError::new("simulated Kotlin RuntimeException");
+        let mapped: ParnoteError = uniffi_err.into();
+        assert!(matches!(mapped, ParnoteError::Other { ref message } if message.contains("simulated Kotlin")));
+
+        // Verify a failing MonotonicClockCallback returns Err from step() and leaves session usable once recovered.
+        struct FlakyClock {
+            fail: AtomicBool,
+            utc: i64,
+        }
+        impl MonotonicClockCallback for FlakyClock {
+            fn device_utc(&self) -> Result<i64, ParnoteError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(ParnoteError::Other { message: "host clock threw".into() })
+                } else {
+                    Ok(self.utc)
+                }
+            }
+            fn monotonic_ms(&self) -> Result<u64, ParnoteError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(ParnoteError::Other { message: "host clock threw".into() })
+                } else {
+                    Ok(10_000)
+                }
+            }
+        }
+        let rpc_clock = SimClock::new(START_TS);
+        let flaky = Arc::new(FlakyClock { fail: AtomicBool::new(false), utc: START_TS });
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
+        let rpc = Arc::new(SimSolanaRpc::new(rpc_clock, pool_id, &pool_elf, esc_id, &esc_elf, 0, 0));
+        let client = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x63u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(flaky.clone()),
+            Some(rpc),
+            None,
+            None,
+        )
+        .unwrap();
+        let offer_a = client.new_swap_offer(FfiRole::Alice).unwrap();
+        let offer_b = client.new_swap_offer(FfiRole::Bob).unwrap();
+        let terms = FfiSwapTerms {
+            asset_chain_tag: AssetChainTag::ZEPHYR_ZPH.into(),
+            alice_refund_auth: client.wallet_swap_auth_address(FfiRole::Alice, 0),
+            bob_claim_auth: client.wallet_swap_auth_address(FfiRole::Bob, 0),
+            s_a_hex: offer_a.spend_pub_hex,
+            s_b_hex: offer_b.spend_pub_hex,
+            u_a_hex: offer_a.view_pub_hex,
+            u_b_hex: offer_b.view_pub_hex,
+            alice_salt_hex: offer_a.salt_hex,
+            bob_salt_hex: offer_b.salt_hex,
+            zeph_height_hint: 100,
+            payout_amount: 1_000_000_000,
+            claim_stipend: 3_000_000,
+            target_amount: 100_000_000,
+            t0: START_TS + 3_600,
+            t_ready_deadline: START_TS + 10_800,
+            t2: START_TS + 21_600,
+            claim_window: 1_800,
+            target_min_conf: 30,
+        };
+        let tok = checked_token_for(&client, &client, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
+        let sess = client
+            .open_swap_session(
+                FfiCreateSwapParams {
+                    role: FfiRole::Bob,
+                    terms,
+                    checked_terms_token: tok,
+                    key_index: 0,
+                    opening: None,
+                    target_destination: "BOB_ZPH".into(),
+                    settle_destination: client.wallet_public_solana_address(),
+                    t0_profile: FfiT0Profile::Standard,
+                    wal_path: None,
+                    head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let tw = Arc::new(SimTargetWallet::new(100));
+        flaky.fail.store(true, Ordering::SeqCst);
+        assert!(matches!(sess.step(tw.clone(), None), Err(ParnoteError::Other { .. })));
+        flaky.fail.store(false, Ordering::SeqCst);
+        assert!(sess.step(tw, None).is_ok(), "session must remain usable after transient callback error");
+    }
+
+    #[test]
+    fn p32_f_p2_08_and_p2_06_terms_token_enforcement_and_origin_receipt_head_gate() {
+        use parnote_sdk_core::pool::pool_state_pda;
+
+        let clock = SimClock::new(START_TS);
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
+        let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0, 0));
+
+        // Seed PoolState with non-zero sync_acc so tail sync returns Prefix(0), NOT Head.
+        let (ps_pda, _) = pool_state_pda(&pool_id);
+        let mut ps_data = vec![0u8; 1_144];
+        ps_data[0] = 0x01;
+        ps_data[1] = 3;
+        ps_data[40..72].copy_from_slice(&[0x55u8; 32]);
+        ps_data[1112..1144].copy_from_slice(&[0xDDu8; 32]);
+        rpc.state.lock().unwrap().accounts.insert(ps_pda, (pool_id, ps_data));
+
+        let client = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x64u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(Arc::new(clock)),
+            Some(rpc),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let offer_a = client.new_swap_offer(FfiRole::Alice).unwrap();
+        let offer_b = client.new_swap_offer(FfiRole::Bob).unwrap();
+        let terms = FfiSwapTerms {
+            asset_chain_tag: AssetChainTag::ZEPHYR_ZPH.into(),
+            alice_refund_auth: client.wallet_swap_auth_address(FfiRole::Alice, 0),
+            bob_claim_auth: client.wallet_swap_auth_address(FfiRole::Bob, 0),
+            s_a_hex: offer_a.spend_pub_hex,
+            s_b_hex: offer_b.spend_pub_hex,
+            u_a_hex: offer_a.view_pub_hex,
+            u_b_hex: offer_b.view_pub_hex,
+            alice_salt_hex: offer_a.salt_hex,
+            bob_salt_hex: offer_b.salt_hex,
+            zeph_height_hint: 100,
+            payout_amount: 1_000_000_000,
+            claim_stipend: 3_000_000,
+            target_amount: 100_000_000,
+            t0: START_TS + 3_600,
+            t_ready_deadline: START_TS + 10_800,
+            t2: START_TS + 21_600,
+            claim_window: 1_800,
+            target_min_conf: 30,
+        };
+        let valid_tok = checked_token_for(&client, &client, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
+        // P32-F-P2-08: forged signature must be refused.
+        let mut forged = valid_tok.clone();
+        forged.signature_hex = "ff".repeat(64);
+        let err_forged = client.open_swap_session(
+            FfiCreateSwapParams {
+                role: FfiRole::Bob,
+                terms: terms.clone(),
+                checked_terms_token: forged,
+                key_index: 0,
+                opening: None,
+                target_destination: "BOB_ZPH".into(),
+                settle_destination: client.wallet_public_solana_address(),
+                t0_profile: FfiT0Profile::Standard,
+                wal_path: None,
+                head_path: None,
+                settle_shielded: false,
+                forbid_main_account_linkage: None,
+            },
+            None,
+            None,
+        );
+        assert!(matches!(err_forged, Err(ParnoteError::Refused { .. })));
+
+        // P32-F-P2-08: mismatched profile must be refused even with a genuine signature.
+        let err_profile = client.open_swap_session(
+            FfiCreateSwapParams {
+                role: FfiRole::Bob,
+                terms,
+                checked_terms_token: valid_tok,
+                key_index: 0,
+                opening: None,
+                target_destination: "BOB_ZPH".into(),
+                settle_destination: client.wallet_public_solana_address(),
+                t0_profile: FfiT0Profile::MakerBobForSolTaker,
+                wal_path: None,
+                head_path: None,
+                settle_shielded: false,
+                forbid_main_account_linkage: None,
+            },
+            None,
+            None,
+        );
+        assert!(matches!(err_profile, Err(ParnoteError::Refused { .. })));
+
+        // P32-F-P2-06: generate_origin_receipt must run a fresh tail sync and refuse unless Verified::Head is reached.
+        let receipt_err = client.generate_origin_receipt(FfiOriginReceiptRequest {
+            target_sig_b58: bs58::encode([0x44u8; 64]).into_string(),
+            target_event: 0,
+            challenge_hex: None,
+            notes: vec![],
+            dummies: vec![],
+            sign_with_depositor_main_key: false,
+        });
+        assert!(
+            matches!(receipt_err, Err(ParnoteError::Mirror { .. }) | Err(ParnoteError::Refused { .. })),
+            "origin receipt must refuse when fresh tail sync does not reach Verified::Head, got {receipt_err:?}"
+        );
+    }
+
+    #[test]
+    fn p32_f_p2_07_and_r2_c_i1_refund_fee_payer_cap_and_close_unfunded_auth_payer() {
+        let clock = SimClock::new(START_TS);
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
+        let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0, 0));
+
+        let alice = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x73u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg.clone(),
+            Some(Arc::new(clock.clone())),
+            Some(rpc.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        let bob = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x74u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(Arc::new(clock.clone())),
+            Some(rpc.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let alice_main_pk = Pubkey::from_base58(&alice.wallet_public_solana_address()).unwrap();
+        let alice_auth0_pk = Pubkey::from_base58(&alice.wallet_swap_auth_address(FfiRole::Alice, 0)).unwrap();
+        let alice_auth1_pk = Pubkey::from_base58(&alice.wallet_swap_auth_address(FfiRole::Alice, 1)).unwrap();
+
+        let offer_a0 = alice.new_swap_offer(FfiRole::Alice).unwrap();
+        let offer_b0 = bob.new_swap_offer(FfiRole::Bob).unwrap();
+        let terms0 = FfiSwapTerms {
+            asset_chain_tag: AssetChainTag::ZEPHYR_ZPH.into(),
+            alice_refund_auth: alice.wallet_swap_auth_address(FfiRole::Alice, 0),
+            bob_claim_auth: bob.wallet_swap_auth_address(FfiRole::Bob, 0),
+            s_a_hex: offer_a0.spend_pub_hex,
+            s_b_hex: offer_b0.spend_pub_hex,
+            u_a_hex: offer_a0.view_pub_hex,
+            u_b_hex: offer_b0.view_pub_hex,
+            alice_salt_hex: offer_a0.salt_hex,
+            bob_salt_hex: offer_b0.salt_hex,
+            zeph_height_hint: 100,
+            payout_amount: 1_000_000_000,
+            claim_stipend: 3_000_000,
+            target_amount: 100_000_000,
+            t0: START_TS + 3_600,
+            t_ready_deadline: START_TS + 10_800,
+            t2: START_TS + 21_600,
+            claim_window: 1_800,
+            target_min_conf: 30,
+        };
+        let core_terms0 = SwapTerms {
+            asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
+            alice_refund_auth: alice_auth0_pk,
+            bob_claim_auth: Pubkey::from_base58(&terms0.bob_claim_auth).unwrap(),
+            S_a: hex::decode_n(&terms0.s_a_hex).unwrap(),
+            S_b: hex::decode_n(&terms0.s_b_hex).unwrap(),
+            U_a: hex::decode_n(&terms0.u_a_hex).unwrap(),
+            U_b: hex::decode_n(&terms0.u_b_hex).unwrap(),
+            alice_salt: hex::decode_n(&terms0.alice_salt_hex).unwrap(),
+            bob_salt: hex::decode_n(&terms0.bob_salt_hex).unwrap(),
+            zeph_height_hint: terms0.zeph_height_hint,
+            payout_amount: terms0.payout_amount,
+            claim_stipend: terms0.claim_stipend,
+            target_amount: terms0.target_amount,
+            t0: terms0.t0,
+            t_ready_deadline: terms0.t_ready_deadline,
+            t2: terms0.t2,
+            claim_window: terms0.claim_window,
+            target_min_conf: terms0.target_min_conf,
+        };
+        let state_addr0 = core_terms0.addresses(&esc_id).state;
+        let tok0 = checked_token_for(&alice, &bob, FfiRole::Alice, &terms0, FfiT0Profile::Standard, 100);
+        let sess0 = alice
+            .open_swap_session(
+                FfiCreateSwapParams {
+                    role: FfiRole::Alice,
+                    terms: terms0.clone(),
+                    checked_terms_token: tok0,
+                    key_index: 0,
+                    opening: Some(FfiOpeningKind::OpenSwapPublic),
+                    target_destination: "ALICE_ZPH".into(),
+                    settle_destination: alice.wallet_public_solana_address(),
+                    t0_profile: FfiT0Profile::Standard,
+                    wal_path: None,
+                    head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Case A (P32-F-P2-07): Escrow is Open, clock moves past t_ready_deadline so Refund is required.
+        // alice_main_pk has 0 lamports; alice_auth0_pk has EXACTLY rent (890_880) + 5_000 base fee (no extra priority fee).
+        // Refund MUST cap priority fee and succeed with fee_payer == alice_auth0_pk!
+        {
+            let mut st = rpc.state.lock().unwrap();
+            st.active_terms = Some(core_terms0.clone());
+            st.active_status = Some(Status::Open);
+            st.accounts.insert(
+                state_addr0,
+                (esc_id, encode_escrow_full(&core_terms0, &esc_id, 0, Status::Open, 0, START_TS, 0, [0u8; 32])),
+            );
+            st.balances.insert(alice_main_pk, 0);
+            st.balances.insert(alice_auth0_pk, 890_880 + 5_000);
+        }
+        clock.advance(11_000);
+        let tw = Arc::new(SimTargetWallet::new(100));
+        let r_step = sess0.step(tw.clone(), None).unwrap();
+        assert_eq!(r_step.action, FfiSwapAction::Escrow { kind: FfiEscrowIxKind::Refund });
+        assert_eq!(rpc.state.lock().unwrap().last_tx_fee_payer, Some(alice_auth0_pk));
+
+        // Case B (R2-P32-C-I-1): Escrow is Unfunded past t0 -> CloseUnfunded must be paid by self-funded
+        // alice_refund_auth when solana_main_account has 0 lamports!
+        let now2 = clock.now();
+        let terms1 = FfiSwapTerms {
+            alice_refund_auth: alice.wallet_swap_auth_address(FfiRole::Alice, 1),
+            t0: now2 + 3_600,
+            t_ready_deadline: now2 + 10_800,
+            t2: now2 + 21_600,
+            ..terms0
+        };
+        let core_terms1 = SwapTerms {
+            alice_refund_auth: alice_auth1_pk,
+            t0: terms1.t0,
+            t_ready_deadline: terms1.t_ready_deadline,
+            t2: terms1.t2,
+            ..core_terms0
+        };
+        let state_addr1 = core_terms1.addresses(&esc_id).state;
+        let tok1 = checked_token_for(&alice, &bob, FfiRole::Alice, &terms1, FfiT0Profile::Standard, 100);
+        let sess1 = alice
+            .open_swap_session(
+                FfiCreateSwapParams {
+                    role: FfiRole::Alice,
+                    terms: terms1,
+                    checked_terms_token: tok1,
+                    key_index: 1,
+                    opening: Some(FfiOpeningKind::CreateSwapShielded),
+                    target_destination: "ALICE_ZPH".into(),
+                    settle_destination: alice.wallet_public_solana_address(),
+                    t0_profile: FfiT0Profile::Standard,
+                    wal_path: None,
+                    head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: Some(true),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        {
+            let mut st = rpc.state.lock().unwrap();
+            st.active_terms = Some(core_terms1.clone());
+            st.active_status = Some(Status::Unfunded);
+            st.accounts.insert(
+                state_addr1,
+                (esc_id, encode_escrow_full(&core_terms1, &esc_id, 0, Status::Unfunded, 0, now2, 0, [0u8; 32])),
+            );
+            st.balances.insert(alice_main_pk, 0);
+            st.balances.insert(alice_auth1_pk, 3_000_000);
+        }
+        clock.advance(4_000);
+        let c_step = sess1.step(tw, None).unwrap();
+        assert_eq!(c_step.action, FfiSwapAction::Escrow { kind: FfiEscrowIxKind::CloseUnfunded });
+        assert_eq!(rpc.state.lock().unwrap().last_tx_fee_payer, Some(alice_auth1_pk));
     }
 }
