@@ -78,8 +78,10 @@ pub async fn scan<T: HttpTransport, C: Clock>(
             let mut found_here = false;
             for (size, off) in filters(role) {
                 for acc in router.program_accounts_union(escrow_program, size, Some((off, &key.0))).await? {
-                    if out.iter().any(|f| f.state_address == acc.pubkey && f.role == role) {
-                        found_here = true;
+                    if let Some(prev) = out.iter().find(|f| f.state_address == acc.pubkey && f.role == role) {
+                        if prev.key_index == i {
+                            found_here = true;
+                        }
                         continue;
                     }
                     // Quorum re-read: the gpa union is only an untrusted candidate pubkey list.

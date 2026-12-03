@@ -1083,3 +1083,260 @@ fn bounded_unit_price_urgent_uses_safety_route_and_escalation_floor() {
     assert_eq!(floor_price, esc_pol.cap_price(DEADLINE_IX_CU_LIMIT));
     assert!(floor_price > 0, "escalated retry never drops to 0 fee");
 }
+
+/// Helper building a signed legacy `transact` tx plus its signature and
+/// accumulator transition for `sync_tail` tests.
+fn signed_transact_fixture(
+    pool: &parnote_sdk_core::pool::PoolAccounts,
+    seed: [u8; 32],
+    nonce: u8,
+    prev_acc: &[u8; 32],
+) -> (Vec<u8>, String, [u8; 32]) {
+    use parnote_sdk_core::pool::{TransactArgs, TransactKeys, sync_step, transact_ix};
+    use parnote_sdk_core::solana::Message;
+    let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let payer = Pubkey(signer.verifying_key().to_bytes());
+    let mut cm0 = [0u8; 32];
+    cm0[31] = nonce.wrapping_mul(4).wrapping_add(1);
+    let mut cm1 = [0u8; 32];
+    cm1[31] = nonce.wrapping_mul(4).wrapping_add(2);
+    let mut nf0 = [0u8; 32];
+    nf0[31] = nonce.wrapping_mul(4).wrapping_add(3);
+    let mut nf1 = [0u8; 32];
+    nf1[31] = nonce.wrapping_mul(4).wrapping_add(4);
+    let t_args = TransactArgs {
+        proof: [0; 128],
+        root: cm0,
+        nf_0: nf0,
+        nf_1: nf1,
+        cm_0: cm0,
+        cm_1: cm1,
+        public_in: 1_000_000,
+        public_out: 0,
+        fee: 0,
+        root_index: 0,
+        flags: 0,
+        ct_0: [nonce.wrapping_add(6); 89],
+        ct_1: [nonce.wrapping_add(7); 89],
+        adapter_data_hash: None,
+    };
+    let keys = TransactKeys { depositor: payer, depositor_signs: true, ..TransactKeys::payer_only(payer) };
+    let ix = transact_ix(pool, &t_args, &keys).unwrap();
+    let msg = Message::compile_legacy(&payer, &[ix], [nonce; 32]).unwrap();
+    let mut tx = parnote_sdk_core::solana::Transaction::unsigned(msg);
+    tx.sign(&[&signer]).unwrap();
+    let wire = tx.serialize();
+    let sig = bs58::encode(tx.signature()).into_string();
+    let acc_after = sync_step(prev_acc, true, &t_args);
+    (wire, sig, acc_after)
+}
+
+/// R3-C-P2-2: when a `scarcity = 0` community registry `bulk` node omits tip
+/// signatures (`[]` or omitting only the newest tip signature) while `>= 2`
+/// quorum operators report `PoolState` at a higher slot and a user bulk node
+/// serves the full tail, `sync_tail` retries with `skip_registry = true`,
+/// reaches `Verified::Head`, and penalizes the omitting registry node so a
+/// second `sync_tail` call skips it immediately.
+#[test]
+fn sync_tail_retries_and_penalizes_registry_bulk_omitting_tip_signatures() {
+    use parnote_sdk_core::mirror::{ReplayHead, tail::Verified};
+    use parnote_sdk_core::pool::PoolAccounts;
+    let pool_prog = Pubkey([7; 32]);
+    let pool = PoolAccounts::new(pool_prog, Pubkey([8; 32]));
+    let (wire1, sig1, acc1) = signed_transact_fixture(&pool, [0x41; 32], 1, &[0u8; 32]);
+    let (wire2, sig2, acc2) = signed_transact_fixture(&pool, [0x42; 32], 2, &acc1);
+
+    let mut ps = vec![0u8; 1_144];
+    ps[0] = 1;
+    ps[1] = 3;
+    ps[16..24].copy_from_slice(&4u64.to_le_bytes());
+    ps[1112..1144].copy_from_slice(&acc2);
+
+    for mode in ["empty_list", "omit_newest_tip"] {
+        let m = Mock::new();
+        let w1_bad = wire1.clone();
+        let s1_bad = sig1.clone();
+        m.on("https://omitter.community.example", move |method, _| match method {
+            "getSignaturesForAddress" => {
+                if mode == "empty_list" {
+                    ok(json!([]))
+                } else {
+                    ok(json!([{"signature": s1_bad, "slot": 100, "err": null}]))
+                }
+            }
+            "getTransaction" => ok(json!({
+                "slot": 100,
+                "transaction": [base64_encode(&w1_bad), "base64"],
+                "meta": {"err": null}
+            })),
+            other => panic!("unexpected {other}"),
+        });
+        let w1_ok = wire1.clone();
+        let w2_ok = wire2.clone();
+        let s1_ok = sig1.clone();
+        let s2_ok = sig2.clone();
+        let ps1 = ps.clone();
+        let ps2 = ps.clone();
+        m.on("https://honest.op1.example", move |method, params| match method {
+            "getSignaturesForAddress" => ok(json!([
+                {"signature": s2_ok, "slot": 101, "err": null},
+                {"signature": s1_ok, "slot": 100, "err": null},
+            ])),
+            "getTransaction" => {
+                let req_sig = params[0].as_str().unwrap();
+                if req_sig == s1_ok {
+                    ok(json!({"slot": 100, "transaction": [base64_encode(&w1_ok), "base64"], "meta": {"err": null}}))
+                } else {
+                    ok(json!({"slot": 101, "transaction": [base64_encode(&w2_ok), "base64"], "meta": {"err": null}}))
+                }
+            }
+            "getMultipleAccounts" => ok(json!({"context": {"slot": 101}, "value": [acct(&ps1, &pool_prog)]})),
+            other => panic!("unexpected {other}"),
+        });
+        m.on("https://honest.op2.example2", move |method, _| match method {
+            "getMultipleAccounts" => ok(json!({"context": {"slot": 101}, "value": [acct(&ps2, &pool_prog)]})),
+            other => panic!("unexpected {other}"),
+        });
+
+        let mut omitter = ep("https://omitter.community.example", "comm-omit", &["bulk"], 100);
+        omitter.registry = true;
+        let r = router(
+            &m,
+            ManualClock::new(0),
+            vec![
+                omitter,
+                ep("https://honest.op1.example", "op1", &["quorum", "bulk"], 100),
+                ep("https://honest.op2.example2", "op2", &["quorum"], 100),
+            ],
+        );
+
+        let (head, recs, verified) =
+            block_on(r.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+        assert_eq!(verified, Verified::Head, "mode {mode}");
+        assert_eq!(recs.len(), 2, "mode {mode}");
+        assert_eq!(head.acc, acc2, "mode {mode}");
+
+        // The omitting registry node is penalized and excluded from Bulk candidates.
+        let cands: Vec<String> = r.candidates(Route::Bulk).into_iter().map(|i| r.endpoints()[i].url.clone()).collect();
+        assert!(!cands.iter().any(|u| u.contains("omitter")), "registry omitter breaker tripped in {mode}");
+
+        // A second sync_tail call skips the penalized registry node immediately.
+        let calls_before =
+            r.calls_per_endpoint().into_iter().find(|(u, _)| u.contains("omitter")).map(|(_, c)| c).unwrap();
+        let (head2, recs2, verified2) =
+            block_on(r.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+        let calls_after =
+            r.calls_per_endpoint().into_iter().find(|(u, _)| u.contains("omitter")).map(|(_, c)| c).unwrap();
+        assert_eq!(verified2, Verified::Head, "second call in {mode}");
+        assert_eq!(recs2.len(), 2, "second call in {mode}");
+        assert_eq!(head2.acc, acc2, "second call in {mode}");
+        assert_eq!(calls_after, calls_before, "second sync_tail must skip penalized registry node in {mode}");
+    }
+}
+
+/// R3-C-P2-2: genuine RPC lag (all bulk nodes, including user non-registry
+/// nodes, return the same lagging prefix behind `PoolState`) returns
+/// `Ok((_, _, Verified::Prefix(_)))` cleanly without penalizing any endpoint,
+/// and transient errors on the non-registry retry fall back to the saved
+/// verified prefix.
+#[test]
+fn sync_tail_genuine_rpc_lag_returns_prefix_without_penalizing() {
+    use parnote_sdk_core::mirror::{ReplayHead, tail::Verified};
+    use parnote_sdk_core::pool::PoolAccounts;
+    let pool_prog = Pubkey([7; 32]);
+    let pool = PoolAccounts::new(pool_prog, Pubkey([8; 32]));
+    let (wire1, sig1, acc1) = signed_transact_fixture(&pool, [0x43; 32], 3, &[0u8; 32]);
+    let (_wire2, _sig2, acc2) = signed_transact_fixture(&pool, [0x44; 32], 4, &acc1);
+
+    let mut ps = vec![0u8; 1_144];
+    ps[0] = 1;
+    ps[1] = 3;
+    ps[16..24].copy_from_slice(&4u64.to_le_bytes());
+    ps[1112..1144].copy_from_slice(&acc2);
+
+    // Case 1: both community and user bulk nodes genuinely lag at slot 100 behind PoolState slot 101.
+    let m = Mock::new();
+    let w1_a = wire1.clone();
+    let s1_a = sig1.clone();
+    m.on("https://lag.community.example", move |method, _| match method {
+        "getSignaturesForAddress" => ok(json!([{"signature": s1_a, "slot": 100, "err": null}])),
+        "getTransaction" => {
+            ok(json!({"slot": 100, "transaction": [base64_encode(&w1_a), "base64"], "meta": {"err": null}}))
+        }
+        other => panic!("unexpected {other}"),
+    });
+    let w1_b = wire1.clone();
+    let s1_b = sig1.clone();
+    let ps1 = ps.clone();
+    let ps2 = ps.clone();
+    m.on("https://lag.op1.example", move |method, _| match method {
+        "getSignaturesForAddress" => ok(json!([{"signature": s1_b, "slot": 100, "err": null}])),
+        "getTransaction" => {
+            ok(json!({"slot": 100, "transaction": [base64_encode(&w1_b), "base64"], "meta": {"err": null}}))
+        }
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 101}, "value": [acct(&ps1, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    m.on("https://lag.op2.example2", move |method, _| match method {
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 101}, "value": [acct(&ps2, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    let mut comm = ep("https://lag.community.example", "comm-lag", &["bulk"], 100);
+    comm.registry = true;
+    let r = router(
+        &m,
+        ManualClock::new(0),
+        vec![
+            comm,
+            ep("https://lag.op1.example", "op1", &["quorum", "bulk"], 100),
+            ep("https://lag.op2.example2", "op2", &["quorum"], 100),
+        ],
+    );
+    let (_head, recs, verified) =
+        block_on(r.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+    assert!(matches!(verified, Verified::Prefix(_)));
+    assert_eq!(recs.len(), 1);
+    let cands: Vec<String> = r.candidates(Route::Bulk).into_iter().map(|i| r.endpoints()[i].url.clone()).collect();
+    assert!(cands.iter().any(|u| u.contains("lag.community")), "genuine lag must not penalize registry bulk");
+    assert!(cands.iter().any(|u| u.contains("lag.op1")), "genuine lag must not penalize user bulk");
+
+    // Case 2: pass 0 returns a valid lagging prefix, and pass 1 non-registry retry
+    // hits transient RPC failures; sync_tail falls back to the saved verified prefix.
+    let m2 = Mock::new();
+    let w1_c = wire1.clone();
+    let s1_c = sig1.clone();
+    m2.on("https://lag.community.example", move |method, _| match method {
+        "getSignaturesForAddress" => ok(json!([{"signature": s1_c, "slot": 100, "err": null}])),
+        "getTransaction" => {
+            ok(json!({"slot": 100, "transaction": [base64_encode(&w1_c), "base64"], "meta": {"err": null}}))
+        }
+        other => panic!("unexpected {other}"),
+    });
+    let ps1_b = ps.clone();
+    let ps2_b = ps.clone();
+    m2.on("https://flaky.op1.example", move |method, _| match method {
+        "getSignaturesForAddress" => Ok(HttpResponse { status: 500, body: vec![], retry_after_s: None }),
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 101}, "value": [acct(&ps1_b, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    m2.on("https://honest.op2.example2", move |method, _| match method {
+        "getSignaturesForAddress" => Ok(HttpResponse { status: 500, body: vec![], retry_after_s: None }),
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 101}, "value": [acct(&ps2_b, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    let mut comm2 = ep("https://lag.community.example", "comm-lag", &["bulk"], 100);
+    comm2.registry = true;
+    let r2 = router(
+        &m2,
+        ManualClock::new(0),
+        vec![
+            comm2,
+            ep("https://flaky.op1.example", "op1", &["quorum", "bulk"], 100),
+            ep("https://honest.op2.example2", "op2", &["quorum"], 100),
+        ],
+    );
+    let (_head_fb, recs_fb, verified_fb) =
+        block_on(r2.sync_tail(&pool_prog, &pool.pool_state, &ReplayHead::genesis(), None)).unwrap();
+    assert!(matches!(verified_fb, Verified::Prefix(_)));
+    assert_eq!(recs_fb.len(), 1);
+}

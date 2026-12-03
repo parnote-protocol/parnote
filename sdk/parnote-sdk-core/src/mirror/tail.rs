@@ -381,14 +381,31 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         start: &ReplayHead,
         until_signature: Option<&str>,
     ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
+        struct SavedPrefix {
+            head: ReplayHead,
+            records: Vec<SyncRecord>,
+            verified: Verified,
+            fetched: Vec<(String, Value)>,
+            sig_eps: BTreeSet<usize>,
+            head_slot: u64,
+            records_len: usize,
+        }
+
         let mut last_err = None;
+        let mut saved_prefix: Option<SavedPrefix> = None;
         for pass in 0..4u32 {
             // Prefer user-configured non-registry bulk endpoints on retry passes
-            // when any non-registry bulk endpoint is available.
-            let skip_registry = pass > 0 && !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty();
+            // when any non-registry bulk endpoint is available. When retrying
+            // after a saved pass-0 registry prefix, never loop back to registry
+            // endpoints if non-registry candidates are exhausted.
+            let non_reg_available = !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty();
+            if saved_prefix.is_some() && !non_reg_available {
+                break;
+            }
+            let skip_registry = saved_prefix.is_some() || (pass > 0 && non_reg_available);
             let (sigs, sig_eps) = match self.tail_signatures_tracked(pool_state, until_signature, skip_registry).await {
                 Ok(v) => v,
-                Err(e @ (crate::Error::Rpc(_) | crate::Error::Encoding(_))) => {
+                Err(e @ (crate::Error::Rpc(_) | crate::Error::Encoding(_) | crate::Error::NoEndpoint(_))) => {
                     last_err = Some(e);
                     continue;
                 }
@@ -425,15 +442,46 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                 }
                 let obs = self.accumulator_observations(pool_program, pool_state).await?;
                 let verified = verify_head_at(start, &records, &obs, covered_slot)?;
-                Ok::<_, crate::Error>((head, records, verified))
+                Ok::<_, crate::Error>((head, records, verified, obs))
             }
             .await;
             match attempt {
-                Ok(r) => {
+                Ok((head, records, verified, obs)) => {
+                    let head_slot = covered_slot.max(head.last_slot);
+                    let ahead_not_reached = matches!(verified, Verified::Prefix(_))
+                        && obs.iter().any(|o| o.slot > head_slot && o.acc != head.acc);
+                    if pass == 0
+                        && !skip_registry
+                        && ahead_not_reached
+                        && sig_eps.iter().any(|&ep| self.is_registry_endpoint(ep))
+                        && !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty()
+                    {
+                        let records_len = records.len();
+                        saved_prefix =
+                            Some(SavedPrefix { head, records, verified, fetched, sig_eps, head_slot, records_len });
+                        continue;
+                    }
+                    if let Some(prev) = saved_prefix {
+                        let made_progress = matches!(verified, Verified::Head)
+                            || records.len() > prev.records_len
+                            || head_slot > prev.head_slot;
+                        if made_progress {
+                            for ep in prev.sig_eps {
+                                if self.is_registry_endpoint(ep) && !sig_eps.contains(&ep) {
+                                    self.penalize_endpoint(ep);
+                                }
+                            }
+                        } else if prev.records_len > records.len() || prev.head_slot > head_slot {
+                            for (s, v) in prev.fetched {
+                                self.cache_put(Self::tx_cache_key(&s), v);
+                            }
+                            return Ok((prev.head, prev.records, prev.verified));
+                        }
+                    }
                     for (s, v) in fetched {
                         self.cache_put(Self::tx_cache_key(&s), v);
                     }
-                    return Ok(r);
+                    return Ok((head, records, verified));
                 }
                 Err(e @ (crate::Error::Mirror(_) | crate::Error::Rpc(_) | crate::Error::Encoding(_))) => {
                     for ep in tx_eps {
@@ -448,8 +496,17 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                     self.evict_tail(&sig_only);
                     last_err = Some(e);
                 }
+                Err(e @ (crate::Error::NoEndpoint(_) | crate::Error::Quorum(_))) if saved_prefix.is_some() => {
+                    last_err = Some(e);
+                }
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(prev) = saved_prefix {
+            for (s, v) in prev.fetched {
+                self.cache_put(Self::tx_cache_key(&s), v);
+            }
+            return Ok((prev.head, prev.records, prev.verified));
         }
         Err(last_err.unwrap_or_else(|| err!(Mirror, "tail sync failed")))
     }

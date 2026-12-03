@@ -136,6 +136,8 @@ struct Gpa {
     poison_a: bool,
     /// R2-N-P2-06: operator A returns malformed non-array JSON for `getProgramAccounts`.
     malformed_a: bool,
+    /// R3-C-P2-1: operator B ignores `memcmp` filters and replays all size-matching accounts.
+    ignore_memcmp_b: bool,
     queries: RefCell<usize>,
     sig_queries: RefCell<usize>,
 }
@@ -149,6 +151,7 @@ impl Gpa {
             fabricate_b: None,
             poison_a: false,
             malformed_a: false,
+            ignore_memcmp_b: false,
             queries: RefCell::new(0),
             sig_queries: RefCell::new(0),
         }
@@ -194,7 +197,9 @@ impl HttpTransport for &Gpa {
                 let res: Vec<Value> = set
                     .into_iter()
                     .filter(|(_, owner, d)| {
-                        *owner == program && d.len() == size && d.get(off..off + bytes.len()) == Some(&bytes[..])
+                        let memcmp_ok =
+                            (url == OP_B && self.ignore_memcmp_b) || d.get(off..off + bytes.len()) == Some(&bytes[..]);
+                        *owner == program && d.len() == size && memcmp_ok
                     })
                     .map(|(k, owner, d)| {
                         if url == OP_A && self.poison_a {
@@ -633,4 +638,40 @@ fn recovered_terms_and_recovered_session_rules() {
     .unwrap();
     assert!(matches!(s.decide(&mk_obs(s2.t2 - 1_500, 0), &mut rng).unwrap(), Action::NeedsUser(_)));
     assert!(matches!(s.decide(&mk_obs(s2.t2 - 1_490, 10_000), &mut rng).unwrap(), Action::NeedsUser(_)), "sticky");
+}
+
+/// R3-C-P2-1: when one of two `gpa` endpoints ignores `memcmp` filters and
+/// replays a previously discovered swap (`state_0` from `key_index = 0`) on
+/// every subsequent unused index `i >= 1`, `recovery::scan` must not reset
+/// `unused_run` and must still terminate cleanly at `gap_limit`.
+#[test]
+fn gpa_replaying_prior_index_still_terminates_at_gap_limit() {
+    let (ra, rb) = (root("r3-replay-alice"), root("r3-replay-bob"));
+    let s0 = terms(&ra, &rb, 0, 0, 1, AssetChainTag::ZEPHYR_ZPH);
+    let state_0 = s0.addresses(&PROGRAM).state;
+    let accounts = vec![(state_0, PROGRAM, full_layout(&s0, 1, 0x00, 0, [0; 32]))];
+    let history = history_of(&accounts);
+    let mut gpa = Gpa::new(accounts, history);
+    gpa.ignore_memcmp_b = true;
+    let router = two_operator_router(&gpa);
+
+    let q0 = *gpa.queries.borrow();
+    let found_a = block_on(recovery::scan(&router, &PROGRAM, &ra, Some(5))).unwrap();
+    let q_alice_scan = *gpa.queries.borrow() - q0;
+    assert_eq!(found_a.len(), 1);
+    assert_eq!(found_a[0].role, Role::Alice);
+    assert_eq!(found_a[0].key_index, 0);
+    assert_eq!(found_a[0].state_address, state_0);
+    // Alice scans indices 0..=5 (6 indices) and Bob scans 0..=4 (5 indices):
+    // 11 indices * 2 layouts * 2 operators = 44 gpa queries.
+    assert_eq!(q_alice_scan, 44, "must terminate at gap_limit despite replayed state_0");
+
+    let q1 = *gpa.queries.borrow();
+    let found_b = block_on(recovery::scan(&router, &PROGRAM, &rb, Some(5))).unwrap();
+    let q_bob_scan = *gpa.queries.borrow() - q1;
+    assert_eq!(found_b.len(), 1);
+    assert_eq!(found_b[0].role, Role::Bob);
+    assert_eq!(found_b[0].key_index, 0);
+    assert_eq!(found_b[0].state_address, state_0);
+    assert_eq!(q_bob_scan, 44, "Bob scan must also terminate cleanly at gap_limit");
 }

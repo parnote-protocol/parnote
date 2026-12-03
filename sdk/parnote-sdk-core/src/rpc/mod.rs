@@ -315,6 +315,11 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         }
     }
 
+    /// True if endpoint `ep_idx` is a self-declared community registry node.
+    pub(crate) fn is_registry_endpoint(&self, ep_idx: usize) -> bool {
+        self.eps.borrow().get(ep_idx).is_some_and(|e| e.ep.registry)
+    }
+
     /// Trips the circuit breaker of the endpoint matching `url`.
     pub fn penalize_url(&self, url: &str) {
         let now = self.clock.monotonic_ms();
