@@ -23,7 +23,7 @@ use parnote_sdk_core::{
     },
     hex,
     keys::{
-        WalletRoot, address,
+        WalletRoot, address, derive_bip39_mnemonic_from_external,
         external::{ExternalRootPolicy, derivation_message, root_from_signature},
         generate_mnemonic,
     },
@@ -60,7 +60,7 @@ use parnote_sdk_core::{
     wallet::SplitAddress,
 };
 use rand_core::RngCore;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(feature = "devnet")]
 use parnote_sdk_core::pins::ProgramPin;
@@ -98,6 +98,60 @@ pub fn sdk_version() -> String {
 #[frb(sync)]
 pub fn generate_mnemonic_24() -> String {
     generate_mnemonic(&mut OsRng)
+}
+
+#[frb(sync)]
+pub fn derive_parnote_mnemonic_from_external(chain_tag: String, external_secret_32: Vec<u8>) -> FfiResult<String> {
+    guard_ffi(move || {
+        let mut raw = external_secret_32;
+        let mut secret = Zeroizing::new([0u8; 32]);
+        let valid = if raw.len() == 32 {
+            secret.copy_from_slice(&raw);
+            Ok(())
+        } else {
+            Err(ParnoteError::Encoding { message: "external_secret_32 must be 32 bytes".into() })
+        };
+        raw.zeroize();
+        valid?;
+        let mut phrase = derive_bip39_mnemonic_from_external(&chain_tag, &secret).map_err(ParnoteError::from)?;
+        Ok(std::mem::take(&mut *phrase))
+    })
+}
+
+#[frb(sync)]
+pub fn derive_target_wallet_seed_from_mnemonic(
+    mnemonic: String,
+    passphrase: String,
+    chain_tag: String,
+) -> FfiResult<Vec<u8>> {
+    guard_ffi(move || {
+        let mut phrase = mnemonic;
+        let mut pass = passphrase;
+        let root_res = WalletRoot::from_mnemonic(&phrase, &pass);
+        phrase.zeroize();
+        pass.zeroize();
+        let root = root_res.map_err(ParnoteError::from)?;
+        let seed = root.derive_target_wallet_seed(&chain_tag).map_err(ParnoteError::from)?;
+        Ok(seed.to_vec())
+    })
+}
+
+#[frb(sync)]
+pub fn derive_cryptonote_spend_key_from_mnemonic(
+    mnemonic: String,
+    passphrase: String,
+    chain_tag: String,
+) -> FfiResult<Vec<u8>> {
+    guard_ffi(move || {
+        let mut phrase = mnemonic;
+        let mut pass = passphrase;
+        let root_res = WalletRoot::from_mnemonic(&phrase, &pass);
+        phrase.zeroize();
+        pass.zeroize();
+        let root = root_res.map_err(ParnoteError::from)?;
+        let key = root.derive_cryptonote_spend_key(&chain_tag).map_err(ParnoteError::from)?;
+        Ok(key.to_vec())
+    })
 }
 
 #[frb(sync)]
@@ -465,6 +519,22 @@ impl ParnoteClient {
     #[frb(sync)]
     pub fn wallet_public_solana_address(&self) -> String {
         address(&self.root.solana_main_account()).to_base58()
+    }
+
+    #[frb(sync)]
+    pub fn derive_target_wallet_seed(&self, chain_tag: String) -> FfiResult<Vec<u8>> {
+        guard_ffi(|| {
+            let seed = self.root.derive_target_wallet_seed(&chain_tag).map_err(ParnoteError::from)?;
+            Ok(seed.to_vec())
+        })
+    }
+
+    #[frb(sync)]
+    pub fn derive_cryptonote_spend_key(&self, chain_tag: String) -> FfiResult<Vec<u8>> {
+        guard_ffi(|| {
+            let key = self.root.derive_cryptonote_spend_key(&chain_tag).map_err(ParnoteError::from)?;
+            Ok(key.to_vec())
+        })
     }
 
     #[frb(sync)]

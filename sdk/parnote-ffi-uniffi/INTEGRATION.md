@@ -119,3 +119,34 @@ for (swap in found) {
     }
 }
 ```
+
+## 7. Single-Seed Backup and Recovery Export (ADR-004)
+
+An Android Zephyr wallet backed by `wallet2` can derive a full deterministic Parnote and Solana wallet from its canonical 32-byte private spend key (`spendKey32`), so users only need to back up their existing Zephyr seed (whether 25-word CryptoNote or 16-word Polyseed):
+
+```kotlin
+import uniffi.parnote_ffi_uniffi.*
+
+// Derive the one-way 24-word English BIP-39 mnemonic from wallet2's 32-byte private spend key.
+val spendKey32: ByteArray = w2.secretSpendKeyBytes()
+val parnoteMnemonic: String = try {
+    deriveParnoteMnemonicFromExternal(chainTag = "ZPH", externalSecret32 = spendKey32)
+} finally {
+    spendKey32.fill(0)
+}
+
+// Initialize ParnoteClient with the derived mnemonic and empty BIP-39 passphrase.
+// Its public SOL account uses standard m/44'/501'/0'/0' (compatible with Phantom, Solflare, and Backpack).
+val client = ParnoteClient.newMainnet(
+    mnemonic = parnoteMnemonic,
+    passphrase = "",
+    rootBytes = null,
+    config = config,
+    clock = null,
+    httpTransport = null,
+)
+```
+
+Expose a one-click **Export Parnote / SOL 24-word recovery phrase** action in wallet security settings (behind biometric or PIN authentication) that re-derives and displays `parnoteMnemonic`. Because `HMAC-SHA512` is strictly one-way, importing that 24-word phrase into Phantom, Solflare, Backpack, or the Parnote Web Wallet restores all SOL, shielded pool notes, and swap recovery keys with zero lock-in while revealing nothing about the underlying Zephyr spend key.
+
+Conversely, a Parnote-native wallet backed by a 24-word BIP-39 mnemonic can deterministically derive a standalone target-chain wallet seed (`client.deriveTargetWalletSeed("BTC")`) or a canonical CryptoNote private spend key (`client.deriveCryptonoteSpendKey("ZPH")` / `"XMR"`, reduced modulo `L` via `sc_reduce32`). Both directions are intentionally non-cyclical.

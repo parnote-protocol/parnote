@@ -8,8 +8,9 @@ use std::sync::Arc;
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_ffi_uniffi::{
     FfiClientConfig, FfiDevnetPinsConfig, FfiEndpointConfig, FfiNetwork, ParnoteClient, ParnoteError,
-    decode_shielded_address, derive_external_signer_root, external_signer_derivation_message, generate_mnemonic_24,
-    sdk_version, validate_wss_endpoint_url,
+    decode_shielded_address, derive_cryptonote_spend_key_from_mnemonic, derive_external_signer_root,
+    derive_parnote_mnemonic_from_external, derive_target_wallet_seed_from_mnemonic, external_signer_derivation_message,
+    generate_mnemonic_24, sdk_version, validate_wss_endpoint_url,
 };
 
 fn dummy_devnet_pins() -> FfiDevnetPinsConfig {
@@ -143,6 +144,77 @@ fn keys_external_root_shielded_address_and_wss_url_validation() {
     assert!(validate_wss_endpoint_url("wss://127.0.0.1:8900".into(), false).is_err());
     assert!(validate_wss_endpoint_url("wss://127.0.0.1:8900".into(), true).is_ok());
     let _ = Arc::new(());
+}
+
+#[test]
+fn adr004_seed_bridging_ffi_parity_and_typed_errors() {
+    use parnote_sdk_core::{
+        hex,
+        keys::{WalletRoot, derive_bip39_mnemonic_from_external},
+    };
+
+    let ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+    let zph_phrase = derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
+    let xmr_phrase = derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()).unwrap();
+
+    assert_eq!(
+        zph_phrase,
+        "mean explain boy twist cry tree give desert nephew zero neglect glow curious door spy remain truck proud reject improve amused harvest warm about"
+    );
+    assert_eq!(
+        xmr_phrase,
+        "embody cupboard train advance casual hold chicken question leader fiction scheme broom kick focus west burger ordinary city radio secret end sample traffic occur"
+    );
+    assert_eq!(zph_phrase, *derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap());
+    assert_eq!(xmr_phrase, *derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap());
+
+    let ref_phrase = "abandon ".repeat(23) + "art";
+    let ref_root = WalletRoot::from_mnemonic(&ref_phrase, "").unwrap();
+    let zph_seed = derive_target_wallet_seed_from_mnemonic(ref_phrase.clone(), String::new(), "ZPH".into()).unwrap();
+    let xmr_seed = derive_target_wallet_seed_from_mnemonic(ref_phrase.clone(), String::new(), "XMR".into()).unwrap();
+    let zph_spend = derive_cryptonote_spend_key_from_mnemonic(ref_phrase.clone(), String::new(), "ZPH".into()).unwrap();
+    let xmr_spend = derive_cryptonote_spend_key_from_mnemonic(ref_phrase.clone(), String::new(), "XMR".into()).unwrap();
+
+    assert_eq!(hex::encode(&zph_seed), "972f39675c54a898bf52b0a745cc0ef438a7f75f5174a924c767c82dc8a43a70");
+    assert_eq!(hex::encode(&xmr_seed), "0133379deff872a31422f0ef0660a2a02bc1b38aac3eed85e9ddf1c83ff9a789");
+    assert_eq!(hex::encode(&zph_spend), "3dd457c4d00d6bc5987b294b15cb6ed183992f7f024992149241c5df803a620c");
+    assert_eq!(hex::encode(&xmr_spend), "724d8010485bc8cdc8539888be916c2d32dbe79a2af0752009fc4ccf7f2f0c05");
+    assert_eq!(zph_seed.as_slice(), &*ref_root.derive_target_wallet_seed("ZPH").unwrap());
+    assert_eq!(xmr_seed.as_slice(), &*ref_root.derive_target_wallet_seed("XMR").unwrap());
+    assert_eq!(zph_spend.as_slice(), &*ref_root.derive_cryptonote_spend_key("ZPH").unwrap());
+    assert_eq!(xmr_spend.as_slice(), &*ref_root.derive_cryptonote_spend_key("XMR").unwrap());
+
+    // Typed errors on invalid lengths, all-zero secret, and bad chain tags.
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("ZPH".into(), vec![1u8; 31]),
+        Err(ParnoteError::Encoding { .. })
+    ));
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("ZPH".into(), vec![1u8; 33]),
+        Err(ParnoteError::Encoding { .. })
+    ));
+    assert!(matches!(
+        derive_parnote_mnemonic_from_external("ZPH".into(), vec![0u8; 32]),
+        Err(ParnoteError::Refused { .. })
+    ));
+    for bad_tag in ["", "zph", "ZPH ", "ZPH\0", "ABCDEFGHIJKLMNOPQ"] {
+        assert!(matches!(
+            derive_parnote_mnemonic_from_external(bad_tag.into(), ext_secret.to_vec()),
+            Err(ParnoteError::Refused { .. })
+        ));
+        assert!(matches!(
+            derive_target_wallet_seed_from_mnemonic(ref_phrase.clone(), String::new(), bad_tag.into()),
+            Err(ParnoteError::Refused { .. })
+        ));
+        assert!(matches!(
+            derive_cryptonote_spend_key_from_mnemonic(ref_phrase.clone(), String::new(), bad_tag.into()),
+            Err(ParnoteError::Refused { .. })
+        ));
+    }
+    assert!(matches!(
+        derive_target_wallet_seed_from_mnemonic("abandon ".repeat(11) + "about", String::new(), "ZPH".into()),
+        Err(ParnoteError::Refused { .. })
+    ));
 }
 
 #[cfg(feature = "devnet")]
@@ -1545,5 +1617,58 @@ mod devnet_e2e {
             bob_sess.step(target_wallet.clone(), Some(target_wallet)).unwrap().action,
             FfiSwapAction::Done { outcome: FfiSwapOutcome::BobGotSol }
         );
+    }
+
+    #[test]
+    fn client_adr004_seed_bridging_methods_match_core_vectors() {
+        let clock = SimClock::new(START_TS);
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(0);
+        let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 0, 0));
+
+        // Bridged Zephyr secret -> ParnoteClient -> standard m/44'/501'/0'/0' SOL address.
+        let ext_secret: Vec<u8> = (1u8..=32).collect();
+        let bridged_phrase =
+            parnote_ffi_uniffi::derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret).unwrap();
+        let bridged_client = ParnoteClient::new_devnet(
+            Some(bridged_phrase),
+            String::new(),
+            None,
+            make_client_config(None, None, None, None),
+            pins_cfg.clone(),
+            Some(Arc::new(clock.clone())),
+            Some(rpc.clone()),
+        )
+        .unwrap();
+        assert_eq!(bridged_client.wallet_public_solana_address(), "9Fn9MkwCFoyVsQCtUsH7sCmzM61PBQrAWn4LUMKcTmNa");
+
+        // Reference mnemonic -> ParnoteClient -> Direction 2 target seed & CryptoNote spend key.
+        let ref_client = ParnoteClient::new_devnet(
+            Some("abandon ".repeat(23) + "art"),
+            String::new(),
+            None,
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(Arc::new(clock)),
+            Some(rpc),
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(&ref_client.derive_target_wallet_seed("ZPH".into()).unwrap()),
+            "972f39675c54a898bf52b0a745cc0ef438a7f75f5174a924c767c82dc8a43a70"
+        );
+        assert_eq!(
+            hex::encode(&ref_client.derive_target_wallet_seed("XMR".into()).unwrap()),
+            "0133379deff872a31422f0ef0660a2a02bc1b38aac3eed85e9ddf1c83ff9a789"
+        );
+        assert_eq!(
+            hex::encode(&ref_client.derive_cryptonote_spend_key("ZPH".into()).unwrap()),
+            "3dd457c4d00d6bc5987b294b15cb6ed183992f7f024992149241c5df803a620c"
+        );
+        assert_eq!(
+            hex::encode(&ref_client.derive_cryptonote_spend_key("XMR".into()).unwrap()),
+            "724d8010485bc8cdc8539888be916c2d32dbe79a2af0752009fc4ccf7f2f0c05"
+        );
+        assert!(matches!(ref_client.derive_target_wallet_seed("zph".into()), Err(ParnoteError::Refused { .. })));
+        assert!(matches!(ref_client.derive_cryptonote_spend_key(String::new()), Err(ParnoteError::Refused { .. })));
     }
 }

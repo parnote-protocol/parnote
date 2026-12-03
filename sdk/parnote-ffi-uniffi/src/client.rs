@@ -421,6 +421,23 @@ impl ParnoteClient {
         address(&self.root.solana_main_account()).to_base58()
     }
 
+    /// Generic 32-byte deterministic target-chain wallet seed (ADR-004).
+    pub fn derive_target_wallet_seed(&self, chain_tag: String) -> FfiResult<Vec<u8>> {
+        guard_ffi(|| {
+            let seed = self.root.derive_target_wallet_seed(&chain_tag).map_err(ParnoteError::from)?;
+            Ok(seed.to_vec())
+        })
+    }
+
+    /// Canonical non-zero Ed25519 scalar spend key (`sc_reduce32`) for
+    /// CryptoNote chains (`"ZPH"`, `"XMR"`, ADR-004).
+    pub fn derive_cryptonote_spend_key(&self, chain_tag: String) -> FfiResult<Vec<u8>> {
+        guard_ffi(|| {
+            let key = self.root.derive_cryptonote_spend_key(&chain_tag).map_err(ParnoteError::from)?;
+            Ok(key.to_vec())
+        })
+    }
+
     /// Swap authority address (`alice_refund_auth` or `bob_claim_auth`) at `key_index`.
     pub fn wallet_swap_auth_address(&self, role: FfiRole, key_index: u32) -> String {
         let sk = match role {

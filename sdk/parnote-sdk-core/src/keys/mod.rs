@@ -27,6 +27,7 @@ pub mod external;
 use alloc::string::String;
 
 use ark_bn254::Fr;
+use curve25519_dalek::Scalar;
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, RngCore};
@@ -48,7 +49,11 @@ pub const ROLE_MAKER_KEY: u32 = 4;
 pub const RESERVED_NEXT_ADAPTER_ROLES: [u32; 2] = [5, 6];
 /// Default recovery gap limit (consecutive unused indices scanned per role).
 pub const DEFAULT_GAP_LIMIT: u32 = 20;
+/// Maximum length in bytes of a normalized ADR-004 chain tag (`"ZPH"`, `"XMR"`, `"BTC"`).
+pub const MAX_CHAIN_TAG_LEN: usize = 16;
 const HARDENED: u32 = 0x8000_0000;
+const BIP39_FROM_EXTERNAL_TAG: &[u8] = b"parnote-bip39-from-external-v1";
+const TARGET_WALLET_SEED_TAG: &[u8] = b"parnote-target-wallet-seed-v1";
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -58,6 +63,22 @@ fn hmac512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
         m.update(p);
     }
     m.finalize().into_bytes().into()
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |acc, &b| acc | b) == 0
+}
+
+/// Validates a normalized ADR-004 chain tag: non-empty, at most 16 bytes,
+/// strictly ASCII uppercase letters (`A..=Z`) or digits (`0..=9`).
+fn validate_chain_tag(chain_tag: &str) -> Result<()> {
+    if chain_tag.is_empty() || chain_tag.len() > MAX_CHAIN_TAG_LEN {
+        return Err(err!(Refused, "chain_tag must be 1..=16 ASCII uppercase alphanumeric bytes"));
+    }
+    if !chain_tag.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        return Err(err!(Refused, "chain_tag must contain only ASCII A-Z or 0-9"));
+    }
+    Ok(())
 }
 
 /// The 64-byte wallet root.
@@ -77,6 +98,26 @@ pub fn generate_mnemonic<R: RngCore + CryptoRng>(rng: &mut R) -> String {
     let m = bip39::Mnemonic::from_entropy(&entropy).expect("32 bytes of entropy");
     entropy.zeroize();
     m.to_string()
+}
+
+/// One-way ADR-004 bridge from a canonical 32-byte external wallet secret to a
+/// deterministic 24-word English BIP-39 mnemonic for Parnote and Solana.
+///
+/// Computes `HMAC-SHA512("parnote-bip39-from-external-v1", chain_tag || 0x00 || external_secret)[0..32]`
+/// as BIP-39 entropy. Passing the returned mnemonic to [`WalletRoot::from_mnemonic`]
+/// with an empty passphrase yields the standard `m/44'/501'/0'/0'` Solana account
+/// (compatible with Phantom, Solflare, and Backpack) along with all Parnote pool
+/// and swap keys.
+pub fn derive_bip39_mnemonic_from_external(chain_tag: &str, external_secret: &[u8; 32]) -> Result<Zeroizing<String>> {
+    validate_chain_tag(chain_tag)?;
+    if is_all_zero(external_secret) {
+        return Err(err!(Refused, "external_secret must not be all-zero"));
+    }
+    let mac = Zeroizing::new(hmac512(BIP39_FROM_EXTERNAL_TAG, &[chain_tag.as_bytes(), &[0u8], external_secret]));
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    entropy.copy_from_slice(&mac[..32]);
+    let mnemonic = bip39::Mnemonic::from_entropy(&entropy[..]).map_err(|e| err!(Crypto, "bip39 from_entropy: {e}"))?;
+    Ok(Zeroizing::new(mnemonic.to_string()))
 }
 
 impl WalletRoot {
@@ -183,6 +224,38 @@ impl WalletRoot {
         let k = Zeroizing::new(h[..32].try_into().expect("32"));
         h.zeroize();
         k
+    }
+
+    /// Generic 32-byte deterministic target-chain wallet seed (ADR-004).
+    ///
+    /// Computes `HMAC-SHA512("parnote-target-wallet-seed-v1", root || 0x00 || chain_tag)[0..32]`
+    /// and rejects an all-zero output.
+    pub fn derive_target_wallet_seed(&self, chain_tag: &str) -> Result<Zeroizing<[u8; 32]>> {
+        validate_chain_tag(chain_tag)?;
+        let raw = Zeroizing::new(hmac512(TARGET_WALLET_SEED_TAG, &[&self.0, &[0u8], chain_tag.as_bytes()]));
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&raw[..32]);
+        if is_all_zero(&seed[..]) {
+            return Err(err!(Crypto, "derived target wallet seed is zero"));
+        }
+        Ok(seed)
+    }
+
+    /// Canonical non-zero Ed25519 scalar spend key (`sc_reduce32`) for CryptoNote
+    /// chains (`"ZPH"`, `"XMR"`, ADR-004).
+    ///
+    /// Reduces the full 64-byte `HMAC-SHA512("parnote-target-wallet-seed-v1", root || 0x00 || chain_tag)`
+    /// wide output modulo the Ed25519 group order `L` and rejects zero.
+    pub fn derive_cryptonote_spend_key(&self, chain_tag: &str) -> Result<Zeroizing<[u8; 32]>> {
+        validate_chain_tag(chain_tag)?;
+        let raw = Zeroizing::new(hmac512(TARGET_WALLET_SEED_TAG, &[&self.0, &[0u8], chain_tag.as_bytes()]));
+        let mut scalar = Scalar::from_bytes_mod_order_wide(&raw);
+        let bytes = Zeroizing::new(scalar.to_bytes());
+        scalar.zeroize();
+        if is_all_zero(&bytes[..]) {
+            return Err(err!(Crypto, "derived CryptoNote spend key is zero"));
+        }
+        Ok(bytes)
     }
 }
 

@@ -9,9 +9,11 @@ mod common;
 
 use common::*;
 use parnote_sdk_core::{
+    Error,
     consts::TREE_CAPACITY,
+    crypto::ed25519::scalar_canonical,
     escrow::{self, AssetChainTag, ProfileCheck, SwapTerms, T0Profile},
-    keys::{WalletRoot, address, external, generate_mnemonic},
+    keys::{WalletRoot, address, derive_bip39_mnemonic_from_external, external, generate_mnemonic},
     mirror::{
         Chunk, ReplayHead, SyncRecord,
         chunk::{CHUNK_EVENTS, CHUNK_LEN},
@@ -83,6 +85,80 @@ fn wallet_keys_are_domain_separated() {
     // Deterministic.
     assert_eq!(WalletRoot::from_mnemonic(&phrase, "").unwrap().swap_seed().0, r.swap_seed().0);
     assert_ne!(WalletRoot::from_mnemonic(&phrase, "p").unwrap().swap_seed().0, r.swap_seed().0, "passphrase matters");
+}
+
+#[test]
+fn adr004_seed_bridging_deterministic_vectors_and_guards() {
+    let ext_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+
+    // Direction 1: external 32-byte secret -> 24-word English BIP-39 mnemonic.
+    let zph_mnemonic = derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap();
+    let xmr_mnemonic = derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap();
+    assert_ne!(&*zph_mnemonic, &*xmr_mnemonic, "domain separation between ZPH and XMR");
+    assert_eq!(zph_mnemonic.split_whitespace().count(), 24);
+    assert_eq!(xmr_mnemonic.split_whitespace().count(), 24);
+
+    // Cross-check derived mnemonics parse via WalletRoot::from_mnemonic and yield
+    // valid m/44'/501'/0'/0' Solana main accounts.
+    let zph_root = WalletRoot::from_mnemonic(&zph_mnemonic, "").unwrap();
+    let xmr_root = WalletRoot::from_mnemonic(&xmr_mnemonic, "").unwrap();
+    let zph_sol = address(&zph_root.solana_main_account()).to_base58();
+    let xmr_sol = address(&xmr_root.solana_main_account()).to_base58();
+    assert_ne!(zph_sol, xmr_sol);
+
+    assert_eq!(
+        &*zph_mnemonic,
+        "mean explain boy twist cry tree give desert nephew zero neglect glow curious door spy remain truck proud reject improve amused harvest warm about"
+    );
+    assert_eq!(
+        &*xmr_mnemonic,
+        "embody cupboard train advance casual hold chicken question leader fiction scheme broom kick focus west burger ordinary city radio secret end sample traffic occur"
+    );
+    assert_eq!(zph_sol, "9Fn9MkwCFoyVsQCtUsH7sCmzM61PBQrAWn4LUMKcTmNa");
+    assert_eq!(xmr_sol, "79CF8o2fJ1AxQNebEAHKbnnB3oD1JyQb5xGD5EFKRe8");
+
+    // Direction 2: WalletRoot -> target wallet seed & CryptoNote spend key.
+    let root_a = WalletRoot::from_mnemonic(&("abandon ".repeat(23) + "art"), "").unwrap();
+    let zph_seed = root_a.derive_target_wallet_seed("ZPH").unwrap();
+    let xmr_seed = root_a.derive_target_wallet_seed("XMR").unwrap();
+    let zph_spend = root_a.derive_cryptonote_spend_key("ZPH").unwrap();
+    let xmr_spend = root_a.derive_cryptonote_spend_key("XMR").unwrap();
+
+    assert_eq!(hx(&*zph_seed), "972f39675c54a898bf52b0a745cc0ef438a7f75f5174a924c767c82dc8a43a70");
+    assert_eq!(hx(&*xmr_seed), "0133379deff872a31422f0ef0660a2a02bc1b38aac3eed85e9ddf1c83ff9a789");
+    assert_eq!(hx(&*zph_spend), "3dd457c4d00d6bc5987b294b15cb6ed183992f7f024992149241c5df803a620c");
+    assert_eq!(hx(&*xmr_spend), "724d8010485bc8cdc8539888be916c2d32dbe79a2af0752009fc4ccf7f2f0c05");
+    assert_ne!(&*zph_seed, &*xmr_seed, "target seed domain separation");
+    assert_ne!(&*zph_spend, &*xmr_spend, "spend key domain separation");
+    assert!(scalar_canonical(&zph_spend), "ZPH spend key must be canonical 1 <= s < L");
+    assert!(scalar_canonical(&xmr_spend), "XMR spend key must be canonical 1 <= s < L");
+
+    // Non-cyclicality: bridging Root A's derived ZPH spend key back yields Root B != Root A.
+    let bridged_back = derive_bip39_mnemonic_from_external("ZPH", &zph_spend).unwrap();
+    let root_b = WalletRoot::from_mnemonic(&bridged_back, "").unwrap();
+    assert_ne!(root_b.as_bytes(), root_a.as_bytes(), "ADR-004 bridging is strictly non-cyclical");
+
+    // Negative cases: invalid chain tags and all-zero external secret must return Err(Error::Refused).
+    for bad_tag in ["", "zph", "Zph", "ZPH ", " ZPH", "ZPH\0", "ZPH-1", "ZPH_1", "ZPH\u{00e9}", "ABCDEFGHIJKLMNOPQ"] {
+        assert!(
+            matches!(derive_bip39_mnemonic_from_external(bad_tag, &ext_secret), Err(Error::Refused(_))),
+            "Direction 1 must refuse bad tag {bad_tag:?}"
+        );
+        assert!(
+            matches!(root_a.derive_target_wallet_seed(bad_tag), Err(Error::Refused(_))),
+            "derive_target_wallet_seed must refuse bad tag {bad_tag:?}"
+        );
+        assert!(
+            matches!(root_a.derive_cryptonote_spend_key(bad_tag), Err(Error::Refused(_))),
+            "derive_cryptonote_spend_key must refuse bad tag {bad_tag:?}"
+        );
+    }
+    assert!(
+        matches!(derive_bip39_mnemonic_from_external("ZPH", &[0u8; 32]), Err(Error::Refused(_))),
+        "all-zero external secret must be refused"
+    );
+    // Max-length (16-byte) alphanumeric tag is accepted.
+    assert!(derive_bip39_mnemonic_from_external("CHAIN0123456789A", &ext_secret).is_ok());
 }
 
 #[test]
