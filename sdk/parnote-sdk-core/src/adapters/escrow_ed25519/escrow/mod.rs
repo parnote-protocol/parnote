@@ -28,8 +28,8 @@ impl AssetChainTag {
 
     pub fn new(s: &str) -> Result<Self> {
         let b = s.as_bytes();
-        if b.is_empty() || b.len() > 16 || b.contains(&0) {
-            return Err(err!(Encoding, "asset_chain_tag must be 1 to 16 non-NUL bytes"));
+        if b.is_empty() || b.len() > 16 || !b.iter().all(|x| x.is_ascii_graphic()) {
+            return Err(err!(Encoding, "asset_chain_tag must be 1 to 16 printable ASCII bytes"));
         }
         let mut t = [0u8; 16];
         t[..b.len()].copy_from_slice(b);
@@ -51,9 +51,9 @@ impl AssetChainTag {
     }
 
     /// Tags this SDK release enables (`ESCROW_ED25519.md` Section 1: only
-    /// `zephyr:ZPH` is live-verified).
+    /// `zephyr:ZPH` is live-verified). Driven by the adapter asset table.
     pub fn is_enabled(&self) -> bool {
-        self.as_str() == Self::ZEPHYR_ZPH
+        crate::adapters::escrow_ed25519::asset_info(self.as_str()).is_some_and(|a| a.enabled)
     }
 }
 
@@ -153,10 +153,7 @@ impl SwapTerms {
 
     /// The PDAs and the hash of these terms under one deployment.
     pub fn addresses(&self, escrow_program: &Pubkey) -> SwapAddresses {
-        let terms_hash = self.terms_hash(escrow_program);
-        let (state, state_bump) = Pubkey::find_program_address(&[b"escrow-state", &terms_hash], escrow_program);
-        let (vault, vault_bump) = Pubkey::find_program_address(&[b"escrow-vault", &terms_hash], escrow_program);
-        SwapAddresses { terms_hash, state, state_bump, vault, vault_bump }
+        SwapAddresses::from_terms_hash(self.terms_hash(escrow_program), escrow_program)
     }
 
     /// `vault_required = payout_amount + deployer_fee + claim_stipend` (checked).
@@ -191,6 +188,16 @@ pub struct SwapAddresses {
     pub state_bump: u8,
     pub vault: Pubkey,
     pub vault_bump: u8,
+}
+
+impl SwapAddresses {
+    /// The PDAs of a known `terms_hash` (seed-only recovery from the on-chain
+    /// state, where the full terms are not available).
+    pub fn from_terms_hash(terms_hash: [u8; 32], escrow_program: &Pubkey) -> Self {
+        let (state, state_bump) = Pubkey::find_program_address(&[b"escrow-state", &terms_hash], escrow_program);
+        let (vault, vault_bump) = Pubkey::find_program_address(&[b"escrow-vault", &terms_hash], escrow_program);
+        SwapAddresses { terms_hash, state, state_bump, vault, vault_bump }
+    }
 }
 
 /// `deployer_fee = floor(payout * bps / 10_000)` with `bps <= 200`.
@@ -234,12 +241,24 @@ pub fn ready_deadline_floor(t0: i64, target_min_conf: u32) -> Option<i64> {
 }
 
 /// Which SDK `t0` floor applies (Section 6.4 item 10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum T0Profile {
+    #[default]
     /// `900` s.
     Standard,
     /// A maker acting as Bob for a `SOL -> ZEPH` taker: `3,600` s.
     MakerBobForSolTaker,
+}
+
+impl T0Profile {
+    /// The `t0` floor in seconds before `now_hi`.
+    pub fn floor_s(&self) -> i64 {
+        match self {
+            T0Profile::Standard => SDK_T0_FLOOR,
+            T0Profile::MakerBobForSolTaker => SDK_T0_FLOOR_MAKER_BOB,
+        }
+    }
 }
 
 /// Inputs of the Section 6.4 item 10 profile check.
@@ -268,10 +287,7 @@ pub fn check_profile_floors(t: &SwapTerms, c: &ProfileCheck) -> Result<()> {
     if !split_ok(&t.S_a, &t.S_b) {
         return Err(err!(Refused, "rogue-key rule: S_b == +-S_a or S_a + S_b == O"));
     }
-    let floor = match c.profile {
-        T0Profile::Standard => SDK_T0_FLOOR,
-        T0Profile::MakerBobForSolTaker => SDK_T0_FLOOR_MAKER_BOB,
-    };
+    let floor = c.profile.floor_s();
     if t.t0 < c.now_hi.saturating_add(floor) {
         return Err(err!(Refused, "t0 is closer than {floor} s to now_hi"));
     }
@@ -343,6 +359,7 @@ pub fn close_failure_is_missing_cosignature(custom_code: Option<u32>) -> bool {
 
 /// `EscrowState.status` (Section 6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Status {
     Open = 1,
     Ready = 2,
@@ -386,9 +403,11 @@ pub fn winner_amount(t: &SwapTerms, status: Status, stipend_disbursed: bool, dep
     let fee = deployer_fee(t.payout_amount, deployer_fee_bps)?;
     Ok(match status {
         Status::Claimed => t.payout_amount,
-        Status::Refunded | Status::Punished | Status::Cancelled => {
-            t.payout_amount + fee + if stipend_disbursed { 0 } else { t.claim_stipend }
-        }
+        Status::Refunded | Status::Punished | Status::Cancelled => t
+            .payout_amount
+            .checked_add(fee)
+            .and_then(|x| x.checked_add(if stipend_disbursed { 0 } else { t.claim_stipend }))
+            .ok_or_else(|| err!(Refused, "winner_amount overflows u64"))?,
         _ => return Err(err!(Refused, "no winner in a live state")),
     })
 }

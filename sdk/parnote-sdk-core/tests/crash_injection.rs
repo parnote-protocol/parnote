@@ -15,8 +15,11 @@
 //! - a `claim` / `refund` is only ever sent while `SECRET_BROADCAST(kind)` is durable;
 //! - Alice never sends `set_ready` once `SECRET_BROADCAST(refund)` is durable,
 //!   and never has `set_ready` and `refund` in flight together;
-//! - Bob only locks with a durable `INTENT_ZEPH_LOCK` and never after `LOCAL_ABORTED`;
+//! - Bob only locks with a durable `INTENT_TARGET_LOCK` and never after `LOCAL_ABORTED`;
 //! - the target-chain output is never locked twice and never stranded.
+//!
+//! Every escrow transaction is a real signed transaction, so the engine's
+//! `Rebroadcast` of the identical bytes is exercised too.
 
 mod common;
 
@@ -25,16 +28,17 @@ use curve25519_dalek::scalar::Scalar;
 use parnote_sdk_core::{
     crypto::ed25519::{mul_base, split_sum},
     escrow::{
-        AssetChainTag, Status, SwapTerms,
+        AssetChainTag, Status, SwapTerms, T0Profile,
         ix::{EscrowDeployment, EscrowIxKind},
         state::{EscrowFull, EscrowSettled, EscrowState},
     },
     keys::WalletRoot,
     platform::MemWal,
-    solana::Pubkey,
+    solana::{Message, Pubkey, Transaction},
     swap::{
-        Action, Observation, Outcome, Prepared, QuorumObs, Role, SecretKind, SessionParams, SwapSession, SwapWal,
-        TargetObs, WalRecord,
+        Action, LockReconcile, Observation, Outcome, OwnOutgoing, Prepared, QuorumHeight, QuorumObs, Role, SecretKind,
+        SessionParams, SwapSession, SwapWal, TargetObs, WalRecord,
+        engine::CosignRequest,
         negotiation::{check_agreed_terms, new_offer, prove_keys},
         rules::Clocks,
     },
@@ -60,6 +64,12 @@ enum Scenario {
     /// Bob goes silent after locking: Alice refunds from Ready after tcd
     /// (first refund dropped twice); Bob sweeps back.
     RefundFromReady,
+    /// Bob's lock propagates slowly (visible to views 10 minutes after the
+    /// send) and Bob crashes right after sending it, before the sent record.
+    LockPropagationCrash,
+    /// As above, and Bob stays offline until after `set_ready`: he must adopt
+    /// the confirmed lock in `Ready` and claim (never a permanent lockout).
+    LockPropagationCrashReady,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +107,9 @@ struct Chain {
 struct Target {
     tip: u64,
     locks: Vec<(String, Option<u64>)>,
+    /// Lock propagation: views see a lock only from this time on.
+    visible_at: Vec<i64>,
+    propagation_s: i64,
     swept_by: Option<Role>,
     sweep_hash: Option<String>,
 }
@@ -114,7 +127,14 @@ struct Party {
     crash: Option<(usize, Fault)>,
     crashed: bool,
     appends_total: usize,
+    /// Crash right after the lock is sent, before the sent record.
+    crash_after_lock_send: bool,
+    /// After that crash, stay offline for this long.
+    offline_after_crash_s: i64,
 }
+
+/// (kind, role, revealed scalar, lastValidBlockHeight) of a signed transaction.
+type SentTx = (EscrowIxKind, Role, Option<[u8; 32]>, u64);
 
 struct World {
     terms: SwapTerms,
@@ -128,6 +148,8 @@ struct World {
     params_b: SessionParams,
     wal_key_a: [u8; 32],
     wal_key_b: [u8; 32],
+    /// Signed transactions by signature: (kind, role, scalar, lvbh).
+    sent: std::collections::BTreeMap<[u8; 64], SentTx>,
 }
 
 fn root(label: &str) -> WalletRoot {
@@ -137,7 +159,7 @@ fn root(label: &str) -> WalletRoot {
 
 fn durable_records(s: &SwapSession<MemWal>, key: [u8; 32], id: [u8; 32]) -> Vec<WalRecord> {
     let m = MemWal { durable: s.wal().storage().durable.clone(), ..Default::default() };
-    SwapWal::open(m, key, id).map(|(_, r)| r).unwrap_or_default()
+    SwapWal::<MemWal, WalRecord>::open(m, key, id).map(|(_, r)| r).unwrap_or_default()
 }
 
 impl World {
@@ -187,13 +209,15 @@ impl World {
             deployment: dep,
             destination: "alice-zeph-address".into(),
             settle_destination: Pubkey([0xa1; 32]),
+            t0_profile: T0Profile::Standard,
         };
         let params_b = SessionParams {
             deployment: dep,
             destination: "bob-zeph-address".into(),
             settle_destination: Pubkey([0xb1; 32]),
+            t0_profile: T0Profile::Standard,
         };
-        let (wal_key_a, wal_key_b) = (ra.wal_key(), rb.wal_key());
+        let (wal_key_a, wal_key_b) = (*ra.wal_key(), *rb.wal_key());
         let sa = SwapSession::create(
             MemWal::default(),
             wal_key_a,
@@ -243,6 +267,8 @@ impl World {
             crash: None,
             crashed: false,
             appends_total: 0,
+            crash_after_lock_send: false,
+            offline_after_crash_s: 0,
         };
         let mut bob = Party {
             role: Role::Bob,
@@ -255,6 +281,8 @@ impl World {
             crash: None,
             crashed: false,
             appends_total: 0,
+            crash_after_lock_send: false,
+            offline_after_crash_s: 0,
         };
         match sc {
             Scenario::Happy => {}
@@ -265,13 +293,27 @@ impl World {
                 bob.silent_after_lock = true;
                 chain.drop_left.push((EscrowIxKind::Refund, 2));
             }
+            Scenario::LockPropagationCrash => bob.crash_after_lock_send = true,
+            Scenario::LockPropagationCrashReady => {
+                bob.crash_after_lock_send = true;
+                bob.offline_after_crash_s = 3_000;
+            }
         }
+        let propagation_s =
+            if matches!(sc, Scenario::LockPropagationCrash | Scenario::LockPropagationCrashReady) { 600 } else { 0 };
         let _ = &mut alice;
         World {
             terms,
             dep,
             chain,
-            target: Target { tip: 500_000, locks: vec![], swept_by: None, sweep_hash: None },
+            target: Target {
+                tip: 500_000,
+                locks: vec![],
+                visible_at: vec![],
+                propagation_s,
+                swept_by: None,
+                sweep_hash: None,
+            },
             alice,
             bob,
             violations: vec![],
@@ -279,6 +321,7 @@ impl World {
             params_b,
             wal_key_a,
             wal_key_b,
+            sent: Default::default(),
         }
     }
 
@@ -343,7 +386,8 @@ impl World {
     }
 
     fn lock_verdict(&self) -> LockVerdict {
-        match self.target.locks.first() {
+        let visible = self.target.visible_at.first().is_some_and(|t| self.chain.now >= *t);
+        match self.target.locks.first().filter(|_| visible) {
             None => LockVerdict::NotFound,
             Some((h, None)) => LockVerdict::Pending { tx_hash: h.clone(), confirmations: 0 },
             Some((h, Some(height))) => {
@@ -364,8 +408,16 @@ impl World {
     fn observe(&self, p: &Party) -> Observation {
         let now = self.chain.now;
         Observation {
-            quorum: Some(QuorumObs { state: self.escrow_state(), clocks: Clocks { now_lo: now - 5, now_hi: now } }),
-            finalized_block_height: Some(self.chain.height),
+            quorum: Some(QuorumObs {
+                state: self.escrow_state(),
+                clocks: Clocks { now_lo: now - 5, now_hi: now },
+                min_slot: self.chain.height,
+            }),
+            quorum_height: Some(QuorumHeight {
+                min_block_height: self.chain.height,
+                max_block_height: self.chain.height,
+                max_slot: self.chain.height,
+            }),
             landed: self.chain.landed.clone(),
             device_utc: now,
             monotonic_ms: ((now - p.mono_origin) * 1000) as u64,
@@ -436,7 +488,7 @@ impl World {
     fn submit(&mut self, p_role: Role, kind: EscrowIxKind, sig: [u8; 64], scalar: Option<[u8; 32]>, lvbh: u64) {
         let (party, key) = match p_role {
             Role::Alice => (&self.alice, self.wal_key_a),
-            Role::Bob => (&self.bob, self.wal_key_b),
+            _ => (&self.bob, self.wal_key_b),
         };
         let recs = durable_records(party.session.as_ref().unwrap(), key, self.swap_id());
         let has = |r: &WalRecord| recs.contains(r);
@@ -473,7 +525,7 @@ impl World {
     fn party_mut(&mut self, r: Role) -> &mut Party {
         match r {
             Role::Alice => &mut self.alice,
-            Role::Bob => &mut self.bob,
+            _ => &mut self.bob,
         }
     }
 
@@ -481,10 +533,13 @@ impl World {
         let id = self.swap_id();
         let (key, params) = match r {
             Role::Alice => (self.wal_key_a, self.params_a.clone()),
-            Role::Bob => (self.wal_key_b, self.params_b.clone()),
+            _ => (self.wal_key_b, self.params_b.clone()),
         };
         let now = self.chain.now;
         let p = self.party_mut(r);
+        if p.offline_after_crash_s > 0 && p.crash_after_lock_send && !p.crashed {
+            p.offline_until = now + p.offline_after_crash_s;
+        }
         let s = p.session.take().unwrap();
         let mut m = s.wal().storage().clone();
         p.appends_total += m.appends;
@@ -505,7 +560,7 @@ impl World {
     fn next_index(&self, r: Role) -> usize {
         let p = match r {
             Role::Alice => &self.alice,
-            Role::Bob => &self.bob,
+            _ => &self.bob,
         };
         p.appends_total + p.session.as_ref().unwrap().wal().storage().appends
     }
@@ -514,7 +569,7 @@ impl World {
     fn after_sync_due(&self, r: Role) -> bool {
         let p = match r {
             Role::Alice => &self.alice,
-            Role::Bob => &self.bob,
+            _ => &self.bob,
         };
         matches!(p.crash, Some((k, Fault::AfterSync)) if !p.crashed && self.next_index(r) > k)
     }
@@ -525,7 +580,7 @@ impl World {
         let obs = {
             let p = match r {
                 Role::Alice => &self.alice,
-                Role::Bob => &self.bob,
+                _ => &self.bob,
             };
             if p.outcome.is_some() || now < p.offline_until {
                 return;
@@ -578,7 +633,26 @@ impl World {
         match action {
             Action::Wait(_) | Action::NeedsUser(_) => {}
             Action::Done(o) => self.party_mut(r).outcome = Some(o),
+            Action::Rebroadcast { txs, .. } => {
+                for wire in txs {
+                    let d = parnote_sdk_core::solana::message::decode_transaction(&wire).unwrap();
+                    let sig = d.signatures[0];
+                    let (kind, role, scalar, lvbh) = *self.sent.get(&sig).expect("rebroadcast of a signed tx");
+                    assert_eq!(role, r);
+                    if lvbh >= self.chain.height && !self.chain.pending.iter().any(|p| p.sig == sig) {
+                        self.submit(r, kind, sig, scalar, lvbh);
+                    }
+                }
+            }
             Action::Escrow(kind) => {
+                let auth = {
+                    let p = self.party_mut(r);
+                    match r {
+                        Role::Alice => p.root.alice_refund_auth(0),
+                        _ => p.root.bob_claim_auth(0),
+                    }
+                };
+                let payer = parnote_sdk_core::keys::address(&auth);
                 let prep = self.party_mut(r).session.as_mut().unwrap().prepare(&action, &payer, rng)?;
                 let Prepared::Escrow { ixs, .. } = prep else { unreachable!() };
                 if self.after_sync_due(r) {
@@ -586,10 +660,14 @@ impl World {
                 }
                 let scalar = matches!(kind, EscrowIxKind::Claim | EscrowIxKind::Refund)
                     .then(|| ixs[0].data[1..33].try_into().unwrap());
-                let mut sig = [0u8; 64];
-                rand_core::RngCore::fill_bytes(rng, &mut sig);
+                let mut bh = [0u8; 32];
+                rand_core::RngCore::fill_bytes(rng, &mut bh);
+                let mut tx = Transaction::unsigned(Message::compile_legacy(&payer, &ixs, bh).unwrap());
+                tx.sign(&[&auth]).unwrap();
+                let (sig, wire) = (tx.signature(), tx.serialize());
                 let lvbh = self.chain.height + 150;
-                self.party_mut(r).session.as_mut().unwrap().mark_signed(kind, &sig, lvbh, rng)?;
+                self.party_mut(r).session.as_mut().unwrap().mark_signed(kind, &sig, lvbh, &wire, rng)?;
+                self.sent.insert(sig, (kind, r, scalar, lvbh));
                 if self.after_sync_due(r) {
                     return Ok(true); // signed and recorded in flight, never sent
                 }
@@ -603,8 +681,8 @@ impl World {
                 }
                 let (key, id) = (self.wal_key_b, self.swap_id());
                 let recs = durable_records(self.bob.session.as_ref().unwrap(), key, id);
-                if !recs.iter().any(|x| matches!(x, WalRecord::IntentZephLock { .. })) {
-                    self.violations.push("lock sent without a durable INTENT_ZEPH_LOCK".into());
+                if !recs.iter().any(|x| matches!(x, WalRecord::IntentTargetLock { .. })) {
+                    self.violations.push("lock sent without a durable INTENT_TARGET_LOCK".into());
                 }
                 if recs.contains(&WalRecord::LocalAborted) {
                     self.violations.push("lock sent after LOCAL_ABORTED".into());
@@ -619,11 +697,21 @@ impl World {
                 }
                 let h = format!("lock-{}", self.target.locks.len());
                 self.target.locks.push((h.clone(), None));
+                self.target.visible_at.push(self.chain.now + self.target.propagation_s);
+                if self.party_mut(r).crash_after_lock_send && !self.party_mut(r).crashed {
+                    return Ok(true); // the lock is out, the sent record is not
+                }
                 self.party_mut(r).session.as_mut().unwrap().mark_lock_sent(&h, rng)?;
             }
+            Action::RelayLock => unreachable!("one-step locks in this world"),
             Action::ReconcileLock => {
-                let v = self.lock_verdict();
-                self.party_mut(r).session.as_mut().unwrap().reconcile_lock(&v, rng)?;
+                // Worst case: the sending wallet cannot report its own history.
+                let rec = LockReconcile {
+                    view: self.lock_verdict(),
+                    own_outgoing: OwnOutgoing::Unknown,
+                    tip: self.target.tip,
+                };
+                self.party_mut(r).session.as_mut().unwrap().reconcile_lock(&rec, rng)?;
             }
             Action::Sweep => {
                 let prep = self.party_mut(r).session.as_mut().unwrap().prepare(&action, &payer, rng)?;
@@ -641,6 +729,7 @@ impl World {
                 }
                 let _ = Scalar::ZERO;
             }
+            other => unreachable!("{other:?}"),
         }
         Ok(false)
     }
@@ -717,7 +806,10 @@ fn crash_free(sc: Scenario) -> (World, usize, usize) {
     w.run();
     let v = w.verdict().unwrap_or_else(|e| panic!("{sc:?} crash-free run: {e}"));
     let expect = match sc {
-        Scenario::Happy | Scenario::ClaimDropped => (Outcome::AliceGotTarget, Outcome::BobGotSol),
+        Scenario::Happy
+        | Scenario::ClaimDropped
+        | Scenario::LockPropagationCrash
+        | Scenario::LockPropagationCrashReady => (Outcome::AliceGotTarget, Outcome::BobGotSol),
         Scenario::NoLock => (Outcome::AliceGotSol, Outcome::BobNeverLocked),
         Scenario::SetReadyDropped | Scenario::RefundFromReady => (Outcome::AliceGotSol, Outcome::BobSweptBack),
     };
@@ -734,6 +826,8 @@ fn crash_free_scenarios_end_safely() {
         Scenario::NoLock,
         Scenario::SetReadyDropped,
         Scenario::RefundFromReady,
+        Scenario::LockPropagationCrash,
+        Scenario::LockPropagationCrashReady,
     ] {
         let (w, na, nb) = crash_free(sc);
         println!(
@@ -754,6 +848,8 @@ fn crash_at_every_wal_boundary_loses_no_funds() {
         Scenario::NoLock,
         Scenario::SetReadyDropped,
         Scenario::RefundFromReady,
+        Scenario::LockPropagationCrash,
+        Scenario::LockPropagationCrashReady,
     ] {
         let (_, na, nb) = crash_free(sc);
         for (role, n) in [(Role::Alice, na), (Role::Bob, nb)] {
@@ -855,6 +951,28 @@ fn post_secret_broadcast_unlanded_retries_until_t2() {
     assert!(crashed);
 }
 
+fn cosign<'a>(msg: &'a Message, bh: &'a [u8; 32], c: &'a Clocks) -> CosignRequest<'a> {
+    CosignRequest { msg, own_blockhash: bh, clocks: c, device_utc: c.now_hi, max_fee_lamports: 10_000 }
+}
+
+fn open_full(w: &World) -> EscrowFull {
+    let mut ww = World::new(Scenario::Happy);
+    ww.terms = w.terms.clone();
+    ww.chain.status = Some(Status::Open);
+    match ww.escrow_state().unwrap() {
+        EscrowState::Full(f) => f,
+        _ => unreachable!(),
+    }
+}
+
+fn obs_at(w: &World, p: &Party, state: Option<EscrowState>, now: i64, mono: u64) -> Observation {
+    let mut o = w.observe(p);
+    o.quorum = Some(QuorumObs { state, clocks: Clocks { now_lo: now - 5, now_hi: now }, min_slot: w.chain.height });
+    o.device_utc = now;
+    o.monotonic_ms = mono;
+    o
+}
+
 /// Seed-only recovered Alice never signs `set_ready`; recovered Bob never co-signs `cancel_mutual`.
 #[test]
 fn recovered_parties_never_set_ready_or_cancel() {
@@ -889,26 +1007,86 @@ fn recovered_parties_never_set_ready_or_cancel() {
     .unwrap();
     let a = w.terms.addresses(&w.dep.program_id);
     let ix = parnote_sdk_core::escrow::ix::cancel_mutual(&w.dep, &w.terms, &a);
-    let msg = parnote_sdk_core::solana::Message::compile_legacy(&payer, &[ix], [1; 32]).unwrap();
-    assert!(rb.authorize_cancel(&msg, &[1; 32], true, &mut rng).is_err(), "recovered Bob never co-signs cancel_mutual");
+    let msg = Message::compile_legacy(&payer, &[ix], [1; 32]).unwrap();
+    let c = Clocks { now_lo: START, now_hi: START };
+    assert!(rb.authorize_cancel(&cosign(&msg, &[1; 32], &c), true, &mut rng).is_err(), "recovered Bob never co-signs");
     // A recovered Bob in Open never locks.
-    let mut obs = w.observe(&w.bob);
-    obs.quorum = Some(QuorumObs {
-        state: Some(EscrowState::Full(match w.escrow_state() {
-            None => {
-                let mut ww = World::new(Scenario::Happy);
-                ww.chain.status = Some(Status::Open);
-                match ww.escrow_state().unwrap() {
-                    EscrowState::Full(f) => f,
-                    _ => unreachable!(),
-                }
-            }
-            Some(EscrowState::Full(f)) => f,
-            _ => unreachable!(),
-        })),
-        clocks: Clocks { now_lo: START, now_hi: START },
-    });
+    let obs = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
     assert!(!matches!(rb.decide(&obs, &mut rng).unwrap(), Action::Lock));
+}
+
+/// F-P1-02: the recovered-party rules survive a restart (`resume`).
+#[test]
+fn resume_after_recovery_keeps_the_recovered_rules() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("resume-recovered");
+    let rb = SwapSession::recovered(
+        MemWal::default(),
+        w.wal_key_b,
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    let durable = MemWal { durable: rb.wal().storage().durable.clone(), ..Default::default() };
+    let mut rb =
+        SwapSession::resume(durable, w.wal_key_b, w.swap_id(), &w.bob.root.swap_seed(), &w.params_b, &mut rng).unwrap();
+    assert!(rb.is_recovered(), "resume restores the recovered flag");
+    let obs = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
+    assert!(!matches!(rb.decide(&obs, &mut rng).unwrap(), Action::Lock), "a resumed recovered Bob never locks");
+    let a = w.terms.addresses(&w.dep.program_id);
+    let msg = Message::compile_legacy(
+        &Pubkey([0x50; 32]),
+        &[parnote_sdk_core::escrow::ix::cancel_mutual(&w.dep, &w.terms, &a)],
+        [1; 32],
+    )
+    .unwrap();
+    let c = Clocks { now_lo: START, now_hi: START };
+    assert!(rb.authorize_cancel(&cosign(&msg, &[1; 32], &c), true, &mut rng).is_err());
+}
+
+/// F-P1-07: a recovered Alice rebuilt from the on-chain state alone (no
+/// `target_amount`) is driven to `refund(s_a)` by the engine.
+#[test]
+fn recovered_alice_from_state_drives_refund() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("alice-from-state");
+    let full = open_full(&w);
+    let a = w.terms.addresses(&w.dep.program_id);
+    let mut s = SwapSession::recovered_from_state(
+        MemWal::default(),
+        w.wal_key_a,
+        Role::Alice,
+        &full,
+        &a.state,
+        0,
+        &w.alice.root.swap_seed(),
+        &w.params_a,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(s.has_partial_terms() && s.is_recovered());
+    // After t_ready_deadline with no lock visible, the refund is allowed.
+    let now = w.terms.t_ready_deadline + 60;
+    let mut obs = obs_at(&w, &w.alice, Some(EscrowState::Full(full.clone())), now, 0);
+    obs.target.as_mut().unwrap().lock = LockVerdict::NotFound;
+    let act = s.decide(&obs, &mut rng).unwrap();
+    assert_eq!(act, Action::Escrow(EscrowIxKind::Refund));
+    let Prepared::Escrow { ixs, cu_limit, .. } = s.prepare(&act, &Pubkey([0x50; 32]), &mut rng).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(ixs[0].data[0], 0x03, "refund(s_a)");
+    assert!(cu_limit.is_some(), "fixed compute limit for the secret transaction");
+    assert!(s.prepare(&Action::Escrow(EscrowIxKind::SetReady), &Pubkey([0x50; 32]), &mut rng).is_err());
+    // The session survives a restart with the on-chain terms_hash.
+    let durable = MemWal { durable: s.wal().storage().durable.clone(), ..Default::default() };
+    let s2 = SwapSession::resume(durable, w.wal_key_a, a.terms_hash, &w.alice.root.swap_seed(), &w.params_a, &mut rng)
+        .unwrap();
+    assert!(s2.has_partial_terms() && s2.is_recovered());
+    assert_eq!(s2.wal_state().secret, Some(SecretKind::Refund));
 }
 
 /// Bob's cancel co-sign rules: message inspection and `LOCAL_ABORTED` before
@@ -931,24 +1109,156 @@ fn cancel_cosign_writes_local_aborted_first_and_blocks_the_lock() {
     .unwrap();
     let a = w.terms.addresses(&w.dep.program_id);
     let payer = Pubkey([0x50; 32]);
+    let c = Clocks { now_lo: START, now_hi: START };
     let cancel = parnote_sdk_core::escrow::ix::cancel_mutual(&w.dep, &w.terms, &a);
     // A message with an extra instruction is refused.
     let extra = parnote_sdk_core::escrow::ix::set_ready(&w.dep, &w.terms, &a);
-    let bad = parnote_sdk_core::solana::Message::compile_legacy(&payer, &[cancel.clone(), extra], [1; 32]).unwrap();
-    assert!(s.authorize_cancel(&bad, &[1; 32], false, &mut rng).is_err());
+    let bad = Message::compile_legacy(&payer, &[cancel.clone(), extra], [1; 32]).unwrap();
+    assert!(s.authorize_cancel(&cosign(&bad, &[1; 32], &c), false, &mut rng).is_err());
     // A message with someone else's blockhash is refused.
-    let other_bh =
-        parnote_sdk_core::solana::Message::compile_legacy(&payer, std::slice::from_ref(&cancel), [2; 32]).unwrap();
-    assert!(s.authorize_cancel(&other_bh, &[1; 32], false, &mut rng).is_err());
-    let good = parnote_sdk_core::solana::Message::compile_legacy(
+    let other_bh = Message::compile_legacy(&payer, std::slice::from_ref(&cancel), [2; 32]).unwrap();
+    assert!(s.authorize_cancel(&cosign(&other_bh, &[1; 32], &c), false, &mut rng).is_err());
+    // A skewed quorum clock vetoes the co-sign (item 2).
+    let good = Message::compile_legacy(
         &payer,
         &[parnote_sdk_core::solana::compute_budget::set_compute_unit_limit(5_000), cancel],
         [1; 32],
     )
     .unwrap();
-    s.authorize_cancel(&good, &[1; 32], false, &mut rng).unwrap();
-    assert!(s.st.local_aborted);
-    assert!(s.prepare(&Action::Lock, &payer, &mut rng).is_err(), "never lock after LOCAL_ABORTED");
+    let skewed = CosignRequest { device_utc: START + 500, ..cosign(&good, &[1; 32], &c) };
+    assert!(s.authorize_cancel(&skewed, false, &mut rng).is_err(), "clock veto");
+    s.authorize_cancel(&cosign(&good, &[1; 32], &c), false, &mut rng).unwrap();
+    assert!(s.wal_state().local_aborted);
+    let obs = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
+    assert!(!matches!(s.decide(&obs, &mut rng).unwrap(), Action::Lock), "never lock after LOCAL_ABORTED");
+    assert!(s.prepare(&Action::Lock, &payer, &mut rng).is_err());
+}
+
+/// C-P0-3: a counterparty request that makes the co-signer the fee payer or
+/// carries an oversized priority fee is refused; malformed headers never panic.
+#[test]
+fn cosign_inspector_refuses_fee_payer_drain_and_malformed_headers() {
+    use parnote_sdk_core::solana::compute_budget::{set_compute_unit_limit, set_compute_unit_price};
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("cosign-drain");
+    let mut bob = SwapSession::create(
+        MemWal::default(),
+        [8; 32],
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        None,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    let a = w.terms.addresses(&w.dep.program_id);
+    let c = Clocks { now_lo: START, now_hi: START };
+    let cancel = parnote_sdk_core::escrow::ix::cancel_mutual(&w.dep, &w.terms, &a);
+    // Bob's own auth key as the fee payer, with a 25 SOL priority fee.
+    let drain = Message::compile_legacy(
+        &w.terms.bob_claim_auth,
+        &[set_compute_unit_limit(1_400_000), set_compute_unit_price(17_857_142_857_142), cancel.clone()],
+        [1; 32],
+    )
+    .unwrap();
+    assert!(bob.authorize_cancel(&cosign(&drain, &[1; 32], &c), false, &mut rng).is_err(), "co-signer as fee payer");
+    // Alice pays, but the priority fee exceeds the ceiling.
+    let pricey = Message::compile_legacy(
+        &w.terms.alice_refund_auth,
+        &[set_compute_unit_limit(50_000), set_compute_unit_price(10_000_000), cancel.clone()],
+        [1; 32],
+    )
+    .unwrap();
+    assert!(bob.authorize_cancel(&cosign(&pricey, &[1; 32], &c), false, &mut rng).is_err(), "fee above ceiling");
+    // Two SetComputeUnitPrice instructions.
+    let twice = Message::compile_legacy(
+        &w.terms.alice_refund_auth,
+        &[set_compute_unit_price(1), set_compute_unit_price(1), cancel.clone()],
+        [1; 32],
+    )
+    .unwrap();
+    assert!(bob.authorize_cancel(&cosign(&twice, &[1; 32], &c), false, &mut rng).is_err());
+    // An extra unreferenced static key.
+    let mut extra_key =
+        Message::compile_legacy(&w.terms.alice_refund_auth, std::slice::from_ref(&cancel), [1; 32]).unwrap();
+    extra_key.static_keys.push(Pubkey([0x66; 32]));
+    assert!(bob.authorize_cancel(&cosign(&extra_key, &[1; 32], &c), false, &mut rng).is_err());
+    // Malformed headers: never a panic.
+    for (nrs, nro, nru) in [(0u8, 0u8, 0u8), (1, 2, 0), (1, 1, 0), (9, 0, 0), (1, 0, 200)] {
+        let mut m =
+            Message::compile_legacy(&w.terms.alice_refund_auth, std::slice::from_ref(&cancel), [1; 32]).unwrap();
+        m.header.num_required_signatures = nrs;
+        m.header.num_readonly_signed = nro;
+        m.header.num_readonly_unsigned = nru;
+        let _ = m.account_keys();
+        let _ = m.signers();
+        assert!(bob.authorize_cancel(&cosign(&m, &[1; 32], &c), false, &mut rng).is_err());
+        assert!(Message::decode(&m.serialize()).is_err(), "decoder validates the header");
+    }
+    // The well-formed request initiated (and paid) by Alice passes.
+    let ok = Message::compile_legacy(
+        &w.terms.alice_refund_auth,
+        &[set_compute_unit_limit(5_000), set_compute_unit_price(1_000), cancel],
+        [1; 32],
+    )
+    .unwrap();
+    let decoded = Message::decode(&ok.serialize()).unwrap();
+    bob.authorize_cancel(&cosign(&decoded, &[1; 32], &c), false, &mut rng).unwrap();
+}
+
+/// C-P1-2 / F-P2-06: `authorize_close` needs a terminal record, and a Bob
+/// with an unreconciled intent (or recovered) never co-signs before his sweep.
+#[test]
+fn authorize_close_guards_recovered_and_intent_only_bob() {
+    let mut w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("close");
+    let c = Clocks { now_lo: START, now_hi: START };
+    let a = w.terms.addresses(&w.dep.program_id);
+    let close = parnote_sdk_core::escrow::ix::close_settled_state(
+        &w.dep,
+        &a.state,
+        &w.terms.alice_refund_auth,
+        &w.terms.bob_claim_auth,
+        true,
+    );
+    let msg = Message::compile_legacy(&w.terms.alice_refund_auth, &[close], [1; 32]).unwrap();
+    // A recovered Bob: no terminal yet -> refused.
+    let mut rb = SwapSession::recovered(
+        MemWal::default(),
+        w.wal_key_b,
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(rb.authorize_close(&cosign(&msg, &[1; 32], &c), true, &mut rng).is_err(), "no terminal record");
+    // Refunded and settled: the recovered Bob still has to sweep first.
+    w.chain.status = Some(Status::Refunded);
+    w.chain.revealed = {
+        let sc = parnote_sdk_core::crypto::ed25519::SwapScalars::derive(
+            parnote_sdk_core::crypto::ed25519::SwapRole::Alice,
+            &w.alice.root.swap_seed().0,
+            &w.dep.program_id.0,
+            &w.terms.alice_salt,
+        )
+        .unwrap();
+        sc.s.to_bytes()
+    };
+    w.chain.settled = true;
+    let obs = obs_at(&w, &w.bob, w.escrow_state(), START, 0);
+    let _ = rb.decide(&obs, &mut rng).unwrap();
+    assert!(rb.wal_state().terminal.is_some());
+    assert!(
+        rb.authorize_close(&cosign(&msg, &[1; 32], &c), true, &mut rng).is_err(),
+        "recovered Bob never co-signs the early close before his own sweep"
+    );
+    rb.mark_sweep_confirmed("sweep-bob", &mut rng).unwrap();
+    rb.authorize_close(&cosign(&msg, &[1; 32], &c), true, &mut rng).unwrap();
 }
 
 /// Gate 2 audit `A-P2-1`: `StateAlreadyExists` on an `Unfunded` state for
@@ -973,23 +1283,273 @@ fn state_already_exists_on_unfunded_means_renegotiate() {
 fn no_set_ready_after_refund_broadcast_even_with_a_confirmed_lock() {
     let mut w = World::new(Scenario::Happy);
     w.chain.status = Some(Status::Open);
-    w.target.locks.push(("lock-0".into(), Some(w.target.tip)));
-    w.target.tip += 20;
     w.chain.now = w.terms.t0 + 60;
     let mut rng = TestRng::new("no-set-ready");
     let payer = Pubkey([0x50; 32]);
+    // No lock visible at t0 + 60: the engine decides the refund.
+    let mut obs = w.observe(&w.alice);
+    obs.target.as_mut().unwrap().lock = LockVerdict::NotFound;
     let s = w.alice.session.as_mut().unwrap();
+    assert_eq!(s.decide(&obs, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Refund));
     s.prepare(&Action::Escrow(EscrowIxKind::Refund), &payer, &mut rng).unwrap();
-    assert_eq!(s.st.secret, Some(SecretKind::Refund));
+    assert_eq!(s.wal_state().secret, Some(SecretKind::Refund));
     assert!(s.prepare(&Action::Escrow(EscrowIxKind::SetReady), &payer, &mut rng).is_err());
-    let obs = w.observe(&w.alice);
+    // Now a confirmed lock appears inside the set_ready window.
+    w.target.locks.push(("lock-0".into(), Some(w.target.tip)));
+    w.target.visible_at.push(0);
+    w.target.tip += 20;
     assert!(matches!(w.lock_verdict(), LockVerdict::Confirmed { .. }));
-    for _ in 0..3 {
+    let mut seen_refund = false;
+    let base = w.observe(&w.alice).monotonic_ms;
+    for i in 0..6u64 {
+        let mut obs = w.observe(&w.alice);
+        obs.monotonic_ms = base + 30_000 * (i + 1);
         let a = w.alice.session.as_mut().unwrap().decide(&obs, &mut rng).unwrap();
-        assert_eq!(a, Action::Escrow(EscrowIxKind::Refund), "refund retry, never set_ready");
+        assert_ne!(a, Action::Escrow(EscrowIxKind::SetReady), "never set_ready after SECRET_BROADCAST(refund)");
+        seen_refund |= a == Action::Escrow(EscrowIxKind::Refund);
     }
+    assert!(seen_refund, "refund re-signed on the cadence");
     w.restart(Role::Alice, Fault::AfterSync);
     let obs = w.observe(&w.alice);
     let a = w.alice.session.as_mut().unwrap().decide(&obs, &mut rng).unwrap();
     assert_eq!(a, Action::Escrow(EscrowIxKind::Refund), "the secret survives the restart");
+}
+
+/// F-P0-01 / C-P2-2: after `SECRET_BROADCAST(claim)` a lying or silent
+/// endpoint cannot freeze retries: the engine re-signs every 25 s while the
+/// earlier attempt is still "in flight" (overlap), rebroadcasts the identical
+/// bytes in between, needs no quorum and no plausible single-RPC height, and
+/// escalates the priority fee.
+#[test]
+fn secret_retries_overlap_and_never_wait_on_in_flight() {
+    let mut w = World::new(Scenario::Happy);
+    w.chain.status = Some(Status::Ready);
+    w.chain.tcd = START + 1_800;
+    let mut rng = TestRng::new("overlap");
+    let auth = w.bob.root.bob_claim_auth(0);
+    let payer = parnote_sdk_core::keys::address(&auth);
+    // Bob locked (so he may claim).
+    {
+        let mut o = w.observe(&w.bob);
+        o.quorum.as_mut().unwrap().state = Some(EscrowState::Full(open_full(&w)));
+        o.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+        let s = w.bob.session.as_mut().unwrap();
+        assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Lock);
+        s.prepare(&Action::Lock, &payer, &mut rng).unwrap();
+        s.mark_lock_sent("lock-0", &mut rng).unwrap();
+    }
+    let mut signs = 0;
+    let mut rebroadcasts = 0;
+    let mut fees = Vec::new();
+    for i in 0..12u64 {
+        let mut o = w.observe(&w.bob);
+        o.monotonic_ms = i * 10_000;
+        // A lying endpoint: no quorum at all half of the time.
+        if i % 2 == 1 {
+            o.quorum = None;
+            o.quorum_height = None;
+        }
+        let s = w.bob.session.as_mut().unwrap();
+        match s.decide(&o, &mut rng).unwrap() {
+            Action::Escrow(EscrowIxKind::Claim) => {
+                let Prepared::Escrow { ixs, fee_policy, .. } =
+                    s.prepare(&Action::Escrow(EscrowIxKind::Claim), &payer, &mut rng).unwrap()
+                else {
+                    unreachable!()
+                };
+                fees.push(fee_policy.max_total_lamports);
+                let mut bh = [0u8; 32];
+                rand_core::RngCore::fill_bytes(&mut rng, &mut bh);
+                let mut tx = Transaction::unsigned(Message::compile_legacy(&payer, &ixs, bh).unwrap());
+                tx.sign(&[&auth]).unwrap();
+                s.mark_signed(EscrowIxKind::Claim, &tx.signature(), w.chain.height + 150, &tx.serialize(), &mut rng)
+                    .unwrap();
+                signs += 1;
+            }
+            Action::Rebroadcast { kind: EscrowIxKind::Claim, txs } => {
+                assert!(!txs.is_empty());
+                rebroadcasts += 1;
+            }
+            other => panic!("unexpected {other:?} at step {i}"),
+        }
+    }
+    assert!(signs >= 4, "overlapping re-signs on the cadence ({signs})");
+    assert!(rebroadcasts >= 4, "identical bytes rebroadcast between re-signs ({rebroadcasts})");
+    assert!(w.bob.session.as_ref().unwrap().wal_state().in_flight.len() >= 4, "attempts overlap in flight");
+    assert!(fees.windows(2).all(|f| f[1] >= f[0]) && fees.last() > fees.first(), "fee escalation {fees:?}");
+}
+
+/// C-P0-2 / F-P1-01: a torn read (height past `lastValidBlockHeight` but the
+/// escrow view older than the height read) never expires `set_ready`, and a
+/// missing target view never lets Alice refund before `t_ready_deadline`.
+#[test]
+fn torn_quorum_read_and_missing_target_view_fail_closed() {
+    let mut w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("torn");
+    let auth = w.alice.root.alice_refund_auth(0);
+    let payer = parnote_sdk_core::keys::address(&auth);
+    // Alice opens through the normal pipeline.
+    w.step(Role::Alice);
+    w.tick();
+    assert_eq!(w.chain.status, Some(Status::Open));
+    w.target.locks.push(("lock-0".into(), Some(w.target.tip)));
+    w.target.visible_at.push(0);
+    w.target.tip += 30;
+    let mut lvbh = 0;
+    for i in 0..8u64 {
+        let mut o = w.observe(&w.alice);
+        o.monotonic_ms = i * 1_000;
+        let s = w.alice.session.as_mut().unwrap();
+        if let Action::Escrow(EscrowIxKind::SetReady) = s.decide(&o, &mut rng).unwrap() {
+            s.prepare(&Action::Escrow(EscrowIxKind::SetReady), &payer, &mut rng).unwrap();
+            lvbh = w.chain.height + 150;
+            assert!(
+                s.mark_signed(EscrowIxKind::SetReady, &[2; 64], w.chain.height + 10_000, &[], &mut rng).is_err(),
+                "an inflated lastValidBlockHeight is refused"
+            );
+            s.mark_signed(EscrowIxKind::SetReady, &[2; 64], lvbh, &[], &mut rng).unwrap();
+            break;
+        }
+        w.target.tip += 1;
+    }
+    assert!(lvbh > 0, "set_ready was signed");
+    // Past t_ready_deadline, the height is past lvbh, but the state read is torn (older slot).
+    w.chain.now = w.terms.t_ready_deadline + 120;
+    w.chain.height = lvbh + 10;
+    let mut o = w.observe(&w.alice);
+    o.quorum.as_mut().unwrap().min_slot = lvbh - 50;
+    o.target.as_mut().unwrap().lock = LockVerdict::NotFound;
+    let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+    assert!(!matches!(a, Action::Escrow(EscrowIxKind::Refund)), "torn read never expires set_ready: {a:?}");
+    assert!(w.alice.session.as_ref().unwrap().wal_state().in_flight.iter().any(|f| f.kind == EscrowIxKind::SetReady));
+    // An ordered read (state slot >= height slot) expires it.
+    let mut o = w.observe(&w.alice);
+    o.target.as_mut().unwrap().lock = LockVerdict::NotFound;
+    let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+    assert_eq!(a, Action::Escrow(EscrowIxKind::Refund));
+
+    // Missing target view before t_ready_deadline: never refund.
+    let mut w = World::new(Scenario::Happy);
+    w.step(Role::Alice);
+    w.tick();
+    w.chain.now = w.terms.t0 + 120;
+    let mut o = w.observe(&w.alice);
+    o.target = None;
+    let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+    assert!(matches!(a, Action::Wait(_)), "missing target view fails closed: {a:?}");
+    let mut o = w.observe(&w.alice);
+    o.target.as_mut().unwrap().lock = LockVerdict::NotFound;
+    let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+    assert_eq!(a, Action::Escrow(EscrowIxKind::Refund), "an observed absence allows the refund");
+}
+
+/// F-P1-05 / C-P1-3: chain-ahead reconciliation. A WAL restored from a backup
+/// that lacks `set_ready` while the chain is `Ready` switches Alice to the
+/// recovered rules (durably).
+#[test]
+fn chain_ahead_of_wal_switches_to_recovered_rules() {
+    let mut w = World::new(Scenario::Happy);
+    w.chain.status = Some(Status::Ready);
+    w.chain.tcd = START + 10_000;
+    let mut rng = TestRng::new("ahead");
+    let o = w.observe(&w.alice);
+    let (key, id) = (w.wal_key_a, w.swap_id());
+    let s = w.alice.session.as_mut().unwrap();
+    let _ = s.decide(&o, &mut rng).unwrap();
+    assert!(s.is_recovered(), "chain ahead of the WAL");
+    assert!(matches!(durable_records(s, key, id).last(), Some(WalRecord::Recovered { .. })));
+}
+
+/// C-P2-3: the revealed scalar is durable, and in-flight `settle_to_pool`
+/// blocks a conflicting `settle_public`.
+#[test]
+fn revealed_scalar_survives_restart_and_settle_to_pool_in_flight_blocks() {
+    let mut w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("revealed");
+    w.chain.status = Some(Status::Claimed);
+    let sc = parnote_sdk_core::crypto::ed25519::SwapScalars::derive(
+        parnote_sdk_core::crypto::ed25519::SwapRole::Bob,
+        &w.bob.root.swap_seed().0,
+        &w.dep.program_id.0,
+        &w.terms.bob_salt,
+    )
+    .unwrap();
+    w.chain.revealed = sc.s.to_bytes();
+    let o = w.observe(&w.alice);
+    let _ = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+    assert_eq!(w.alice.session.as_ref().unwrap().revealed(), Some(sc.s.to_bytes()));
+    w.restart(Role::Alice, Fault::AfterSync);
+    assert_eq!(w.alice.session.as_ref().unwrap().revealed(), Some(sc.s.to_bytes()), "durable across restarts");
+    // Bob won: settle_to_pool in flight blocks settle_public.
+    let o = w.observe(&w.bob);
+    let h = w.chain.height;
+    let s = w.bob.session.as_mut().unwrap();
+    assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::SettlePublic));
+    s.mark_signed(EscrowIxKind::SettleToPool, &[3; 64], h + 150, &[], &mut rng).unwrap();
+    let a = s.decide(&o, &mut rng).unwrap();
+    assert_eq!(a, Action::Wait("settlement in flight"));
+}
+
+/// F-P2-07: `NeedsUser` is sticky until the WAL-persisted confirmation, and
+/// `prepare` only accepts the action the last `decide` returned.
+#[test]
+fn needs_user_is_sticky_and_prepare_needs_a_decision() {
+    let mut w = World::new(Scenario::RefundFromReady);
+    let mut rng = TestRng::new("sticky");
+    // Run the real pipeline until Ready (Alice signed set_ready, Bob is silent).
+    while w.chain.status != Some(Status::Ready) {
+        w.step(Role::Alice);
+        w.step(Role::Bob);
+        w.tick();
+    }
+    // A fresh process near t2: the fresh timer cannot finish before t2 - 900.
+    w.restart(Role::Alice, Fault::AfterSync);
+    w.chain.tcd = w.terms.t2 - 3_000;
+    w.chain.now = w.terms.t2 - 1_500;
+    let payer = Pubkey([0x50; 32]);
+    for i in 0..3u64 {
+        let mut o = w.observe(&w.alice);
+        o.monotonic_ms = i;
+        assert!(matches!(w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap(), Action::NeedsUser(_)));
+    }
+    let s = w.alice.session.as_mut().unwrap();
+    assert!(s.prepare(&Action::Escrow(EscrowIxKind::Refund), &payer, &mut rng).is_err(), "no decision token");
+    s.confirm_user(parnote_sdk_core::swap::UserConfirmation::RefundFromReadyWithoutFullTimer, &mut rng).unwrap();
+    let o = w.observe(&w.alice);
+    let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+    assert_eq!(a, Action::Escrow(EscrowIxKind::Refund));
+    let s = w.alice.session.as_mut().unwrap();
+    s.prepare(&a, &payer, &mut rng).unwrap();
+    assert!(s.prepare(&a, &payer, &mut rng).is_err(), "the decision token is single use");
+}
+
+/// F-P2-07 item 4: the stored `MakerBobForSolTaker` profile (3,600 s) is
+/// enforced again when Bob locks.
+#[test]
+fn maker_bob_profile_floor_is_enforced_at_lock_time() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("profile");
+    let mut p = w.params_b.clone();
+    p.t0_profile = T0Profile::MakerBobForSolTaker;
+    let mut s = SwapSession::create(
+        MemWal::default(),
+        [9; 32],
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        None,
+        &w.bob.root.swap_seed(),
+        &p,
+        &mut rng,
+    )
+    .unwrap();
+    // t0 - now = 2,000 s: fine for 900 s, too close for 3,600 s.
+    let now = w.terms.t0 - 2_000;
+    let mut o = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), now, 0);
+    o.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+    assert!(!matches!(s.decide(&o, &mut rng).unwrap(), Action::Lock));
+    let durable = MemWal { durable: s.wal().storage().durable.clone(), ..Default::default() };
+    let s2 =
+        SwapSession::resume(durable, [9; 32], w.swap_id(), &w.bob.root.swap_seed(), &w.params_b, &mut rng).unwrap();
+    assert_eq!(s2.t0_profile(), T0Profile::MakerBobForSolTaker, "the profile is durable");
 }

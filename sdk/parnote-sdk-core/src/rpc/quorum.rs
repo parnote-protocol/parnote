@@ -24,8 +24,11 @@ pub struct FinalizedView {
     pub data: Option<Vec<u8>>,
     pub now_lo: i64,
     pub now_hi: i64,
+    /// Lowest context slot over the agreeing legs.
     pub min_slot: u64,
     pub operators: Vec<String>,
+    /// Operators whose leg disagreed with the chosen subset (diagnostics).
+    pub dissenters: Vec<String>,
 }
 
 /// Unix timestamp of a `Clock` sysvar account (offset 32 of 40 bytes).
@@ -49,57 +52,242 @@ pub(crate) fn decode_account(v: &Value) -> Result<Option<(Vec<u8>, Pubkey, u64)>
     Ok(Some((base64_decode(d)?, owner, lamports)))
 }
 
-/// Builds the view from quorum legs of `getMultipleAccounts([account, Clock])`.
-pub fn view_from_legs(legs: &[QuorumLeg], expected_owner: &Pubkey) -> Result<FinalizedView> {
+/// `true` when the legs come from `>= 2` distinct operators and `>= 2`
+/// distinct host keys.
+pub fn diverse(legs: &[&QuorumLeg]) -> bool {
     let ops: BTreeSet<&str> = legs.iter().map(|l| l.operator_id.as_str()).collect();
-    let hosts: BTreeSet<String> = legs.iter().map(|l| host_key(&l.url)).collect();
-    if ops.len() < SDK_QUORUM_MIN || hosts.len() < SDK_QUORUM_MIN {
-        return Err(err!(Quorum, "need >= 2 distinct operators and hosts, got {} / {}", ops.len(), hosts.len()));
+    let hosts: BTreeSet<String> = legs.iter().filter_map(|l| host_key(&l.url).ok()).collect();
+    ops.len() >= SDK_QUORUM_MIN && hosts.len() >= SDK_QUORUM_MIN
+}
+
+/// Picks the largest subset of items (by distinct operators) that agree on a
+/// key and whose `metric` values lie within `spread`, with `>= 2` distinct
+/// operators and hosts. Two different keys with equal support fail closed.
+/// One leg keyed for agreement: `(agreement key, metric, leg)`.
+type Item<'a, K> = (K, i128, &'a QuorumLeg);
+
+fn largest_agreeing<'a, 'b, K: PartialEq + Clone>(
+    items: &'b [Item<'a, K>],
+    spread: i128,
+) -> Result<(K, Vec<&'b Item<'a, K>>)> {
+    let mut best: Option<(K, Vec<&Item<'a, K>>, usize)> = None;
+    let mut tie = false;
+    let mut keys: Vec<K> = Vec::new();
+    for (k, _, _) in items {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
     }
-    let mut data: Option<Option<Vec<u8>>> = None;
-    let (mut lo, mut hi, mut min_slot) = (i64::MAX, i64::MIN, u64::MAX);
+    for k in keys {
+        let mut group: Vec<&Item<'a, K>> = items.iter().filter(|(kk, _, _)| *kk == k).collect();
+        group.sort_by_key(|(_, m, _)| *m);
+        // Sliding window over the metric.
+        let mut win: Option<Vec<&Item<'a, K>>> = None;
+        for i in 0..group.len() {
+            let w: Vec<_> = group[i..].iter().copied().take_while(|(_, m, _)| m - group[i].1 <= spread).collect();
+            let legs: Vec<&QuorumLeg> = w.iter().map(|x| x.2).collect();
+            if diverse(&legs) && win.as_ref().is_none_or(|b| w.len() > b.len()) {
+                win = Some(w);
+            }
+        }
+        let Some(w) = win else { continue };
+        let n = w.iter().map(|x| x.2.operator_id.as_str()).collect::<BTreeSet<_>>().len();
+        match &best {
+            Some((_, _, bn)) if n == *bn => tie = true,
+            Some((_, _, bn)) if n < *bn => {}
+            _ => {
+                best = Some((k, w, n));
+                tie = false;
+            }
+        }
+    }
+    match best {
+        Some(_) if tie => Err(err!(Quorum, "two disagreeing quorums of equal size")),
+        Some((k, w, _)) => Ok((k, w)),
+        None => Err(err!(Quorum, "no >= 2 distinct-operator, distinct-host legs agree")),
+    }
+}
+
+/// Builds the view from quorum legs of `getMultipleAccounts([account, Clock])`:
+/// the largest set of `>= 2` distinct-operator, distinct-host legs that agree
+/// byte for byte with clocks within `30 s`. One lagging or hostile leg is
+/// reported as a dissenter instead of vetoing the view.
+pub fn view_from_legs(legs: &[QuorumLeg], expected_owner: &Pubkey) -> Result<FinalizedView> {
+    let mut items: Vec<(Option<Vec<u8>>, i128, &QuorumLeg)> = Vec::new();
+    let mut slots: Vec<u64> = Vec::new();
+    let mut malformed: Vec<String> = Vec::new();
     for l in legs {
-        let slot = l.result.get("context").and_then(|c| c.get("slot")).and_then(Value::as_u64).unwrap_or(0);
-        let vals = l.result.get("value").and_then(Value::as_array).ok_or_else(|| err!(Rpc, "no value array"))?;
-        if vals.len() != 2 {
-            return Err(err!(Rpc, "getMultipleAccounts returned {} entries", vals.len()));
-        }
-        let acc = decode_account(&vals[0])?.and_then(|(d, o, _)| (o == *expected_owner).then_some(d));
-        let clock = decode_account(&vals[1])?.ok_or_else(|| err!(Rpc, "no Clock sysvar"))?;
-        let ts = clock_unix_timestamp(&clock.0)?;
-        lo = lo.min(ts);
-        hi = hi.max(ts);
-        min_slot = min_slot.min(slot);
-        match &data {
-            None => data = Some(acc),
-            Some(prev) if *prev == acc => {}
-            Some(_) => return Err(err!(Quorum, "operators disagree on the account bytes")),
+        let parsed = (|| -> Result<(Option<Vec<u8>>, i64, u64)> {
+            let slot = l.result.get("context").and_then(|c| c.get("slot")).and_then(Value::as_u64).unwrap_or(0);
+            let vals = l.result.get("value").and_then(Value::as_array).ok_or_else(|| err!(Rpc, "no value array"))?;
+            if vals.len() != 2 {
+                return Err(err!(Rpc, "getMultipleAccounts returned {} entries", vals.len()));
+            }
+            let acc = decode_account(&vals[0])?.and_then(|(d, o, _)| (o == *expected_owner).then_some(d));
+            let clock = decode_account(&vals[1])?.ok_or_else(|| err!(Rpc, "no Clock sysvar"))?;
+            Ok((acc, clock_unix_timestamp(&clock.0)?, slot))
+        })();
+        match parsed {
+            Ok((acc, ts, slot)) => {
+                items.push((acc, ts as i128, l));
+                slots.push(slot);
+            }
+            Err(_) => malformed.push(l.operator_id.clone()),
         }
     }
-    if hi - lo > SDK_RPC_CLOCK_SPREAD_MAX {
-        return Err(err!(Quorum, "RPC clock spread {} s exceeds 30 s", hi - lo));
-    }
+    let (data, win) = largest_agreeing(&items, SDK_RPC_CLOCK_SPREAD_MAX as i128)?;
+    let lo = win.iter().map(|x| x.1).min().unwrap_or(0) as i64;
+    let hi = win.iter().map(|x| x.1).max().unwrap_or(0) as i64;
+    let chosen: BTreeSet<&str> = win.iter().map(|x| x.2.operator_id.as_str()).collect();
+    let min_slot = items
+        .iter()
+        .zip(&slots)
+        .filter(|((_, _, l), _)| win.iter().any(|w| core::ptr::eq(w.2, *l)))
+        .map(|(_, s)| *s)
+        .min()
+        .unwrap_or(0);
+    let mut dissenters: Vec<String> =
+        legs.iter().map(|l| l.operator_id.clone()).filter(|o| !chosen.contains(o.as_str())).collect();
+    dissenters.sort();
+    dissenters.dedup();
+    let _ = malformed;
     Ok(FinalizedView {
-        data: data.flatten(),
+        data,
         now_lo: lo,
         now_hi: hi,
         min_slot,
-        operators: ops.into_iter().map(String::from).collect(),
+        operators: chosen.into_iter().map(String::from).collect(),
+        dissenters,
     })
+}
+
+/// The bytes of the first account of `getMultipleAccounts` legs agreed by the
+/// largest set of `>= 2` distinct-operator, distinct-host legs (no clock):
+/// used for recovery candidates and pin checks. `None` = absent or foreign owner.
+pub fn account_from_legs(legs: &[QuorumLeg], expected_owner: &Pubkey) -> Result<Option<Vec<u8>>> {
+    let mut items: Vec<(Option<Vec<u8>>, i128, &QuorumLeg)> = Vec::new();
+    for l in legs {
+        if let Ok(acc) = decode_account(&l.result["value"][0]) {
+            items.push((acc.and_then(|(d, o, _)| (o == *expected_owner).then_some(d)), 0, l));
+        }
+    }
+    largest_agreeing(&items, 0).map(|(d, _)| d)
+}
+
+/// The `>= 2`-operator finalized block height (from `getEpochInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuorumHeightView {
+    pub min_block_height: u64,
+    pub max_block_height: u64,
+    /// Highest `absoluteSlot` over the agreeing legs (the causal barrier).
+    pub max_slot: u64,
+}
+
+/// Legs further apart than this many blocks never agree on a height.
+pub const HEIGHT_SPREAD_MAX: u64 = 75;
+
+/// The largest set of `>= 2` distinct-operator, distinct-host `getEpochInfo`
+/// legs whose block heights lie within [`HEIGHT_SPREAD_MAX`].
+pub fn height_from_legs(legs: &[QuorumLeg]) -> Result<QuorumHeightView> {
+    let mut items: Vec<((), i128, &QuorumLeg)> = Vec::new();
+    let mut slot_of: Vec<(*const QuorumLeg, u64)> = Vec::new();
+    for l in legs {
+        let h = l.result.get("blockHeight").and_then(Value::as_u64);
+        let s = l.result.get("absoluteSlot").and_then(Value::as_u64);
+        if let (Some(h), Some(s)) = (h, s) {
+            items.push(((), h as i128, l));
+            slot_of.push((l as *const QuorumLeg, s));
+        }
+    }
+    let ((), win) = largest_agreeing(&items, HEIGHT_SPREAD_MAX as i128)?;
+    let slot = |l: &QuorumLeg| slot_of.iter().find(|(p, _)| core::ptr::eq(*p, l)).map(|x| x.1).unwrap_or(0);
+    Ok(QuorumHeightView {
+        min_block_height: win.iter().map(|x| x.1).min().unwrap_or(0) as u64,
+        max_block_height: win.iter().map(|x| x.1).max().unwrap_or(0) as u64,
+        max_slot: win.iter().map(|x| slot(x.2)).max().unwrap_or(0),
+    })
+}
+
+/// Signatures `>= 2` distinct-operator, distinct-host legs of
+/// `getSignatureStatuses` report as finalized without error.
+pub fn landed_from_legs(legs: &[QuorumLeg], sigs: &[[u8; 64]]) -> Vec<[u8; 64]> {
+    sigs.iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let ok: Vec<&QuorumLeg> = legs
+                .iter()
+                .filter(|l| {
+                    let s = &l.result["value"][*i];
+                    !s.is_null()
+                        && s.get("confirmationStatus").and_then(Value::as_str) == Some("finalized")
+                        && s["err"].is_null()
+                })
+                .collect();
+            diverse(&ok)
+        })
+        .map(|(_, s)| *s)
+        .collect()
 }
 
 impl<T: HttpTransport, C: Clock> Router<T, C> {
     /// Fresh `"finalized"` quorum read of one account plus the `Clock` sysvar.
     pub async fn finalized_view(&self, account: &Pubkey, expected_owner: &Pubkey) -> Result<FinalizedView> {
-        let params = json!([
-            [account.to_base58(), well_known::sysvar_clock().to_base58()],
-            {"commitment": "finalized", "encoding": "base64"}
-        ]);
-        let legs = self.quorum_call("getMultipleAccounts", params, SDK_QUORUM_MIN).await?;
-        view_from_legs(&legs, expected_owner)
+        self.finalized_view_at(account, expected_owner, None).await
     }
 
-    /// Same quorum on raw keys (used by pin checks): returns every leg.
+    /// [`Router::finalized_view`] with `minContextSlot`: every leg must answer
+    /// at or after `min_context_slot` (the causal barrier after a height read).
+    pub async fn finalized_view_at(
+        &self,
+        account: &Pubkey,
+        expected_owner: &Pubkey,
+        min_context_slot: Option<u64>,
+    ) -> Result<FinalizedView> {
+        let mut cfg = json!({"commitment": "finalized", "encoding": "base64"});
+        if let Some(s) = min_context_slot {
+            cfg["minContextSlot"] = json!(s);
+        }
+        let params = json!([[account.to_base58(), well_known::sysvar_clock().to_base58()], cfg]);
+        let legs = self.quorum_call("getMultipleAccounts", params, SDK_QUORUM_MIN).await?;
+        let v = view_from_legs(&legs, expected_owner)?;
+        if min_context_slot.is_some_and(|s| v.min_slot < s) {
+            return Err(err!(Quorum, "quorum view is older than the required context slot"));
+        }
+        Ok(v)
+    }
+
+    /// The quorum finalized block height (`getEpochInfo` at `"finalized"`).
+    pub async fn quorum_height(&self) -> Result<QuorumHeightView> {
+        let legs = self.quorum_call("getEpochInfo", json!([{"commitment": "finalized"}]), SDK_QUORUM_MIN).await?;
+        height_from_legs(&legs)
+    }
+
+    /// Height first, then the escrow view at a context slot at or after the
+    /// height read: the ordered pair the swap engine needs for expiry.
+    pub async fn observe_escrow(
+        &self,
+        account: &Pubkey,
+        expected_owner: &Pubkey,
+    ) -> Result<(QuorumHeightView, FinalizedView)> {
+        let h = self.quorum_height().await?;
+        let v = self.finalized_view_at(account, expected_owner, Some(h.max_slot)).await?;
+        Ok((h, v))
+    }
+
+    /// Signatures `>= 2` distinct operators report as finalized.
+    pub async fn quorum_landed(&self, sigs: &[[u8; 64]]) -> Result<Vec<[u8; 64]>> {
+        if sigs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list: Vec<String> = sigs.iter().map(|s| bs58::encode(s).into_string()).collect();
+        let legs = self
+            .quorum_call("getSignatureStatuses", json!([list, {"searchTransactionHistory": true}]), SDK_QUORUM_MIN)
+            .await?;
+        Ok(landed_from_legs(&legs, sigs))
+    }
+
+    /// Same quorum on raw keys (pin checks, recovery): every leg, distinct
+    /// operators **and** distinct hosts.
     pub async fn quorum_accounts(&self, keys: &[Pubkey]) -> Result<Vec<QuorumLeg>> {
         let ks: Vec<String> = keys.iter().map(|k| k.to_base58()).collect();
         self.quorum_call(

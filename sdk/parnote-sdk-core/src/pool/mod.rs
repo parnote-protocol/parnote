@@ -442,6 +442,7 @@ impl PoolState {
 
 /// Where a `transact` was found in a transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransactLocation {
     TopLevel { index: u8 },
     Inner { outer_index: u8, inner_index: u8 },

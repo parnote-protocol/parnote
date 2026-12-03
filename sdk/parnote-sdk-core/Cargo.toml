@@ -24,6 +24,9 @@ prover = ["dep:ark-groth16", "dep:ark-ec", "dep:ark-poly", "dep:ark-relations", 
 witnesscalc = ["native", "dep:circom-witnesscalc"]
 # Devnet program-ID / ELF-hash override. Never enable in a mainnet build.
 devnet = []
+# Exposes deterministic vector-generation helpers (explicit ephemeral keys).
+# Never enable in a wallet build.
+test-vectors = []
 
 [dependencies]
 sha2 = { version = "0.10.9", default-features = false }
@@ -37,13 +40,15 @@ x25519-dalek = { version = "2.0.1", default-features = false, features = ["stati
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
 rand_core = { version = "0.6.4", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
-bip39 = { version = "2.2.0", default-features = false, features = ["alloc"] }
-light-poseidon = "0.3.0"
+bip39 = { version = "2.2.0", default-features = false, features = ["alloc", "zeroize"] }
+light-poseidon = { version = "0.4.0", default-features = false }
 ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
 ark-ff = { version = "0.5.0", default-features = false }
 serde = { version = "1.0.219", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.140", default-features = false, features = ["alloc"] }
 bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
+url = "2.5.4"
+scrypt = { version = "0.11.0", default-features = false }
 
 ark-groth16 = { version = "0.5.0", default-features = false, optional = true }
 ark-ec = { version = "0.5.0", default-features = false, optional = true }

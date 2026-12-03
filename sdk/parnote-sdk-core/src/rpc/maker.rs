@@ -7,6 +7,7 @@ use alloc::collections::BTreeMap;
 
 /// Outcome of one swap attempt with a maker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MakerOutcome {
     Completed,
     /// No answer within the negotiation or lock deadline.

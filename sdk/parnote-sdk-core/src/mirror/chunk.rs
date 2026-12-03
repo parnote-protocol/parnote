@@ -85,17 +85,20 @@ impl SyncRecord {
     }
 }
 
-/// Running replay state: the accumulator, `next_leaf_index` and event count.
+/// Running replay state: the accumulator, `next_leaf_index`, event count and
+/// the slot of the last applied record (`verify_head` uses it to reject a
+/// forged head even when no tail record follows it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplayHead {
     pub acc: [u8; 32],
     pub next_leaf_index: u64,
     pub events: u64,
+    pub last_slot: u64,
 }
 
 impl ReplayHead {
     pub fn genesis() -> Self {
-        ReplayHead { acc: [0u8; 32], next_leaf_index: 0, events: 0 }
+        ReplayHead { acc: [0u8; 32], next_leaf_index: 0, events: 0, last_slot: 0 }
     }
 
     /// Applies one record after checking it against the replay rules:
@@ -128,6 +131,7 @@ impl ReplayHead {
             self.next_leaf_index += 2;
         }
         self.events += 1;
+        self.last_slot = self.last_slot.max(r.slot);
         Ok(())
     }
 }
@@ -154,7 +158,7 @@ impl Chunk {
         h.extend_from_slice(CHUNK_MAGIC);
         h.extend_from_slice(&self.pool_program.0);
         h.extend_from_slice(&self.index.to_le_bytes());
-        h.extend_from_slice(&(self.index * CHUNK_EVENTS as u64).to_le_bytes());
+        h.extend_from_slice(&self.index.saturating_mul(CHUNK_EVENTS as u64).to_le_bytes());
         h.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
         h.extend_from_slice(&[0u8; 4]);
         h.extend_from_slice(&self.first_slot.to_le_bytes());
@@ -184,11 +188,12 @@ impl Chunk {
         }
         let u = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().expect("8"));
         let index = u(40);
-        if u(48) != index * CHUNK_EVENTS as u64 || u32::from_le_bytes(h[56..60].try_into().expect("4")) != CHUNK_EVENTS
-        {
+        let first_event =
+            index.checked_mul(CHUNK_EVENTS as u64).ok_or_else(|| err!(Mirror, "chunk index {index} overflows"))?;
+        if u(48) != first_event || u32::from_le_bytes(h[56..60].try_into().expect("4")) != CHUNK_EVENTS {
             return Err(err!(Mirror, "chunk is not complete or misnumbered"));
         }
-        if index * CHUNK_EVENTS as u64 != head.events {
+        if first_event != head.events {
             return Err(err!(Mirror, "chunk {index} does not start at event {}", head.events));
         }
         let acc_before: [u8; 32] = h[80..112].try_into().expect("32");

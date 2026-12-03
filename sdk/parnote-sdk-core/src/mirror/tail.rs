@@ -31,8 +31,12 @@ pub struct FoundTransact {
     pub accounts: Vec<Pubkey>,
 }
 
+fn idx8(v: u64, what: &str) -> Result<u8> {
+    u8::try_from(v).map_err(|_| err!(Rpc, "{what} {v} exceeds 255"))
+}
+
 /// Parses every pool `transact` of a `getTransaction` (encoding `base64`,
-/// `maxSupportedTransactionVersion = 0`) result, in execution order: for each
+/// `maxSupportedTransactionVersion = 1`: legacy, v0 and v1) result, in execution order: for each
 /// top-level instruction `i`, the instruction itself if it is a `transact`,
 /// then the `transact`s among its inner instructions. A failed transaction
 /// yields nothing.
@@ -58,6 +62,7 @@ pub fn parse_transacts(tx_result: &Value, pool_program: &Pubkey) -> Result<(u64,
             }
         }
     }
+    // Legacy and v1 messages carry no lookups, so they load no addresses.
     let lookup_count: usize = tx.lookups.iter().map(|l| l.writable.len() + l.readonly.len()).sum();
     if keys.len() != tx.static_keys.len() + lookup_count {
         return Err(err!(Rpc, "loadedAddresses do not match the message lookups"));
@@ -66,7 +71,8 @@ pub fn parse_transacts(tx_result: &Value, pool_program: &Pubkey) -> Result<(u64,
     let mut inner_by_index: Vec<(u8, Vec<InnerIx>)> = Vec::new();
     if let Some(inner) = meta.get("innerInstructions").and_then(Value::as_array) {
         for set in inner {
-            let idx = set.get("index").and_then(Value::as_u64).ok_or_else(|| err!(Rpc, "inner index"))? as u8;
+            let idx =
+                idx8(set.get("index").and_then(Value::as_u64).ok_or_else(|| err!(Rpc, "inner index"))?, "inner index")?;
             let mut list = Vec::new();
             for ix in set.get("instructions").and_then(Value::as_array).into_iter().flatten() {
                 let pidx =
@@ -74,12 +80,17 @@ pub fn parse_transacts(tx_result: &Value, pool_program: &Pubkey) -> Result<(u64,
                 let accs: Vec<u8> = ix
                     .get("accounts")
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|v| v as u8)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| idx8(x.as_u64().ok_or_else(|| err!(Rpc, "account index"))?, "account index"))
+                            .collect::<Result<Vec<u8>>>()
+                    })
+                    .transpose()?
                     .unwrap_or_default();
                 let data = bs58::decode(ix.get("data").and_then(Value::as_str).unwrap_or(""))
                     .into_vec()
                     .map_err(|e| err!(Rpc, "inner data: {e}"))?;
-                list.push((pidx as u8, accs, data));
+                list.push((idx8(pidx, "programIdIndex")?, accs, data));
             }
             inner_by_index.push((idx, list));
         }
@@ -98,13 +109,15 @@ pub fn parse_transacts(tx_result: &Value, pool_program: &Pubkey) -> Result<(u64,
         Ok(())
     };
     for (i, ix) in tx.instructions.iter().enumerate() {
+        let index = idx8(i as u64, "instruction index")?;
         if key_at(ix.program_id_index)? == *pool_program {
-            push(TransactLocation::TopLevel { index: i as u8 }, &ix.accounts, &ix.data)?;
+            push(TransactLocation::TopLevel { index }, &ix.accounts, &ix.data)?;
         }
         if let Some((_, list)) = inner_by_index.iter().find(|(k, _)| *k as usize == i) {
             for (j, (pidx, accs, data)) in list.iter().enumerate() {
                 if key_at(*pidx)? == *pool_program {
-                    push(TransactLocation::Inner { outer_index: i as u8, inner_index: j as u8 }, accs, data)?;
+                    let inner_index = idx8(j as u64, "inner instruction index")?;
+                    push(TransactLocation::Inner { outer_index: index, inner_index }, accs, data)?;
                 }
             }
         }
@@ -205,50 +218,62 @@ pub fn observations_from_legs(legs: &[QuorumLeg], pool_program: &Pubkey) -> Resu
 
 /// How much of the replayed history the observations authenticate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Verified {
     /// `>= 2` distinct operators (and hosts) report exactly the replayed head.
     Head,
-    /// Observations lag: they authenticate only the first `n` records; fetch
-    /// newer observations or more tail and retry.
+    /// Only the first `n` records are authenticated by `>= 2` distinct
+    /// operators and hosts (`0`: nothing beyond the start); fetch newer
+    /// observations or more tail and retry.
     Prefix(usize),
 }
 
 /// Verifies replayed `records` (starting from `start`) against observations.
-/// A mismatch with every observation fails closed (missed or forged event).
+///
+/// - An observation matching no replayed accumulator at or before the last
+///   replayed slot (`start.last_slot` for an empty tail) fails closed: a
+///   missed or forged event, including a forged chunk head.
+/// - An observation matching accumulator `k` supports every prefix `<= k`.
+///   `Head` needs `>= 2` distinct operators and hosts at the head; `Prefix(p)`
+///   is the largest `p` supported by `>= 2` distinct operators and hosts.
 pub fn verify_head(start: &ReplayHead, records: &[SyncRecord], obs: &[AccObservation]) -> Result<Verified> {
-    // Accumulator after each prefix length 0..=n.
     let mut accs = Vec::with_capacity(records.len() + 1);
     accs.push(start.acc);
     for r in records {
         accs.push(r.acc_after);
     }
-    let head = *accs.last().expect("non-empty");
-    let mut head_ops = BTreeSet::new();
-    let mut head_hosts = BTreeSet::new();
-    let mut best_prefix: Option<usize> = None;
+    let n = records.len();
+    let last_slot = records.last().map_or(start.last_slot, |r| r.slot);
+    let mut matched: Vec<(usize, &AccObservation)> = Vec::new();
     for o in obs {
-        if o.acc == head {
-            head_ops.insert(o.operator_id.clone());
-            head_hosts.insert(host_key(&o.url));
-            continue;
-        }
-        match accs.iter().position(|a| *a == o.acc) {
-            Some(p) => best_prefix = Some(best_prefix.map_or(p, |b: usize| b.min(p))),
+        match accs.iter().rposition(|a| *a == o.acc) {
+            Some(p) => matched.push((p, o)),
             None => {
-                // Either the observation is ahead of our tail (more events
-                // exist) or someone forged history. Ahead is only possible if
-                // the observer saw a later slot than our last record.
-                let last_slot = records.last().map(|r| r.slot).unwrap_or(0);
+                // Ahead of our tail is only possible for a later slot.
                 if o.slot <= last_slot {
                     return Err(err!(Mirror, "operator {} accumulator matches no replayed prefix", o.operator_id));
                 }
             }
         }
     }
-    if head_ops.len() >= SDK_QUORUM_MIN && head_hosts.len() >= SDK_QUORUM_MIN {
+    let supported = |p: usize| -> bool {
+        let ops: BTreeSet<&str> =
+            matched.iter().filter(|(k, _)| *k >= p).map(|(_, o)| o.operator_id.as_str()).collect();
+        let hosts: BTreeSet<String> =
+            matched.iter().filter(|(k, _)| *k >= p).filter_map(|(_, o)| host_key(&o.url).ok()).collect();
+        ops.len() >= SDK_QUORUM_MIN && hosts.len() >= SDK_QUORUM_MIN
+    };
+    let at_head = |p: usize| -> bool {
+        let ops: BTreeSet<&str> =
+            matched.iter().filter(|(k, _)| *k == p).map(|(_, o)| o.operator_id.as_str()).collect();
+        let hosts: BTreeSet<String> =
+            matched.iter().filter(|(k, _)| *k == p).filter_map(|(_, o)| host_key(&o.url).ok()).collect();
+        ops.len() >= SDK_QUORUM_MIN && hosts.len() >= SDK_QUORUM_MIN
+    };
+    if at_head(n) {
         return Ok(Verified::Head);
     }
-    Ok(Verified::Prefix(best_prefix.unwrap_or(0)))
+    Ok(Verified::Prefix((0..n).rev().find(|p| supported(*p)).unwrap_or(0)))
 }
 
 impl<T: HttpTransport, C: Clock> Router<T, C> {
@@ -260,6 +285,84 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
     ) -> Result<Vec<AccObservation>> {
         let legs = self.quorum_accounts(&[*pool_state]).await?;
         observations_from_legs(&legs, pool_program)
+    }
+
+    /// The successful tail signatures after `until_signature`, oldest first.
+    pub async fn tail_signatures(&self, pool_state: &Pubkey, until_signature: Option<&str>) -> Result<Vec<String>> {
+        let mut sigs: Vec<(String, u64, bool)> = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let page = self.signatures_for_address(pool_state, before.as_deref(), until_signature, 1000).await?;
+            let n = page.len();
+            before = page.last().map(|p| p.0.clone());
+            sigs.extend(page);
+            if n < 1000 {
+                break;
+            }
+        }
+        sigs.reverse();
+        Ok(sigs.into_iter().filter(|s| s.2).map(|s| s.0).collect())
+    }
+
+    /// Streams the tail one verified transaction at a time (bounded memory).
+    pub async fn tail_for_each(
+        &self,
+        pool_state: &Pubkey,
+        until_signature: Option<&str>,
+        mut f: impl FnMut(&str, Value) -> Result<()>,
+    ) -> Result<()> {
+        for s in self.tail_signatures(pool_state, until_signature).await? {
+            let v = self.finalized_transaction(&s).await?;
+            f(&s, v)?;
+        }
+        Ok(())
+    }
+
+    /// Evicts every cached tail transaction after an accumulator mismatch,
+    /// so the replay fetches them again (from another endpoint once the
+    /// breaker of the lying one opens).
+    pub fn evict_tail(&self, signatures: &[String]) -> usize {
+        signatures.iter().filter(|s| self.evict_transaction(s)).count()
+    }
+
+    /// Tail sync end to end: stream the finalized tail after
+    /// `until_signature`, replay it from `start`, and verify the result
+    /// against fresh two-operator accumulator observations. On an accumulator
+    /// mismatch every cached tail transaction is evicted (a poisoned
+    /// single-endpoint answer must not survive) and the sync is retried once.
+    pub async fn sync_tail(
+        &self,
+        pool_program: &Pubkey,
+        pool_state: &Pubkey,
+        start: &ReplayHead,
+        until_signature: Option<&str>,
+    ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
+        let mut last_err = None;
+        for _ in 0..2 {
+            let sigs = self.tail_signatures(pool_state, until_signature).await?;
+            let attempt = async {
+                let mut head = *start;
+                let mut records = Vec::new();
+                for s in &sigs {
+                    let v = self.finalized_transaction(s).await?;
+                    let (slot, sig, found) = parse_transacts(&v, pool_program)?;
+                    records.extend(records_from(&mut head, slot, sig, &found)?);
+                }
+                let obs = self.accumulator_observations(pool_program, pool_state).await?;
+                let verified = verify_head(start, &records, &obs)?;
+                Ok::<_, crate::Error>((head, records, verified))
+            }
+            .await;
+            match attempt {
+                Ok(r) => return Ok(r),
+                Err(e @ crate::Error::Mirror(_)) => {
+                    self.evict_tail(&sigs);
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| err!(Mirror, "tail sync failed")))
     }
 
     /// Fetches the tail after `until_signature` (exclusive, the last event of

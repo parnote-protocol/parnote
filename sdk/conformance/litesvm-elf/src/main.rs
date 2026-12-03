@@ -594,7 +594,7 @@ fn proved_flow(report: &mut Vec<String>) {
     let ct0 = encryption::encrypt(&mut rng, &vp, change.amount, &change.blind).unwrap();
     let ct1 = encryption::filler(&mut rng);
     let ext = sdk::pool::ext_hash(&ExtInputs { program_id: &program, flags: 0, depositor: &recipient, recipient: &recipient, fee_recipient: &recipient, adapter_data_hash: None, public_in: 0, public_out: 3 * sol / 2, fee: 0, ct_0: &ct0, ct_1: &ct1 }).unwrap();
-    let sk0 = wallet.pool_sk(0).unwrap();
+    let sk0 = *wallet.pool_sk(0).unwrap();
     let w = TransactWitness::build(root, [InputSlot::Real { amount: 2 * sol, sk: sk0, blind: blind(1), leaf_index: n0.leaf_index, path: tree.path(n0.leaf_index).unwrap() }, InputSlot::Dummy { nonce: blind(0xd3) }], [change, zero], false, 0, 3 * sol / 2, 0, ext).unwrap();
     let proof = prover.prove(&wgen.generate(&w.to_circom_json()).unwrap(), &w.publics, &mut rng).unwrap();
     let args = TransactArgs { proof, root, nf_0: w.publics[1], nf_1: w.publics[2], cm_0: w.publics[3], cm_1: w.publics[4], public_in: 0, public_out: 3 * sol / 2, fee: 0, root_index, flags: 0, ct_0: ct0, ct_1: ct1, adapter_data_hash: None };
@@ -613,11 +613,24 @@ fn proved_flow(report: &mut Vec<String>) {
 
 fn main() {
     let target = parnote_litesvm_tests::consts::solana_target();
+    let mut elf_lens = Vec::new();
     for (rel, want) in ELF_PINS {
         let b = std::fs::read(target.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         let got = sdk::hex::encode(&Sha256::digest(&b));
         assert_eq!(got, want, "{rel}: ELF is not the Gate 2 frozen build");
-        println!("ELF {rel}: {got} (pinned)");
+        // C-P1-1: the SDK pin check over a ProgramData account holding this exact
+        // .so (which ends in zero bytes) plus --max-len slack equals the file hash.
+        let mut pd = 3u32.to_le_bytes().to_vec();
+        pd.extend_from_slice(&1u64.to_le_bytes());
+        pd.push(0);
+        pd.extend_from_slice(&[0u8; 32]);
+        pd.extend_from_slice(&b);
+        pd.extend_from_slice(&vec![0u8; 8_192]);
+        let p = sdk::pins::parse_program_data(&pd, b.len() as u32).expect("pin parse");
+        assert_eq!(sdk::hex::encode(&p.elf_sha256), want, "{rel}: SDK ProgramData pin equals the file hash");
+        assert_eq!(b.last(), Some(&0u8), "{rel}: the SBF ELF ends in zero bytes");
+        elf_lens.push(b.len());
+        println!("ELF {rel}: {got} ({} bytes, pinned; SDK ProgramData pin check passes)", b.len());
     }
     let mut g = Golden::default();
     static_identity(&mut g);
@@ -632,7 +645,7 @@ fn main() {
     }
     let out = json!({
         "description": "parnote-sdk-core instruction encoders, verified equal to the Gate 2 harness and executed on the d01e224 ELFs by sdk/conformance/litesvm-elf",
-        "elf_sha256": ELF_PINS.iter().map(|(p, h)| json!({"path": p, "sha256": h})).collect::<Vec<_>>(),
+        "elf_sha256": ELF_PINS.iter().zip(&elf_lens).map(|((p, h), l)| json!({"path": p, "sha256": h, "elf_len": l})).collect::<Vec<_>>(),
         "escrow_program_id": sp(&escrow_id()).to_base58(),
         "pool_program_id": sp(&pool_id()).to_base58(),
         "instructions": g.entries,

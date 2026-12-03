@@ -72,6 +72,9 @@ impl ProverKey {
     }
 
     fn expand(&self, m: &CsrMatrix) -> Result<Vec<Vec<(Fr, usize)>>> {
+        if self.sig_bits == 0 || self.sig_bits >= 32 {
+            return Err(err!(Prover, "signal bit width {} out of range", self.sig_bits));
+        }
         let mask = (1u32 << self.sig_bits) - 1;
         let n_vars = self.n_vars as usize;
         m.row_ptr
@@ -126,9 +129,11 @@ impl Prover {
             return Err(err!(Prover, "verifying key does not have 8 IC points"));
         }
         let n_vars = k.n_vars as usize;
+        let num_witness_variables =
+            n_vars.checked_sub(N_PUBLIC + 1).ok_or_else(|| err!(Prover, "proving key has fewer wires than publics"))?;
         let matrices = ConstraintMatrices {
             num_instance_variables: N_PUBLIC + 1,
-            num_witness_variables: n_vars - (N_PUBLIC + 1),
+            num_witness_variables,
             num_constraints: rows,
             a_num_non_zero: k.a.entries.len(),
             b_num_non_zero: k.b.entries.len(),
@@ -156,11 +161,11 @@ impl Prover {
         if witness[1..=N_PUBLIC] != publics[..] {
             return Err(err!(Prover, "witness public wires differ from the expected public inputs"));
         }
-        let mut wide = [0u8; 64];
-        rng.fill_bytes(&mut wide);
-        let r = Fr::from_le_bytes_mod_order(&wide);
-        rng.fill_bytes(&mut wide);
-        let s = Fr::from_le_bytes_mod_order(&wide);
+        let mut wide = zeroize::Zeroizing::new([0u8; 64]);
+        rng.fill_bytes(wide.as_mut());
+        let mut r = Fr::from_le_bytes_mod_order(wide.as_ref());
+        rng.fill_bytes(wide.as_mut());
+        let mut s = Fr::from_le_bytes_mod_order(wide.as_ref());
         let proof = Groth16::<Bn254, CircomReduction>::create_proof_with_reduction_and_matrices(
             &self.pk,
             r,
@@ -169,8 +174,12 @@ impl Prover {
             N_PUBLIC + 1,
             self.matrices.num_constraints,
             witness,
-        )
-        .map_err(|e| err!(Prover, "{}", e.to_string()))?;
+        );
+        // The Groth16 blinding scalars reveal the witness with the proof.
+        r = Fr::from(0u64);
+        s = Fr::from(0u64);
+        let _ = (r, s);
+        let proof = proof.map_err(|e| err!(Prover, "{}", e.to_string()))?;
         let bytes = encoding::proof_to_128(&proof);
         if !self.verify_128(&bytes, expected_publics)? {
             return Err(err!(Prover, "self-check: the proof does not verify"));

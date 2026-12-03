@@ -8,5 +8,8 @@ pub mod recovery;
 pub mod rules;
 pub mod wal;
 
-pub use engine::{Action, Observation, Outcome, Prepared, QuorumObs, SessionParams, SwapSession, TargetObs};
-pub use wal::{Role, SecretKind, SwapWal, WalRecord};
+pub use engine::{
+    Action, InFlight, LockReconcile, Observation, Outcome, OwnOutgoing, Prepared, QuorumHeight, QuorumObs,
+    SessionParams, SwapSession, TargetObs, WalState,
+};
+pub use wal::{Ed25519WalRecord, Role, SecretKind, SwapWal, UserConfirmation, WalRecord};

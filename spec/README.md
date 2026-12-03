@@ -12,7 +12,9 @@ Everything in `spec/` is dedicated to the public domain under [`CC0-1.0`](LICENS
 | [`CPI_INTERFACE.md`](CPI_INTERFACE.md) | **FROZEN** (Gate 0) | `parnote-cpi` types, the rules for adapters that invoke `transact` (CPI-only withdrawals into adapter vaults), transaction size budgets |
 | [`ESCROW_ED25519.md`](ESCROW_ED25519.md) | **FROZEN** (Gate 0) | `parnote-escrow-ed25519` terms, curve rules, the 2-transaction shielded opening and `open_swap_public`, window guards, state machine, normative SDK signing rules, ADR-003 payouts, key derivation, target-chain lock verification, seed-only recovery, scope of the TLA+ proof |
 | [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json) | **FROZEN** (Gate 0) | Independent-provenance test vectors |
-| [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) | **FROZEN** (Phase 3.1) | Mirror chunks and tail sync, `parnote-registry.json`, `MakerAnnouncementV1`, note encryption (`ND-25`), key derivation (`ND-24`), Read-Only Origin Receipt |
+| [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) | **FROZEN** (Phase 3.1, revision 2) | Mirror chunks and tail sync, `parnote-registry.json`, `MakerAnnouncementV1`, note encryption (`ND-25`), key derivation (`ND-24`), Read-Only Origin Receipt |
+| [`vectors/note_encryption_v1.json`](vectors/note_encryption_v1.json) | **FROZEN** (Phase 3.1, revision 2) | Note encryption vectors with negative vectors (`MIRROR_AND_REGISTRY.md` Section 7.4) |
+| [`vectors/origin_receipt_v1.json`](vectors/origin_receipt_v1.json) | **FROZEN** (Phase 3.1, revision 2) | Origin Receipt vectors, including the mixed-deposit receipt and negative receipts (`MIRROR_AND_REGISTRY.md` Section 9.4) |
 | [`ref-state-machine/`](ref-state-machine/) | Supporting | Pure-Rust reference state machines with property tests (zero crypto dependencies) |
 | [`ref-vectors/`](ref-vectors/) | Supporting | Rust verifier for every vector (never generates them) |
 | [`vectors/gen/`](vectors/gen/) | Supporting | Independent JavaScript generator and Python cross-checker, plus the recorded KS1 / KS2 evidence they assert against |
@@ -25,8 +27,17 @@ Note encryption (KDF, nonce and `view_tag` derivation inside the fixed `89 B` ci
 - The Gate 0 freeze is the GPG-signed commit in this repository that introduces this directory, together with [`SHA256SUMS`](SHA256SUMS), which pins every file under `spec/` at that commit.
 - **Revision 2 (Gate 0 audit remediation):** the blind dual cross-model audit of the first freeze commit found issues that required normative changes (recipient signer rule in `transact`, the 2-transaction shielded opening, the `400 B` / `216 B` `EscrowState` layouts, `MIN_REFUND_WINDOW = 7,200 s`, the context-bound PoK transcript and the hardened SDK signing rules). They were made under the same gate, with the maintainer's recorded decisions, in one further signed commit that regenerates `SHA256SUMS`.
 - **Revision 3 (final Gate 0 revision):** the blind re-check of revision 2 closed every earlier finding and asked for one prose clarification and three minor items: the clock vetoes of `ESCROW_ED25519.md` Section 6.4 item 2 bind only the initial broadcast of a secret and never a retry, with a fresh monotonic timer after a restart; a co-signing rule for early `close_settled_state`; an atomic-bundle requirement for relayers that sponsor `create_swap`; and four surgical fixes. No wire format, layout, constant or on-chain rule changed in revision 3. The headers of the three normative documents say "audit remediation revision 3". The freeze is the latest signed commit that touches `SHA256SUMS`.
+- **Phase 3.1 revision 2 (Round-1 blind audit remediation):** two independent blind cross-model audits of the Phase 3.1 freeze found normative defects in `MIRROR_AND_REGISTRY.md` (Origin Receipt soundness, Tx v1 tail sync, prefix authentication, the ELF pin definition, the host key, the external-wallet root, the recovery gap limit). They were fixed before any release in one signed commit that also moves the SDK normative vector files under `vectors/` and regenerates `SHA256SUMS`. The four Gate 0 baseline files (`PROTOCOL_POOL.md`, `CPI_INTERFACE.md`, `ESCROW_ED25519.md`, `vectors/v3_test_vectors.json`) are unchanged.
 - A `FROZEN` file MUST NOT change without a new gate review. `DRAFT` and supporting files may change in later phases; any such change regenerates `SHA256SUMS` in the same signed commit.
 - Verify a checkout with `sha256sum -c --strict SHA256SUMS` from inside `spec/`.
+
+### 2.1 Notes on the Gate 0 Baselines
+
+These notes record known editorial issues of frozen Gate 0 files. They change no rule; the files stay byte-identical until a future gate review.
+
+- `ESCROW_ED25519.md` Section 9.3 says the view-key preimage is 110 bytes and the counter retry 111 bytes. The formula in the same section gives `15 + 32 + 32 + 32 = 111` bytes and `112` with the counter byte; the frozen vectors and every implementation follow the formula.
+- `ESCROW_ED25519.md` Section 2 quotes `rent_min_0` as "currently `890,880` lamports". SIMD-0437 lowers it at epoch boundaries (`650,240` lamports at the Phase 3.1 freeze); clients always query it (`MIRROR_AND_REGISTRY.md` Section 5.5).
+- `ESCROW_ED25519.md` Section 12 does not state whether the caller of `fund_swap_from_pool` may send `flags` with bit 1 set; the reference SDK clears it.
 
 ## 3. Conventions
 

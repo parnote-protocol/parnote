@@ -3,8 +3,65 @@
   "kdf": "okm = HKDF-SHA256(salt = \"parnote-note-v3\", ikm = X25519(esk, view_pub), info = epk || view_pub, L = 45); key = okm[0..32], nonce = okm[32..44], view_tag = okm[44]",
   "layout": "epk[32] || view_tag[1] || ChaCha20-Poly1305(key, nonce, u64_le(amount) || blind[32], aad = \"parnote-note-v3\" || epk || view_tag)[56] = 89 bytes",
   "license": "MIT OR Apache-2.0",
+  "negative": [
+    {
+      "expected": {
+        "reason": "all-zero epk: the X25519 output is non-contributory",
+        "result": "reject"
+      },
+      "id": "low_order_epk",
+      "input": {
+        "ct_hex": "000000000000000000000000000000000000000000000000000000000000000008db5e7caa1446546a70d1e96fbd0ed0e6306c41e72ab897ebe3412c73b40c7bcad0ff223774753920fe45befb2e9f982ccb4842aa67dd1690",
+        "view_secret_hex": "e9525db07643fd56feaac8c5c5e832e2a5d4253ac1a4e8cb124f1b677d12c8a1"
+      }
+    },
+    {
+      "expected": {
+        "reason": "view tag mismatch",
+        "result": "reject"
+      },
+      "id": "wrong_view_tag",
+      "input": {
+        "ct_hex": "50a0c37b9afd98878ca1a2b1aa54b9557fa2cf79bc0823cb0e1dde8f4ac11f4df7db5e7caa1446546a70d1e96fbd0ed0e6306c41e72ab897ebe3412c73b40c7bcad0ff223774753920fe45befb2e9f982ccb4842aa67dd1690",
+        "view_secret_hex": "e9525db07643fd56feaac8c5c5e832e2a5d4253ac1a4e8cb124f1b677d12c8a1"
+      }
+    },
+    {
+      "expected": {
+        "reason": "Poly1305 tag mismatch",
+        "result": "reject"
+      },
+      "id": "flipped_mac",
+      "input": {
+        "ct_hex": "50a0c37b9afd98878ca1a2b1aa54b9557fa2cf79bc0823cb0e1dde8f4ac11f4d08db5e7caa1446546a70d1e96fbd0ed0e6306c41e72ab897ebe3412c73b40c7bcad0ff223774753920fe45befb2e9f982ccb4842aa67dd1691",
+        "view_secret_hex": "e9525db07643fd56feaac8c5c5e832e2a5d4253ac1a4e8cb124f1b677d12c8a1"
+      }
+    },
+    {
+      "expected": {
+        "reason": "addressed to another view key",
+        "result": "reject"
+      },
+      "id": "other_recipient",
+      "input": {
+        "ct_hex": "eeb384fe6c8f89f219c0701b75fd7a4120aaf5538f568e54313c1060fad8c26e6b5fa6209fb96a8d2ca8603fab2b3f477f5ed998e5e6591edb3aaa97cc64f04f45f75d330cb2ddb40ab4c52814e0362a67d1813c4ebf3562c5",
+        "view_secret_hex": "e9525db07643fd56feaac8c5c5e832e2a5d4253ac1a4e8cb124f1b677d12c8a1"
+      }
+    },
+    {
+      "expected": {
+        "reason": "decrypted blind is not below R_BN254",
+        "result": "reject"
+      },
+      "id": "blind_equals_r",
+      "input": {
+        "ct_hex": "f299b8a9eca0ca48339682a4d99efdab81dee583e7f15e9c55c809011cd886296fcffd7e89741e6eb4a3583392a719c1974ef1c6c4454b028c3fe54974a7ce4bd27f2a1a4971b699b1d74bca32b0ec9634379093db8443d50e",
+        "view_secret_hex": "e9525db07643fd56feaac8c5c5e832e2a5d4253ac1a4e8cb124f1b677d12c8a1"
+      }
+    }
+  ],
   "scheme": "parnote-note-v3",
-  "status": "FROZEN (Phase 3, MIRROR_AND_REGISTRY.md Section 7)",
+  "status": "FROZEN (Phase 3.1 Round-1 remediation, MIRROR_AND_REGISTRY.md Section 7)",
   "vectors": [
     {
       "expected": {
@@ -110,7 +167,7 @@
     }
   ],
   "verified_by": [
-    "xcheck/note_xcheck.py (CPython standard library only)",
-    "xcheck/note_xcheck.mjs (Node built-in crypto)"
+    "sdk/parnote-sdk-core/xcheck/note_xcheck.py (CPython standard library only)",
+    "sdk/parnote-sdk-core/xcheck/note_xcheck.mjs (Node built-in crypto)"
   ]
 }

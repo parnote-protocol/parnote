@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Independent cross-check of the Parnote 89 B note encryption (ND-25) and of
-the Read-Only Origin Receipt v1 (binding hash and ciphertext disclosures).
+the Read-Only Origin Receipt v1 (layout, binding hash, ciphertext
+disclosures, the origin rule and the negative vectors).
 
 CPython standard library only: X25519 (RFC 7748), HKDF-SHA256 (RFC 5869) and
 ChaCha20-Poly1305 (RFC 8439) are implemented below from the RFCs, with no
 code shared with the Rust SDK.
 
-Usage: python3 -I note_xcheck.py <note_encryption_v1.json> <origin_receipt_v1.json>
+Usage: python3 -I note_xcheck.py spec/vectors/note_encryption_v1.json spec/vectors/origin_receipt_v1.json
 Prints PASS on success, raises on any mismatch.
 """
 
@@ -185,15 +186,28 @@ def check_notes(path: str) -> int:
         bad[60] ^= 1
         assert decrypt_with_shared(shared, view_pub, bytes(bad)) is None, "tamper detected"
         n += 1
+    for v in doc["negative"]:
+        view_secret = bytes.fromhex(v["input"]["view_secret_hex"])
+        ct = bytes.fromhex(v["input"]["ct_hex"])
+        assert len(ct) == 89 and v["expected"]["result"] == "reject"
+        view_pub = x25519(view_secret, BASE)
+        shared = x25519(view_secret, ct[:32])
+        if shared != b"\x00" * 32:
+            assert decrypt_with_shared(shared, view_pub, ct) is None, v["id"]
+        n += 1
     return n
 
 
-def check_receipt(path: str) -> int:
-    doc = json.load(open(path))
-    body = bytes.fromhex(doc["receipt_hex"])
+def parse_receipt(body: bytes):
+    """Independent parse of the canonical layout: MAGIC || pool[32] ||
+    target[64] || u32 target_event || challenge[32] || notes || dummies ||
+    attestation option. Returns (end_of_body, notes, dummies, target, event)."""
     assert body[:8] == b"PNRCPT01"
-    # Re-parse the canonical layout independently and recompute the binding.
-    o = 8 + 32 + 64
+    o = 8 + 32
+    target = body[o:o + 64]
+    o += 64
+    (event,) = struct.unpack_from("<I", body, o)
+    o += 4 + 32
     (count,) = struct.unpack_from("<I", body, o)
     o += 4
     notes = []
@@ -208,24 +222,64 @@ def check_receipt(path: str) -> int:
             disc = (body[o:o + 32], body[o + 32:o + 64]); o += 64
         notes.append((created_in, leaf, amount, blind, sk, disc))
     (dcount,) = struct.unpack_from("<I", body, o)
-    o += 4 + dcount * 96
-    end_body = o
-    binding = hashlib.sha256(b"parnote-receipt-v1" + body[:end_body]).hexdigest()
-    assert binding == doc["binding_hex"], "binding hash"
-    assert body[end_body] in (0, 1)
-    events = {e["signature_hex"]: e for e in doc["events"]}
+    o += 4
+    dummies = [(body[o + 96 * i:o + 96 * i + 64], body[o + 96 * i + 64:o + 96 * (i + 1)]) for i in range(dcount)]
+    o += 96 * dcount
+    flag = body[o]
+    assert flag in (0, 1)
+    assert len(body) == o + 1 + (96 if flag == 1 else 0), "trailing bytes"
+    return o, notes, dummies, target, event
+
+
+def disclosures_ok(notes, events) -> int:
     checked = 0
     for created_in, leaf, amount, blind, sk, disc in notes:
         ev = events[created_in.hex()]
         if disc is None:
             continue
         view_pub, shared = disc
+        if shared == b"\x00" * 32:
+            return -1
         slot = 0 if int(ev["leaf_idx"]) == leaf else 1
-        got = decrypt_with_shared(shared, view_pub, bytes.fromhex(ev["ct_hex"][slot]))
-        assert got == (amount, blind), "disclosed ciphertext decrypts to the opening"
+        if decrypt_with_shared(shared, view_pub, bytes.fromhex(ev["ct_hex"][slot])) != (amount, blind):
+            return -1
         checked += 1
-    assert checked == len(notes)
     return checked
+
+
+def check_receipt(path: str) -> int:
+    doc = json.load(open(path))
+    assert doc["scheme"] == "parnote-receipt-v1"
+    total = 0
+    receipts = {}
+    for rc in doc["receipts"]:
+        body = bytes.fromhex(rc["receipt_hex"])
+        end_body, notes, dummies, target, event = parse_receipt(body)
+        binding = hashlib.sha256(b"parnote-receipt-v1" + body[:end_body]).hexdigest()
+        assert binding == rc["binding_hex"], rc["id"] + " binding hash"
+        assert event == rc["target_event"]
+        events = {e["signature_hex"]: e for e in rc["events"]}
+        assert target.hex() in events
+        n = disclosures_ok(notes, events)
+        assert n == len(notes), rc["id"] + " disclosed ciphertexts decrypt to the openings"
+        # Origin rule: every traced event with public_in > 0 is an origin.
+        origins = sorted((e["signature_hex"], e["depositor_hex"], e["public_in"]) for e in rc["events"] if int(e["public_in"]) > 0)
+        expect = sorted((o["deposit_hex"], o["depositor_hex"], o["public_in"]) for o in rc["expected"]["origins"])
+        assert origins == expect, rc["id"] + " origins"
+        assert sum(int(o[2]) for o in origins) == int(rc["expected"]["origins_public_in"])
+        assert sum(int(e["fee"]) for e in rc["events"]) == int(rc["expected"]["traced_fees"])
+        receipts[rc["id"]] = events
+        total += n
+    for neg in doc["negative"]:
+        body = bytes.fromhex(neg["receipt_hex"])
+        _, notes, _, _, event = parse_receipt(body)
+        events = receipts[neg["base"]]
+        if neg["check"] == "disclosure":
+            assert disclosures_ok(notes, events) == -1, neg["id"]
+        elif neg["check"] == "structure" and neg["id"] == "target_event_out_of_range":
+            target = body[40:104].hex()
+            assert sum(1 for e in events.values() if e["signature_hex"] == target) <= event, neg["id"]
+    return total
 
 
 if __name__ == "__main__":

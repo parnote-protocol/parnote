@@ -14,14 +14,14 @@ use alloc::{
     vec::Vec,
 };
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand_core::{CryptoRng, RngCore};
 use serde_json::Value;
 
 use crate::{
     error::{Result, err},
-    rpc::{Caps, Endpoint, host_key},
-    solana::pubkey::Pubkey,
+    pins::ProgramPin,
+    rpc::{Caps, Endpoint, host_key, validate_endpoint_url},
+    solana::{message::verify_strict, pubkey::Pubkey},
 };
 
 pub const REGISTRY_TAG: &[u8] = b"parnote-registry-v1";
@@ -116,15 +116,18 @@ pub struct RegistryNode {
     pub checked_at: i64,
 }
 
-/// A verified registry.
+/// A verified registry. Its `pinned` block was compared with the SDK pins
+/// and is not exposed: the SDK pins are the only authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registry {
     pub sequence: u64,
     pub expires_at: i64,
-    pub pinned: BTreeMap<String, (Pubkey, [u8; 32])>,
     pub makers: Vec<Vec<u8>>,
+    /// Nodes that passed the URL policy and range checks (others are dropped).
     pub nodes: Vec<RegistryNode>,
     pub external_adapters_enabled: bool,
+    /// Names of pinned programs the registry confirmed.
+    pub confirmed_pins: Vec<String>,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -135,9 +138,55 @@ fn u(v: &Value, k: &str) -> Result<u64> {
     v.get(k).and_then(Value::as_u64).ok_or_else(|| err!(Encoding, "registry field {k} missing"))
 }
 
-/// Verifies signature, anti-rollback (`sequence > highest_seen` or equal to
-/// it for a re-read) and expiry, then parses the document.
-pub fn verify_registry(doc: &Value, signer: &Pubkey, highest_seen: u64, now_utc: i64) -> Result<Registry> {
+/// Registry parsing options.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RegistryPolicy {
+    /// Accept loopback / private / plain-HTTP node URLs (devnet only).
+    pub allow_private_urls: bool,
+}
+
+fn u32_field(v: &Value, k: &str) -> Result<u32> {
+    u32::try_from(u(v, k)?).map_err(|_| err!(Encoding, "registry field {k} out of range"))
+}
+
+fn parse_node(n: &Value, policy: &RegistryPolicy) -> Result<RegistryNode> {
+    let url: String = s(n, "url")?.into();
+    validate_endpoint_url(&url, policy.allow_private_urls)?;
+    Ok(RegistryNode {
+        id: s(n, "id")?.into(),
+        operator_id: s(n, "operator_id")?.into(),
+        kind: s(n, "kind")?.into(),
+        url,
+        capabilities: n
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|c| c.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+        rps_avg_60s: u32_field(n, "rps_avg_60s")?,
+        rps_cap: u32_field(n, "rps_cap")?,
+        budget_remaining_pct: u8::try_from(u(n, "budget_remaining_pct")?)
+            .ok()
+            .filter(|p| *p <= 100)
+            .ok_or_else(|| err!(Encoding, "budget_remaining_pct out of range"))?,
+        latency_ms: u32_field(n, "latency_ms")?,
+        checked_at: n.get("checked_at").and_then(Value::as_i64).ok_or_else(|| err!(Encoding, "checked_at"))?,
+    })
+}
+
+/// Verifies signature (strict Ed25519), anti-rollback (`sequence >=
+/// highest_seen`, equal for a re-read), expiry, and that every `pinned`
+/// entry naming an SDK-pinned program equals the SDK pin exactly
+/// (`sdk_pins` is [`crate::pins::Pins::named_programs`]); then parses the
+/// document. Nodes failing the URL policy or range checks are dropped
+/// individually.
+pub fn verify_registry(
+    doc: &Value,
+    signer: &Pubkey,
+    highest_seen: u64,
+    now_utc: i64,
+    sdk_pins: &[(String, ProgramPin)],
+    policy: &RegistryPolicy,
+) -> Result<Registry> {
     let obj = doc.as_object().ok_or_else(|| err!(Encoding, "registry is not an object"))?;
     let sig_hex = s(doc, "signature")?;
     let mut body = obj.clone();
@@ -145,10 +194,9 @@ pub fn verify_registry(doc: &Value, signer: &Pubkey, highest_seen: u64, now_utc:
     let mut msg = REGISTRY_TAG.to_vec();
     msg.extend_from_slice(canonical_json(&Value::Object(body))?.as_bytes());
     let sig: [u8; 64] = crate::hex::decode_n(sig_hex)?;
-    VerifyingKey::from_bytes(&signer.0)
-        .map_err(|e| err!(Crypto, "registry key: {e}"))?
-        .verify(&msg, &Signature::from_bytes(&sig))
-        .map_err(|_| err!(Crypto, "registry signature does not verify"))?;
+    if !verify_strict(signer, &msg, &sig) {
+        return Err(err!(Crypto, "registry signature does not verify"));
+    }
     if u(doc, "version")? != 1 {
         return Err(err!(Encoding, "unsupported registry version"));
     }
@@ -160,13 +208,18 @@ pub fn verify_registry(doc: &Value, signer: &Pubkey, highest_seen: u64, now_utc:
     if expires_at <= now_utc {
         return Err(err!(Refused, "registry expired"));
     }
-    let mut pinned = BTreeMap::new();
+    let sdk: BTreeMap<String, ProgramPin> = sdk_pins.iter().cloned().collect();
+    let mut confirmed_pins = Vec::new();
     if let Some(p) = doc.get("pinned").and_then(Value::as_object) {
         for (name, e) in p {
-            pinned.insert(
-                name.clone(),
-                (Pubkey::from_base58(s(e, "program_id")?)?, crate::hex::decode_n(s(e, "elf_sha256")?)?),
-            );
+            let Some(pin) = sdk.get(name) else { continue };
+            let id = Pubkey::from_base58(s(e, "program_id")?)?;
+            let hash: [u8; 32] = crate::hex::decode_n(s(e, "elf_sha256")?)?;
+            let len = u32_field(e, "elf_len")?;
+            if id != pin.program_id || hash != pin.elf_sha256 || len != pin.elf_len {
+                return Err(err!(Refused, "registry pin {name} differs from the SDK pin"));
+            }
+            confirmed_pins.push(name.clone());
         }
     }
     let makers = doc
@@ -178,35 +231,10 @@ pub fn verify_registry(doc: &Value, signer: &Pubkey, highest_seen: u64, now_utc:
     let nodes = doc
         .get("mirrors")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|n| {
-                    Ok(RegistryNode {
-                        id: s(n, "id")?.into(),
-                        operator_id: s(n, "operator_id")?.into(),
-                        kind: s(n, "kind")?.into(),
-                        url: s(n, "url")?.into(),
-                        capabilities: n
-                            .get("capabilities")
-                            .and_then(Value::as_array)
-                            .map(|c| c.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                            .unwrap_or_default(),
-                        rps_avg_60s: u(n, "rps_avg_60s")? as u32,
-                        rps_cap: u(n, "rps_cap")? as u32,
-                        budget_remaining_pct: u(n, "budget_remaining_pct")?.min(100) as u8,
-                        latency_ms: u(n, "latency_ms")? as u32,
-                        checked_at: n
-                            .get("checked_at")
-                            .and_then(Value::as_i64)
-                            .ok_or_else(|| err!(Encoding, "checked_at"))?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?
+        .map(|a| a.iter().filter_map(|n| parse_node(n, policy).ok()).collect())
         .unwrap_or_default();
     let external_adapters_enabled = doc.get("external_adapters_enabled").and_then(Value::as_bool).unwrap_or(false);
-    Ok(Registry { sequence, expires_at, pinned, makers, nodes, external_adapters_enabled })
+    Ok(Registry { sequence, expires_at, makers, nodes, external_adapters_enabled, confirmed_pins })
 }
 
 /// Selection weight of a node, in parts per million. Self-reported numbers
@@ -214,7 +242,7 @@ pub fn verify_registry(doc: &Value, signer: &Pubkey, highest_seen: u64, now_utc:
 /// headroom, remaining budget, latency and freshness each scale the weight,
 /// and the result is capped at 4x the median weight by [`select_weighted`].
 pub fn node_weight(n: &RegistryNode, now_utc: i64) -> u64 {
-    let age = now_utc - n.checked_at;
+    let Some(age) = now_utc.checked_sub(n.checked_at) else { return 0 };
     if !(0..=MAX_NODE_AGE_S).contains(&age) || n.rps_cap == 0 {
         return 0;
     }
@@ -262,23 +290,33 @@ pub fn select_weighted<R: RngCore + CryptoRng>(
         }
         let node = &nodes[chosen];
         w[chosen] = 0;
-        if ops.insert(node.operator_id.clone()) && hosts.insert(host_key(&node.url)) {
+        // Check both keys before inserting either: a host collision must not
+        // burn the operator's other nodes.
+        let Ok(hk) = host_key(&node.url) else { continue };
+        if !ops.contains(&node.operator_id) && !hosts.contains(&hk) {
+            ops.insert(node.operator_id.clone());
+            hosts.insert(hk);
             out.push(node.clone());
         }
     }
     out
 }
 
-/// Converts registry RPC nodes into router endpoints (registry nodes never
-/// get the `quorum` tag unless `allow_quorum`: quorum operators should be
-/// configured by the user, not only discovered).
-pub fn endpoints_from_nodes(nodes: &[RegistryNode], allow_quorum: bool) -> Result<Vec<Endpoint>> {
+/// Converts registry RPC nodes into router endpoints marked `registry`.
+/// Self-declared `quorum`, `gpa` and `private` tags are stripped (those
+/// roles come only from user configuration), unknown tags are ignored, and
+/// the router keeps registry nodes off the safety route unless opted in.
+pub fn endpoints_from_nodes(nodes: &[RegistryNode]) -> Result<Vec<Endpoint>> {
     nodes
         .iter()
         .filter(|n| n.kind == "rpc")
         .map(|n| {
-            let tags: Vec<&str> =
-                n.capabilities.iter().map(String::as_str).filter(|t| allow_quorum || *t != "quorum").collect();
+            let tags: Vec<&str> = n
+                .capabilities
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !matches!(*t, "quorum" | "gpa" | "private"))
+                .collect();
             Ok(Endpoint {
                 url: n.url.clone(),
                 wss_url: None,
@@ -287,6 +325,7 @@ pub fn endpoints_from_nodes(nodes: &[RegistryNode], allow_quorum: bool) -> Resul
                 rps_cap: n.rps_cap.clamp(1, 500),
                 daily_budget: None,
                 monthly_budget: None,
+                registry: true,
             })
         })
         .collect()
@@ -312,22 +351,32 @@ pub struct MakerAnnouncement {
     pub expires_at: i64,
 }
 
-fn put_str(b: &mut Vec<u8>, s: &str) {
-    b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+fn put_str(b: &mut Vec<u8>, s: &str) -> Result<()> {
+    let n = u16::try_from(s.len()).map_err(|_| err!(Encoding, "announcement string longer than 65,535 bytes"))?;
+    b.extend_from_slice(&n.to_le_bytes());
     b.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
+fn count(n: usize, what: &str) -> Result<u8> {
+    u8::try_from(n).map_err(|_| err!(Encoding, "announcement has more than 255 {what}"))
+}
+
+/// Highest `pow_bits` an announcement may demand.
+pub const MAX_POW_BITS: u8 = 32;
+
 impl MakerAnnouncement {
-    /// The signed body (everything but the signature).
-    pub fn body(&self) -> Vec<u8> {
+    /// The signed body (everything but the signature). Fails instead of
+    /// truncating a list or string that does not fit its length prefix.
+    pub fn body(&self) -> Result<Vec<u8>> {
         let mut b = Vec::new();
         b.push(1u8);
         b.extend_from_slice(&self.maker_key.0);
-        b.push(self.endpoints.len() as u8);
+        b.push(count(self.endpoints.len(), "endpoints")?);
         for e in &self.endpoints {
-            put_str(&mut b, e);
+            put_str(&mut b, e)?;
         }
-        b.push(self.assets.len() as u8);
+        b.push(count(self.assets.len(), "assets")?);
         for a in &self.assets {
             b.extend_from_slice(a);
         }
@@ -336,14 +385,14 @@ impl MakerAnnouncement {
         b.extend_from_slice(&self.min_payout.to_le_bytes());
         b.extend_from_slice(&self.max_payout.to_le_bytes());
         b.extend_from_slice(&self.exposure_cap.to_le_bytes());
-        b.push(self.timelock_profiles.len() as u8);
+        b.push(count(self.timelock_profiles.len(), "timelock profiles")?);
         for (d, t0, cw, t2) in &self.timelock_profiles {
             b.push(*d);
             b.extend_from_slice(&t0.to_le_bytes());
             b.extend_from_slice(&cw.to_le_bytes());
             b.extend_from_slice(&t2.to_le_bytes());
         }
-        b.push(self.conf_tiers.len() as u8);
+        b.push(count(self.conf_tiers.len(), "confirmation tiers")?);
         for (p, c) in &self.conf_tiers {
             b.extend_from_slice(&p.to_le_bytes());
             b.extend_from_slice(&c.to_le_bytes());
@@ -351,7 +400,24 @@ impl MakerAnnouncement {
         b.push(self.pow_bits);
         b.extend_from_slice(&self.sequence.to_le_bytes());
         b.extend_from_slice(&self.expires_at.to_le_bytes());
-        b
+        Ok(b)
+    }
+
+    /// Semantic invariants of Section 6.
+    fn check_invariants(&self, allow_private_urls: bool) -> Result<()> {
+        if self.min_payout == 0 || self.min_payout > self.max_payout {
+            return Err(err!(Refused, "announcement needs 0 < min_payout <= max_payout"));
+        }
+        if self.timelock_profiles.iter().any(|p| p.0 > 1) {
+            return Err(err!(Refused, "announcement direction must be 0 or 1"));
+        }
+        if self.pow_bits > MAX_POW_BITS {
+            return Err(err!(Refused, "announcement pow_bits above {MAX_POW_BITS}"));
+        }
+        for e in &self.endpoints {
+            validate_endpoint_url(e, allow_private_urls)?;
+        }
+        Ok(())
     }
 
     pub fn sign(&self, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>> {
@@ -359,7 +425,8 @@ impl MakerAnnouncement {
         if Pubkey(key.verifying_key().to_bytes()) != self.maker_key {
             return Err(err!(Refused, "signing key is not maker_key"));
         }
-        let body = self.body();
+        self.check_invariants(true)?;
+        let body = self.body()?;
         let mut msg = ANNOUNCEMENT_TAG.to_vec();
         msg.extend_from_slice(&body);
         let mut out = body;
@@ -367,8 +434,21 @@ impl MakerAnnouncement {
         Ok(out)
     }
 
-    /// Verifies a signed announcement against the SDK pins and the clock.
+    /// Verifies a signed announcement (strict Ed25519) against the SDK pins,
+    /// the clock and the Section 6 invariants. Use [`AnnouncementBook`] for
+    /// the per-`maker_key` `sequence` anti-rollback.
     pub fn verify(bytes: &[u8], escrow_program: &Pubkey, deployer_fee_bps: u16, now_utc: i64) -> Result<Self> {
+        Self::verify_with(bytes, escrow_program, deployer_fee_bps, now_utc, false)
+    }
+
+    /// [`MakerAnnouncement::verify`] with the URL policy switch (devnet).
+    pub fn verify_with(
+        bytes: &[u8],
+        escrow_program: &Pubkey,
+        deployer_fee_bps: u16,
+        now_utc: i64,
+        allow_private_urls: bool,
+    ) -> Result<Self> {
         if bytes.len() < 64 + 1 {
             return Err(err!(Encoding, "announcement too short"));
         }
@@ -376,24 +456,25 @@ impl MakerAnnouncement {
         let a = Self::decode_body(body)?;
         let mut msg = ANNOUNCEMENT_TAG.to_vec();
         msg.extend_from_slice(body);
-        VerifyingKey::from_bytes(&a.maker_key.0)
-            .map_err(|e| err!(Crypto, "maker key: {e}"))?
-            .verify(&msg, &Signature::from_bytes(&sig.try_into().expect("64")))
-            .map_err(|_| err!(Crypto, "announcement signature does not verify"))?;
+        if !verify_strict(&a.maker_key, &msg, &sig.try_into().expect("64")) {
+            return Err(err!(Crypto, "announcement signature does not verify"));
+        }
         if a.escrow_program_id != *escrow_program || a.deployer_fee_bps != deployer_fee_bps {
             return Err(err!(Refused, "announcement names another escrow deployment or fee"));
         }
         if a.expires_at <= now_utc {
             return Err(err!(Refused, "announcement expired"));
         }
+        a.check_invariants(allow_private_urls)?;
         Ok(a)
     }
 
     fn decode_body(b: &[u8]) -> Result<Self> {
         let mut i = 0usize;
         let mut take = |n: usize| -> Result<&[u8]> {
-            let s = b.get(i..i + n).ok_or_else(|| err!(Encoding, "announcement truncated"))?;
-            i += n;
+            let end = i.checked_add(n).ok_or_else(|| err!(Encoding, "announcement length overflow"))?;
+            let s = b.get(i..end).ok_or_else(|| err!(Encoding, "announcement truncated"))?;
+            i = end;
             Ok(s)
         };
         if take(1)?[0] != 1 {
@@ -451,5 +532,33 @@ impl MakerAnnouncement {
             sequence,
             expires_at,
         })
+    }
+}
+
+/// Per-`maker_key` anti-rollback of announcements: the highest `sequence`
+/// seen for each key. Persist it with the wallet state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnnouncementBook {
+    highest: BTreeMap<Pubkey, u64>,
+}
+
+impl AnnouncementBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accepts a verified announcement only if its `sequence` is not lower
+    /// than the highest seen for its maker (equal for a re-read).
+    pub fn accept(&mut self, a: &MakerAnnouncement) -> Result<()> {
+        let h = self.highest.entry(a.maker_key).or_insert(0);
+        if a.sequence < *h {
+            return Err(err!(Refused, "announcement rollback: sequence {} < {}", a.sequence, *h));
+        }
+        *h = a.sequence;
+        Ok(())
+    }
+
+    pub fn highest(&self, maker: &Pubkey) -> Option<u64> {
+        self.highest.get(maker).copied()
     }
 }

@@ -98,6 +98,7 @@ pub fn keccak256(parts: &[&[u8]]) -> [u8; 32] {
 
 /// Swap role of a key pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SwapRole {
     Alice,
     Bob,
@@ -171,14 +172,16 @@ pub fn split_sum(s_a: &[u8; 32], s_b: &[u8; 32]) -> Result<[u8; 32]> {
 /// passes `escrow_point_check` before the multiplication.
 pub fn view_key(u_self: &Scalar, u_counterparty: &[u8; 32], u_a_pub: &[u8; 32], u_b_pub: &[u8; 32]) -> Result<Scalar> {
     let cp = decode_checked(u_counterparty).ok_or_else(|| err!(Crypto, "counterparty U fails escrow_point_check"))?;
-    let z = (cp * u_self).compress().to_bytes();
-    let v = h_s(&[VIEW_TAG, &z, u_a_pub, u_b_pub]);
+    // The ECDH output `Z_uv` is secret: zeroized on drop.
+    let z = zeroize::Zeroizing::new((cp * u_self).compress().to_bytes());
+    let z = &*z;
+    let v = h_s(&[VIEW_TAG, z, u_a_pub, u_b_pub]);
     if v != Scalar::ZERO {
         return Ok(v);
     }
     // Probability 2^-252: append exactly one counter byte to the original preimage (15-byte tag plus 96 bytes; the frozen prose says 110 and 111 bytes, the formula gives 111 and 112).
     for ctr in 1u8..=255 {
-        let v = h_s(&[VIEW_TAG, &z, u_a_pub, u_b_pub, &[ctr]]);
+        let v = h_s(&[VIEW_TAG, z, u_a_pub, u_b_pub, &[ctr]]);
         if v != Scalar::ZERO {
             return Ok(v);
         }

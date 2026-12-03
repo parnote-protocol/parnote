@@ -101,12 +101,17 @@ struct Net {
 }
 
 impl HttpTransport for &Net {
-    async fn post(&self, url: &str, _body: &[u8]) -> Result<HttpResponse, TransportError> {
+    async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
         self.log.borrow_mut().push(url.into());
+        // Echo the transaction's own signature (an honest endpoint).
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let wire = parnote_sdk_core::rpc::quorum::base64_decode(req["params"][0].as_str().unwrap()).unwrap();
+        let sig = parnote_sdk_core::solana::message::decode_transaction(&wire).unwrap().signatures[0];
         Ok(HttpResponse {
             status: 200,
             retry_after_s: None,
-            body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": format!("sig-from-{url}")})).unwrap(),
+            body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": bs58::encode(sig).into_string()}))
+                .unwrap(),
         })
     }
 }
@@ -114,15 +119,7 @@ impl HttpTransport for &Net {
 #[test]
 fn open_swap_public_goes_through_the_private_path_first() {
     let net = Net { log: RefCell::new(vec![]) };
-    let ep = |url: &str, tags: &[&str]| Endpoint {
-        url: url.into(),
-        wss_url: None,
-        operator_id: url.into(),
-        caps: Caps::parse(tags).unwrap(),
-        rps_cap: 10,
-        daily_budget: None,
-        monthly_budget: None,
-    };
+    let ep = |url: &str, tags: &[&str]| Endpoint::new(url, url, Caps::parse(tags).unwrap(), 10);
     let r = Router::new(
         &net,
         ManualClock::new(0),
@@ -130,10 +127,11 @@ fn open_swap_public_goes_through_the_private_path_first() {
         RouterConfig::default(),
     )
     .unwrap();
-    let tx = parnote_sdk_core::solana::Transaction::unsigned(
+    let mut tx = parnote_sdk_core::solana::Transaction::unsigned(
         parnote_sdk_core::solana::Message::compile_legacy(&Pubkey([1; 32]), &[], [0; 32]).unwrap(),
     );
-    assert_eq!(block_on(r.send_private_first(&tx)).unwrap(), "sig-from-https://private.example");
+    tx.signatures[0] = [7; 64];
+    assert_eq!(block_on(r.send_private_first(&tx)).unwrap(), bs58::encode([7u8; 64]).into_string());
     assert_eq!(net.log.borrow().as_slice(), ["https://private.example"]);
 }
 
@@ -144,18 +142,44 @@ fn program_pins_parse_final_programs() {
     prog.extend_from_slice(&pd.0);
     assert_eq!(parse_program_account(&prog).unwrap(), pd);
     assert!(parse_program_account(&prog[..35]).is_err());
-    let elf = b"\x7fELF fake program bytes".to_vec();
-    let mut data = 3u32.to_le_bytes().to_vec();
-    data.extend_from_slice(&7u64.to_le_bytes());
-    data.push(0); // upgrade_authority = None (--final)
-    data.extend_from_slice(&[0u8; 32]);
-    data.extend_from_slice(&elf);
-    data.extend_from_slice(&[0u8; 100]); // allocation padding
-    let p = parse_program_data(&data).unwrap();
+    // C-P1-1: an ELF64 file ends with its section header table, whose last
+    // fields are zero bytes. The pin covers exactly `elf_len` bytes.
+    let mut elf = b"\x7fELF\x02\x01\x01 section header table".to_vec();
+    elf.extend_from_slice(&[0u8; 24]);
+    let program_data = |elf: &[u8], slack: usize, authority: u8| {
+        let mut d = 3u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&7u64.to_le_bytes());
+        d.push(authority);
+        d.extend_from_slice(&[0u8; 32]);
+        d.extend_from_slice(elf);
+        d.extend_from_slice(&vec![0u8; slack]); // --max-len slack
+        d
+    };
+    let data = program_data(&elf, 100, 0);
+    let p = parse_program_data(&data, elf.len() as u32).unwrap();
     assert_eq!(p.upgrade_authority, None);
-    assert_eq!(p.elf_sha256, <[u8; 32]>::from(Sha256::digest(&elf)), "hash of the ELF without trailing padding");
-    data[12] = 1;
-    assert!(parse_program_data(&data).unwrap().upgrade_authority.is_some(), "an upgradeable program is detected");
+    assert_eq!(
+        p.elf_sha256,
+        <[u8; 32]>::from(Sha256::digest(&elf)),
+        "SHA256 of the whole .so file, trailing zeros included"
+    );
+    assert!(parse_program_data(&program_data(&elf, 100, 1), elf.len() as u32).unwrap().upgrade_authority.is_some());
+    // Non-zero bytes after the pinned length, or a shorter account, are refused.
+    let mut dirty = data.clone();
+    *dirty.last_mut().unwrap() = 1;
+    assert!(parse_program_data(&dirty, elf.len() as u32).is_err(), "hidden bytes in the slack");
+    assert!(parse_program_data(&data, data.len() as u32).is_err(), "ELF longer than the account");
+    // The real Gate 2 pool ELF (when built) ends in zero bytes and still matches its file hash.
+    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../chains/solana/target/deploy/parnote_pool_program.so");
+    if let Ok(so) = std::fs::read(&real) {
+        assert_eq!(so.last(), Some(&0u8), "real SBF ELF ends in zero bytes");
+        let p = parse_program_data(&program_data(&so, 4_096, 0), so.len() as u32).unwrap();
+        assert_eq!(
+            parnote_sdk_core::hex::encode(&p.elf_sha256),
+            "e962915e713592bf57c6888e2b5002f854ef9b66078729ed273aa5cb63e447f0"
+        );
+    }
     assert!(parnote_sdk_core::pins::Pins::mainnet().is_err(), "unpinned mainnet fails closed");
 }
 
@@ -165,12 +189,24 @@ fn wallet_scans_its_notes_over_the_key_gap() {
     let vs = root.note_view_secret();
     let vp = encryption::view_public(&vs);
     let keys: Vec<(u32, [u8; 32])> = (0..20).map(|j| (j, note::owner_pk(&root.pool_sk(j).unwrap()).unwrap())).collect();
+    // Burned index: found, never credited (F-P1-11).
+    let mut burned = parnote_sdk_core::note::burned::BurnedKeys::new();
+    burned.burn(17);
     let mut rng = TestRng::new("scan");
     let blind = [0x01; 32];
     let cm = note::commitment(5, &keys[17].1, &blind).unwrap();
     let ct = encryption::encrypt(&mut rng, &vp, 5, &blind).unwrap();
     let n = note::scan_output(&vs, &keys, &cm, &ct, 42).unwrap();
     assert_eq!((n.key_index, n.leaf_index, n.opening.amount), (17, 42, 5));
+    let checked = note::scan_output_checked(&vs, &keys, &cm, &ct, 42, &burned).unwrap();
+    assert_eq!(
+        checked.safety,
+        parnote_sdk_core::note::burned::NoteSafety::BurnedUnsafe,
+        "a burned index is never credited"
+    );
+    assert!(burned.check_issue(17).is_err() && burned.check_issue(18).is_ok());
+    assert!(parnote_sdk_core::note::address::ShieldedAddress::issue(keys[17].1, 17, vp, &burned).is_err());
+    assert_eq!(parnote_sdk_core::note::burned::BurnedKeys::from_bytes(&burned.to_bytes()).unwrap(), burned);
     assert!(note::scan_output(&vs, &keys[..17], &cm, &ct, 42).is_none(), "outside the gap window");
     assert!(note::scan_output(&WalletRoot::from_bytes([0x14; 64]).note_view_secret(), &keys, &cm, &ct, 42).is_none());
     let _: Value = json!(null);
@@ -189,19 +225,84 @@ fn file_wal_survives_reopen_and_drops_a_torn_tail() {
     let _ = std::fs::remove_file(&path);
     let mut rng = TestRng::new("file-wal");
     let (key, id) = ([5u8; 32], [6u8; 32]);
+    type W = SwapWal<FileWal, WalRecord>;
     {
-        let (mut w, recs) = SwapWal::open(FileWal::open(&path).unwrap(), key, id).unwrap();
+        let (mut w, recs) = W::open(FileWal::open(&path).unwrap(), key, id).unwrap();
         assert!(recs.is_empty());
         w.append(&WalRecord::LocalAborted, &mut rng).unwrap();
         w.append(&WalRecord::CloseCosigned, &mut rng).unwrap();
+        // F-P2-09: a second process cannot open the same WAL while it is held.
+        assert!(FileWal::open(&path).is_err(), "exclusive lock");
+        assert!(!format!("{w:?}").contains("0505"), "Debug redacts the WAL key");
     }
     // A torn append (crash mid-write) leaves a partial frame at the end.
-    let mut f = FileWal::open(&path).unwrap();
-    f.append(&[0x40, 0, 0, 0, 1, 2, 3]).unwrap();
-    f.sync().unwrap();
-    let (_, recs) = SwapWal::open(FileWal::open(&path).unwrap(), key, id).unwrap();
+    {
+        let mut f = FileWal::open(&path).unwrap();
+        f.append(&[0x40, 0, 0, 0, 1, 2, 3]).unwrap();
+        f.sync().unwrap();
+    }
+    let (_, recs) = W::open(FileWal::open(&path).unwrap(), key, id).unwrap();
     assert_eq!(recs, vec![WalRecord::LocalAborted, WalRecord::CloseCosigned]);
     // The torn tail was truncated durably; a wrong key fails closed.
-    assert!(SwapWal::open(FileWal::open(&path).unwrap(), [9u8; 32], id).is_err());
+    assert!(W::open(FileWal::open(&path).unwrap(), [9u8; 32], id).is_err());
+    // F-P1-05: a restored (rolled back) copy of the log is detected through the head file.
+    let snapshot = std::fs::read(&path).unwrap();
+    {
+        let (mut w, _) = W::open(FileWal::open(&path).unwrap(), key, id).unwrap();
+        w.append(&WalRecord::LocalAborted, &mut rng).unwrap();
+    }
+    std::fs::write(&path, &snapshot).unwrap();
+    assert!(W::open(FileWal::open(&path).unwrap(), key, id).is_err(), "rollback below the committed head fails closed");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// C-P1-3 / F-P1-05 / F-P2-09: WAL integrity on `MemWal`.
+#[test]
+fn wal_rejects_mid_file_corruption_rollback_and_oversized_records() {
+    use parnote_sdk_core::{
+        platform::MemWal,
+        swap::{SwapWal, WalRecord},
+        wal::MAX_FRAME,
+    };
+    type W = SwapWal<MemWal, WalRecord>;
+    let mut rng = TestRng::new("wal-integrity");
+    let (key, id) = ([5u8; 32], [6u8; 32]);
+    let (mut w, _) = W::open(MemWal::with_head(), key, id).unwrap();
+    for _ in 0..4 {
+        w.append(&WalRecord::LocalAborted, &mut rng).unwrap();
+    }
+    let good = w.storage().clone();
+    // A length prefix above MAX_FRAME in the middle of the log is corruption,
+    // never a torn tail: every later frame is kept and the open fails closed.
+    let first_len = u32::from_le_bytes(good.durable[..4].try_into().unwrap()) as usize;
+    let mut m = good.clone();
+    m.durable[4 + first_len..4 + first_len + 4].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+    let before = m.durable.len();
+    assert!(W::open(m.clone(), key, id).is_err(), "len > MAX_FRAME mid-file fails closed");
+    assert_eq!(m.durable.len(), before, "nothing truncated");
+    // A zero-filled tail (power loss after a size update) is dropped.
+    let mut z = good.clone();
+    z.durable.extend_from_slice(&[0u8; 300]);
+    let (_, recs) = W::open(z, key, id).unwrap();
+    assert_eq!(recs.len(), 4);
+    // Rollback: the head commits 5 frames; a log cut at a frame boundary fails closed.
+    let mut cut = good.clone();
+    let mut i = 0usize;
+    for _ in 0..3 {
+        let l = u32::from_le_bytes(cut.durable[i..i + 4].try_into().unwrap()) as usize;
+        i += 4 + l;
+    }
+    cut.durable.truncate(i);
+    assert!(W::open(cut, key, id).is_err(), "truncated below the committed head");
+    // A forged head (MAC) fails closed.
+    let mut forged = good.clone();
+    forged.head.as_mut().unwrap()[0] ^= 1;
+    assert!(W::open(forged, key, id).is_err());
+    // An oversized record is refused before anything is written.
+    let (mut w2, _) = W::open(MemWal::with_head(), key, id).unwrap();
+    let huge = WalRecord::Recovered { reason: "x".repeat(MAX_FRAME) };
+    assert!(w2.append(&huge, &mut rng).is_err());
+    assert!(w2.storage().durable.is_empty());
+    // Another swap's or adapter's log is refused by its header.
+    assert!(W::open(good.clone(), key, [7u8; 32]).is_err());
 }

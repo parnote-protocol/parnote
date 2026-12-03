@@ -32,11 +32,13 @@ impl RentFloor {
         self.lamports
     }
 
-    /// Rent-exempt minimum for `data_len` bytes, from the 0-byte value
-    /// (`(128 + data_len) * lamports_per_byte`, so the value scales linearly).
+    /// Rent-exempt minimum for `data_len` bytes, from the 0-byte value with
+    /// ceiling math: `ceil((128 + data_len) * rent_min_0 / 128)`. It is exact
+    /// when `rent_min_0 = 128 * lamports_per_byte` (the runtime rule) and never
+    /// underestimates a `rent_min_0` that is not a multiple of 128.
     pub fn for_len(&self, data_len: usize) -> u64 {
-        let per_byte = self.lamports / 128;
-        (128 + data_len as u64) * per_byte
+        let v = (128u128 + data_len as u128).saturating_mul(self.lamports as u128).div_ceil(128);
+        v.min(u64::MAX as u128) as u64
     }
 }
 

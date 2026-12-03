@@ -35,6 +35,23 @@ pub trait WalStorage {
     fn read_all(&self) -> Result<Vec<u8>>;
     /// Durably truncates the log to `len` bytes (drops a torn final frame).
     fn truncate_to(&mut self, len: usize) -> Result<()>;
+    /// `true` when this storage keeps a head commitment outside the log
+    /// (anti-rollback, `crate::wal`). Platform secure storage (Keychain,
+    /// Keystore) or a second `fsync`ed file outside device backups is the
+    /// intended home; a storage that returns `false` gets no rollback
+    /// detection.
+    fn supports_head(&self) -> bool {
+        false
+    }
+    /// The last committed head (`crate::wal::HEAD_LEN` bytes), if any.
+    fn read_head(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Durably replaces the head commitment.
+    fn write_head(&mut self, head: &[u8]) -> Result<()> {
+        let _ = head;
+        Ok(())
+    }
 }
 
 /// An HTTP response.
@@ -48,6 +65,7 @@ pub struct HttpResponse {
 
 /// Transport-level failure classes the router reacts to.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransportError {
     Timeout,
     Connect(String),
@@ -94,9 +112,18 @@ pub struct MemWal {
     pub fail_sync_at: Option<usize>,
     pub appends: usize,
     pub syncs: usize,
+    /// Head commitment kept "outside" the log; it survives crashes (it models
+    /// platform secure storage). `head_enabled` turns head support on.
+    pub head: Option<Vec<u8>>,
+    pub head_enabled: bool,
 }
 
 impl MemWal {
+    /// A `MemWal` with head commitments enabled.
+    pub fn with_head() -> Self {
+        MemWal { head_enabled: true, ..Default::default() }
+    }
+
     /// Simulates a crash: pending (unsynced) bytes are lost.
     pub fn crash(&mut self) {
         self.pending.clear();
@@ -139,6 +166,21 @@ impl WalStorage for MemWal {
     fn truncate_to(&mut self, len: usize) -> Result<()> {
         self.durable.truncate(len);
         self.pending.clear();
+        Ok(())
+    }
+
+    fn supports_head(&self) -> bool {
+        self.head_enabled
+    }
+
+    fn read_head(&self) -> Result<Option<Vec<u8>>> {
+        Ok(if self.head_enabled { self.head.clone() } else { None })
+    }
+
+    fn write_head(&mut self, head: &[u8]) -> Result<()> {
+        if self.head_enabled {
+            self.head = Some(head.to_vec());
+        }
         Ok(())
     }
 }

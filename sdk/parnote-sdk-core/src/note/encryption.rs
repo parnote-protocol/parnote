@@ -73,9 +73,15 @@ fn aad(epk: &[u8; 32], view_tag: u8) -> [u8; 48] {
     a
 }
 
-/// Encrypts `(amount, blind)` to `view_pub` with an explicit ephemeral secret
-/// (vector generation and tests). Production code uses [`encrypt`].
+/// Encrypts `(amount, blind)` to `view_pub` with an explicit ephemeral secret.
+/// Only for vector generation (`test-vectors` feature): reusing an `esk` for
+/// one recipient reuses the key and nonce. Production code uses [`encrypt`].
+#[cfg(feature = "test-vectors")]
 pub fn encrypt_with_esk(esk: &[u8; 32], view_pub: &[u8; 32], amount: u64, blind: &[u8; 32]) -> Result<[u8; CT_LEN]> {
+    encrypt_esk(esk, view_pub, amount, blind)
+}
+
+fn encrypt_esk(esk: &[u8; 32], view_pub: &[u8; 32], amount: u64, blind: &[u8; 32]) -> Result<[u8; CT_LEN]> {
     if !is_canonical(blind) {
         return Err(err!(Encoding, "blinding factor is not a canonical BN254 scalar"));
     }
@@ -109,7 +115,7 @@ pub fn encrypt<R: RngCore + CryptoRng>(
 ) -> Result<[u8; CT_LEN]> {
     let mut esk = [0u8; 32];
     rng.fill_bytes(&mut esk);
-    let r = encrypt_with_esk(&esk, view_pub, amount, blind);
+    let r = encrypt_esk(&esk, view_pub, amount, blind);
     esk.zeroize();
     r
 }
@@ -156,6 +162,10 @@ pub fn disclosure_key(view_secret: &StaticSecret, ct: &[u8; CT_LEN]) -> Option<[
 
 /// Decrypts with a disclosed shared secret (receipt verifiers).
 pub fn decrypt_with_shared(shared: &[u8; 32], view_pub: &[u8; 32], ct: &[u8; CT_LEN]) -> Option<(u64, [u8; 32])> {
+    if *shared == [0u8; 32] {
+        // A non-contributory shared secret is never a valid disclosure (Section 7.2).
+        return None;
+    }
     let epk: [u8; 32] = ct[..32].try_into().expect("32");
     let d = derive(shared, &epk, view_pub);
     if d.view_tag != ct[32] {

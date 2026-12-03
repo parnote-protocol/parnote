@@ -4,6 +4,7 @@
 //! Read-Only Origin Receipt.
 
 pub mod address;
+pub mod burned;
 pub mod encryption;
 pub mod receipt;
 
@@ -79,4 +80,25 @@ pub fn scan_output(
         let opening = NoteOpening { amount, owner_pk: *pk, blind };
         (opening.commitment().ok()? == *cm).then_some(OwnedNote { opening, key_index: *j, leaf_index, cm: *cm })
     })
+}
+
+/// A scanned note with its credit status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScannedNote {
+    pub note: OwnedNote,
+    pub safety: burned::NoteSafety,
+}
+
+/// [`scan_output`] plus the burned-key rule: a note on a burned index is
+/// returned as [`burned::NoteSafety::BurnedUnsafe`] (found, never credited).
+pub fn scan_output_checked(
+    view_secret: &x25519_dalek::StaticSecret,
+    owner_keys: &[(u32, [u8; 32])],
+    cm: &[u8; 32],
+    ct: &[u8; crate::consts::CT_LEN],
+    leaf_index: u64,
+    burned: &burned::BurnedKeys,
+) -> Option<ScannedNote> {
+    let note = scan_output(view_secret, owner_keys, cm, ct, leaf_index)?;
+    Some(ScannedNote { note, safety: burned.classify(note.key_index) })
 }

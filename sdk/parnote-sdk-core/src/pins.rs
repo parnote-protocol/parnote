@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Pinned core deployments and the on-chain immutability check.
+//! Pinned core deployments and the on-chain immutability check
+//! (`MIRROR_AND_REGISTRY.md` Section 5.1).
 //!
-//! The SDK hardcodes the `parnote-pool` and `parnote-escrow-ed25519` program
-//! IDs, their deterministic ELF hashes and the escrow's compile-time fee
-//! parameters. Before first use it reads each program's `ProgramData` at
-//! `"finalized"` from `>= 2` operators and requires
-//! `upgrade_authority_address == None` (`--final`) and the pinned ELF hash.
-//! The registry can confirm these pins, never override them. A devnet
-//! override exists only behind the `devnet` feature.
+//! The SDK hardcodes the `parnote-pool` program and one pin per swap
+//! adapter: program ID, the exact deployed ELF length and its SHA-256, and
+//! the adapter's compile-time parameters. Before first use
+//! [`Router::verify_pins`] reads each program's `ProgramData` at
+//! `"finalized"` from `>= 2` distinct operators and hosts and requires
+//! `upgrade_authority_address == None` (`--final`), the pinned ELF hash over
+//! `ProgramData[45 .. 45 + elf_len]`, and all-zero bytes after it (the
+//! `--max-len` slack). It returns a [`VerifiedPins`] witness; verified
+//! `--final` pins are cached for the life of the router. The registry can
+//! confirm these pins, never override them. A devnet override exists only
+//! behind the `devnet` feature.
+
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use sha2::{Digest, Sha256};
 
@@ -15,24 +22,56 @@ use crate::{
     error::{Result, err},
     escrow::ix::EscrowDeployment,
     platform::{Clock, HttpTransport},
-    rpc::{Router, quorum::decode_account},
+    rpc::{
+        QuorumLeg, Router,
+        quorum::{decode_account, diverse},
+    },
     solana::pubkey::{Pubkey, well_known},
 };
 
-/// One pinned program.
+/// Length of the `ProgramData` metadata before the ELF.
+pub const PROGRAM_DATA_META_LEN: usize = 45;
+
+/// One pinned program: `(program_id, elf_len, elf_sha256)` where
+/// `elf_sha256 = SHA256(.so file)` and `elf_len` is the file length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramPin {
     pub program_id: Pubkey,
-    /// SHA-256 of the deployed ELF with trailing zero padding removed.
+    pub elf_len: u32,
     pub elf_sha256: [u8; 32],
 }
 
-/// The pinned deployment set.
+/// The deployment parameters of one adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AdapterDeployment {
+    /// `parnote-escrow-ed25519`.
+    EscrowEd25519(EscrowDeployment),
+}
+
+/// The pin of one swap adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdapterPin {
+    pub program: ProgramPin,
+    pub deployment: AdapterDeployment,
+}
+
+/// The pinned deployment set: the pool and a map of adapter pins keyed by
+/// adapter id (`"escrow-ed25519"`, later adapters beside it). Opaque: only
+/// the SDK's pinned constructors build one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pins {
-    pub pool: ProgramPin,
-    pub escrow: ProgramPin,
-    pub escrow_deployment: EscrowDeployment,
+    pool: ProgramPin,
+    adapters: BTreeMap<String, AdapterPin>,
+}
+
+/// Registry key names of the pinned programs.
+pub const REGISTRY_POOL_NAME: &str = "parnote_pool";
+/// Registry key name of an adapter (`escrow-ed25519` -> `parnote_escrow_ed25519`).
+pub fn registry_name(adapter_id: &str) -> String {
+    let mut s = String::from("parnote_");
+    s.push_str(&adapter_id.replace('-', "_"));
+    s
 }
 
 impl Pins {
@@ -48,7 +87,58 @@ impl Pins {
         if escrow_deployment.program_id != escrow.program_id {
             return Err(err!(Config, "escrow deployment and pin disagree"));
         }
-        Ok(Pins { pool, escrow, escrow_deployment })
+        let mut adapters = BTreeMap::new();
+        adapters.insert(
+            crate::adapters::escrow_ed25519::ADAPTER_ID.into(),
+            AdapterPin { program: escrow, deployment: AdapterDeployment::EscrowEd25519(escrow_deployment) },
+        );
+        Ok(Pins { pool, adapters })
+    }
+
+    pub fn pool(&self) -> &ProgramPin {
+        &self.pool
+    }
+
+    pub fn adapter(&self, adapter_id: &str) -> Option<&AdapterPin> {
+        self.adapters.get(adapter_id)
+    }
+
+    pub fn adapters(&self) -> impl Iterator<Item = (&String, &AdapterPin)> {
+        self.adapters.iter()
+    }
+
+    /// The `escrow-ed25519` pin and deployment.
+    pub fn escrow_ed25519(&self) -> Result<(&ProgramPin, &EscrowDeployment)> {
+        match self.adapters.get(crate::adapters::escrow_ed25519::ADAPTER_ID) {
+            Some(AdapterPin { program, deployment: AdapterDeployment::EscrowEd25519(d) }) => Ok((program, d)),
+            _ => Err(err!(Config, "no escrow-ed25519 pin")),
+        }
+    }
+
+    /// Every pinned program with its registry name.
+    pub fn named_programs(&self) -> Vec<(String, ProgramPin)> {
+        let mut v = alloc::vec![(String::from(REGISTRY_POOL_NAME), self.pool)];
+        v.extend(self.adapters.iter().map(|(id, p)| (registry_name(id), p.program)));
+        v
+    }
+}
+
+/// Witness that every pin of a [`Pins`] set was verified on chain. Only
+/// [`Router::verify_pins`] builds one; deployments taken from it are the
+/// ones the session and maker code should use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPins {
+    pins: Pins,
+}
+
+impl VerifiedPins {
+    pub fn pins(&self) -> &Pins {
+        &self.pins
+    }
+
+    /// The verified `escrow-ed25519` deployment.
+    pub fn escrow_deployment(&self) -> Result<EscrowDeployment> {
+        self.pins.escrow_ed25519().map(|(_, d)| *d)
     }
 }
 
@@ -57,6 +147,7 @@ impl Pins {
 pub struct ProgramData {
     pub slot: u64,
     pub upgrade_authority: Option<Pubkey>,
+    /// `SHA256(ProgramData[45 .. 45 + elf_len])`.
     pub elf_sha256: [u8; 32],
 }
 
@@ -68,9 +159,11 @@ pub fn parse_program_account(d: &[u8]) -> Result<Pubkey> {
     Ok(Pubkey(d[4..36].try_into().expect("32")))
 }
 
-/// `ProgramData`: `u32 = 3 || slot u64 || Option<Pubkey> (1 + 32) || ELF`.
-pub fn parse_program_data(d: &[u8]) -> Result<ProgramData> {
-    if d.len() < 45 || d[..4] != 3u32.to_le_bytes() {
+/// `ProgramData`: `u32 = 3 || slot u64 || Option<Pubkey> (1 + 32) || ELF || zero slack`.
+/// Hashes exactly `elf_len` ELF bytes (an ELF may legitimately end in zero
+/// bytes) and requires every byte after them to be zero.
+pub fn parse_program_data(d: &[u8], elf_len: u32) -> Result<ProgramData> {
+    if d.len() < PROGRAM_DATA_META_LEN || d[..4] != 3u32.to_le_bytes() {
         return Err(err!(Encoding, "not a ProgramData account"));
     }
     let slot = u64::from_le_bytes(d[4..12].try_into().expect("8"));
@@ -79,46 +172,63 @@ pub fn parse_program_data(d: &[u8]) -> Result<ProgramData> {
         1 => Some(Pubkey(d[13..45].try_into().expect("32"))),
         t => return Err(err!(Encoding, "bad Option tag {t}")),
     };
-    let elf = &d[45..];
-    let end = elf.iter().rposition(|b| *b != 0).map(|i| i + 1).unwrap_or(0);
-    Ok(ProgramData { slot, upgrade_authority, elf_sha256: Sha256::digest(&elf[..end]).into() })
+    let end = PROGRAM_DATA_META_LEN
+        .checked_add(elf_len as usize)
+        .filter(|e| *e <= d.len())
+        .ok_or_else(|| err!(Refused, "ProgramData is shorter than the pinned ELF length"))?;
+    if d[end..].iter().any(|b| *b != 0) {
+        return Err(err!(Refused, "non-zero bytes after the pinned ELF length"));
+    }
+    Ok(ProgramData { slot, upgrade_authority, elf_sha256: Sha256::digest(&d[PROGRAM_DATA_META_LEN..end]).into() })
+}
+
+/// The legs that pass `ok`, if they come from `>= 2` distinct operators and hosts.
+fn passing(legs: &[QuorumLeg], ok: impl Fn(&QuorumLeg) -> bool) -> Option<Vec<&QuorumLeg>> {
+    let v: Vec<&QuorumLeg> = legs.iter().filter(|l| ok(l)).collect();
+    diverse(&v).then_some(v)
 }
 
 impl<T: HttpTransport, C: Clock> Router<T, C> {
-    /// Verifies a pinned program on `>= 2` operators: owned by the
-    /// upgradeable loader, `--final` and the pinned ELF hash.
+    /// Verifies one pinned program on `>= 2` distinct operators and hosts:
+    /// owned by the upgradeable loader, `--final`, the pinned ELF length and
+    /// hash with zero slack. A verified pin is cached (a `--final` program
+    /// never changes).
     pub async fn verify_program_pin(&self, pin: &ProgramPin) -> Result<()> {
+        let mut key = pin.program_id.0.to_vec();
+        key.extend_from_slice(&pin.elf_len.to_le_bytes());
+        key.extend_from_slice(&pin.elf_sha256);
+        if self.pin_verified(&key) {
+            return Ok(());
+        }
         let loader = well_known::bpf_loader_upgradeable();
         let legs = self.quorum_accounts(&[pin.program_id]).await?;
-        let mut pd_addr: Option<Pubkey> = None;
-        for l in &legs {
-            let (data, owner, _) =
-                decode_account(&l.result["value"][0])?.ok_or_else(|| err!(Refused, "program account missing"))?;
-            if owner != loader {
-                return Err(err!(Refused, "program not owned by the upgradeable loader"));
-            }
-            let pd = parse_program_account(&data)?;
-            if pd_addr.is_some_and(|p| p != pd) {
-                return Err(err!(Quorum, "operators disagree on the ProgramData address"));
-            }
-            pd_addr = Some(pd);
-        }
-        let pd_addr = pd_addr.ok_or_else(|| err!(Quorum, "no answer"))?;
-        let legs = self.quorum_accounts(&[pd_addr]).await?;
-        for l in &legs {
-            let (data, owner, _) =
-                decode_account(&l.result["value"][0])?.ok_or_else(|| err!(Refused, "ProgramData missing"))?;
-            if owner != loader {
-                return Err(err!(Refused, "ProgramData not owned by the loader"));
-            }
-            let p = parse_program_data(&data)?;
-            if p.upgrade_authority.is_some() {
-                return Err(err!(Refused, "program {} still has an upgrade authority", pin.program_id));
-            }
-            if p.elf_sha256 != pin.elf_sha256 {
-                return Err(err!(Refused, "program {} ELF hash differs from the pin", pin.program_id));
-            }
-        }
+        let pd_of = |l: &QuorumLeg| -> Option<Pubkey> {
+            let (data, owner, _) = decode_account(&l.result["value"][0]).ok()??;
+            (owner == loader).then_some(())?;
+            parse_program_account(&data).ok()
+        };
+        let first = legs.iter().find_map(pd_of).ok_or_else(|| err!(Refused, "program account missing"))?;
+        passing(&legs, |l| pd_of(l) == Some(first))
+            .ok_or_else(|| err!(Quorum, "no >= 2 distinct operators agree on the ProgramData address"))?;
+        let legs = self.quorum_accounts(&[first]).await?;
+        let ok = |l: &QuorumLeg| -> bool {
+            let Ok(Some((data, owner, _))) = decode_account(&l.result["value"][0]) else { return false };
+            owner == loader
+                && parse_program_data(&data, pin.elf_len)
+                    .is_ok_and(|p| p.upgrade_authority.is_none() && p.elf_sha256 == pin.elf_sha256)
+        };
+        passing(&legs, ok).ok_or_else(|| {
+            err!(Refused, "program {} is not --final with the pinned ELF on >= 2 operators", pin.program_id)
+        })?;
+        self.mark_pin_verified(key);
         Ok(())
+    }
+
+    /// Verifies the pool and every adapter pin and returns the witness.
+    pub async fn verify_pins(&self, pins: &Pins) -> Result<VerifiedPins> {
+        for (_, p) in pins.named_programs() {
+            self.verify_program_pin(&p).await?;
+        }
+        Ok(VerifiedPins { pins: pins.clone() })
     }
 }

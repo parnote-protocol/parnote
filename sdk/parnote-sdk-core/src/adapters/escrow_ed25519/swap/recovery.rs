@@ -2,11 +2,17 @@
 //! Seed-only recovery (`ESCROW_ED25519.md` Section 11): no local WAL, only the
 //! wallet root and the chain.
 //!
-//! 1. Derive `alice_refund_auth` / `bob_claim_auth` keys across the gap limit
-//!    and query `getProgramAccounts` on `gpa` endpoints with `dataSize = 400`
-//!    (`memcmp` at 40 / 72) and `dataSize = 216` (`memcmp` at 24 / 56).
-//! 2. Decode with the strict layout decoders (header, version, reserved,
-//!    status / flag invariants; settled `vault_settled` checked by bitmask).
+//! 1. Derive `alice_refund_auth` / `bob_claim_auth` keys. An index is "used"
+//!    when its key has finalized signature history (`getSignaturesForAddress`
+//!    on up to two distinct operators), which survives account closure; the
+//!    scan stops after `gap_limit` consecutive unused indices.
+//! 2. For every used index query `getProgramAccounts` on up to two distinct
+//!    user-configured `gpa` operators (registry nodes never serve `gpa`) with
+//!    `dataSize = 400` (`memcmp` at 40 / 72) and `dataSize = 216` (`memcmp` at
+//!    24 / 56), and take the union.
+//! 3. Re-read every candidate through the `>= 2` distinct-operator,
+//!    distinct-host quorum before decoding: only the agreed bytes, owned by
+//!    the escrow program, are decoded with the strict layout decoders.
 //! 3. Route by `asset_chain_tag`; an unknown tag aborts.
 //! 4. Dispatch on `(role, status)`.
 //! 5. Sweep branch: every key check before `generate_from_keys`.
@@ -22,7 +28,7 @@ use crate::{
     escrow::{AssetChainTag, Status, SwapTerms, state::EscrowState},
     keys::{DEFAULT_GAP_LIMIT, WalletRoot, address},
     platform::{Clock, HttpTransport},
-    rpc::Router,
+    rpc::{Router, quorum::account_from_legs},
     solana::pubkey::Pubkey,
     swap::wal::Role,
     wallet::{SplitAddress, SweepRequest},
@@ -46,8 +52,9 @@ pub fn filters(role: Role) -> [(usize, usize); 2] {
     }
 }
 
-/// Scans both roles across the gap limit. Accounts not owned by the escrow
-/// program, with the wrong size, or failing the layout decoders are skipped.
+/// Scans both roles across the gap limit (see the module documentation).
+/// Accounts not owned by the escrow program, with the wrong size, failing
+/// the layout decoders, or not confirmed by the quorum are skipped.
 pub async fn scan<T: HttpTransport, C: Clock>(
     router: &Router<T, C>,
     escrow_program: &Pubkey,
@@ -55,28 +62,38 @@ pub async fn scan<T: HttpTransport, C: Clock>(
     gap_limit: Option<u32>,
 ) -> Result<Vec<Found>> {
     let gap = gap_limit.unwrap_or(DEFAULT_GAP_LIMIT);
-    let mut out = Vec::new();
+    let mut out: Vec<Found> = Vec::new();
     for role in [Role::Alice, Role::Bob] {
-        let mut empty_run = 0u32;
+        let mut unused_run = 0u32;
         let mut i = 0u32;
-        while empty_run < gap {
+        while unused_run < gap {
             let key = match role {
                 Role::Alice => address(&root.alice_refund_auth(i)),
                 Role::Bob => address(&root.bob_claim_auth(i)),
             };
-            let mut hit = false;
-            for (size, off) in filters(role) {
-                for acc in router.program_accounts(escrow_program, size, Some((off, &key.0))).await? {
-                    if acc.owner != *escrow_program || acc.data.len() != size || acc.data[off..off + 32] != key.0 {
-                        continue;
+            let used = router.address_used(&key).await?;
+            if used {
+                for (size, off) in filters(role) {
+                    for acc in router.program_accounts_union(escrow_program, size, Some((off, &key.0))).await? {
+                        if acc.owner != *escrow_program || acc.data.len() != size || acc.data[off..off + 32] != key.0 {
+                            continue;
+                        }
+                        if out.iter().any(|f| f.state_address == acc.pubkey && f.role == role) {
+                            continue;
+                        }
+                        // Quorum re-read: the gpa answer is only a candidate list.
+                        let Ok(legs) = router.quorum_accounts(&[acc.pubkey]).await else { continue };
+                        let Ok(Some(data)) = account_from_legs(&legs, escrow_program) else { continue };
+                        if data.len() != size || data[off..off + 32] != key.0 {
+                            continue;
+                        }
+                        let Ok(state) = EscrowState::decode(&data) else { continue };
+                        out.push(Found { role, key_index: i, auth: key, state_address: acc.pubkey, state });
                     }
-                    let Ok(state) = EscrowState::decode(&acc.data) else { continue };
-                    hit = true;
-                    out.push(Found { role, key_index: i, auth: key, state_address: acc.pubkey, state });
                 }
             }
-            empty_run = if hit { 0 } else { empty_run + 1 };
-            i += 1;
+            unused_run = if used { 0 } else { unused_run + 1 };
+            i = i.checked_add(1).ok_or_else(|| err!(Refused, "key index space exhausted"))?;
         }
     }
     Ok(out)
@@ -84,6 +101,7 @@ pub async fn scan<T: HttpTransport, C: Clock>(
 
 /// What a recovered party does for one found state.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Plan {
     /// (Alice, `Claimed`) / (Bob, `Refunded`): sweep the target-chain output.
     Sweep(alloc::boxed::Box<SweepRequest>),
@@ -176,16 +194,18 @@ fn sweep_plan(
     };
     let v = view_key(&sc.u, &cp_u, &ua, &ub)?;
     let spend_pub = split_sum(&s_self, &cp_s)?;
-    let split = SplitAddress::new(spend_pub, &v)?;
+    let split = SplitAddress::for_prefix(
+        crate::adapters::escrow_ed25519::enabled_asset(tag.as_str())?.address_prefix,
+        spend_pub,
+        &v,
+    )?;
     let spend_key = sc.s + Scalar::from_bytes_mod_order(revealed);
     if mul_base(&spend_key) != spend_pub {
         return Err(err!(Crypto, "s * G != S"));
     }
     split.check(&v, Some(&spend_key))?;
-    let asset_type = match tag.as_str() {
-        "zephyr:ZPH" => "ZPH",
-        other => return Err(err!(Refused, "asset {other} not enabled")),
-    };
+    let asset = crate::adapters::escrow_ed25519::enabled_asset(tag.as_str())?;
+    let asset_type = asset.wire_asset;
     Ok(SweepRequest {
         split,
         spend_key,

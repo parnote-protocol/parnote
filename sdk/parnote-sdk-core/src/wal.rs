@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Crash-safe encrypted write-ahead log framing, shared by every adapter.
+//!
+//! Frame: `u32_le(len) || nonce[24] || XChaCha20-Poly1305(key, nonce, plaintext, aad)`
+//! with
+//!
+//! ```text
+//! aad       = "parnote-wal-v2" || u8(len(adapter_id)) || adapter_id
+//!             || u16_le(schema_version) || swap_id[32] || u64_le(seq)
+//! plaintext = u64_le(seq) || prev_hash[32] || json
+//! ```
+//!
+//! where `prev_hash = SHA256(previous plaintext)` (zero for the first frame).
+//! Frame `0` is a [`WalHeader`] naming the adapter, the record schema version
+//! and the swap; frames `1..` are records of the adapter's own schema `R`
+//! ([`WalSchema`]). The nonce is random per frame, so a rewritten log never
+//! reuses a nonce.
+//!
+//! A record is acted upon only after [`SwapWal::append`] returned, i.e. after
+//! `fsync`. On open:
+//!
+//! - an incomplete **final** frame (its in-range length prefix runs past the
+//!   end of the file) or an all-zero tail (a file extended with zeros by a
+//!   power loss) is an interrupted append and is truncated away;
+//! - anything else, including a length prefix outside `40..=65,536` in the
+//!   middle of the log and a complete frame that fails to decrypt, fails
+//!   closed, and the swap must continue under the seed-only recovery rules;
+//! - when the storage keeps a head commitment ([`WalStorage::read_head`]), the
+//!   log must extend the MAC-ed `(count, prev_hash)` it last committed, by at
+//!   most one frame. A shorter log (a restored backup, a truncated file) or a
+//!   diverging one fails closed.
+
+use alloc::{string::String, vec::Vec};
+use core::marker::PhantomData;
+
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use hmac::{Hmac, Mac};
+use rand_core::{CryptoRng, RngCore};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use crate::{
+    adapters::AdapterId,
+    error::{Result, err},
+    hex,
+    platform::WalStorage,
+};
+
+pub const WAL_AAD_TAG: &[u8] = b"parnote-wal-v2";
+/// Domain tag of the head commitment MAC.
+pub const WAL_HEAD_TAG: &[u8] = b"parnote-wal-head-v1";
+/// Largest frame body (`nonce || ciphertext`).
+pub const MAX_FRAME: usize = 64 * 1024;
+/// Smallest frame body: nonce plus the AEAD tag.
+pub const MIN_FRAME: usize = 24 + 16;
+/// Serialized head commitment: `u64_le(count) || prev_hash[32] || mac[32]`.
+pub const HEAD_LEN: usize = 8 + 32 + 32;
+
+/// A record schema of one adapter. `SCHEMA_VERSION` changes whenever an
+/// existing record changes meaning; adding records keeps the version.
+pub trait WalSchema: Serialize + DeserializeOwned + AdapterId {
+    const SCHEMA_VERSION: u16;
+}
+
+/// Frame `0` of every log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalHeader {
+    pub adapter_id: String,
+    pub schema_version: u16,
+    pub swap_id_hex: String,
+}
+
+/// An open WAL for one swap, generic over the adapter's record schema.
+pub struct SwapWal<S: WalStorage, R: WalSchema = crate::swap::wal::Ed25519WalRecord> {
+    storage: S,
+    key: [u8; 32],
+    swap_id: [u8; 32],
+    seq: u64,
+    prev_hash: [u8; 32],
+    _r: PhantomData<fn() -> R>,
+}
+
+impl<S: WalStorage + core::fmt::Debug, R: WalSchema> core::fmt::Debug for SwapWal<S, R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SwapWal")
+            .field("adapter_id", &R::ADAPTER_ID)
+            .field("schema_version", &R::SCHEMA_VERSION)
+            .field("swap_id", &hex::encode(&self.swap_id))
+            .field("frames", &self.seq)
+            .field("key", &"<redacted>")
+            .field("storage", &self.storage)
+            .finish()
+    }
+}
+
+impl<S: WalStorage, R: WalSchema> Drop for SwapWal<S, R> {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+fn aad<R: WalSchema>(swap_id: &[u8; 32], seq: u64) -> Vec<u8> {
+    let id = R::ADAPTER_ID.as_bytes();
+    let mut a = WAL_AAD_TAG.to_vec();
+    a.push(id.len() as u8);
+    a.extend_from_slice(id);
+    a.extend_from_slice(&R::SCHEMA_VERSION.to_le_bytes());
+    a.extend_from_slice(swap_id);
+    a.extend_from_slice(&seq.to_le_bytes());
+    a
+}
+
+fn head_mac<R: WalSchema>(key: &[u8; 32], swap_id: &[u8; 32], count: u64, prev_hash: &[u8; 32]) -> [u8; 32] {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    m.update(WAL_HEAD_TAG);
+    m.update(&aad::<R>(swap_id, count));
+    m.update(prev_hash);
+    m.finalize().into_bytes().into()
+}
+
+/// Classification of the bytes that failed to parse as a frame.
+fn is_torn_tail(rest: &[u8]) -> bool {
+    if rest.iter().all(|b| *b == 0) {
+        // A file extended with zeros (power loss after a size update).
+        return true;
+    }
+    if rest.len() < 4 {
+        return true;
+    }
+    let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as u64;
+    if !(MIN_FRAME as u64..=MAX_FRAME as u64).contains(&len) {
+        // A length outside the frame bounds is corruption, never a torn append.
+        return false;
+    }
+    (rest.len() as u64) < 4 + len
+}
+
+impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
+    /// Opens (or creates) the log and returns every durable record (the
+    /// header excluded).
+    pub fn open(mut storage: S, key: [u8; 32], swap_id: [u8; 32]) -> Result<(Self, Vec<R>)> {
+        let bytes = storage.read_all()?;
+        let cipher = XChaCha20Poly1305::new((&key).into());
+        let mut i = 0usize;
+        let mut seq = 0u64;
+        let mut prev_hash = [0u8; 32];
+        // prev_hash after each frame count, to check the head commitment.
+        let mut hashes: Vec<[u8; 32]> = alloc::vec![[0u8; 32]];
+        let mut out = Vec::new();
+        let mut good_len = 0usize;
+        while i < bytes.len() {
+            let parsed = (|| -> Option<(usize, Vec<u8>)> {
+                let len = u32::from_le_bytes(bytes.get(i..i.checked_add(4)?)?.try_into().ok()?) as usize;
+                if !(MIN_FRAME..=MAX_FRAME).contains(&len) {
+                    return None;
+                }
+                let end = i.checked_add(4)?.checked_add(len)?;
+                let frame = bytes.get(i + 4..end)?;
+                let nonce = XNonce::from_slice(&frame[..24]);
+                let pt = cipher.decrypt(nonce, Payload { msg: &frame[24..], aad: &aad::<R>(&swap_id, seq) }).ok()?;
+                Some((4 + len, pt))
+            })();
+            let Some((n, pt)) = parsed else {
+                if is_torn_tail(&bytes[i..]) {
+                    break;
+                }
+                return Err(err!(Wal, "corrupt WAL frame {seq} (not a torn tail)"));
+            };
+            if pt.len() < 40 || u64::from_le_bytes(pt[..8].try_into().expect("8")) != seq || pt[8..40] != prev_hash {
+                return Err(err!(Wal, "WAL chain broken at frame {seq}"));
+            }
+            if seq == 0 {
+                let h: WalHeader =
+                    serde_json::from_slice(&pt[40..]).map_err(|e| err!(Wal, "WAL header undecodable: {e}"))?;
+                if h.adapter_id != R::ADAPTER_ID
+                    || h.schema_version != R::SCHEMA_VERSION
+                    || h.swap_id_hex != hex::encode(&swap_id)
+                {
+                    return Err(err!(
+                        Wal,
+                        "WAL header names {} v{} for another swap or schema",
+                        h.adapter_id,
+                        h.schema_version
+                    ));
+                }
+            } else {
+                let rec: R =
+                    serde_json::from_slice(&pt[40..]).map_err(|e| err!(Wal, "WAL record {seq} undecodable: {e}"))?;
+                out.push(rec);
+            }
+            prev_hash = Sha256::digest(&pt).into();
+            hashes.push(prev_hash);
+            seq += 1;
+            i += n;
+            good_len = i;
+        }
+        // Head commitment: the log must extend what was last committed.
+        if let Some(h) = storage.read_head()? {
+            if h.len() != HEAD_LEN {
+                return Err(err!(Wal, "malformed WAL head commitment"));
+            }
+            let count = u64::from_le_bytes(h[..8].try_into().expect("8"));
+            let ph: [u8; 32] = h[8..40].try_into().expect("32");
+            let mac: [u8; 32] = h[40..72].try_into().expect("32");
+            if head_mac::<R>(&key, &swap_id, count, &ph) != mac {
+                return Err(err!(Wal, "WAL head commitment MAC mismatch"));
+            }
+            if seq < count {
+                return Err(err!(Wal, "WAL rolled back: {seq} frames, head committed {count}"));
+            }
+            if seq > count.saturating_add(1) {
+                return Err(err!(Wal, "WAL is {seq} frames, more than one past the committed head {count}"));
+            }
+            let at = usize::try_from(count).map_err(|_| err!(Wal, "head count"))?;
+            if hashes.get(at) != Some(&ph) {
+                return Err(err!(Wal, "WAL diverges from its committed head"));
+            }
+        }
+        if good_len < bytes.len() {
+            storage.truncate_to(good_len)?;
+        }
+        let mut w = SwapWal { storage, key, swap_id, seq, prev_hash, _r: PhantomData };
+        if seq > 0 {
+            w.commit_head()?;
+        }
+        Ok((w, out))
+    }
+
+    fn commit_head(&mut self) -> Result<()> {
+        if !self.storage.supports_head() {
+            return Ok(());
+        }
+        let mut h = Vec::with_capacity(HEAD_LEN);
+        h.extend_from_slice(&self.seq.to_le_bytes());
+        h.extend_from_slice(&self.prev_hash);
+        h.extend_from_slice(&head_mac::<R>(&self.key, &self.swap_id, self.seq, &self.prev_hash));
+        self.storage.write_head(&h)
+    }
+
+    fn frame(
+        &self,
+        seq: u64,
+        prev: &[u8; 32],
+        json: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(Vec<u8>, [u8; 32])> {
+        let mut pt = Vec::with_capacity(40 + json.len());
+        pt.extend_from_slice(&seq.to_le_bytes());
+        pt.extend_from_slice(prev);
+        pt.extend_from_slice(json);
+        let mut nonce = [0u8; 24];
+        rng.fill_bytes(&mut nonce);
+        let ct = XChaCha20Poly1305::new((&self.key).into())
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &pt, aad: &aad::<R>(&self.swap_id, seq) })
+            .map_err(|_| err!(Wal, "encrypt"))?;
+        let body = 24 + ct.len();
+        if body > MAX_FRAME {
+            return Err(err!(Wal, "WAL record of {body} bytes exceeds MAX_FRAME"));
+        }
+        let mut frame = Vec::with_capacity(4 + body);
+        frame.extend_from_slice(&(body as u32).to_le_bytes());
+        frame.extend_from_slice(&nonce);
+        frame.extend_from_slice(&ct);
+        let h: [u8; 32] = Sha256::digest(&pt).into();
+        pt.zeroize();
+        Ok((frame, h))
+    }
+
+    /// Appends one record and `fsync`s it (the header goes with the first
+    /// record in the same write). Only after this returns may the caller act
+    /// on the record.
+    pub fn append<G: RngCore + CryptoRng>(&mut self, rec: &R, rng: &mut G) -> Result<()> {
+        let mut bytes = Vec::new();
+        let (mut seq, mut prev) = (self.seq, self.prev_hash);
+        if seq == 0 {
+            let hdr = WalHeader {
+                adapter_id: R::ADAPTER_ID.into(),
+                schema_version: R::SCHEMA_VERSION,
+                swap_id_hex: hex::encode(&self.swap_id),
+            };
+            let json = serde_json::to_vec(&hdr).map_err(|e| err!(Wal, "encode header: {e}"))?;
+            let (f, h) = self.frame(0, &prev, &json, rng)?;
+            bytes.extend(f);
+            prev = h;
+            seq = 1;
+        }
+        let mut json = serde_json::to_vec(rec).map_err(|e| err!(Wal, "encode: {e}"))?;
+        let framed = self.frame(seq, &prev, &json, rng);
+        json.zeroize();
+        let (f, h) = framed?;
+        bytes.extend(f);
+        self.storage.append(&bytes)?;
+        self.storage.sync()?;
+        self.prev_hash = h;
+        self.seq = seq + 1;
+        self.commit_head()
+    }
+
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
+    }
+
+    /// Number of durable records (the header excluded).
+    pub fn len(&self) -> u64 {
+        self.seq.saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seq <= 1
+    }
+
+    pub fn swap_id(&self) -> [u8; 32] {
+        self.swap_id
+    }
+}

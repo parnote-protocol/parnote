@@ -7,34 +7,55 @@ use ark_bn254::Fr;
 use ark_ff::{BigInt, PrimeField};
 use serde_json::{Map, Value};
 
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
 use crate::{
     consts::{TREE_CAPACITY, TREE_DEPTH},
     crypto::{
-        bn254::{be_to_decimal, pack_amounts},
+        bn254::{be_to_decimal, is_canonical, pack_amounts},
         merkle::MerkleTree,
     },
     error::{Result, err},
     note::{commitment, dummy_nullifier, owner_pk, real_nullifier},
 };
 
-/// One input slot.
-#[derive(Clone, Debug)]
+/// One input slot. Secret fields are zeroized on drop and redacted in `Debug`.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum InputSlot {
     Real { amount: u64, sk: [u8; 32], blind: [u8; 32], leaf_index: u64, path: [[u8; 32]; TREE_DEPTH] },
     Dummy { nonce: [u8; 32] },
 }
 
+impl core::fmt::Debug for InputSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            InputSlot::Real { leaf_index, .. } => {
+                f.debug_struct("Real").field("leaf_index", leaf_index).finish_non_exhaustive()
+            }
+            InputSlot::Dummy { .. } => f.write_str("Dummy"),
+        }
+    }
+}
+
 /// One output slot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Zeroize)]
 pub struct OutputSlot {
     pub amount: u64,
     pub owner_pk: [u8; 32],
     pub blind: [u8; 32],
 }
 
+impl core::fmt::Debug for OutputSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OutputSlot").finish_non_exhaustive()
+    }
+}
+
 /// Every private and public input of the circuit, checked for consistency.
-#[derive(Clone, Debug)]
+/// Zeroized on drop; `Debug` shows only the public inputs.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct TransactWitness {
     pub root: [u8; 32],
     pub inputs: [InputSlot; 2],
@@ -46,6 +67,12 @@ pub struct TransactWitness {
     pub ext_hash: [u8; 32],
     /// Derived: `root, nf_0, nf_1, cm_0, cm_1, packed_amounts, ext_hash`.
     pub publics: [[u8; 32]; 7],
+}
+
+impl core::fmt::Debug for TransactWitness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TransactWitness").field("publics", &self.publics).finish_non_exhaustive()
+    }
 }
 
 impl TransactWitness {
@@ -65,6 +92,10 @@ impl TransactWitness {
     ) -> Result<Self> {
         if public_in > 0 && public_out > 0 {
             return Err(err!(Refused, "public_in and public_out both non-zero"));
+        }
+        // Fail fast before any external witness generation.
+        if root == [0u8; 32] || !is_canonical(&root) || !is_canonical(&ext_hash) {
+            return Err(err!(Refused, "root or ext_hash is zero or not a canonical BN254 field element"));
         }
         let mut nfs = [[0u8; 32]; 2];
         let mut total_in: u128 = public_in as u128;
@@ -103,11 +134,22 @@ impl TransactWitness {
             ]
         };
         let publics = [root, nfs[0], nfs[1], cms[0], cms[1], pack_amounts(public_in, public_out, fee), ext_hash];
-        Ok(TransactWitness { root, inputs, outputs, is_terminal_exit, public_in, public_out, fee, ext_hash, publics })
+        Ok(TransactWitness {
+            root,
+            inputs: inputs.clone(),
+            outputs,
+            is_terminal_exit,
+            public_in,
+            public_out,
+            fee,
+            ext_hash,
+            publics,
+        })
     }
 
-    /// The circom input JSON (decimal strings), signal names of `transact.circom`.
-    pub fn to_circom_json(&self) -> String {
+    /// The circom input JSON (decimal strings), signal names of
+    /// `transact.circom`. It holds the spending keys: zeroized on drop.
+    pub fn to_circom_json(&self) -> Zeroizing<String> {
         let d = |x: &[u8; 32]| Value::String(be_to_decimal(x));
         let n = |x: u64| Value::String(alloc::format!("{x}"));
         let mut m = Map::new();
@@ -139,7 +181,7 @@ impl TransactWitness {
         for (k, name) in ["nf_0", "nf_1", "cm_0", "cm_1", "packed_amounts", "ext_hash"].iter().enumerate() {
             m.insert((*name).into(), d(&self.publics[k + 1]));
         }
-        serde_json::to_string(&Value::Object(m)).expect("json")
+        Zeroizing::new(serde_json::to_string(&Value::Object(m)).expect("json"))
     }
 }
 
@@ -163,10 +205,11 @@ pub fn parse_wtns(b: &[u8]) -> Result<Vec<Fr>> {
     let (mut n8, mut n_wit, mut data) = (0usize, 0usize, None);
     for _ in 0..n_sections {
         let ty = u32_at(pos)?;
-        let size = u64::from_le_bytes(
+        let size = usize::try_from(u64::from_le_bytes(
             b.get(pos + 4..pos + 12).ok_or_else(|| err!(Prover, "wtns truncated"))?.try_into().expect("8"),
-        ) as usize;
-        let start = pos + 12;
+        ))
+        .map_err(|_| err!(Prover, "wtns section larger than the address space"))?;
+        let start = pos.checked_add(12).ok_or_else(|| err!(Prover, "wtns overflow"))?;
         let sec = b
             .get(start..start.checked_add(size).ok_or_else(|| err!(Prover, "wtns overflow"))?)
             .ok_or_else(|| err!(Prover, "wtns truncated"))?;
@@ -182,10 +225,10 @@ pub fn parse_wtns(b: &[u8]) -> Result<Vec<Fr>> {
             2 => data = Some(sec),
             _ => {}
         }
-        pos = start + size;
+        pos = start.checked_add(size).ok_or_else(|| err!(Prover, "wtns overflow"))?;
     }
     let data = data.ok_or_else(|| err!(Prover, "wtns has no witness section"))?;
-    if n8 == 0 || data.len() != n8 * n_wit {
+    if n8 == 0 || n8.checked_mul(n_wit) != Some(data.len()) {
         return Err(err!(Prover, "wtns witness section size mismatch"));
     }
     data.as_chunks::<32>()

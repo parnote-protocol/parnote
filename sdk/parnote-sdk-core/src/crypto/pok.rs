@@ -90,14 +90,16 @@ pub fn prove<R: RngCore + CryptoRng>(role: u8, ctx: &PokContext, x: &Scalar, rng
         return None;
     }
     loop {
-        let mut wide = [0u8; 64];
-        rng.fill_bytes(&mut wide);
-        let k = Scalar::from_bytes_mod_order_wide(&wide);
+        // The nonce `k` reveals `x` with the proof: zeroize it on every path.
+        let mut wide = zeroize::Zeroizing::new([0u8; 64]);
+        rng.fill_bytes(wide.as_mut());
+        let mut k = Scalar::from_bytes_mod_order_wide(&wide);
         if k == Scalar::ZERO {
             continue;
         }
         let k_pub = mul_base(&k);
         let z = k + challenge(role, ctx, &k_pub) * x;
+        zeroize::Zeroize::zeroize(&mut k);
         if z != Scalar::ZERO {
             return Some(Pok { k_pub, z: z.to_bytes() });
         }

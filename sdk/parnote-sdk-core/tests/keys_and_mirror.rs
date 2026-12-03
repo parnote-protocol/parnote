@@ -73,7 +73,13 @@ fn wallet_keys_are_domain_separated() {
     assert_eq!(set.len(), keys.len(), "distinct keys per role and index");
     assert_ne!(r.pool_sk(0).unwrap(), r.pool_sk(1).unwrap());
     assert!(parnote_sdk_core::crypto::bn254::is_canonical(&r.pool_sk(7).unwrap()));
-    assert_ne!(r.swap_seed().0, r.wal_key());
+    assert_ne!(r.swap_seed().0, *r.wal_key());
+    // View personas: account 0 is the default, other accounts have their own view key.
+    let v0 = parnote_sdk_core::note::encryption::view_public(&r.note_view_secret());
+    let v0b = parnote_sdk_core::note::encryption::view_public(&r.note_view_secret_for(0));
+    let v1 = parnote_sdk_core::note::encryption::view_public(&r.note_view_secret_for(1));
+    assert_eq!(v0, v0b);
+    assert_ne!(v0, v1, "personas do not share view_pub");
     // Deterministic.
     assert_eq!(WalletRoot::from_mnemonic(&phrase, "").unwrap().swap_seed().0, r.swap_seed().0);
     assert_ne!(WalletRoot::from_mnemonic(&phrase, "p").unwrap().swap_seed().0, r.swap_seed().0, "passphrase matters");
@@ -83,20 +89,56 @@ fn wallet_keys_are_domain_separated() {
 fn external_signer_root_is_verified_and_deterministic() {
     use ed25519_dalek::Signer;
     let wallet = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
+    use external::{ExternalRootPolicy, Network};
     let pk = Pubkey(wallet.verifying_key().to_bytes());
-    let msg = external::derivation_message(&pk);
-    assert!(std::str::from_utf8(&msg).unwrap().contains(&pk.to_base58()));
+    let pool = Pubkey([0x70; 32]);
+    let net = Network::MainnetBeta;
+    let pass = ExternalRootPolicy { passphrase: Some("correct horse"), allow_signature_only: false };
+    let msg = external::derivation_message(&pk, net, &pool);
+    let text = std::str::from_utf8(&msg).unwrap();
+    assert!(
+        text.contains(&pk.to_base58()) && text.contains("Network: mainnet-beta") && text.contains(&pool.to_base58())
+    );
     let sig = wallet.sign(&msg).to_bytes();
-    let a = external::root_from_signatures_checked(&pk, &sig, &wallet.sign(&msg).to_bytes()).unwrap();
-    let b = external::root_from_signature(&pk, &sig).unwrap();
-    assert_eq!(a.as_bytes(), b.as_bytes(), "Ed25519 is deterministic: same root every time");
+    let a =
+        external::root_from_signatures_checked(&pk, &sig, &wallet.sign(&msg).to_bytes(), net, &pool, &pass).unwrap();
+    let b = external::root_from_signature(&pk, &sig, net, &pool, &pass).unwrap();
+    assert_eq!(a.as_bytes(), b.as_bytes(), "Ed25519 and scrypt are deterministic: same root every time");
+    // F-P1-09: the signature alone derives nothing without an explicit opt-in,
+    // and the passphrase changes the root.
+    let none = ExternalRootPolicy { passphrase: None, allow_signature_only: false };
+    assert!(external::root_from_signature(&pk, &sig, net, &pool, &none).is_err(), "signature-only needs an opt-in");
+    let opt_in = ExternalRootPolicy { passphrase: None, allow_signature_only: true };
+    let c = external::root_from_signature(&pk, &sig, net, &pool, &opt_in).unwrap();
+    assert_ne!(c.as_bytes(), a.as_bytes());
+    let other_pass = ExternalRootPolicy { passphrase: Some("other"), allow_signature_only: false };
+    assert_ne!(external::root_from_signature(&pk, &sig, net, &pool, &other_pass).unwrap().as_bytes(), a.as_bytes());
+    // C-P1-7: a devnet signature never verifies for mainnet, and another pool's neither.
+    let dev_sig = wallet.sign(&external::derivation_message(&pk, Network::Devnet, &pool)).to_bytes();
+    assert!(external::root_from_signature(&pk, &dev_sig, net, &pool, &pass).is_err(), "network bound");
+    assert!(external::root_from_signature(&pk, &sig, net, &Pubkey([0x71; 32]), &pass).is_err(), "pool bound");
     let mut bad = sig;
     bad[0] ^= 1;
-    assert!(external::root_from_signature(&pk, &bad).is_err(), "unverified signature refused");
-    assert!(external::root_from_signatures_checked(&pk, &sig, &bad).is_err(), "non-deterministic signer refused");
+    assert!(external::root_from_signature(&pk, &bad, net, &pool, &pass).is_err(), "unverified signature refused");
+    assert!(
+        external::root_from_signatures_checked(&pk, &sig, &bad, net, &pool, &pass).is_err(),
+        "non-deterministic signer refused"
+    );
     // A signature by another wallet over this wallet's message is refused.
     let other = ed25519_dalek::SigningKey::from_bytes(&[0x62; 32]);
-    assert!(external::root_from_signature(&pk, &other.sign(&msg).to_bytes()).is_err());
+    assert!(external::root_from_signature(&pk, &other.sign(&msg).to_bytes(), net, &pool, &pass).is_err());
+    // C-P1-7: the identity key with the trivial (R = I, S = 0) signature verifies
+    // under non-strict Ed25519 for any message; strict verification refuses it.
+    let mut id = [0u8; 32];
+    id[0] = 1;
+    let mut trivial = [0u8; 64];
+    trivial[0] = 1;
+    let idk = Pubkey(id);
+    assert!(
+        external::root_from_signatures_checked(&idk, &trivial, &trivial, net, &pool, &opt_in).is_err(),
+        "weak identity key refused"
+    );
+    assert!(!parnote_sdk_core::solana::message::verify_strict(&idk, b"anything", &trivial));
 }
 
 #[test]
@@ -126,6 +168,9 @@ fn rent() -> RentFloor {
 fn rent_rules_e2_and_e3() {
     assert!(RentFloor::from_rpc(0, 1).is_err());
     assert_eq!(rent().for_len(400), 2_682_240, "400-byte EscrowState rent at 5,080 lamports per byte (Gate 2 E-2)");
+    // C-P2-7: a rent_min_0 that is not a multiple of 128 is never underestimated.
+    let odd = parnote_sdk_core::solana::rent::RentFloor::from_rpc(89_000, 1).unwrap();
+    assert_eq!(odd.for_len(400), 367_125, "ceil(528 * 89,000 / 128)");
     // SIMD-0392: paying 10,000 lamports to an empty account fails; to an existing one it is fine.
     assert!(check_credit("fee", 0, 10_000, &rent()).is_err());
     assert!(check_credit("fee", 1, 10_000, &rent()).is_ok(), "existing sub-rent accounts may be credited");
@@ -359,6 +404,20 @@ fn chunks_and_tail_verify_against_two_operators() {
         verify_head(&h, tail, &forged).is_err(),
         "an accumulator matching no prefix at or before our slot fails closed"
     );
+    // C-P1-5 / F-P2-04: one operator matching an older prefix while the other
+    // is ahead authenticates nothing beyond the start.
+    let single_prefix = [
+        ob("evil", "https://a.one.example", last_slot, tail[2].acc_after),
+        ob("honest", "https://b.two.example", last_slot + 100, [5; 32]),
+    ];
+    assert_eq!(verify_head(&h, tail, &single_prefix).unwrap(), Verified::Prefix(0), "one operator supports no prefix");
+    // Empty tail: a forged chunk head is caught through the head's own last slot.
+    assert_eq!(h.last_slot, records[CHUNK_EVENTS as usize - 1].slot, "ReplayHead tracks the last applied slot");
+    let behind = [
+        ob("a", "https://a.one.example", h.last_slot, [6; 32]),
+        ob("b", "https://b.two.example", h.last_slot, [6; 32]),
+    ];
+    assert!(verify_head(&h, &[], &behind).is_err(), "a forged chunk head with an empty tail fails closed");
     // A missed event: dropping one tail record breaks the replay.
     let mut hh = h;
     assert!(hh.apply(&tail[1]).is_err());

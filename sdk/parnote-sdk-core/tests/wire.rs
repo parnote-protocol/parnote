@@ -219,3 +219,125 @@ fn transaction_round_trip_and_external_signing() {
     assert_eq!(d.signatures, tx.signatures);
     assert!(decode_transaction(&wire[..wire.len() - 1]).is_err(), "truncated input never panics");
 }
+
+/// Builds a SIMD-0385 v1 transaction by hand (signatures at the tail).
+fn v1_wire(
+    keys: &[Pubkey],
+    ixs: &[(u8, Vec<u8>, Vec<u8>)],
+    mask: u32,
+    cfg: &[u32],
+    header: [u8; 3],
+    sigs: &[[u8; 64]],
+) -> Vec<u8> {
+    let mut b = vec![0x81];
+    b.extend_from_slice(&header);
+    b.extend_from_slice(&mask.to_le_bytes());
+    b.extend_from_slice(&[9u8; 32]);
+    b.push(ixs.len() as u8);
+    b.push(keys.len() as u8);
+    for k in keys {
+        b.extend_from_slice(&k.0);
+    }
+    for c in cfg {
+        b.extend_from_slice(&c.to_le_bytes());
+    }
+    for (p, a, d) in ixs {
+        b.push(*p);
+        b.push(a.len() as u8);
+        b.extend_from_slice(&(d.len() as u16).to_le_bytes());
+    }
+    for (_, a, d) in ixs {
+        b.extend_from_slice(a);
+        b.extend_from_slice(d);
+    }
+    for s in sigs {
+        b.extend_from_slice(s);
+    }
+    b
+}
+
+/// F-P1-08: Tx v1 decodes (and its signatures verify over the message
+/// bytes); a v1 pool `transact` is parsed by the tail sync; malformed v1
+/// input (unknown config bits, duplicate keys, truncation) never panics.
+#[test]
+fn tx_v1_decodes_and_feeds_the_tail_parser() {
+    use parnote_sdk_core::{
+        mirror::tail::parse_transacts,
+        rpc::quorum::base64_encode,
+        solana::message::{TxVersion, decode_transaction},
+    };
+    let payer = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+    let pk = Pubkey(payer.verifying_key().to_bytes());
+    let pool = Pubkey([0x70; 32]);
+    // A transact needs 10 accounts: payer plus nine others, then the pool program.
+    let mut keys = vec![pk];
+    keys.extend((1..10u8).map(|i| Pubkey([i; 32])));
+    keys.push(pool);
+    // Real transact data (a top-level deposit) from the golden ELF fixture.
+    let g = golden();
+    let pool_pid = s(&g, "pool_program_id").to_string();
+    let data = g["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| s(e, "program_id") == pool_pid && s(e, "data_hex").len() == 988)
+        .map(|e| parnote_sdk_core::hex::decode(s(e, "data_hex")).unwrap())
+        .expect("a transact in the golden fixture");
+    assert!(parnote_sdk_core::pool::TransactArgs::decode(&data).is_ok());
+    let ixs = vec![(10u8, (0..10u8).collect::<Vec<u8>>(), data)];
+    let header = [1u8, 0, 1];
+    let unsigned = v1_wire(&keys, &ixs, 0b111, &[5_000, 0, 200_000], header, &[]);
+    use ed25519_dalek::Signer;
+    let sig = payer.sign(&unsigned).to_bytes();
+    let wire = v1_wire(&keys, &ixs, 0b111, &[5_000, 0, 200_000], header, &[sig]);
+    let d = decode_transaction(&wire).unwrap();
+    assert_eq!(d.version, TxVersion::V1);
+    assert!(d.versioned && d.lookups.is_empty());
+    assert_eq!(d.v1_config.unwrap().priority_fee_lamports, Some(5_000));
+    assert_eq!(d.v1_config.unwrap().compute_unit_limit, Some(200_000));
+    assert!(d.signatures_verify(), "v1 signatures cover the message bytes");
+    let json = serde_json::json!({"slot": 9, "transaction": [base64_encode(&wire), "base64"], "meta": {"err": null, "loadedAddresses": {"writable": [], "readonly": []}, "innerInstructions": []}});
+    let (slot, s, found) = parse_transacts(&json, &pool).unwrap();
+    assert_eq!((slot, s, found.len()), (9, sig, 1), "a v1 transact never halts sync");
+    // Malformed v1 input.
+    assert!(
+        decode_transaction(&v1_wire(&keys, &ixs, 0b1_0000_0000, &[], header, &[sig])).is_err(),
+        "unknown config bit"
+    );
+    assert!(decode_transaction(&v1_wire(&keys, &ixs, 0b001, &[1], header, &[sig])).is_err(), "half a priority fee");
+    let mut dup = keys.clone();
+    dup[1] = dup[2];
+    assert!(decode_transaction(&v1_wire(&dup, &ixs, 0, &[], header, &[sig])).is_err(), "duplicate keys");
+    for cut in 1..wire.len() {
+        assert!(decode_transaction(&wire[..cut]).is_err());
+    }
+}
+
+/// F-P2-10 / C-P2-4: shortvecs above u16::MAX and counts larger than the
+/// input are refused before any allocation; malformed headers never panic.
+#[test]
+fn decoder_bounds_counts_before_allocating() {
+    use parnote_sdk_core::solana::message::decode_transaction;
+    // 3-byte shortvec with a third byte above 0x03 (> u16::MAX).
+    assert!(decode_transaction(&[0xff, 0xff, 0x7f]).is_err());
+    // A signature count of 65,535 with no bytes behind it.
+    assert!(decode_transaction(&[0xff, 0xff, 0x03]).is_err());
+    // Header with zero signers, or read-only signers covering the payer.
+    let ok = Message::compile_legacy(&Pubkey([1; 32]), &[], [0; 32]).unwrap();
+    let mut tx = Transaction::unsigned(ok.clone());
+    tx.signatures[0] = [1; 64];
+    assert!(decode_transaction(&tx.serialize()).is_ok());
+    for h in [[0u8, 0, 0], [1, 1, 0], [1, 0, 5]] {
+        let mut m = ok.clone();
+        m.header.num_required_signatures = h[0];
+        m.header.num_readonly_signed = h[1];
+        m.header.num_readonly_unsigned = h[2];
+        let mut w = vec![h[0]];
+        for _ in 0..h[0] {
+            w.extend_from_slice(&[1; 64]);
+        }
+        w.extend(m.serialize());
+        assert!(decode_transaction(&w).is_err(), "header {h:?}");
+        assert!(Message::decode(&m.serialize()).is_err());
+    }
+}

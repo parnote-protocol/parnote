@@ -32,7 +32,7 @@ fn blind(i: u8) -> [u8; 32] {
 /// A two-input public withdrawal built only from SDK primitives.
 fn withdrawal() -> (TransactWitness, [u8; 89], [u8; 89]) {
     let root = WalletRoot::from_bytes([0x42; 64]);
-    let sk: Vec<[u8; 32]> = (0..4).map(|j| root.pool_sk(j).unwrap()).collect();
+    let sk: Vec<[u8; 32]> = (0..4).map(|j| *root.pool_sk(j).unwrap()).collect();
     let pk: Vec<[u8; 32]> = sk.iter().map(|s| owner_pk(s).unwrap()).collect();
     let (a_in, b_in) = (3 * SOL, 1_250_000_000u64);
     let cm_a = commitment(a_in, &pk[0], &blind(0)).unwrap();

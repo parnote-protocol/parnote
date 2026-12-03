@@ -6,7 +6,7 @@
 //! | Root source | Root |
 //! | :--- | :--- |
 //! | BIP-39 mnemonic (24 words, optional passphrase) | the BIP-39 seed (PBKDF2-HMAC-SHA512, 2,048 rounds) |
-//! | External Solana wallet `signMessage` | `HMAC-SHA512("parnote-ext-signer-root-v3", signature[64] \|\| pubkey[32])` |
+//! | External Solana wallet `signMessage` | `HMAC-SHA512("parnote-ext-signer-root-v3", signature[64] \|\| binding \|\| scrypt(passphrase))` (Section 8.1) |
 //!
 //! | Key | Derivation |
 //! | :--- | :--- |
@@ -15,7 +15,8 @@
 //! | maker announcement key | SLIP-0010 Ed25519 `m/44'/501'/20558'/4'/0'` |
 //! | `seed_X` (swap seed) | `HMAC-SHA512("parnote-swap-seed-v3", root)[0..32]` |
 //! | pool `sk_j` | `HMAC-SHA512("parnote-pool-sk-v3", root \|\| u32_be(j))` read big-endian, `mod r` (wide) |
-//! | note view key | X25519 secret `HMAC-SHA512("parnote-note-view-v3", root)[0..32]` |
+//! | note view key, account 0 | X25519 secret `HMAC-SHA512("parnote-note-view-v3", root)[0..32]` |
+//! | note view key, account `a > 0` | X25519 secret `HMAC-SHA512("parnote-note-view-v3", root \|\| u32_be(a))[0..32]` |
 //! | WAL key | `HMAC-SHA512("parnote-wal-key-v3", root)[0..32]` |
 //!
 //! `20558 = 0x504e` ("PN"). Swap authorities live on their own account so
@@ -30,7 +31,7 @@ use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, RngCore};
 use sha2::Sha512;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     crypto::bn254::{fr_from_wide, fr_to_be},
@@ -43,6 +44,8 @@ pub const PARNOTE_ACCOUNT: u32 = 20_558;
 pub const ROLE_ALICE_REFUND_AUTH: u32 = 1;
 pub const ROLE_BOB_CLAIM_AUTH: u32 = 2;
 pub const ROLE_MAKER_KEY: u32 = 4;
+/// Roles reserved for the next swap adapter (`MIRROR_AND_REGISTRY.md` Section 8.2).
+pub const RESERVED_NEXT_ADAPTER_ROLES: [u32; 2] = [5, 6];
 /// Default recovery gap limit (consecutive unused indices scanned per role).
 pub const DEFAULT_GAP_LIMIT: u32 = 20;
 const HARDENED: u32 = 0x8000_0000;
@@ -143,20 +146,30 @@ impl WalletRoot {
         s
     }
 
-    /// Pool spending key `sk_j` (BN254 scalar, big-endian, never zero).
-    pub fn pool_sk(&self, j: u32) -> Result<[u8; 32]> {
+    /// Pool spending key `sk_j` (BN254 scalar, big-endian, never zero),
+    /// zeroized on drop.
+    pub fn pool_sk(&self, j: u32) -> Result<Zeroizing<[u8; 32]>> {
         let mut h = hmac512(b"parnote-pool-sk-v3", &[&self.0, &j.to_be_bytes()]);
         let f: Fr = fr_from_wide(&h);
         h.zeroize();
         if f == Fr::from(0u64) {
             return Err(err!(Crypto, "pool sk_{j} is zero"));
         }
-        Ok(fr_to_be(&f))
+        Ok(Zeroizing::new(fr_to_be(&f)))
     }
 
-    /// X25519 note view secret.
+    /// X25519 note view secret of the default view account `0`.
     pub fn note_view_secret(&self) -> x25519_dalek::StaticSecret {
-        let mut h = hmac512(b"parnote-note-view-v3", &[&self.0]);
+        self.note_view_secret_for(0)
+    }
+
+    /// X25519 note view secret of view account `account` (a persona). Each
+    /// account has its own `view_pub`, so addresses of different accounts do
+    /// not link; the wallet scans every account it uses.
+    pub fn note_view_secret_for(&self, account: u32) -> x25519_dalek::StaticSecret {
+        let be = account.to_be_bytes();
+        let parts: [&[u8]; 2] = [&self.0, &be];
+        let mut h = hmac512(b"parnote-note-view-v3", if account == 0 { &parts[..1] } else { &parts[..] });
         let mut k: [u8; 32] = h[..32].try_into().expect("32");
         h.zeroize();
         let s = x25519_dalek::StaticSecret::from(k);
@@ -164,10 +177,10 @@ impl WalletRoot {
         s
     }
 
-    /// Key of the encrypted write-ahead log.
-    pub fn wal_key(&self) -> [u8; 32] {
+    /// Key of the encrypted write-ahead log, zeroized on drop.
+    pub fn wal_key(&self) -> Zeroizing<[u8; 32]> {
         let mut h = hmac512(b"parnote-wal-key-v3", &[&self.0]);
-        let k = h[..32].try_into().expect("32");
+        let k = Zeroizing::new(h[..32].try_into().expect("32"));
         h.zeroize();
         k
     }

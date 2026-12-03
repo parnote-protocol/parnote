@@ -6,6 +6,13 @@
 //!   the fewest scarce capabilities (`gpa`, `wss`, `quorum`), so those
 //!   providers stay available for `getProgramAccounts`, WebSockets and quorum
 //!   reads. `getProgramAccounts` goes only to `gpa` endpoints.
+//! - **Safety route:** `sendTransaction`, `getLatestBlockhash`,
+//!   `getBlockHeight` and `getSignatureStatuses` prefer `quorum` endpoints and
+//!   never use self-declared registry nodes unless the user opted in
+//!   ([`RouterConfig::safety_allow_registry`]). Every JSON-RPC error fails
+//!   over to the next endpoint on this route.
+//! - **Anti-Sybil:** every quorum read takes at most one leg per operator and
+//!   per [`host_key`].
 //! - **Local limits:** a token bucket at 80 % of each `rps_cap`, daily and
 //!   monthly budgets, and a circuit breaker (`429` opens at once, timeouts and
 //!   5xx after three in a row) with automatic failover to the next eligible
@@ -23,7 +30,7 @@ pub mod quorum;
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
-    string::{String, ToString},
+    string::String,
     vec::Vec,
 };
 use core::cell::RefCell;
@@ -58,6 +65,8 @@ impl Caps {
         self.gpa as u8 + self.wss as u8 + self.quorum as u8
     }
 
+    /// Parses capability tags. Unknown tags (a future capability) are
+    /// ignored, so one new tag never disables an older SDK's endpoints.
     pub fn parse(tags: &[&str]) -> Result<Self> {
         let mut c = Caps::default();
         for t in tags {
@@ -67,7 +76,7 @@ impl Caps {
                 "gpa" => c.gpa = true,
                 "wss" => c.wss = true,
                 "private" => c.private = true,
-                other => return Err(err!(Config, "unknown capability {other:?}")),
+                _ => {}
             }
         }
         Ok(c)
@@ -85,13 +94,38 @@ pub struct Endpoint {
     pub rps_cap: u32,
     pub daily_budget: Option<u64>,
     pub monthly_budget: Option<u64>,
+    /// A self-declared community node from the registry (never user
+    /// configured): excluded from the safety route unless opted in, and never
+    /// granted `quorum`, `gpa` or `private`.
+    pub registry: bool,
+}
+
+impl Endpoint {
+    /// A user-configured endpoint with no budgets.
+    pub fn new(url: &str, operator_id: &str, caps: Caps, rps_cap: u32) -> Self {
+        Endpoint {
+            url: url.into(),
+            wss_url: None,
+            operator_id: operator_id.into(),
+            caps,
+            rps_cap,
+            daily_budget: None,
+            monthly_budget: None,
+            registry: false,
+        }
+    }
 }
 
 /// The request classes the router distinguishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Route {
-    /// `getLatestBlockhash`, `getBlockHeight`, `getAccountInfo`, `sendTransaction`, ...
+    /// `getAccountInfo`, `simulateTransaction`, fee samples, ... (never a safety decision).
     Generic,
+    /// `sendTransaction`, `getLatestBlockhash`, `getBlockHeight`,
+    /// `getSignatureStatuses`: `quorum` endpoints first, then the other
+    /// user-configured endpoints; registry nodes only with the opt-in.
+    Safety,
     /// `getSignaturesForAddress`, `getTransaction` (history scans).
     Bulk,
     /// `getProgramAccounts` (only `gpa` endpoints).
@@ -121,11 +155,21 @@ pub struct RouterConfig {
     /// Time-to-live of the cached rent-exempt minimum (SIMD-0437 changes it per epoch).
     pub rent_ttl_ms: u64,
     pub max_cache_entries: usize,
+    /// Let the safety route fall back to registry community nodes.
+    pub safety_allow_registry: bool,
+    /// Accept loopback, private-network and plain-HTTP endpoint URLs
+    /// (development and devnet only).
+    pub allow_private_urls: bool,
 }
 
 impl Default for RouterConfig {
     fn default() -> Self {
-        RouterConfig { rent_ttl_ms: 600_000, max_cache_entries: 4096 }
+        RouterConfig {
+            rent_ttl_ms: 600_000,
+            max_cache_entries: 4096,
+            safety_allow_registry: false,
+            allow_private_urls: false,
+        }
     }
 }
 
@@ -149,6 +193,8 @@ pub struct Router<T, C> {
     rr: RefCell<u64>,
     next_id: RefCell<u64>,
     cfg: RouterConfig,
+    /// Verified `--final` program pins (`program_id || elf_len || elf_sha256`).
+    verified_pins: RefCell<BTreeSet<Vec<u8>>>,
 }
 
 /// Result of one quorum leg.
@@ -161,6 +207,7 @@ pub struct QuorumLeg {
 
 /// How a subscription is served.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Subscription<S> {
     Ws {
         url: String,
@@ -172,14 +219,24 @@ pub enum Subscription<S> {
     },
 }
 
-fn is_cacheable(method: &str, params: &Value) -> bool {
-    match method {
-        "getTransaction" => {
-            params.get(1).and_then(|o| o.get("commitment")).and_then(Value::as_str) == Some("finalized")
-        }
-        "getMinimumBalanceForRentExemption" | "getGenesisHash" => true,
-        _ => false,
-    }
+/// Answers the generic path may cache. `getTransaction` is cached only by
+/// [`Router::finalized_transaction`] after its signatures verified.
+fn is_cacheable(method: &str, _params: &Value) -> bool {
+    matches!(method, "getMinimumBalanceForRentExemption" | "getGenesisHash")
+}
+
+/// Methods that must use [`Route::Safety`].
+fn is_safety_method(method: &str) -> bool {
+    matches!(method, "sendTransaction" | "getLatestBlockhash" | "getBlockHeight" | "getSignatureStatuses")
+}
+
+/// One endpoint attempt.
+enum Attempt {
+    Ok(Value),
+    /// Transport, HTTP or provider failure: try the next endpoint.
+    Next,
+    /// A deterministic JSON-RPC error.
+    RpcError(Error),
 }
 
 impl<T: HttpTransport, C: Clock> Router<T, C> {
@@ -190,9 +247,17 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         let now = clock.monotonic_ms();
         let eps = endpoints
             .into_iter()
-            .map(|ep| {
+            .map(|mut ep| {
                 if ep.rps_cap == 0 {
                     return Err(err!(Config, "endpoint {} has rps_cap 0", ep.url));
+                }
+                host_key(&ep.url)?;
+                validate_endpoint_url(&ep.url, cfg.allow_private_urls)?;
+                if ep.registry {
+                    // Self-declared tags of community nodes are never trusted.
+                    ep.caps.quorum = false;
+                    ep.caps.gpa = false;
+                    ep.caps.private = false;
                 }
                 Ok(EndpointState {
                     bucket: TokenBucket::for_rps_cap(ep.rps_cap, now),
@@ -212,6 +277,7 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             rr: RefCell::new(0),
             next_id: RefCell::new(1),
             cfg,
+            verified_pins: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -237,13 +303,15 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         let now = self.clock.monotonic_ms();
         let utc = self.clock.device_utc();
         let mut eps = self.eps.borrow_mut();
+        let allow_registry = self.cfg.safety_allow_registry;
         let mut v: Vec<usize> = (0..eps.len())
             .filter(|&i| {
                 let e = &mut eps[i];
                 let cap_ok = match route {
                     Route::Generic | Route::Bulk => true,
-                    Route::Gpa => e.ep.caps.gpa,
-                    Route::Quorum => e.ep.caps.quorum,
+                    Route::Safety => !e.ep.registry || allow_registry,
+                    Route::Gpa => e.ep.caps.gpa && !e.ep.registry,
+                    Route::Quorum => e.ep.caps.quorum && !e.ep.registry,
                 };
                 cap_ok && !e.breaker.is_open(now) && e.budget.has_room(utc)
             })
@@ -252,8 +320,15 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         let n = eps.len().max(1) as u64;
         v.sort_by_key(|&i| {
             let e = &eps[i];
-            let bulk_penalty = matches!(route, Route::Bulk) && !e.ep.caps.bulk;
-            (e.ep.caps.scarcity(), bulk_penalty, (i as u64 + n - rot % n) % n)
+            let r = (i as u64 + n - rot % n) % n;
+            match route {
+                // Trusted first: quorum endpoints, then user endpoints, then (opt-in) registry nodes.
+                Route::Safety => (u8::from(!e.ep.caps.quorum) + 2 * u8::from(e.ep.registry), false, r),
+                _ => {
+                    let bulk_penalty = matches!(route, Route::Bulk) && !e.ep.caps.bulk;
+                    (e.ep.caps.scarcity(), bulk_penalty, r)
+                }
+            }
         });
         v
     }
@@ -269,17 +344,25 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
 
     /// One attempt on endpoint `i`; `Ok(None)` means "try the next endpoint".
     async fn attempt(&self, i: usize, method: &str, params: &Value) -> Result<Option<Value>> {
+        match self.attempt_raw(i, method, params).await {
+            Attempt::Ok(v) => Ok(Some(v)),
+            Attempt::Next => Ok(None),
+            Attempt::RpcError(e) => Err(e),
+        }
+    }
+
+    async fn attempt_raw(&self, i: usize, method: &str, params: &Value) -> Attempt {
         let now = self.clock.monotonic_ms();
         let utc = self.clock.device_utc();
         let url = {
             let mut eps = self.eps.borrow_mut();
             let e = &mut eps[i];
             if !e.breaker.allow(now) || !e.budget.has_room(utc) {
-                return Ok(None);
+                return Attempt::Next;
             }
             if !e.bucket.try_take(now) {
                 self.stats.borrow_mut().rate_limited += 1;
-                return Ok(None);
+                return Attempt::Next;
             }
             e.budget.consume(utc);
             e.calls += 1;
@@ -292,26 +375,26 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         match resp {
             Err(TransportError::Timeout) | Err(TransportError::Connect(_)) | Err(TransportError::Other(_)) => {
                 br.on_failure(now);
-                Ok(None)
+                Attempt::Next
             }
             Ok(r) if r.status == 429 => {
                 br.on_rate_limited(now, r.retry_after_s);
-                Ok(None)
+                Attempt::Next
             }
             Ok(r) if r.status >= 500 || r.status == 408 => {
                 br.on_failure(now);
-                Ok(None)
+                Attempt::Next
             }
             Ok(r) if r.status != 200 => {
                 br.on_failure(now);
-                Ok(None)
+                Attempt::Next
             }
             Ok(r) => {
                 let v: Value = match serde_json::from_slice(&r.body) {
                     Ok(v) => v,
                     Err(_) => {
                         br.on_failure(now);
-                        return Ok(None);
+                        return Attempt::Next;
                     }
                 };
                 if let Some(e) = v.get("error") {
@@ -321,13 +404,13 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                     // -32603 internal error: provider-side, fail over.
                     if matches!(code, -32005 | -32004 | -32007 | -32014 | -32603 | -32429) {
                         br.on_failure(now);
-                        return Ok(None);
+                        return Attempt::Next;
                     }
                     br.on_success();
-                    return Err(err!(Rpc, "{method}: {e}"));
+                    return Attempt::RpcError(err!(Rpc, "{method}: {e}"));
                 }
                 br.on_success();
-                Ok(Some(v.get("result").cloned().unwrap_or(Value::Null)))
+                Attempt::Ok(v.get("result").cloned().unwrap_or(Value::Null))
             }
         }
     }
@@ -337,8 +420,11 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         if route == Route::Quorum {
             return Err(err!(Config, "quorum reads go through quorum_accounts"));
         }
-        if matches!(route, Route::Generic | Route::Bulk) && method == "getProgramAccounts" {
+        if route != Route::Gpa && method == "getProgramAccounts" {
             return Err(err!(Config, "getProgramAccounts must use Route::Gpa"));
+        }
+        if route != Route::Safety && is_safety_method(method) {
+            return Err(err!(Config, "{method} must use Route::Safety"));
         }
         let cacheable = is_cacheable(method, &params);
         let key = alloc::format!("{method}:{params}");
@@ -356,11 +442,23 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             return Err(err!(NoEndpoint, "no eligible endpoint for {method} ({route:?})"));
         }
         *self.rr.borrow_mut() += 1;
+        let mut last_rpc_error = None;
         for (n, i) in cands.into_iter().enumerate() {
             if n > 0 {
                 self.stats.borrow_mut().failovers += 1;
             }
-            if let Some(v) = self.attempt(i, method, &params).await? {
+            let v = match self.attempt_raw(i, method, &params).await {
+                Attempt::Ok(v) => v,
+                Attempt::Next => continue,
+                // The safety route fails over on every JSON-RPC error: one
+                // endpoint must never be able to veto a send or a height read.
+                Attempt::RpcError(e) if route == Route::Safety => {
+                    last_rpc_error = Some(e);
+                    continue;
+                }
+                Attempt::RpcError(e) => return Err(e),
+            };
+            {
                 if cacheable && !v.is_null() {
                     let expires_ms = (method == "getMinimumBalanceForRentExemption")
                         .then(|| self.clock.monotonic_ms() + self.cfg.rent_ttl_ms);
@@ -374,18 +472,76 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                 return Ok(v);
             }
         }
-        Err(err!(NoEndpoint, "every eligible endpoint failed for {method}"))
+        Err(last_rpc_error.unwrap_or_else(|| err!(NoEndpoint, "every eligible endpoint failed for {method}")))
     }
 
-    /// Sends the same request to `>= min_operators` distinct operators of
-    /// `quorum` endpoints, at most one leg per operator. Never cached.
+    /// Sends one request to every eligible endpoint of `route` (in preference
+    /// order) and returns each answer. Used to fan out secret-carrying
+    /// transactions: a single endpoint that drops them cannot stop the swap.
+    pub async fn call_all(&self, route: Route, method: &str, params: Value) -> Vec<(String, Result<Value>)> {
+        let mut out = Vec::new();
+        for i in self.candidates(route) {
+            let url = self.eps.borrow()[i].ep.url.clone();
+            let r = match self.attempt_raw(i, method, &params).await {
+                Attempt::Ok(v) => Ok(v),
+                Attempt::Next => Err(err!(NoEndpoint, "{url} unavailable")),
+                Attempt::RpcError(e) => Err(e),
+            };
+            out.push((url, r));
+        }
+        out
+    }
+
+    /// Inserts a verified immutable answer into the cache.
+    pub(crate) fn cache_put(&self, key: String, value: Value) {
+        let mut c = self.cache.borrow_mut();
+        if c.len() >= self.cfg.max_cache_entries {
+            c.clear();
+        }
+        c.insert(key, CacheEntry { value, expires_ms: None });
+        self.stats.borrow_mut().cache_inserts += 1;
+    }
+
+    pub(crate) fn cache_get(&self, key: &str) -> Option<Value> {
+        let now = self.clock.monotonic_ms();
+        let v = self.cache.borrow().get(key).filter(|c| c.expires_ms.is_none_or(|t| now < t)).map(|c| c.value.clone());
+        if v.is_some() {
+            self.stats.borrow_mut().cache_hits += 1;
+        }
+        v
+    }
+
+    /// Drops a cache entry (a poisoned answer found by an accumulator mismatch).
+    pub fn cache_evict(&self, key: &str) -> bool {
+        self.cache.borrow_mut().remove(key).is_some()
+    }
+
+    /// Sends the same request to every eligible distinct operator of `quorum`
+    /// endpoints, at most one leg per operator **and** per [`host_key`], and
+    /// requires at least `min_operators` answers. Never cached. The caller
+    /// builds its view from the largest agreeing subset of the legs.
     pub async fn quorum_call(&self, method: &str, params: Value, min_operators: usize) -> Result<Vec<QuorumLeg>> {
-        let cands = self.candidates(Route::Quorum);
+        self.quorum_call_route(Route::Quorum, method, params, min_operators).await
+    }
+
+    /// [`Router::quorum_call`] over another route's endpoints (for example
+    /// `getTransaction` from bulk endpoints of distinct operators and hosts).
+    pub async fn quorum_call_route(
+        &self,
+        route: Route,
+        method: &str,
+        params: Value,
+        min_operators: usize,
+    ) -> Result<Vec<QuorumLeg>> {
+        let cands = self.candidates(route);
         let mut by_op: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
         {
             let eps = self.eps.borrow();
             for i in cands {
+                if route != Route::Quorum && eps[i].ep.registry {
+                    continue;
+                }
                 let op = eps[i].ep.operator_id.clone();
                 if !by_op.contains_key(&op) {
                     order.push(op.clone());
@@ -397,14 +553,20 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             return Err(err!(Quorum, "only {} distinct quorum operators are eligible", order.len()));
         }
         let mut legs = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen_ops = BTreeSet::new();
+        let mut seen_hosts = BTreeSet::new();
         for op in order {
             for &i in &by_op[&op] {
+                let url = self.eps.borrow()[i].ep.url.clone();
+                let hk = host_key(&url)?;
+                if seen_hosts.contains(&hk) {
+                    continue;
+                }
                 match self.attempt(i, method, &params).await {
                     Ok(Some(v)) => {
-                        let url = self.eps.borrow()[i].ep.url.clone();
                         legs.push(QuorumLeg { operator_id: op.clone(), url, result: v });
-                        seen.insert(op.clone());
+                        seen_ops.insert(op.clone());
+                        seen_hosts.insert(hk);
                         break;
                     }
                     Ok(None) => continue,
@@ -413,8 +575,8 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
                 }
             }
         }
-        if seen.len() < min_operators {
-            return Err(err!(Quorum, "only {} of {min_operators} required operators answered", seen.len()));
+        if seen_ops.len() < min_operators {
+            return Err(err!(Quorum, "only {} of {min_operators} required operators answered", seen_ops.len()));
         }
         Ok(legs)
     }
@@ -458,17 +620,195 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         self.attempt(i, method, &params).await?.ok_or_else(|| err!(NoEndpoint, "{url} unavailable"))
     }
 
+    pub(crate) fn pin_verified(&self, key: &[u8]) -> bool {
+        self.verified_pins.borrow().contains(key)
+    }
+
+    pub(crate) fn mark_pin_verified(&self, key: Vec<u8>) {
+        self.verified_pins.borrow_mut().insert(key);
+    }
+
     /// Cache entry count (tests).
     pub fn cache_len(&self) -> usize {
         self.cache.borrow().len()
     }
 }
 
-/// Distinct registrable host of a URL (`a.b.example.com` -> `example.com`),
-/// used as a second anti-Sybil key next to `operator_id`.
-pub fn host_key(url: &str) -> String {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    let host = rest.split(['/', ':', '?']).next().unwrap_or("");
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 { host.to_string() } else { labels[labels.len() - 2..].join(".") }
+/// Multi-label public suffixes and shared hosting domains under which every
+/// subdomain belongs to a different owner. The registrable domain is one
+/// label more than the suffix (`a.example.co.uk` -> `example.co.uk`,
+/// `x.workers.dev` -> `x.workers.dev`).
+const SHARED_SUFFIXES: &[&str] = &[
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "ltd.uk",
+    "plc.uk",
+    "me.uk",
+    "net.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "co.nz",
+    "org.nz",
+    "net.nz",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "co.kr",
+    "or.kr",
+    "com.br",
+    "net.br",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "com.hk",
+    "com.sg",
+    "com.tw",
+    "co.in",
+    "net.in",
+    "org.in",
+    "co.za",
+    "com.mx",
+    "com.ar",
+    "com.tr",
+    "co.il",
+    "com.ua",
+    "co.id",
+    "com.my",
+    "com.ph",
+    "com.vn",
+    "com.pl",
+    "com.ru",
+    "eu.org",
+    "workers.dev",
+    "pages.dev",
+    "vercel.app",
+    "netlify.app",
+    "herokuapp.com",
+    "github.io",
+    "gitlab.io",
+    "onrender.com",
+    "fly.dev",
+    "appspot.com",
+    "web.app",
+    "firebaseapp.com",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "r2.dev",
+    "deno.dev",
+    "replit.app",
+    "railway.app",
+    "glitch.me",
+    "ngrok.io",
+    "ngrok-free.app",
+    "trycloudflare.com",
+    "duckdns.org",
+    "no-ip.org",
+    "dynu.net",
+];
+
+/// The anti-Sybil host key of an endpoint URL (`MIRROR_AND_REGISTRY.md`
+/// Section 5.4), used as a second diversity key next to `operator_id`.
+///
+/// - The URL is parsed strictly; userinfo (`user:pass@`) and fragments are
+///   rejected, and only `http`, `https`, `ws` and `wss` are accepted.
+/// - DNS names are lower-cased (IDNA), a trailing dot is removed, and the
+///   registrable domain is kept: the last two labels, or one label more under
+///   a multi-label public suffix or a shared hosting domain.
+/// - A `.onion` host keeps its full name.
+/// - IPv4 literals group by `/24`, IPv6 literals by `/48`.
+pub fn host_key(url: &str) -> Result<String> {
+    let u = url::Url::parse(url).map_err(|e| err!(Config, "endpoint URL {url:?} does not parse: {e}"))?;
+    if !matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
+        return Err(err!(Config, "endpoint URL scheme {} is not allowed", u.scheme()));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(err!(Config, "endpoint URL must not carry userinfo"));
+    }
+    if u.fragment().is_some() {
+        return Err(err!(Config, "endpoint URL must not carry a fragment"));
+    }
+    match u.host() {
+        Some(url::Host::Ipv4(a)) => {
+            let o = a.octets();
+            Ok(alloc::format!("ip4:{}.{}.{}.0/24", o[0], o[1], o[2]))
+        }
+        Some(url::Host::Ipv6(a)) => {
+            let s = a.segments();
+            Ok(alloc::format!("ip6:{:x}:{:x}:{:x}::/48", s[0], s[1], s[2]))
+        }
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            if !d.is_ascii() || d.is_empty() {
+                return Err(err!(Config, "endpoint host {d:?} is not an ASCII DNS name"));
+            }
+            let labels: Vec<&str> = d.split('.').collect();
+            if labels.iter().any(|l| l.is_empty()) {
+                return Err(err!(Config, "endpoint host {d:?} has an empty label"));
+            }
+            if d.ends_with(".onion") || labels.len() <= 2 {
+                return Ok(d);
+            }
+            let last2 = labels[labels.len() - 2..].join(".");
+            let keep = if SHARED_SUFFIXES.contains(&last2.as_str()) { 3 } else { 2 };
+            Ok(labels[labels.len().saturating_sub(keep)..].join("."))
+        }
+        None => Err(err!(Config, "endpoint URL {url:?} has no host")),
+    }
+}
+
+/// `true` for loopback, private (RFC 1918 / RFC 4193), link-local, CGNAT,
+/// unspecified and documentation addresses and for `localhost`.
+fn is_non_public_host(h: &url::Host<&str>) -> bool {
+    match h {
+        url::Host::Ipv4(a) => {
+            let o = a.octets();
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_broadcast()
+                || a.is_documentation()
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || o[0] == 0
+        }
+        url::Host::Ipv6(a) => {
+            let s = a.segments();
+            a.is_loopback()
+                || a.is_unspecified()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || a.to_ipv4_mapped().is_some_and(|v4| is_non_public_host(&url::Host::Ipv4(v4)))
+        }
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") || d.ends_with(".internal")
+        }
+    }
+}
+
+/// Endpoint URL policy for registry mirrors, maker endpoints and router
+/// endpoints: `https://` (or `wss://`) to a public host, or any `.onion`
+/// host over `http(s)`. Loopback, private-network, link-local and plain-HTTP
+/// URLs are refused unless `allow_private` (development, devnet).
+pub fn validate_endpoint_url(url: &str, allow_private: bool) -> Result<()> {
+    host_key(url)?;
+    let u = url::Url::parse(url).map_err(|e| err!(Config, "URL {url:?}: {e}"))?;
+    let host = u.host().ok_or_else(|| err!(Config, "URL {url:?} has no host"))?;
+    let onion =
+        matches!(&host, url::Host::Domain(d) if d.trim_end_matches('.').to_ascii_lowercase().ends_with(".onion"));
+    if allow_private || onion {
+        return Ok(());
+    }
+    if !matches!(u.scheme(), "https" | "wss") {
+        return Err(err!(Config, "URL {url:?} must use https"));
+    }
+    if is_non_public_host(&host) {
+        return Err(err!(Config, "URL {url:?} points to a loopback, private or link-local host"));
+    }
+    Ok(())
 }

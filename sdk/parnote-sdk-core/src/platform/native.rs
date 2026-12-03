@@ -16,15 +16,33 @@ use crate::{
     platform::{Clock, HttpResponse, HttpTransport, TransportError, WalStorage},
 };
 
-/// System wall clock plus `Instant` monotonic clock.
+/// System wall clock plus a monotonic clock that keeps counting while the
+/// device sleeps where the platform exposes one: on Linux and Android the
+/// boot-time clock (`/proc/uptime`, which includes suspend), elsewhere
+/// `Instant` (which may pause during sleep, so the Section 6.4 item 2 timer
+/// then needs awake time). The value never goes backwards.
 #[derive(Debug)]
 pub struct SystemClock {
     origin: Instant,
+    boot_origin_ms: Option<u64>,
+    last: core::cell::Cell<u64>,
+}
+
+fn boottime_ms() -> Option<u64> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return None;
+    }
+    let s = std::fs::read_to_string("/proc/uptime").ok()?;
+    let first = s.split_whitespace().next()?;
+    let (whole, frac) = first.split_once('.').unwrap_or((first, "0"));
+    let ms = whole.parse::<u64>().ok()?.checked_mul(1000)?;
+    let frac_ms = frac.chars().chain(core::iter::repeat('0')).take(3).collect::<String>().parse::<u64>().ok()?;
+    ms.checked_add(frac_ms)
 }
 
 impl Default for SystemClock {
     fn default() -> Self {
-        SystemClock { origin: Instant::now() }
+        SystemClock { origin: Instant::now(), boot_origin_ms: boottime_ms(), last: core::cell::Cell::new(0) }
     }
 }
 
@@ -33,15 +51,35 @@ impl Clock for SystemClock {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
     }
     fn monotonic_ms(&self) -> u64 {
-        self.origin.elapsed().as_millis() as u64
+        let inst = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let boot = self.boot_origin_ms.and_then(|o| boottime_ms().map(|n| n.saturating_sub(o))).unwrap_or(0);
+        let v = inst.max(boot).max(self.last.get());
+        self.last.set(v);
+        v
     }
 }
 
 /// File-backed WAL: `append` writes, `sync` calls `fsync` (`File::sync_all`).
+///
+/// The file is locked exclusively for the life of the value
+/// (`File::try_lock`), so two processes can never drive one swap. The head
+/// commitment lives in `<path>.head`, replaced atomically (write a temporary
+/// file, `fsync`, rename, `fsync` the directory). Exclude both files from
+/// device backups: a restored backup is detected as a rollback and fails
+/// closed, which forces the seed-only recovery rules.
 #[derive(Debug)]
 pub struct FileWal {
     path: PathBuf,
     file: File,
+}
+
+fn fsync_dir(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        File::open(dir).and_then(|d| d.sync_all()).map_err(|e| err!(Wal, "fsync directory: {e}"))?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 impl FileWal {
@@ -54,14 +92,18 @@ impl FileWal {
             .read(true)
             .open(&path)
             .map_err(|e| err!(Wal, "open {}: {e}", path.display()))?;
+        file.try_lock().map_err(|e| err!(Wal, "WAL {} is in use by another process: {e}", path.display()))?;
         if !existed {
             // Make the new directory entry durable too (POSIX); best effort elsewhere.
-            #[cfg(unix)]
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                File::open(dir).and_then(|d| d.sync_all()).map_err(|e| err!(Wal, "fsync directory: {e}"))?;
-            }
+            fsync_dir(&path)?;
         }
         Ok(FileWal { path, file })
+    }
+
+    fn head_path(&self) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(".head");
+        PathBuf::from(p)
     }
 }
 
@@ -82,6 +124,26 @@ impl WalStorage for FileWal {
     fn truncate_to(&mut self, len: usize) -> Result<()> {
         self.file.set_len(len as u64).map_err(|e| err!(Wal, "truncate: {e}"))?;
         self.file.sync_all().map_err(|e| err!(Wal, "fsync: {e}"))
+    }
+    fn supports_head(&self) -> bool {
+        true
+    }
+    fn read_head(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.head_path()) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err!(Wal, "read head: {e}")),
+        }
+    }
+    fn write_head(&mut self, head: &[u8]) -> Result<()> {
+        let hp = self.head_path();
+        let mut tmp = hp.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let mut f = File::create(&tmp).map_err(|e| err!(Wal, "head: {e}"))?;
+        f.write_all(head).and_then(|_| f.sync_all()).map_err(|e| err!(Wal, "head: {e}"))?;
+        std::fs::rename(&tmp, &hp).map_err(|e| err!(Wal, "head rename: {e}"))?;
+        fsync_dir(&hp)
     }
 }
 

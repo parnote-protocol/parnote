@@ -98,3 +98,43 @@ impl rand_core::RngCore for TestRng {
 }
 
 impl rand_core::CryptoRng for TestRng {}
+
+/// An RNG that returns fixed bytes (then zeros): drives `encryption::encrypt`
+/// with a chosen ephemeral key for deterministic vectors, without the
+/// `test-vectors` feature.
+#[derive(Clone, Debug)]
+pub struct FixedRng(pub Vec<u8>);
+
+impl rand_core::RngCore for FixedRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for d in dest.iter_mut() {
+            *d = if self.0.is_empty() { 0 } else { self.0.remove(0) };
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::CryptoRng for FixedRng {}
+
+/// `encryption::encrypt` with a fixed ephemeral secret (vectors only).
+pub fn encrypt_esk(
+    esk: &[u8; 32],
+    view_pub: &[u8; 32],
+    amount: u64,
+    blind: &[u8; 32],
+) -> parnote_sdk_core::Result<[u8; 89]> {
+    parnote_sdk_core::note::encryption::encrypt(&mut FixedRng(esk.to_vec()), view_pub, amount, blind)
+}

@@ -170,7 +170,8 @@ pub fn collect_facts(incoming: &[Value], daemon_txs: &[Value]) -> Result<Vec<Out
                 let extra: Option<Vec<u8>> = dec.get("extra").and_then(Value::as_array).and_then(|a| {
                     a.iter().map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok())).collect::<Option<Vec<u8>>>()
                 });
-                f.extra_ok = extra.is_some_and(|x| parse_tx_extra(&x).is_ok());
+                // Section 10.2 item 6: padding followed by data is flagged, never accepted.
+                f.extra_ok = extra.is_some_and(|x| parse_tx_extra(&x).is_ok_and(|t| !t.padding_followed_by_data));
             }
         }
         out.push(f);
@@ -191,6 +192,16 @@ pub fn verdict(
     if cands.is_empty() {
         return LockVerdict::NotFound;
     }
+    // Several distinct transactions paying the split address is the
+    // signature of a double lock (or of a griefing payment): never confirm.
+    let mut txs: Vec<&str> = cands.iter().map(|f| f.tx_hash.as_str()).collect();
+    txs.sort_unstable();
+    txs.dedup();
+    if bound.is_none() && txs.len() > 1 {
+        return LockVerdict::Rejected {
+            reasons: alloc::vec![alloc::format!("{} distinct transactions pay the split address", txs.len())],
+        };
+    }
     let mut reasons = Vec::new();
     for f in &cands {
         let fl = failures(f, asset, target_amount, min_conf);
@@ -207,4 +218,54 @@ pub fn verdict(
         return LockVerdict::Pending { tx_hash: p.tx_hash.clone(), confirmations: p.daemon_confirmations.unwrap_or(0) };
     }
     LockVerdict::Rejected { reasons }
+}
+
+/// The item 9 input for a mempool entry of the view wallet (`get_transfers`
+/// `"pool"`), checked against the daemon's own copy of the transaction: the
+/// daemon reports it (`in_pool == true` or mined) with
+/// `double_spend_seen == false`, `unlock_time == 0`, a clean `tx_extra`
+/// (padding followed by data rejects), the exact wire asset tag on at least
+/// one output, the wallet entry's exact asset tag, `amount >= target_amount`,
+/// subaddress `(0, 0)`, and exactly one view-wallet entry for this
+/// transaction. A transaction with `unlock_time = u64::MAX` or a malformed
+/// extra can therefore never hold Alice's refund hostage.
+pub fn is_pending_pool_lock(
+    entry: &Value,
+    pool_entries: &[Value],
+    daemon_txs: &[Value],
+    asset: &str,
+    target_amount: u64,
+) -> bool {
+    let Some(txid) = entry.get("txid").and_then(Value::as_str) else { return false };
+    if pool_entries.iter().filter(|p| p.get("txid").and_then(Value::as_str) == Some(txid)).count() != 1 {
+        return false;
+    }
+    if entry.get("asset_type").and_then(Value::as_str) != Some(asset)
+        || entry.get("amount").and_then(Value::as_u64).is_none_or(|a| a < target_amount)
+        || entry.get("subaddr_index").and_then(subaddr) != Some((0, 0))
+        || entry.get("double_spend_seen").and_then(Value::as_bool) != Some(false)
+    {
+        return false;
+    }
+    let Some(d) = daemon_txs.iter().find(|t| t.get("tx_hash").and_then(Value::as_str) == Some(txid)) else {
+        return false;
+    };
+    if d.get("double_spend_seen").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    let Some(js) = d.get("as_json").and_then(Value::as_str) else { return false };
+    let Ok(dec) = serde_json::from_str::<Value>(js) else { return false };
+    if dec.get("unlock_time").and_then(Value::as_u64) != Some(0) {
+        return false;
+    }
+    let extra: Option<Vec<u8>> = dec
+        .get("extra")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok())).collect::<Option<Vec<u8>>>());
+    if !extra.is_some_and(|x| parse_tx_extra(&x).is_ok_and(|t| !t.padding_followed_by_data)) {
+        return false;
+    }
+    dec.get("vout").and_then(Value::as_array).is_some_and(|v| {
+        v.iter().any(|vo| vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset))
+    })
 }

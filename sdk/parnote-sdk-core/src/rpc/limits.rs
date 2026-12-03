@@ -93,6 +93,7 @@ impl Budget {
 
 /// Circuit breaker states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BreakerState {
     Closed { failures: u32 },
     Open { until_ms: u64 },

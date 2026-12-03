@@ -289,6 +289,7 @@ pub fn frozen_alt_addresses(pool: &PoolAccounts, d: &EscrowDeployment) -> Vec<Pu
 
 /// The escrow instruction kinds, for the one-kind-in-flight rule and message inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum EscrowIxKind {
     OpenSwapPublic,
     SetReady,

@@ -8,6 +8,7 @@ use core::fmt;
 /// purpose: callers branch on the class (retry, renegotiate, refuse, abort),
 /// and the `String` carries the human-readable detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// Malformed input bytes, lengths or encodings.
     Encoding(String),

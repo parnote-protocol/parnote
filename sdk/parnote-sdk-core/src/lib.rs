@@ -17,23 +17,25 @@
 //! | :--- | :--- |
 //! | [`crypto`] | `PROTOCOL_POOL.md` 2, 9, 10; `ESCROW_ED25519.md` 4, 9 |
 //! | [`pool`] | `PROTOCOL_POOL.md` 4 to 12; `CPI_INTERFACE.md` |
-//! | [`escrow`] | `ESCROW_ED25519.md` 3, 5, 7, 8, 12 |
+//! | [`adapters`] | per-adapter namespaces (`adapters::escrow_ed25519`) |
+//! | [`escrow`] | `ESCROW_ED25519.md` 3, 5, 7, 8, 12 (re-export) |
 //! | [`note`] | `PROTOCOL_POOL.md` 13, 14; `MIRROR_AND_REGISTRY.md` 7, 9 |
 //! | [`keys`] | `MIRROR_AND_REGISTRY.md` 8 (`ND-24`) |
 //! | [`mirror`] | `MIRROR_AND_REGISTRY.md` 2 to 6 |
 //! | [`rpc`] | `MIRROR_AND_REGISTRY.md` 5; `ESCROW_ED25519.md` 6.4 item 2 |
-//! | [`swap`] | `ESCROW_ED25519.md` 6.4, 10, 11 |
-//! | [`wallet`] | `ESCROW_ED25519.md` 9.5, 10 |
+//! | [`swap`] | `ESCROW_ED25519.md` 6.4, 10, 11 (re-export) |
+//! | [`wal`] | adapter-independent encrypted WAL framing |
+//! | [`wallet`] | `ESCROW_ED25519.md` 9.5, 10 (re-export) |
 //! | [`prover`] | `PROTOCOL_POOL.md` 7, 13 (Gate 1b architecture) |
 
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod adapters;
 pub mod consts;
 pub mod crypto;
 pub mod error;
-pub mod escrow;
 pub mod hex;
 pub mod keys;
 pub mod mirror;
@@ -45,7 +47,7 @@ pub mod pool;
 pub mod prover;
 pub mod rpc;
 pub mod solana;
-pub mod swap;
-pub mod wallet;
+pub mod wal;
 
+pub use adapters::escrow_ed25519::{escrow, swap, wallet};
 pub use error::{Error, Result};

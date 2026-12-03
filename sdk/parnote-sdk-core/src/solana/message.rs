@@ -9,7 +9,7 @@
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
-use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 
 use crate::{
     error::{Result, err},
@@ -252,29 +252,49 @@ impl Message {
         o
     }
 
-    /// Required signers in signature order.
-    pub fn signers(&self) -> &[Pubkey] {
-        &self.static_keys[..self.header.num_required_signatures as usize]
+    /// Solana header invariants: at least one signer, the fee payer is a
+    /// writable signer (`num_readonly_signed < num_required_signatures`), and
+    /// the signer and read-only unsigned groups fit in the static keys.
+    pub fn validate_header(&self) -> Result<()> {
+        validate_header(&self.header, self.static_keys.len())
     }
 
-    /// Every key, static then loaded, with its effective writability.
+    /// Required signers in signature order (empty on a malformed header).
+    pub fn signers(&self) -> &[Pubkey] {
+        let n = (self.header.num_required_signatures as usize).min(self.static_keys.len());
+        &self.static_keys[..n]
+    }
+
+    /// Every key, static then loaded, with its signer and effective
+    /// writability flags. Never panics; a malformed header yields read-only flags.
     pub fn account_keys(&self) -> Vec<(Pubkey, bool, bool)> {
         let h = &self.header;
         let n = self.static_keys.len();
         let nrs = h.num_required_signatures as usize;
-        let mut out = Vec::new();
+        let ws = nrs.saturating_sub(h.num_readonly_signed as usize);
+        let wn = n.saturating_sub(h.num_readonly_unsigned as usize);
+        let mut out = Vec::with_capacity(n + self.loaded_writable.len() + self.loaded_readonly.len());
         for (i, k) in self.static_keys.iter().enumerate() {
             let signer = i < nrs;
-            let writable = if signer {
-                i < nrs - h.num_readonly_signed as usize
-            } else {
-                i < n - h.num_readonly_unsigned as usize
-            };
+            let writable = if signer { i < ws } else { i < wn };
             out.push((*k, signer, writable));
         }
         out.extend(self.loaded_writable.iter().map(|k| (*k, false, true)));
         out.extend(self.loaded_readonly.iter().map(|k| (*k, false, false)));
         out
+    }
+
+    /// Decodes the exact message bytes a counterparty sent (legacy or v0),
+    /// with full header validation, so an integrator inspects and signs the
+    /// received bytes themselves. Loaded addresses of v0 lookups are unknown
+    /// here (empty); co-sign inspection rejects lookups anyway.
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let mut i = 0usize;
+        let m = decode_message_body(b, &mut i)?;
+        if i != b.len() {
+            return Err(err!(Encoding, "trailing bytes after message"));
+        }
+        m.into_message()
     }
 
     /// Writable accounts (input to `getRecentPrioritizationFees`).
@@ -313,7 +333,7 @@ impl Transaction {
         Ok(())
     }
 
-    /// Inserts an externally produced signature after verifying it.
+    /// Inserts an externally produced signature after verifying it strictly.
     pub fn attach_signature(&mut self, signer: &Pubkey, sig: [u8; 64]) -> Result<()> {
         let pos = self
             .message
@@ -321,20 +341,36 @@ impl Transaction {
             .iter()
             .position(|s| s == signer)
             .ok_or_else(|| err!(Refused, "{signer} is not a required signer"))?;
-        let vk = VerifyingKey::from_bytes(&signer.0).map_err(|e| err!(Crypto, "signer key: {e}"))?;
-        vk.verify(&self.message.serialize(), &ed25519_dalek::Signature::from_bytes(&sig))
-            .map_err(|_| err!(Crypto, "external signature does not verify"))?;
+        if !verify_strict(signer, &self.message.serialize(), &sig) {
+            return Err(err!(Crypto, "external signature does not verify"));
+        }
         self.signatures[pos] = sig;
         Ok(())
     }
 
     pub fn is_fully_signed(&self) -> bool {
         let msg = self.message.serialize();
-        self.message.signers().iter().zip(&self.signatures).all(|(k, s)| {
-            VerifyingKey::from_bytes(&k.0)
-                .map(|vk| vk.verify(&msg, &ed25519_dalek::Signature::from_bytes(s)).is_ok())
-                .unwrap_or(false)
-        })
+        self.message.signers().len() == self.signatures.len()
+            && self.message.signers().iter().zip(&self.signatures).all(|(k, s)| verify_strict(k, &msg, s))
+    }
+
+    /// Decodes a legacy or v0 wire transaction into an inspectable
+    /// [`Transaction`] (header validated, every signature slot kept as sent).
+    pub fn decode(wire: &[u8]) -> Result<Self> {
+        let d = decode_transaction(wire)?;
+        if d.version == TxVersion::V1 {
+            return Err(err!(Encoding, "a v1 transaction has no legacy/v0 Message form"));
+        }
+        let message = Message {
+            header: d.header,
+            static_keys: d.static_keys,
+            recent_blockhash: d.recent_blockhash,
+            instructions: d.instructions,
+            lookups: d.versioned.then_some(d.lookups),
+            loaded_writable: Vec::new(),
+            loaded_readonly: Vec::new(),
+        };
+        Ok(Transaction { signatures: d.signatures, message })
     }
 
     /// Wire bytes.
@@ -348,21 +384,49 @@ impl Transaction {
         o
     }
 
-    /// The transaction ID (first signature).
+    /// The transaction ID (first signature; zero when there is none).
     pub fn signature(&self) -> [u8; 64] {
-        self.signatures[0]
+        self.signatures.first().copied().unwrap_or([0u8; 64])
     }
+}
+
+/// Strict Ed25519 verification: the key must not be a weak (small-order)
+/// point and `verify_strict` rejects malleable and small-order components.
+pub fn verify_strict(key: &Pubkey, msg: &[u8], sig: &[u8; 64]) -> bool {
+    match VerifyingKey::from_bytes(&key.0) {
+        Ok(vk) if !vk.is_weak() => vk.verify_strict(msg, &ed25519_dalek::Signature::from_bytes(sig)).is_ok(),
+        _ => false,
+    }
+}
+
+fn validate_header(h: &Header, n_static: usize) -> Result<()> {
+    if h.num_required_signatures == 0 {
+        return Err(err!(Encoding, "message header requires at least one signature"));
+    }
+    if h.num_readonly_signed >= h.num_required_signatures {
+        return Err(err!(Encoding, "the fee payer must be a writable signer"));
+    }
+    if h.num_required_signatures as usize + h.num_readonly_unsigned as usize > n_static {
+        return Err(err!(Encoding, "message header counts exceed the static keys"));
+    }
+    Ok(())
 }
 
 /// Packet limit of a Tx v0 / legacy transaction.
 pub const PACKET_LIMIT: usize = 1_232;
 
-/// Reads a `compact-u16`.
+/// Largest v1 transaction (SIMD-0296).
+pub const PACKET_LIMIT_V1: usize = 4_096;
+
+/// Reads a canonical `compact-u16` (at most 3 bytes, value `<= u16::MAX`).
 fn read_shortvec(b: &[u8], i: &mut usize) -> Result<usize> {
     let mut n = 0usize;
     for k in 0..3 {
         let c = *b.get(*i).ok_or_else(|| err!(Encoding, "shortvec truncated"))?;
         *i += 1;
+        if k == 2 && c > 0x03 {
+            return Err(err!(Encoding, "shortvec exceeds u16::MAX"));
+        }
         n |= ((c & 0x7f) as usize) << (7 * k);
         if c & 0x80 == 0 {
             if k > 0 && c == 0 {
@@ -381,6 +445,43 @@ fn take<'a>(b: &'a [u8], i: &mut usize, n: usize) -> Result<&'a [u8]> {
     Ok(s)
 }
 
+/// A count read from untrusted input, checked against the bytes left for
+/// `elem` bytes per element before anything is allocated.
+fn bounded(b: &[u8], i: usize, n: usize, elem: usize) -> Result<usize> {
+    let need = n.checked_mul(elem).ok_or_else(|| err!(Encoding, "length overflow"))?;
+    if need > b.len().saturating_sub(i) {
+        return Err(err!(Encoding, "count {n} exceeds the remaining input"));
+    }
+    Ok(n)
+}
+
+/// Wire format version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TxVersion {
+    Legacy,
+    V0,
+    /// SIMD-0385 (version byte `0x81` at offset 0, signatures at the tail).
+    V1,
+}
+
+/// The v1 message config (SIMD-0385): only the fields the mask marks present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V1Config {
+    pub mask: u32,
+    /// Total priority fee in lamports (mask bits 0 and 1).
+    pub priority_fee_lamports: Option<u64>,
+    /// Mask bit 2.
+    pub compute_unit_limit: Option<u32>,
+    /// Mask bit 3.
+    pub loaded_accounts_data_size_limit: Option<u32>,
+    /// Mask bit 4.
+    pub heap_size: Option<u32>,
+}
+
+/// Mask bits this decoder understands; any other bit is rejected.
+const V1_KNOWN_MASK: u32 = 0b1_1111;
+
 /// A decoded transaction: signatures, static keys, instructions and table lookups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedTransaction {
@@ -389,60 +490,218 @@ pub struct DecodedTransaction {
     pub static_keys: Vec<Pubkey>,
     pub recent_blockhash: [u8; 32],
     pub instructions: Vec<CompiledInstruction>,
+    /// v0 only (legacy and v1 carry no lookups).
     pub lookups: Vec<TableLookup>,
+    /// `true` for v0 and v1.
     pub versioned: bool,
+    pub version: TxVersion,
+    pub v1_config: Option<V1Config>,
+    /// The exact bytes the signatures cover.
+    pub message_bytes: Vec<u8>,
 }
 
-/// Bounds-checked decoder of a legacy or v0 wire transaction.
+impl DecodedTransaction {
+    /// `true` when every signature verifies strictly against its signer.
+    pub fn signatures_verify(&self) -> bool {
+        self.signatures.len() == self.header.num_required_signatures as usize
+            && self.static_keys.len() >= self.signatures.len()
+            && self.signatures.iter().zip(&self.static_keys).all(|(s, k)| verify_strict(k, &self.message_bytes, s))
+    }
+}
+
+/// A legacy / v0 message body as read from the wire.
+struct Body {
+    header: Header,
+    static_keys: Vec<Pubkey>,
+    recent_blockhash: [u8; 32],
+    instructions: Vec<CompiledInstruction>,
+    lookups: Option<Vec<TableLookup>>,
+}
+
+impl Body {
+    fn into_message(self) -> Result<Message> {
+        validate_header(&self.header, self.static_keys.len())?;
+        Ok(Message {
+            header: self.header,
+            static_keys: self.static_keys,
+            recent_blockhash: self.recent_blockhash,
+            instructions: self.instructions,
+            lookups: self.lookups,
+            loaded_writable: Vec::new(),
+            loaded_readonly: Vec::new(),
+        })
+    }
+}
+
+fn decode_message_body(b: &[u8], i: &mut usize) -> Result<Body> {
+    let first = *b.get(*i).ok_or_else(|| err!(Encoding, "empty message"))?;
+    let versioned = first & 0x80 != 0;
+    if versioned {
+        if first != 0x80 {
+            return Err(err!(Encoding, "unsupported message version {}", first & 0x7f));
+        }
+        *i += 1;
+    }
+    let h = take(b, i, 3)?;
+    let header = Header { num_required_signatures: h[0], num_readonly_signed: h[1], num_readonly_unsigned: h[2] };
+    let nk = read_shortvec(b, i)?;
+    let nk = bounded(b, *i, nk, 32)?;
+    let mut static_keys = Vec::with_capacity(nk);
+    for _ in 0..nk {
+        static_keys.push(Pubkey(take(b, i, 32)?.try_into().expect("32")));
+    }
+    let recent_blockhash = take(b, i, 32)?.try_into().expect("32");
+    let ni = read_shortvec(b, i)?;
+    let ni = bounded(b, *i, ni, 3)?;
+    let mut instructions = Vec::with_capacity(ni);
+    for _ in 0..ni {
+        let program_id_index = take(b, i, 1)?[0];
+        let na = read_shortvec(b, i)?;
+        let accounts = take(b, i, na)?.to_vec();
+        let nd = read_shortvec(b, i)?;
+        let data = take(b, i, nd)?.to_vec();
+        instructions.push(CompiledInstruction { program_id_index, accounts, data });
+    }
+    let lookups = if versioned {
+        let nl = read_shortvec(b, i)?;
+        let nl = bounded(b, *i, nl, 34)?;
+        let mut v = Vec::with_capacity(nl);
+        for _ in 0..nl {
+            let table = Pubkey(take(b, i, 32)?.try_into().expect("32"));
+            let nw = read_shortvec(b, i)?;
+            let writable = take(b, i, nw)?.to_vec();
+            let nr = read_shortvec(b, i)?;
+            let readonly = take(b, i, nr)?.to_vec();
+            v.push(TableLookup { table, writable, readonly });
+        }
+        Some(v)
+    } else {
+        None
+    };
+    Ok(Body { header, static_keys, recent_blockhash, instructions, lookups })
+}
+
+/// Bounds-checked decoder of a legacy, v0 or v1 wire transaction. Every
+/// count is checked against the remaining input before allocation, shortvecs
+/// are canonical `compact-u16`, and the Solana header invariants hold.
 pub fn decode_transaction(b: &[u8]) -> Result<DecodedTransaction> {
+    if b.first() == Some(&0x81) {
+        return decode_v1(b);
+    }
     let mut i = 0usize;
     let ns = read_shortvec(b, &mut i)?;
+    let ns = bounded(b, i, ns, 64)?;
     let mut signatures = Vec::with_capacity(ns);
     for _ in 0..ns {
         signatures.push(take(b, &mut i, 64)?.try_into().expect("64"));
     }
-    let versioned = *b.get(i).ok_or_else(|| err!(Encoding, "empty message"))? & 0x80 != 0;
-    if versioned {
-        if b[i] != 0x80 {
-            return Err(err!(Encoding, "unsupported message version {}", b[i] & 0x7f));
-        }
-        i += 1;
-    }
-    let h = take(b, &mut i, 3)?;
-    let header = Header { num_required_signatures: h[0], num_readonly_signed: h[1], num_readonly_unsigned: h[2] };
-    let nk = read_shortvec(b, &mut i)?;
-    let mut static_keys = Vec::with_capacity(nk);
-    for _ in 0..nk {
-        static_keys.push(Pubkey(take(b, &mut i, 32)?.try_into().expect("32")));
-    }
-    let recent_blockhash = take(b, &mut i, 32)?.try_into().expect("32");
-    let ni = read_shortvec(b, &mut i)?;
-    let mut instructions = Vec::with_capacity(ni);
-    for _ in 0..ni {
-        let program_id_index = take(b, &mut i, 1)?[0];
-        let na = read_shortvec(b, &mut i)?;
-        let accounts = take(b, &mut i, na)?.to_vec();
-        let nd = read_shortvec(b, &mut i)?;
-        let data = take(b, &mut i, nd)?.to_vec();
-        instructions.push(CompiledInstruction { program_id_index, accounts, data });
-    }
-    let mut lookups = Vec::new();
-    if versioned {
-        let nl = read_shortvec(b, &mut i)?;
-        for _ in 0..nl {
-            let table = Pubkey(take(b, &mut i, 32)?.try_into().expect("32"));
-            let nw = read_shortvec(b, &mut i)?;
-            let writable = take(b, &mut i, nw)?.to_vec();
-            let nr = read_shortvec(b, &mut i)?;
-            let readonly = take(b, &mut i, nr)?.to_vec();
-            lookups.push(TableLookup { table, writable, readonly });
-        }
-    }
+    let msg_start = i;
+    let body = decode_message_body(b, &mut i)?;
     if i != b.len() {
         return Err(err!(Encoding, "trailing bytes after transaction"));
     }
-    if signatures.len() != header.num_required_signatures as usize {
+    validate_header(&body.header, body.static_keys.len())?;
+    if signatures.len() != body.header.num_required_signatures as usize {
         return Err(err!(Encoding, "signature count does not match the header"));
     }
-    Ok(DecodedTransaction { signatures, header, static_keys, recent_blockhash, instructions, lookups, versioned })
+    let versioned = body.lookups.is_some();
+    Ok(DecodedTransaction {
+        signatures,
+        header: body.header,
+        static_keys: body.static_keys,
+        recent_blockhash: body.recent_blockhash,
+        instructions: body.instructions,
+        lookups: body.lookups.unwrap_or_default(),
+        versioned,
+        version: if versioned { TxVersion::V0 } else { TxVersion::Legacy },
+        v1_config: None,
+        message_bytes: b[msg_start..].to_vec(),
+    })
+}
+
+/// SIMD-0385 v1:
+///
+/// ```text
+/// 0x81 | header[3] | config_mask u32_le | lifetime[32] | n_ix u8 | n_keys u8
+///      | keys[n_keys * 32] | config values (u32_le per set mask bit)
+///      | ix headers (program u8, n_accounts u8, data_len u16_le) * n_ix
+///      | ix payloads (accounts, data) * n_ix | signatures[n_sig * 64]
+/// ```
+///
+/// No lookup tables; duplicate keys are rejected; the priority fee occupies
+/// mask bits 0 and 1 together (a `u64`).
+fn decode_v1(b: &[u8]) -> Result<DecodedTransaction> {
+    if b.len() > PACKET_LIMIT_V1 {
+        return Err(err!(Encoding, "v1 transaction above 4,096 bytes"));
+    }
+    let mut i = 1usize;
+    let h = take(b, &mut i, 3)?;
+    let header = Header { num_required_signatures: h[0], num_readonly_signed: h[1], num_readonly_unsigned: h[2] };
+    let mask = u32::from_le_bytes(take(b, &mut i, 4)?.try_into().expect("4"));
+    if mask & !V1_KNOWN_MASK != 0 {
+        return Err(err!(Encoding, "unknown v1 config mask bits {mask:#x}"));
+    }
+    if (mask & 0b01 != 0) != (mask & 0b10 != 0) {
+        return Err(err!(Encoding, "v1 priority fee needs both mask bits 0 and 1"));
+    }
+    let recent_blockhash: [u8; 32] = take(b, &mut i, 32)?.try_into().expect("32");
+    let ni = take(b, &mut i, 1)?[0] as usize;
+    let nk = take(b, &mut i, 1)?[0] as usize;
+    let mut static_keys: Vec<Pubkey> = Vec::with_capacity(bounded(b, i, nk, 32)?);
+    for _ in 0..nk {
+        let k = Pubkey(take(b, &mut i, 32)?.try_into().expect("32"));
+        if static_keys.contains(&k) {
+            return Err(err!(Encoding, "duplicate account key in a v1 transaction"));
+        }
+        static_keys.push(k);
+    }
+    let mut cfg = V1Config { mask, ..Default::default() };
+    let word = |i: &mut usize| -> Result<u32> { Ok(u32::from_le_bytes(take(b, i, 4)?.try_into().expect("4"))) };
+    if mask & 0b11 != 0 {
+        let lo = word(&mut i)? as u64;
+        let hi = word(&mut i)? as u64;
+        cfg.priority_fee_lamports = Some(lo | (hi << 32));
+    }
+    if mask & 0b100 != 0 {
+        cfg.compute_unit_limit = Some(word(&mut i)?);
+    }
+    if mask & 0b1000 != 0 {
+        cfg.loaded_accounts_data_size_limit = Some(word(&mut i)?);
+    }
+    if mask & 0b1_0000 != 0 {
+        cfg.heap_size = Some(word(&mut i)?);
+    }
+    let mut heads = Vec::with_capacity(bounded(b, i, ni, 4)?);
+    for _ in 0..ni {
+        let hd = take(b, &mut i, 4)?;
+        heads.push((hd[0], hd[1] as usize, u16::from_le_bytes([hd[2], hd[3]]) as usize));
+    }
+    let mut instructions = Vec::with_capacity(ni);
+    for (program_id_index, na, nd) in heads {
+        let accounts = take(b, &mut i, na)?.to_vec();
+        let data = take(b, &mut i, nd)?.to_vec();
+        instructions.push(CompiledInstruction { program_id_index, accounts, data });
+    }
+    let msg_end = i;
+    validate_header(&header, static_keys.len())?;
+    let ns = header.num_required_signatures as usize;
+    let mut signatures = Vec::with_capacity(bounded(b, i, ns, 64)?);
+    for _ in 0..ns {
+        signatures.push(take(b, &mut i, 64)?.try_into().expect("64"));
+    }
+    if i != b.len() {
+        return Err(err!(Encoding, "trailing bytes after v1 transaction"));
+    }
+    Ok(DecodedTransaction {
+        signatures,
+        header,
+        static_keys,
+        recent_blockhash,
+        instructions,
+        lookups: Vec::new(),
+        versioned: true,
+        version: TxVersion::V1,
+        v1_config: Some(cfg),
+        message_bytes: b[..msg_end].to_vec(),
+    })
 }

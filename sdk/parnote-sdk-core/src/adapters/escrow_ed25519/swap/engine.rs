@@ -1,0 +1,1614 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The swap engine: a sans-I/O decision function over the WAL-backed swap
+//! state, implementing `ESCROW_ED25519.md` Section 6.4.
+//!
+//! The driver loop is: observe (the `>= 2`-operator quorum height, then the
+//! quorum escrow view at a context slot at or after the height read, landed
+//! signatures, target-chain facts) -> [`SwapSession::decide`] ->
+//! [`SwapSession::prepare`] (WAL writes happen here: `SECRET_BROADCAST`,
+//! `INTENT_TARGET_LOCK`) -> sign -> [`SwapSession::mark_signed`] (the in-flight
+//! record, with the signed wire bytes) -> send to every reachable endpoint.
+//!
+//! - `prepare` only accepts the action the immediately preceding `decide`
+//!   returned (a single-use decision token): every Section 6.4 timing check
+//!   lives in `decide`, and a caller cannot obtain a secret-carrying
+//!   instruction outside it.
+//! - Once `SECRET_BROADCAST(kind)` is durable, same-kind retries are never
+//!   gated on the in-flight state or on a single endpoint's view: `decide`
+//!   returns [`Action::Rebroadcast`] (the identical signed bytes, to every
+//!   endpoint) between re-signs, and a fresh fee-escalated re-sign every
+//!   [`SECRET_RESIGN_INTERVAL_MS`] on the monotonic clock, until a quorum
+//!   terminal view or the deadline (`tcd` / `t2`).
+//! - A transaction of a different kind blocks (the `set_ready` / `refund`
+//!   exclusion) until it landed or expired, where expiry needs the quorum
+//!   height above its `lastValidBlockHeight` and an escrow view at a context
+//!   slot at or after that height read (causal barrier).
+
+use alloc::{string::String, vec::Vec};
+
+use curve25519_dalek::scalar::Scalar;
+use rand_core::{CryptoRng, RngCore};
+
+use crate::{
+    adapters::escrow_ed25519::enabled_asset,
+    consts::*,
+    crypto::ed25519::{SwapRole, SwapScalars, scalar_matches, split_sum, view_key},
+    error::{Result, err},
+    escrow::{
+        Status, SwapAddresses, SwapTerms, T0Profile,
+        ix::{self as eix, EscrowDeployment, EscrowIxKind},
+        state::{EscrowFull, EscrowState},
+    },
+    hex,
+    keys::SwapSeed,
+    platform::WalStorage,
+    solana::{
+        compute_budget::{DEADLINE_IX_CU_LIMIT, PriorityFeePolicy},
+        message::{Instruction, Message, decode_transaction},
+        pubkey::Pubkey,
+    },
+    swap::{
+        rules::{self, Clocks, CosignContext},
+        wal::{Role, SecretKind, SwapWal, UserConfirmation, WalRecord},
+    },
+    wallet::{LockCheckRequest, LockVerdict, SplitAddress, SweepRequest},
+};
+
+pub use crate::wallet::OwnOutgoing;
+
+/// Re-sign cadence of a secret-carrying transaction once
+/// `SECRET_BROADCAST(kind)` is durable (monotonic clock).
+pub const SECRET_RESIGN_INTERVAL_MS: u64 = 25_000;
+/// Target-chain blocks a lock must stay absent (view wallet and chain) before
+/// a terminal swap records `LockAbsent` without the sending wallet's history.
+pub const LOCK_ABSENT_MIN_BLOCKS: u64 = 20;
+
+/// The `>= 2`-operator `"finalized"` escrow view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuorumObs {
+    /// `None` if the account does not exist.
+    pub state: Option<EscrowState>,
+    pub clocks: Clocks,
+    /// Lowest context slot over the agreeing legs.
+    pub min_slot: u64,
+}
+
+/// The `>= 2`-operator `"finalized"` block height (largest agreeing subset of
+/// distinct-operator, distinct-host legs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuorumHeight {
+    /// Lowest block height over the agreeing legs (used for expiry).
+    pub min_block_height: u64,
+    /// Highest block height over the agreeing legs (bounds `lastValidBlockHeight`).
+    pub max_block_height: u64,
+    /// Highest context slot over the agreeing legs (the causal barrier).
+    pub max_slot: u64,
+}
+
+/// Target-chain facts for this swap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetObs {
+    pub tip: u64,
+    pub paused: bool,
+    /// `check_lock_output` verdict for the swap's split address.
+    pub lock: LockVerdict,
+    /// This party's sweep transaction has a confirmed receipt.
+    pub sweep_confirmed: Option<String>,
+}
+
+/// One observation of the world.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Observation {
+    /// `None` when fewer than two operators agree (or their clocks spread too far).
+    pub quorum: Option<QuorumObs>,
+    /// The quorum finalized block height, read **before** `quorum`.
+    pub quorum_height: Option<QuorumHeight>,
+    /// Signatures `>= 2` distinct operators report in finalized blocks.
+    pub landed: Vec<[u8; 64]>,
+    pub device_utc: i64,
+    pub monotonic_ms: u64,
+    /// `None` when the target-chain view is unavailable (fails closed).
+    pub target: Option<TargetObs>,
+}
+
+/// Final outcome for this party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// Alice swept the target-chain output after `Claimed`.
+    AliceGotTarget,
+    /// Alice recovered her `SOL` (`Refunded` / `Cancelled`, settled).
+    AliceGotSol,
+    /// Bob received the `SOL` (`Claimed` / `Punished`, settled).
+    BobGotSol,
+    /// Bob swept his lock back after `Refunded`.
+    BobSweptBack,
+    /// Bob never locked; nothing at stake on the target chain.
+    BobNeverLocked,
+    /// The swap never opened or was never funded.
+    NeverOpened,
+    /// Alice was offline past `t2` and Bob punished (by design).
+    AlicePunished,
+    /// These terms are dead (Gate 2 `A-P2-1`): renegotiate fresh terms and salts.
+    Renegotiate,
+}
+
+/// What the driver should do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Action {
+    Wait(&'static str),
+    /// The user must confirm (item 2 timer rule); sticky until
+    /// [`SwapSession::confirm_user`] records the answer.
+    NeedsUser(&'static str),
+    Escrow(EscrowIxKind),
+    /// Resend these identical signed transactions to every reachable
+    /// endpoint (quorum endpoints first). Never gated on the in-flight state.
+    Rebroadcast {
+        kind: EscrowIxKind,
+        txs: Vec<Vec<u8>>,
+    },
+    /// Bob: build (two-phase) or send the target-chain lock (after `INTENT_TARGET_LOCK`).
+    Lock,
+    /// Bob: relay the persisted, already signed lock transaction.
+    RelayLock,
+    /// Bob: an intent exists without a sent record; look for the lock on the
+    /// target chain and in the sending wallet's own history.
+    ReconcileLock,
+    /// Sweep the target-chain output.
+    Sweep,
+    Done(Outcome),
+}
+
+/// What [`SwapSession::prepare`] returns.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Prepared {
+    /// Escrow instruction(s) to sign with the party's auth key.
+    Escrow {
+        kind: EscrowIxKind,
+        ixs: Vec<Instruction>,
+        /// A fixed compute limit for deadline-bound instructions (no simulation).
+        cu_limit: Option<u32>,
+        /// Priority-fee bounds (deadline-aware for secret and punish retries).
+        fee_policy: PriorityFeePolicy,
+    },
+    /// Lock parameters.
+    Lock {
+        split: SplitAddress,
+        amount: u64,
+    },
+    /// Relay this persisted lock transaction.
+    RelayLock {
+        tx_hash: String,
+        blob: Vec<u8>,
+    },
+    Sweep(SweepRequest),
+}
+
+/// Inputs of [`SwapSession::reconcile_lock`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockReconcile {
+    pub view: LockVerdict,
+    pub own_outgoing: OwnOutgoing,
+    /// Target-chain tip at the time of the check.
+    pub tip: u64,
+}
+
+/// A transaction in flight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlight {
+    pub kind: EscrowIxKind,
+    pub sig: [u8; 64],
+    pub last_valid_block_height: u64,
+    pub wire: Vec<u8>,
+}
+
+/// State folded from the WAL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalState {
+    pub recovered: bool,
+    pub intent_lock: bool,
+    pub lock_built: Option<(String, Vec<u8>)>,
+    pub lock_tx: Option<String>,
+    pub secret: Option<SecretKind>,
+    pub ever_signed: Vec<EscrowIxKind>,
+    pub in_flight: Vec<InFlight>,
+    pub local_aborted: bool,
+    pub terminal: Option<Status>,
+    pub revealed: Option<[u8; 32]>,
+    pub user_confirmed: Vec<UserConfirmation>,
+    pub sweep_not_before: Option<i64>,
+    pub sweep_sent: Vec<String>,
+    pub sweep_tx: Option<String>,
+    pub close_cosigned: bool,
+    pub abandoned: bool,
+    pub lock_absent: bool,
+}
+
+impl WalState {
+    fn apply(&mut self, r: &WalRecord) -> Result<()> {
+        match r {
+            WalRecord::Negotiated { recovered, .. } => self.recovered |= *recovered,
+            WalRecord::Recovered { .. } => self.recovered = true,
+            WalRecord::IntentTargetLock { .. } => self.intent_lock = true,
+            WalRecord::TargetLockBuilt { tx_hash, blob_hex } => {
+                self.lock_built = Some((tx_hash.clone(), hex::decode(blob_hex)?))
+            }
+            WalRecord::TargetLockSent { tx_hash } => self.lock_tx = Some(tx_hash.clone()),
+            WalRecord::LockAbsent => self.lock_absent = true,
+            WalRecord::SecretBroadcast { kind } => {
+                if self.secret.is_some_and(|k| k != *kind) {
+                    return Err(err!(Wal, "two different secrets broadcast"));
+                }
+                self.secret = Some(*kind);
+            }
+            WalRecord::TxSigned { kind, sig_hex, last_valid_block_height, wire_hex } => {
+                self.ever_signed.push(*kind);
+                self.in_flight.push(InFlight {
+                    kind: *kind,
+                    sig: hex::decode_n(sig_hex)?,
+                    last_valid_block_height: *last_valid_block_height,
+                    wire: hex::decode(wire_hex)?,
+                });
+            }
+            WalRecord::TxResolved { sig_hex, .. } => {
+                let s: [u8; 64] = hex::decode_n(sig_hex)?;
+                self.in_flight.retain(|f| f.sig != s);
+            }
+            WalRecord::LocalAborted => self.local_aborted = true,
+            WalRecord::TerminalObserved { status, revealed_hex } => {
+                self.terminal = Some(Status::from_u8(*status)?);
+                if let Some(h) = revealed_hex {
+                    self.revealed = Some(hex::decode_n(h)?);
+                }
+            }
+            WalRecord::RevealedObserved { revealed_hex } => self.revealed = Some(hex::decode_n(revealed_hex)?),
+            WalRecord::UserConfirmed { what } => self.user_confirmed.push(*what),
+            WalRecord::SweepPlanned { not_before_utc } => self.sweep_not_before = Some(*not_before_utc),
+            WalRecord::SweepSent { tx_hashes } => self.sweep_sent = tx_hashes.clone(),
+            WalRecord::SweepConfirmed { tx_hash } => self.sweep_tx = Some(tx_hash.clone()),
+            WalRecord::CloseCosigned => self.close_cosigned = true,
+            WalRecord::Abandoned { .. } => self.abandoned = true,
+        }
+        Ok(())
+    }
+}
+
+/// One swap of this device. Fields are private; read them through the
+/// accessors so the FFI surface stays stable as the engine evolves.
+pub struct SwapSession<W: WalStorage> {
+    wal: SwapWal<W>,
+    st: WalState,
+    role: Role,
+    terms: SwapTerms,
+    /// `true` when `terms` came from the on-chain state alone (the target
+    /// amount and confirmation depth are unknown).
+    partial_terms: bool,
+    addrs: SwapAddresses,
+    deployment: EscrowDeployment,
+    key_index: u32,
+    /// Shielded opening (`CreateSwap` then `FundSwapFromPool`) or public (`OpenSwapPublic`); Alice only.
+    opening: Option<EscrowIxKind>,
+    t0_profile: T0Profile,
+    scalars: SwapScalars,
+    /// Local monotonic timer of the first `Ready` observation in this process.
+    ready_timer_ms: Option<u64>,
+    /// The fresh-timer rule fired in this process (sticky until confirmed).
+    needs_user: bool,
+    /// Target-chain height at which Alice may sign `set_ready` (+1..4 block jitter).
+    ready_after_tip: Option<u64>,
+    jitter_blocks: u64,
+    /// Target-chain tip at the first absent reconciliation in this process.
+    absent_since_tip: Option<u64>,
+    /// The action of the last `decide` and its monotonic time (single use).
+    pending: Option<(Action, u64)>,
+    /// Monotonic time of the last secret-carrying `prepare` in this process.
+    last_secret_prepare_ms: Option<u64>,
+    last_height: Option<QuorumHeight>,
+    last_clocks: Option<Clocks>,
+    destination: String,
+    settle_destination: Pubkey,
+}
+
+impl<W: WalStorage + core::fmt::Debug> core::fmt::Debug for SwapSession<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SwapSession")
+            .field("role", &self.role)
+            .field("state", &hex::encode(&self.addrs.state.0))
+            .field("st", &self.st)
+            .field("recovered", &self.st.recovered)
+            .field("scalars", &"<redacted>")
+            .field("wal", &self.wal)
+            .finish_non_exhaustive()
+    }
+}
+
+fn swap_role(r: Role) -> SwapRole {
+    match r {
+        Role::Alice => SwapRole::Alice,
+        Role::Bob => SwapRole::Bob,
+    }
+}
+
+/// Uniform draw in `lo..=hi` from a CSPRNG (`lo` when the range is empty).
+pub fn uniform<R: RngCore + CryptoRng>(rng: &mut R, lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        return lo;
+    }
+    match (hi - lo).checked_add(1) {
+        Some(span) => lo + rng.next_u64() % span,
+        None => rng.next_u64(),
+    }
+}
+
+/// Parameters shared by every constructor.
+#[derive(Clone, Debug)]
+pub struct SessionParams {
+    pub deployment: EscrowDeployment,
+    /// Target-chain receive address for sweeps.
+    pub destination: String,
+    /// Solana destination for `settle_public`.
+    pub settle_destination: Pubkey,
+    /// The item 10 `t0` profile of this swap (re-checked when Bob locks).
+    pub t0_profile: T0Profile,
+}
+
+/// A co-sign request from the counterparty, with this party's own checks.
+#[derive(Clone, Copy, Debug)]
+pub struct CosignRequest<'a> {
+    pub msg: &'a Message,
+    /// The blockhash this party fetched itself.
+    pub own_blockhash: &'a [u8; 32],
+    /// The `>= 2`-operator clocks (item 2 vetoes (b) and (c)).
+    pub clocks: &'a Clocks,
+    pub device_utc: i64,
+    /// Ceiling on the priority fee the message may carry.
+    pub max_fee_lamports: u64,
+}
+
+impl<W: WalStorage> SwapSession<W> {
+    fn derive_scalars(role: Role, seed: &SwapSeed, terms: &SwapTerms, program: &Pubkey) -> Result<SwapScalars> {
+        let salt = match role {
+            Role::Alice => &terms.alice_salt,
+            Role::Bob => &terms.bob_salt,
+        };
+        let sc = SwapScalars::derive(swap_role(role), &seed.0, &program.0, salt)
+            .ok_or_else(|| err!(Crypto, "zero swap scalar (draw a new salt)"))?;
+        let (own_s, own_u) = match role {
+            Role::Alice => (&terms.S_a, &terms.U_a),
+            Role::Bob => (&terms.S_b, &terms.U_b),
+        };
+        if sc.spend_pub() != *own_s || sc.view_pub() != *own_u {
+            return Err(err!(Refused, "terms do not carry this party's keys"));
+        }
+        Ok(sc)
+    }
+
+    fn negotiated(
+        role: Role,
+        terms: &SwapTerms,
+        key_index: u32,
+        opening: Option<EscrowIxKind>,
+        t0_profile: T0Profile,
+        recovered: bool,
+        terms_hash: Option<[u8; 32]>,
+    ) -> WalRecord {
+        WalRecord::Negotiated {
+            role,
+            terms_hex: hex::encode(&terms.to_bytes()),
+            key_index,
+            opening,
+            t0_profile,
+            recovered,
+            terms_hash_hex: terms_hash.map(|h| hex::encode(&h)),
+        }
+    }
+
+    /// Starts a new swap: writes `Negotiated` (terms were checked by
+    /// [`crate::swap::negotiation`] before this call).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        key_index: u32,
+        opening: Option<EscrowIxKind>,
+        seed: &SwapSeed,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let addrs = terms.addresses(&p.deployment.program_id);
+        let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
+        let (mut wal, existing) = SwapWal::open(storage, wal_key, addrs.terms_hash)?;
+        if !existing.is_empty() {
+            return Err(err!(Wal, "a WAL already exists for these terms"));
+        }
+        if role == Role::Alice
+            && !matches!(opening, Some(EscrowIxKind::OpenSwapPublic) | Some(EscrowIxKind::CreateSwap))
+        {
+            return Err(err!(Config, "Alice opens with OpenSwapPublic or CreateSwap"));
+        }
+        wal.append(&Self::negotiated(role, &terms, key_index, opening, p.t0_profile, false, None), rng)?;
+        Ok(Self::assemble(wal, WalState::default(), role, terms, false, addrs, key_index, opening, scalars, p, rng))
+    }
+
+    /// Resumes from the WAL after a restart. Monotonic timers start fresh;
+    /// the recovered-party rules, the `t0` profile and every durable record
+    /// are restored.
+    pub fn resume<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        swap_id: [u8; 32],
+        seed: &SwapSeed,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let (wal, recs): (SwapWal<W>, Vec<WalRecord>) = SwapWal::open(storage, wal_key, swap_id)?;
+        let first = recs.first().cloned().ok_or_else(|| err!(Wal, "empty WAL"))?;
+        let WalRecord::Negotiated { role, terms_hex, key_index, opening, t0_profile, terms_hash_hex, .. } =
+            first.clone()
+        else {
+            return Err(err!(Wal, "WAL does not start with Negotiated"));
+        };
+        let terms = SwapTerms::from_bytes(&hex::decode(&terms_hex)?)?;
+        let (addrs, partial) = match &terms_hash_hex {
+            Some(h) => (SwapAddresses::from_terms_hash(hex::decode_n(h)?, &p.deployment.program_id), true),
+            None => (terms.addresses(&p.deployment.program_id), false),
+        };
+        if addrs.terms_hash != swap_id {
+            return Err(err!(Wal, "WAL terms do not hash to the swap id"));
+        }
+        let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
+        let mut st = WalState::default();
+        st.apply(&first)?;
+        for r in &recs[1..] {
+            st.apply(r)?;
+        }
+        let mut params = p.clone();
+        params.t0_profile = t0_profile;
+        Ok(Self::assemble(wal, st, role, terms, partial, addrs, key_index, opening, scalars, &params, rng))
+    }
+
+    /// A party restored by seed-only recovery with complete terms (no WAL
+    /// history). A fresh WAL is started whose first record carries the
+    /// `recovered` flag, so the recovered-party rules survive every restart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recovered<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        key_index: u32,
+        seed: &SwapSeed,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let addrs = terms.addresses(&p.deployment.program_id);
+        Self::open_recovered(storage, wal_key, role, terms, false, addrs, key_index, seed, p, rng)
+    }
+
+    /// A party restored from the on-chain 400-byte state alone (`ESCROW_ED25519.md`
+    /// Section 11 step 4). The layout lacks `target_amount` and
+    /// `target_min_conf`; the engine uses the on-chain `terms_hash` and PDAs
+    /// directly and drives the Solana-side transitions (`refund`, `claim`
+    /// after `check_lock_output`, `settle`, `sweep`) without them. Lock checks
+    /// use the most conservative values (any output to the split address
+    /// counts as a visible lock).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recovered_from_state<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        full: &EscrowFull,
+        state_address: &Pubkey,
+        key_index: u32,
+        seed: &SwapSeed,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let addrs = SwapAddresses::from_terms_hash(full.terms_hash, &p.deployment.program_id);
+        if addrs.state != *state_address {
+            return Err(err!(Refused, "state address is not the PDA of the on-chain terms_hash"));
+        }
+        let terms = SwapTerms {
+            asset_chain_tag: full.asset_chain_tag,
+            alice_refund_auth: full.alice_refund_auth,
+            bob_claim_auth: full.bob_claim_auth,
+            S_a: full.S_a,
+            S_b: full.S_b,
+            U_a: full.U_a,
+            U_b: full.U_b,
+            alice_salt: full.alice_salt,
+            bob_salt: full.bob_salt,
+            zeph_height_hint: full.zeph_height_hint,
+            payout_amount: full.payout_amount,
+            claim_stipend: full.claim_stipend,
+            target_amount: 0,
+            t0: full.t0,
+            t_ready_deadline: full.t_ready_deadline,
+            t2: full.t2,
+            claim_window: full.claim_window,
+            target_min_conf: 0,
+        };
+        Self::open_recovered(storage, wal_key, role, terms, true, addrs, key_index, seed, p, rng)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_recovered<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        partial: bool,
+        addrs: SwapAddresses,
+        key_index: u32,
+        seed: &SwapSeed,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
+        let (mut wal, existing) = SwapWal::open(storage, wal_key, addrs.terms_hash)?;
+        let mut st = WalState::default();
+        if existing.is_empty() {
+            let rec = Self::negotiated(
+                role,
+                &terms,
+                key_index,
+                None,
+                p.t0_profile,
+                true,
+                partial.then_some(addrs.terms_hash),
+            );
+            wal.append(&rec, rng)?;
+            st.apply(&rec)?;
+        } else {
+            for r in &existing {
+                st.apply(r)?;
+            }
+            if !st.recovered {
+                let rec = WalRecord::Recovered { reason: "seed-only recovery over an existing WAL".into() };
+                wal.append(&rec, rng)?;
+                st.apply(&rec)?;
+            }
+        }
+        Ok(Self::assemble(wal, st, role, terms, partial, addrs, key_index, None, scalars, p, rng))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble<R: RngCore + CryptoRng>(
+        wal: SwapWal<W>,
+        st: WalState,
+        role: Role,
+        terms: SwapTerms,
+        partial_terms: bool,
+        addrs: SwapAddresses,
+        key_index: u32,
+        opening: Option<EscrowIxKind>,
+        scalars: SwapScalars,
+        p: &SessionParams,
+        rng: &mut R,
+    ) -> Self {
+        SwapSession {
+            wal,
+            st,
+            role,
+            terms,
+            partial_terms,
+            addrs,
+            deployment: p.deployment,
+            key_index,
+            opening,
+            t0_profile: p.t0_profile,
+            scalars,
+            ready_timer_ms: None,
+            needs_user: false,
+            ready_after_tip: None,
+            jitter_blocks: uniform(rng, SET_READY_JITTER_MIN_BLOCKS, SET_READY_JITTER_MAX_BLOCKS),
+            absent_since_tip: None,
+            pending: None,
+            last_secret_prepare_ms: None,
+            last_height: None,
+            last_clocks: None,
+            destination: p.destination.clone(),
+            settle_destination: p.settle_destination,
+        }
+    }
+
+    // ---- accessors -------------------------------------------------------
+
+    pub fn wal(&self) -> &SwapWal<W> {
+        &self.wal
+    }
+
+    pub fn wal_mut(&mut self) -> &mut SwapWal<W> {
+        &mut self.wal
+    }
+
+    /// The state folded from the durable WAL.
+    pub fn wal_state(&self) -> &WalState {
+        &self.st
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn terms(&self) -> &SwapTerms {
+        &self.terms
+    }
+
+    /// `true` when the terms were rebuilt from the on-chain state alone.
+    pub fn has_partial_terms(&self) -> bool {
+        self.partial_terms
+    }
+
+    pub fn addresses(&self) -> &SwapAddresses {
+        &self.addrs
+    }
+
+    pub fn deployment(&self) -> &EscrowDeployment {
+        &self.deployment
+    }
+
+    pub fn key_index(&self) -> u32 {
+        self.key_index
+    }
+
+    pub fn opening(&self) -> Option<EscrowIxKind> {
+        self.opening
+    }
+
+    pub fn t0_profile(&self) -> T0Profile {
+        self.t0_profile
+    }
+
+    /// The recovered-party rules apply (durable).
+    pub fn is_recovered(&self) -> bool {
+        self.st.recovered
+    }
+
+    pub fn destination(&self) -> &str {
+        &self.destination
+    }
+
+    pub fn settle_destination(&self) -> &Pubkey {
+        &self.settle_destination
+    }
+
+    /// The counterparty scalar revealed on chain (durable).
+    pub fn revealed(&self) -> Option<[u8; 32]> {
+        self.st.revealed
+    }
+
+    fn record<R: RngCore + CryptoRng>(&mut self, r: WalRecord, rng: &mut R) -> Result<()> {
+        self.wal.append(&r, rng)?;
+        self.st.apply(&r)
+    }
+
+    /// The auth key this party signs escrow transactions with.
+    pub fn auth(&self) -> Pubkey {
+        match self.role {
+            Role::Alice => self.terms.alice_refund_auth,
+            Role::Bob => self.terms.bob_claim_auth,
+        }
+    }
+
+    fn cp_spend(&self) -> &[u8; 32] {
+        match self.role {
+            Role::Alice => &self.terms.S_b,
+            Role::Bob => &self.terms.S_a,
+        }
+    }
+
+    /// `v`, `S = S_a + S_b` and the split address of this swap.
+    pub fn split(&self) -> Result<(Scalar, SplitAddress)> {
+        let (cp_u, ua, ub) = match self.role {
+            Role::Alice => (&self.terms.U_b, &self.terms.U_a, &self.terms.U_b),
+            Role::Bob => (&self.terms.U_a, &self.terms.U_a, &self.terms.U_b),
+        };
+        let v = view_key(&self.scalars.u, cp_u, ua, ub)?;
+        let s = split_sum(&self.terms.S_a, &self.terms.S_b)?;
+        let asset = enabled_asset(self.terms.asset_chain_tag.as_str())?;
+        Ok((v, SplitAddress::for_prefix(asset.address_prefix, s, &v)?))
+    }
+
+    /// The lock-check request for this swap (both roles). With partial terms
+    /// the amount and depth are unknown: any output counts (`target_amount = 1`,
+    /// `target_min_conf = 1`), the conservative choice for item 9.
+    pub fn lock_check_request(&self, bound: Option<(String, String)>) -> Result<LockCheckRequest> {
+        let (v, split) = self.split()?;
+        Ok(LockCheckRequest {
+            split,
+            view_key: v,
+            asset_type: asset_wire_tag(&self.terms)?,
+            target_amount: self.terms.target_amount.max(1),
+            target_min_conf: self.terms.target_min_conf.max(1),
+            zeph_height_hint: self.terms.zeph_height_hint,
+            bound,
+        })
+    }
+
+    fn in_flight_of(&self, kind: EscrowIxKind) -> bool {
+        self.st.in_flight.iter().any(|f| f.kind == kind)
+    }
+
+    fn other_kind_in_flight(&self, kind: EscrowIxKind) -> bool {
+        self.st.in_flight.iter().any(|f| f.kind != kind)
+    }
+
+    /// The unified "this party may have target-chain funds at stake" rule
+    /// (Section 6.4 item 12(b)), shared by `decide_terminal` and `authorize_close`.
+    fn has_target(&self) -> bool {
+        self.role == Role::Alice
+            || self.st.lock_tx.is_some()
+            || ((self.st.recovered || self.st.intent_lock) && !self.st.lock_absent)
+    }
+
+    /// Resolves in-flight transactions (item 5: only a quorum-reported landing
+    /// or a causally ordered expiry ends it).
+    fn resolve_in_flight<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<()> {
+        let (h, hs) = match obs.quorum_height {
+            Some(h) => (Some(h.min_block_height), Some(h.max_slot)),
+            None => (None, None),
+        };
+        let ss = obs.quorum.as_ref().map(|q| q.min_slot);
+        let resolved: Vec<(String, bool)> = self
+            .st
+            .in_flight
+            .iter()
+            .filter_map(|f| {
+                let landed = obs.landed.contains(&f.sig);
+                (!rules::still_in_flight(h, hs, ss, f.last_valid_block_height, landed))
+                    .then(|| (hex::encode(&f.sig), landed))
+            })
+            .collect();
+        for (sig_hex, landed) in resolved {
+            self.record(WalRecord::TxResolved { sig_hex, landed }, rng)?;
+        }
+        Ok(())
+    }
+
+    /// The decision function. The returned action is the only one the next
+    /// [`SwapSession::prepare`] accepts.
+    pub fn decide<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<Action> {
+        self.pending = None;
+        if let Some(h) = obs.quorum_height {
+            self.last_height = Some(h);
+        }
+        if let Some(q) = obs.quorum.as_ref() {
+            // Kept across quorum outages so the fee escalation never drops.
+            self.last_clocks = Some(q.clocks);
+        }
+        self.resolve_in_flight(obs, rng)?;
+        let a = self.decide_inner(obs, rng)?;
+        if matches!(a, Action::Escrow(_) | Action::Lock | Action::RelayLock | Action::Sweep) {
+            self.pending = Some((a.clone(), obs.monotonic_ms));
+        }
+        Ok(a)
+    }
+
+    fn decide_inner<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<Action> {
+        if self.st.abandoned {
+            return Ok(Action::Done(Outcome::Renegotiate));
+        }
+        let q = obs.quorum.as_ref();
+        if let Some(s) = q.and_then(|q| q.state.as_ref()) {
+            if let EscrowState::Full(f) = s
+                && f.terms_hash != self.addrs.terms_hash
+            {
+                return Err(err!(Refused, "on-chain state does not match the agreed terms"));
+            }
+            self.check_chain_ahead(s, rng)?;
+            let r = s.revealed_scalar();
+            let revealed = (r != [0u8; 32] && scalar_matches(&r, self.cp_spend())).then_some(r);
+            if s.status().is_terminal() && self.st.terminal.is_none() {
+                self.record(
+                    WalRecord::TerminalObserved {
+                        status: s.status() as u8,
+                        revealed_hex: revealed.map(|r| hex::encode(&r)),
+                    },
+                    rng,
+                )?;
+            } else if let Some(r) = revealed
+                && self.st.revealed.is_none()
+            {
+                self.record(WalRecord::RevealedObserved { revealed_hex: hex::encode(&r) }, rng)?;
+            }
+        }
+        if let Some(t) = self.st.terminal {
+            return self.decide_terminal(t, obs, rng);
+        }
+        let Some(q) = q else {
+            // No agreed view: only secret retries may continue (item 5).
+            return Ok(self.retry_without_quorum(obs));
+        };
+        match &q.state {
+            None => Ok(self.decide_absent(q, obs)),
+            Some(EscrowState::Settled(_)) => Ok(Action::Wait("settled layout without terminal record")),
+            Some(EscrowState::Full(f)) => match f.status {
+                Status::Unfunded => Ok(self.decide_unfunded(q)),
+                Status::Open => self.decide_open(q, obs, rng),
+                Status::Ready => self.decide_ready(q, f.t_claim_deadline, obs, rng),
+                _ => Ok(Action::Wait("terminal")),
+            },
+        }
+    }
+
+    /// Chain-ahead reconciliation: an on-chain state this WAL cannot explain
+    /// (a restored backup, a truncated or lost log) switches this party to the
+    /// recovered-party rules, durably.
+    fn check_chain_ahead<R: RngCore + CryptoRng>(&mut self, s: &EscrowState, rng: &mut R) -> Result<()> {
+        if self.st.recovered {
+            return Ok(());
+        }
+        let status = s.status();
+        let signed = |k: EscrowIxKind| self.st.ever_signed.contains(&k);
+        let reason = match self.role {
+            Role::Alice => {
+                let opened = signed(EscrowIxKind::OpenSwapPublic)
+                    || signed(EscrowIxKind::FundSwapFromPool)
+                    || signed(EscrowIxKind::CreateSwap);
+                if matches!(status, Status::Open | Status::Ready) && !opened {
+                    Some("the chain shows an opened swap this WAL never signed")
+                } else if status == Status::Ready && !signed(EscrowIxKind::SetReady) {
+                    Some("the chain is Ready but this WAL never signed set_ready")
+                } else if status == Status::Refunded && self.st.secret != Some(SecretKind::Refund) {
+                    Some("the chain is Refunded without SECRET_BROADCAST(refund) in this WAL")
+                } else {
+                    None
+                }
+            }
+            Role::Bob => {
+                if status == Status::Ready && !self.st.intent_lock && self.st.lock_tx.is_none() {
+                    Some("the chain is Ready but this WAL has no INTENT_TARGET_LOCK")
+                } else if status == Status::Claimed && self.st.secret != Some(SecretKind::Claim) {
+                    Some("the chain is Claimed without SECRET_BROADCAST(claim) in this WAL")
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(reason) = reason {
+            self.record(WalRecord::Recovered { reason: reason.into() }, rng)?;
+        }
+        Ok(())
+    }
+
+    /// The post-`SECRET_BROADCAST` step: a fresh re-sign on the cadence,
+    /// otherwise a rebroadcast of the identical signed bytes.
+    fn secret_step(&self, kind: EscrowIxKind, mono: u64) -> Action {
+        if self.last_secret_prepare_ms.is_none_or(|t| mono.saturating_sub(t) >= SECRET_RESIGN_INTERVAL_MS) {
+            return Action::Escrow(kind);
+        }
+        let txs: Vec<Vec<u8>> =
+            self.st.in_flight.iter().filter(|f| f.kind == kind && !f.wire.is_empty()).map(|f| f.wire.clone()).collect();
+        if txs.is_empty() { Action::Wait("secret retry cadence") } else { Action::Rebroadcast { kind, txs } }
+    }
+
+    fn retry_without_quorum(&self, obs: &Observation) -> Action {
+        match self.st.secret {
+            Some(SecretKind::Refund) => self.secret_step(EscrowIxKind::Refund, obs.monotonic_ms),
+            Some(SecretKind::Claim) => self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms),
+            None => Action::Wait("no >= 2-operator finalized view"),
+        }
+    }
+
+    fn decide_absent(&self, q: &QuorumObs, _obs: &Observation) -> Action {
+        let c = &q.clocks;
+        match self.role {
+            Role::Alice => {
+                let first = self.opening.unwrap_or(EscrowIxKind::OpenSwapPublic);
+                if self.st.recovered || self.st.ever_signed.contains(&first) && self.in_flight_of(first) {
+                    return Action::Wait("opening in flight");
+                }
+                if c.now_hi.saturating_add(SDK_T0_FLOOR) > self.terms.t0 {
+                    return Action::Done(Outcome::NeverOpened);
+                }
+                Action::Escrow(first)
+            }
+            Role::Bob => {
+                if c.now_lo >= self.terms.t0 {
+                    Action::Done(Outcome::NeverOpened)
+                } else {
+                    Action::Wait("waiting for Alice to open")
+                }
+            }
+        }
+    }
+
+    fn decide_unfunded(&self, q: &QuorumObs) -> Action {
+        let c = &q.clocks;
+        match self.role {
+            Role::Alice => {
+                if c.now_lo >= self.terms.t0 {
+                    return Action::Escrow(EscrowIxKind::CloseUnfunded);
+                }
+                if self.st.recovered || self.opening != Some(EscrowIxKind::CreateSwap) {
+                    return Action::Wait("unfunded state not ours to fund");
+                }
+                if self.in_flight_of(EscrowIxKind::FundSwapFromPool) || self.in_flight_of(EscrowIxKind::CreateSwap) {
+                    return Action::Wait("funding in flight");
+                }
+                if c.now_hi > self.terms.t0.saturating_sub(SDK_LOCK_CUTOFF) {
+                    // Bob would not lock any more (item 11); let it lapse and close at t0.
+                    return Action::Wait("too late to fund; close after t0");
+                }
+                Action::Escrow(EscrowIxKind::FundSwapFromPool)
+            }
+            Role::Bob => {
+                if c.now_lo >= self.terms.t0 {
+                    Action::Done(Outcome::NeverOpened)
+                } else {
+                    Action::Wait("never lock on Unfunded")
+                }
+            }
+        }
+    }
+
+    /// Item 9 input. A missing target-chain view counts as "a lock may be
+    /// visible": waiting until `t_ready_deadline` costs nothing, refunding a
+    /// swap whose lock exists costs both assets.
+    fn lock_maybe_visible(obs: &Observation) -> bool {
+        match obs.target.as_ref() {
+            None => true,
+            Some(t) => matches!(t.lock, LockVerdict::Pending { .. } | LockVerdict::Confirmed { .. }),
+        }
+    }
+
+    /// A lock for this swap seen on the target chain.
+    fn observed_lock(obs: &Observation) -> Option<String> {
+        match obs.target.as_ref().map(|t| &t.lock) {
+            Some(LockVerdict::Pending { tx_hash, .. }) | Some(LockVerdict::Confirmed { tx_hash, .. }) => {
+                Some(tx_hash.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Bob with `INTENT_TARGET_LOCK` but no sent record: relay the persisted
+    /// blob, adopt a lock that is visible, or reconcile. Never a second lock.
+    fn intent_without_sent<R: RngCore + CryptoRng>(
+        &mut self,
+        obs: &Observation,
+        rng: &mut R,
+    ) -> Result<Option<Action>> {
+        if !self.st.intent_lock || self.st.lock_tx.is_some() {
+            return Ok(None);
+        }
+        if let Some(h) = Self::observed_lock(obs) {
+            self.record(WalRecord::TargetLockSent { tx_hash: h }, rng)?;
+            return Ok(None);
+        }
+        if self.st.lock_built.is_some() {
+            return Ok(Some(Action::RelayLock));
+        }
+        Ok(Some(Action::ReconcileLock))
+    }
+
+    fn decide_open<R: RngCore + CryptoRng>(&mut self, q: &QuorumObs, obs: &Observation, rng: &mut R) -> Result<Action> {
+        let c = q.clocks;
+        let sane = rules::clock_sane(&c, obs.device_utc);
+        match self.role {
+            Role::Alice => {
+                if self.st.secret == Some(SecretKind::Refund) {
+                    return Ok(self.refund_retry(Some(c.now_lo), obs.monotonic_ms));
+                }
+                if self.in_flight_of(EscrowIxKind::SetReady) {
+                    return Ok(Action::Wait("set_ready in flight"));
+                }
+                let confirmed = matches!(obs.target.as_ref().map(|t| &t.lock), Some(LockVerdict::Confirmed { .. }));
+                if confirmed
+                    && !self.st.recovered
+                    && !self.partial_terms
+                    && rules::set_ready_window_open(&c, self.terms.t_ready_deadline)
+                {
+                    let tip = obs.target.as_ref().map(|t| t.tip).unwrap_or(0);
+                    let target = *self.ready_after_tip.get_or_insert(tip.saturating_add(self.jitter_blocks));
+                    if obs.target.as_ref().is_some_and(|t| t.paused) {
+                        return Ok(Action::Wait("target chain paused"));
+                    }
+                    if tip < target {
+                        return Ok(Action::Wait("set_ready block jitter"));
+                    }
+                    if !sane {
+                        return Ok(Action::Wait("clock veto on set_ready"));
+                    }
+                    if self.other_kind_in_flight(EscrowIxKind::SetReady) {
+                        return Ok(Action::Wait("another escrow transaction in flight"));
+                    }
+                    return Ok(Action::Escrow(EscrowIxKind::SetReady));
+                }
+                let visible = Self::lock_maybe_visible(obs);
+                if rules::initial_refund_from_open_allowed(
+                    &c,
+                    self.terms.t0,
+                    self.terms.t_ready_deadline,
+                    self.terms.t2,
+                    visible,
+                ) {
+                    if !sane {
+                        return Ok(Action::Wait("clock veto on initial refund"));
+                    }
+                    if self.other_kind_in_flight(EscrowIxKind::Refund) {
+                        return Ok(Action::Wait("another escrow transaction in flight"));
+                    }
+                    return Ok(Action::Escrow(EscrowIxKind::Refund));
+                }
+                if obs.target.is_none() && c.now_lo <= self.terms.t_ready_deadline {
+                    return Ok(Action::Wait("target chain view unavailable before t_ready_deadline"));
+                }
+                Ok(Action::Wait("waiting for the lock or the refund window"))
+            }
+            Role::Bob => {
+                if c.now_lo >= self.terms.t2 {
+                    return Ok(self.punish_or_wait());
+                }
+                if let Some(a) = self.intent_without_sent(obs, rng)? {
+                    return Ok(a);
+                }
+                if self.st.lock_tx.is_some() || self.st.local_aborted || self.st.recovered || self.st.intent_lock {
+                    return Ok(Action::Wait("waiting for Ready"));
+                }
+                // Items 6 and 10 at lock time: `now_hi <= t0 - 300`, the stored
+                // profile floor `t0 >= now_hi + floor` and `tip - 30 <= zeph_height_hint <= tip`.
+                let floor_ok = self.terms.t0 >= c.now_hi.saturating_add(self.t0_profile.floor_s());
+                let hint_ok = obs.target.as_ref().is_some_and(|t| {
+                    !t.paused
+                        && t.tip.saturating_sub(SDK_HINT_MAX_AGE) <= self.terms.zeph_height_hint
+                        && self.terms.zeph_height_hint <= t.tip
+                });
+                if rules::lock_allowed(&c, self.terms.t0) && floor_ok && hint_ok && sane && !self.partial_terms {
+                    return Ok(Action::Lock);
+                }
+                Ok(Action::Wait("lock window closed; waiting for refund or t2"))
+            }
+        }
+    }
+
+    fn decide_ready<R: RngCore + CryptoRng>(
+        &mut self,
+        q: &QuorumObs,
+        tcd: i64,
+        obs: &Observation,
+        rng: &mut R,
+    ) -> Result<Action> {
+        let c = q.clocks;
+        let sane = rules::clock_sane(&c, obs.device_utc);
+        match self.role {
+            Role::Alice => {
+                if self.st.secret == Some(SecretKind::Refund) {
+                    return Ok(self.refund_retry(Some(c.now_lo), obs.monotonic_ms));
+                }
+                let first = self.ready_timer_ms.is_none();
+                let start = *self.ready_timer_ms.get_or_insert(obs.monotonic_ms);
+                let elapsed = obs.monotonic_ms.saturating_sub(start);
+                if first && rules::fresh_timer_needs_user(&c, self.terms.claim_window, self.terms.t2) {
+                    self.needs_user = true;
+                }
+                let confirmed = self.st.user_confirmed.contains(&UserConfirmation::RefundFromReadyWithoutFullTimer);
+                if self.needs_user && !confirmed {
+                    return Ok(Action::NeedsUser("the fresh refund timer cannot finish before t2 - 900"));
+                }
+                let window = if self.needs_user {
+                    rules::refund_from_ready_window(&c, tcd, self.terms.t2)
+                } else {
+                    rules::initial_refund_from_ready_allowed(&c, tcd, self.terms.t2, self.terms.claim_window, elapsed)
+                };
+                if window {
+                    if !sane {
+                        return Ok(Action::Wait("clock veto on initial refund"));
+                    }
+                    if self.other_kind_in_flight(EscrowIxKind::Refund) {
+                        return Ok(Action::Wait("set_ready still in flight"));
+                    }
+                    return Ok(Action::Escrow(EscrowIxKind::Refund));
+                }
+                Ok(Action::Wait("waiting for claim or the refund window"))
+            }
+            Role::Bob => {
+                if self.st.secret == Some(SecretKind::Claim) {
+                    if rules::claim_retry_allowed(Some(c.now_lo), tcd) {
+                        return Ok(self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms));
+                    }
+                    return Ok(self.punish_or_wait_at(c.now_lo));
+                }
+                if c.now_lo >= self.terms.t2 {
+                    return Ok(self.punish_or_wait());
+                }
+                if let Some(a) = self.intent_without_sent(obs, rng)? {
+                    return Ok(a);
+                }
+                if rules::initial_claim_allowed(&c, tcd) && sane && !self.other_kind_in_flight(EscrowIxKind::Claim) {
+                    if !self.st.recovered && self.st.lock_tx.is_none() {
+                        return Ok(Action::Wait("Bob claims only after his own lock was sent"));
+                    }
+                    if self.st.recovered
+                        && !matches!(obs.target.as_ref().map(|t| &t.lock), Some(LockVerdict::Confirmed { .. }))
+                    {
+                        return Ok(Action::Wait("recovered Bob claims only after check_lock_output on his lock"));
+                    }
+                    return Ok(Action::Escrow(EscrowIxKind::Claim));
+                }
+                Ok(Action::Wait("claim window closed; waiting for refund or t2"))
+            }
+        }
+    }
+
+    fn refund_retry(&self, now_lo: Option<i64>, mono: u64) -> Action {
+        if !rules::refund_retry_allowed(now_lo, self.terms.t2) {
+            return Action::Wait("refund window over");
+        }
+        self.secret_step(EscrowIxKind::Refund, mono)
+    }
+
+    fn punish_or_wait(&self) -> Action {
+        if self.in_flight_of(EscrowIxKind::Punish) {
+            Action::Wait("punish in flight")
+        } else {
+            Action::Escrow(EscrowIxKind::Punish)
+        }
+    }
+
+    fn punish_or_wait_at(&self, now_lo: i64) -> Action {
+        if now_lo >= self.terms.t2 { self.punish_or_wait() } else { Action::Wait("waiting for refund or t2") }
+    }
+
+    fn decide_terminal<R: RngCore + CryptoRng>(&mut self, t: Status, obs: &Observation, rng: &mut R) -> Result<Action> {
+        let state = obs.quorum.as_ref().and_then(|q| q.state.as_ref());
+        let settled = state.map(|s| s.vault_settled());
+        let state_gone = obs.quorum.as_ref().is_some_and(|q| q.state.is_none());
+        let winner_bob = t.bob_wins().ok_or_else(|| err!(Refused, "terminal status without a winner"))?;
+        let i_win = winner_bob == (self.role == Role::Bob);
+        if i_win && !state_gone {
+            match settled {
+                Some(false) => {
+                    if self.in_flight_of(EscrowIxKind::SettlePublic) || self.in_flight_of(EscrowIxKind::SettleToPool) {
+                        return Ok(Action::Wait("settlement in flight"));
+                    }
+                    return Ok(Action::Escrow(EscrowIxKind::SettlePublic));
+                }
+                None => return Ok(Action::Wait("no finalized view of the settlement")),
+                Some(true) => {}
+            }
+        }
+        let sweeper = matches!((self.role, t), (Role::Alice, Status::Claimed) | (Role::Bob, Status::Refunded));
+        if sweeper && self.role == Role::Bob && self.st.intent_lock && self.st.lock_tx.is_none() && !self.st.lock_absent
+        {
+            if let Some(h) = Self::observed_lock(obs) {
+                self.record(WalRecord::TargetLockSent { tx_hash: h }, rng)?;
+            } else {
+                return Ok(Action::ReconcileLock);
+            }
+        }
+        let has_target = self.has_target();
+        if sweeper && has_target {
+            if self.st.revealed.is_none() {
+                return Ok(Action::Wait("revealed scalar not yet observed"));
+            }
+            if let Some(h) = obs.target.as_ref().and_then(|t| t.sweep_confirmed.clone()) {
+                if self.st.sweep_tx.is_none() {
+                    self.record(WalRecord::SweepConfirmed { tx_hash: h }, rng)?;
+                }
+            } else if self.st.sweep_tx.is_none() {
+                if !self.st.sweep_sent.is_empty() {
+                    return Ok(Action::Wait("sweep sent; waiting for a confirmed receipt"));
+                }
+                let nb = match self.st.sweep_not_before {
+                    Some(nb) => nb,
+                    None => {
+                        let j = uniform(rng, SWEEP_JITTER_MIN_S as u64, SWEEP_JITTER_MAX_S as u64) as i64;
+                        let nb = obs.device_utc.saturating_add(j);
+                        self.record(WalRecord::SweepPlanned { not_before_utc: nb }, rng)?;
+                        nb
+                    }
+                };
+                return Ok(if obs.device_utc >= nb { Action::Sweep } else { Action::Wait("sweep jitter") });
+            }
+        }
+        let outcome = match (self.role, t) {
+            (Role::Alice, Status::Claimed) => Outcome::AliceGotTarget,
+            (Role::Alice, Status::Refunded | Status::Cancelled) => Outcome::AliceGotSol,
+            (Role::Alice, Status::Punished) => Outcome::AlicePunished,
+            (Role::Bob, Status::Claimed | Status::Punished) => Outcome::BobGotSol,
+            (Role::Bob, Status::Refunded) if has_target => Outcome::BobSweptBack,
+            (Role::Bob, _) => Outcome::BobNeverLocked,
+            _ => Outcome::NeverOpened,
+        };
+        Ok(Action::Done(outcome))
+    }
+
+    fn secs_left(&self, kind: EscrowIxKind) -> Option<i64> {
+        let c = self.last_clocks?;
+        let deadline = match kind {
+            EscrowIxKind::Refund => self.terms.t2,
+            EscrowIxKind::Claim => self.terms.t_ready_deadline.saturating_add(self.terms.claim_window as i64),
+            _ => return Some(i64::MAX),
+        };
+        Some(deadline.saturating_sub(c.now_hi))
+    }
+
+    /// Performs the WAL writes an action requires and returns what to sign or
+    /// send. Accepts only the action the immediately preceding
+    /// [`SwapSession::decide`] returned, once.
+    pub fn prepare<R: RngCore + CryptoRng>(
+        &mut self,
+        action: &Action,
+        payer: &Pubkey,
+        rng: &mut R,
+    ) -> Result<Prepared> {
+        let mono = match self.pending.take() {
+            Some((a, mono)) if a == *action => mono,
+            _ => return Err(err!(Refused, "prepare accepts only the action the last decide returned, once")),
+        };
+        let d = self.deployment;
+        let (t, a) = (self.terms.clone(), self.addrs);
+        let default = PriorityFeePolicy::default();
+        match action {
+            Action::Escrow(kind) => {
+                let attempt = self.st.ever_signed.iter().filter(|k| *k == kind).count() as u32;
+                let urgent = PriorityFeePolicy::deadline_aware(t.payout_amount, self.secs_left(*kind), attempt);
+                let (ixs, cu_limit, fee_policy) = match kind {
+                    EscrowIxKind::OpenSwapPublic => {
+                        (alloc::vec![eix::open_swap_public(&d, payer, &t, &a)], None, default)
+                    }
+                    EscrowIxKind::CreateSwap => (alloc::vec![eix::create_swap(&d, payer, &t, &a)], None, default),
+                    EscrowIxKind::FundSwapFromPool | EscrowIxKind::SettleToPool => {
+                        return Err(err!(Config, "{kind:?} needs a proof: use the pool flow builders"));
+                    }
+                    EscrowIxKind::CloseUnfunded => (alloc::vec![eix::close_unfunded(&d, &t, &a)], None, default),
+                    EscrowIxKind::SetReady => {
+                        if self.role != Role::Alice
+                            || self.st.recovered
+                            || self.partial_terms
+                            || self.st.secret == Some(SecretKind::Refund)
+                        {
+                            return Err(err!(
+                                Refused,
+                                "set_ready is forbidden after SECRET_BROADCAST(refund) or recovery"
+                            ));
+                        }
+                        if self.in_flight_of(EscrowIxKind::Refund) {
+                            return Err(err!(Refused, "never set_ready and refund in flight together"));
+                        }
+                        (alloc::vec![eix::set_ready(&d, &t, &a)], None, default)
+                    }
+                    EscrowIxKind::Claim => {
+                        if self.role != Role::Bob {
+                            return Err(err!(Refused, "only Bob claims"));
+                        }
+                        if self.st.secret != Some(SecretKind::Claim) {
+                            self.record(WalRecord::SecretBroadcast { kind: SecretKind::Claim }, rng)?;
+                        }
+                        self.last_secret_prepare_ms = Some(mono);
+                        (
+                            alloc::vec![eix::claim(&d, &t, &a, &self.scalars.s.to_bytes())],
+                            Some(DEADLINE_IX_CU_LIMIT),
+                            urgent,
+                        )
+                    }
+                    EscrowIxKind::Refund => {
+                        if self.role != Role::Alice {
+                            return Err(err!(Refused, "only Alice refunds"));
+                        }
+                        if self.in_flight_of(EscrowIxKind::SetReady) {
+                            return Err(err!(Refused, "never set_ready and refund in flight together"));
+                        }
+                        if self.st.secret != Some(SecretKind::Refund) {
+                            self.record(WalRecord::SecretBroadcast { kind: SecretKind::Refund }, rng)?;
+                        }
+                        self.last_secret_prepare_ms = Some(mono);
+                        (
+                            alloc::vec![eix::refund(&d, &t, &a, &self.scalars.s.to_bytes())],
+                            Some(DEADLINE_IX_CU_LIMIT),
+                            urgent,
+                        )
+                    }
+                    EscrowIxKind::Punish => (alloc::vec![eix::punish(&d, &t, &a)], Some(DEADLINE_IX_CU_LIMIT), urgent),
+                    EscrowIxKind::SettlePublic => (
+                        alloc::vec![eix::settle_public(
+                            &d,
+                            &a.state,
+                            &a.vault,
+                            &self.auth(),
+                            &self.settle_destination,
+                            payer
+                        )?],
+                        None,
+                        default,
+                    ),
+                    other => return Err(err!(Refused, "{other:?} is user-initiated (co-sign flows)")),
+                };
+                Ok(Prepared::Escrow { kind: *kind, ixs, cu_limit, fee_policy })
+            }
+            Action::Lock => {
+                if self.role != Role::Bob
+                    || self.st.local_aborted
+                    || self.st.recovered
+                    || self.partial_terms
+                    || self.st.intent_lock
+                {
+                    return Err(err!(Refused, "lock forbidden (role, LOCAL_ABORTED, recovered or an existing intent)"));
+                }
+                let (_, split) = self.split()?;
+                self.record(
+                    WalRecord::IntentTargetLock { address: split.address.clone(), amount: t.target_amount },
+                    rng,
+                )?;
+                Ok(Prepared::Lock { split, amount: t.target_amount })
+            }
+            Action::RelayLock => {
+                let (tx_hash, blob) =
+                    self.st.lock_built.clone().ok_or_else(|| err!(Refused, "no persisted lock transaction"))?;
+                Ok(Prepared::RelayLock { tx_hash, blob })
+            }
+            Action::Sweep => {
+                let r = self.st.revealed.ok_or_else(|| err!(NotYet, "revealed scalar not yet observed"))?;
+                Ok(Prepared::Sweep(self.sweep_request(&r)?))
+            }
+            _ => Err(err!(Refused, "nothing to prepare for {action:?}")),
+        }
+    }
+
+    /// The sweep request once the counterparty's scalar is public on chain.
+    pub fn sweep_request(&self, revealed: &[u8; 32]) -> Result<SweepRequest> {
+        if !scalar_matches(revealed, self.cp_spend()) {
+            return Err(err!(Crypto, "revealed scalar does not match the counterparty spend key"));
+        }
+        let spend = self.scalars.s + Scalar::from_bytes_mod_order(*revealed);
+        let (v, split) = self.split()?;
+        split.check(&v, Some(&spend))?;
+        Ok(SweepRequest {
+            split,
+            spend_key: spend,
+            view_key: v,
+            asset_type: asset_wire_tag(&self.terms)?,
+            restore_height: self.terms.zeph_height_hint.saturating_sub(SDK_HINT_RESCAN_MARGIN),
+            destination: self.destination.clone(),
+        })
+    }
+
+    /// Records a signed transaction (in flight) before it is sent.
+    ///
+    /// - A secret-carrying transaction needs a durable `SECRET_BROADCAST`.
+    /// - `wire` (the signed transaction) must decode and carry `sig` as its
+    ///   first signature; it is kept for rebroadcast. An empty `wire` disables
+    ///   rebroadcast for this attempt.
+    /// - `last_valid_block_height` must be plausible against the last quorum
+    ///   height (`<= max_height + 150 + slack`); a non-secret transaction
+    ///   needs a quorum height at all, so an inflated value can never keep it
+    ///   "in flight" forever.
+    pub fn mark_signed<R: RngCore + CryptoRng>(
+        &mut self,
+        kind: EscrowIxKind,
+        sig: &[u8; 64],
+        last_valid_block_height: u64,
+        wire: &[u8],
+        rng: &mut R,
+    ) -> Result<()> {
+        if kind.carries_secret() {
+            let need = if kind == EscrowIxKind::Claim { SecretKind::Claim } else { SecretKind::Refund };
+            if self.st.secret != Some(need) {
+                return Err(err!(Refused, "secret transaction signed without a durable SECRET_BROADCAST"));
+            }
+        }
+        if !wire.is_empty() {
+            let tx = decode_transaction(wire)?;
+            if tx.signatures.first() != Some(sig) {
+                return Err(err!(Refused, "signed wire bytes do not carry this signature"));
+            }
+        }
+        match self.last_height {
+            Some(h) if !rules::lvbh_plausible(last_valid_block_height, h.max_block_height) => {
+                return Err(err!(
+                    Refused,
+                    "lastValidBlockHeight {last_valid_block_height} is implausible against the quorum height {}",
+                    h.max_block_height
+                ));
+            }
+            None if !kind.carries_secret() => {
+                return Err(err!(NotYet, "no quorum block height to bound lastValidBlockHeight"));
+            }
+            _ => {}
+        }
+        self.record(
+            WalRecord::TxSigned {
+                kind,
+                sig_hex: hex::encode(sig),
+                last_valid_block_height,
+                wire_hex: hex::encode(wire),
+            },
+            rng,
+        )
+    }
+
+    /// Two-phase lock, phase 1: the signed, not yet relayed lock transaction
+    /// is durable before it is relayed.
+    pub fn mark_lock_built<R: RngCore + CryptoRng>(&mut self, tx_hash: &str, blob: &[u8], rng: &mut R) -> Result<()> {
+        if !self.st.intent_lock || self.st.lock_tx.is_some() {
+            return Err(err!(Refused, "lock built without INTENT_TARGET_LOCK or after the lock was sent"));
+        }
+        if let Some((h, _)) = &self.st.lock_built {
+            if h == tx_hash {
+                return Ok(());
+            }
+            return Err(err!(Refused, "a different lock transaction is already persisted"));
+        }
+        self.record(WalRecord::TargetLockBuilt { tx_hash: tx_hash.into(), blob_hex: hex::encode(blob) }, rng)
+    }
+
+    /// Records the lock transaction hash (relayed, or sent in one step).
+    pub fn mark_lock_sent<R: RngCore + CryptoRng>(&mut self, tx_hash: &str, rng: &mut R) -> Result<()> {
+        if !self.st.intent_lock {
+            return Err(err!(Refused, "lock sent without INTENT_TARGET_LOCK"));
+        }
+        if let Some((h, _)) = &self.st.lock_built
+            && h != tx_hash
+        {
+            return Err(err!(Refused, "sent lock differs from the persisted lock transaction"));
+        }
+        if self.st.lock_tx.as_deref() == Some(tx_hash) {
+            return Ok(());
+        }
+        self.record(WalRecord::TargetLockSent { tx_hash: tx_hash.into() }, rng)
+    }
+
+    /// Reconciliation of `INTENT_TARGET_LOCK` without a sent record. A lock
+    /// seen on the target chain or in the sending wallet's own history is
+    /// adopted. Absence never re-enables a new lock: a live swap waits for
+    /// the lock to appear or for expiry; a terminal swap records `LockAbsent`
+    /// only when the sending wallet confirms that no transfer exists, or after
+    /// the absence persisted for [`LOCK_ABSENT_MIN_BLOCKS`] target blocks.
+    pub fn reconcile_lock<R: RngCore + CryptoRng>(&mut self, r: &LockReconcile, rng: &mut R) -> Result<()> {
+        match (&r.view, &r.own_outgoing) {
+            (LockVerdict::Pending { tx_hash, .. } | LockVerdict::Confirmed { tx_hash, .. }, _)
+            | (_, OwnOutgoing::Found { tx_hash }) => self.mark_lock_sent(tx_hash, rng),
+            (LockVerdict::Rejected { .. }, _) => Err(err!(Refused, "an unexpected output pays the split address")),
+            (LockVerdict::NotFound, own) => {
+                let since = *self.absent_since_tip.get_or_insert(r.tip);
+                let persisted = r.tip >= since.saturating_add(LOCK_ABSENT_MIN_BLOCKS);
+                let confirmed_none = *own == OwnOutgoing::NotFound && self.st.lock_built.is_none();
+                if self.st.terminal.is_some() && (confirmed_none || persisted) && !self.st.lock_absent {
+                    self.record(WalRecord::LockAbsent, rng)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Records the user's answer to an [`Action::NeedsUser`] request.
+    pub fn confirm_user<R: RngCore + CryptoRng>(&mut self, what: UserConfirmation, rng: &mut R) -> Result<()> {
+        if self.st.user_confirmed.contains(&what) {
+            return Ok(());
+        }
+        self.record(WalRecord::UserConfirmed { what }, rng)
+    }
+
+    /// Records a broadcast sweep (before its confirmation), so a later
+    /// failure never re-issues a sweep of an already spent output.
+    pub fn mark_sweep_sent<R: RngCore + CryptoRng>(&mut self, tx_hashes: &[String], rng: &mut R) -> Result<()> {
+        if tx_hashes.is_empty() {
+            return Err(err!(Refused, "a sweep without transaction hashes"));
+        }
+        self.record(WalRecord::SweepSent { tx_hashes: tx_hashes.to_vec() }, rng)
+    }
+
+    /// Records the confirmed sweep receipt at the destination.
+    pub fn mark_sweep_confirmed<R: RngCore + CryptoRng>(&mut self, tx_hash: &str, rng: &mut R) -> Result<()> {
+        if self.st.sweep_tx.is_some() {
+            return Ok(());
+        }
+        self.record(WalRecord::SweepConfirmed { tx_hash: tx_hash.into() }, rng)
+    }
+
+    /// Maps an opening failure. `StateAlreadyExists` (`0x6020`) on
+    /// `open_swap_public` while the state is `Unfunded` means someone ran
+    /// `create_swap` on the public terms first: the terms are dead and must be
+    /// renegotiated with fresh salts (Gate 2 audit `A-P2-1`). For the shielded
+    /// path an existing `Unfunded` state with the same `terms_hash` is ours.
+    pub fn on_open_failed<R: RngCore + CryptoRng>(
+        &mut self,
+        kind: EscrowIxKind,
+        custom_code: Option<u32>,
+        observed: Option<&EscrowState>,
+        rng: &mut R,
+    ) -> Result<()> {
+        const STATE_ALREADY_EXISTS: u32 = 0x6020;
+        let unfunded = matches!(observed, Some(EscrowState::Full(f)) if f.status == Status::Unfunded && f.terms_hash == self.addrs.terms_hash);
+        match (kind, custom_code) {
+            (EscrowIxKind::OpenSwapPublic, Some(STATE_ALREADY_EXISTS)) if unfunded => {
+                self.record(WalRecord::Abandoned { reason: "StateAlreadyExists on Unfunded (A-P2-1)".into() }, rng)?;
+                Err(err!(
+                    Renegotiate,
+                    "an Unfunded state already exists for these public terms: renegotiate fresh terms and salts"
+                ))
+            }
+            (EscrowIxKind::CreateSwap, Some(STATE_ALREADY_EXISTS)) if unfunded => {
+                self.opening = Some(EscrowIxKind::CreateSwap);
+                Ok(())
+            }
+            _ => Err(err!(Rpc, "{kind:?} failed (code {custom_code:?})")),
+        }
+    }
+
+    fn cosign_context<'a>(&'a self, kind: EscrowIxKind, req: &CosignRequest<'a>, own: &'a Pubkey) -> CosignContext<'a> {
+        CosignContext {
+            kind,
+            escrow_program: &self.deployment.program_id,
+            state: &self.addrs.state,
+            alice_refund_auth: &self.terms.alice_refund_auth,
+            bob_claim_auth: &self.terms.bob_claim_auth,
+            own_auth: own,
+            own_blockhash: req.own_blockhash,
+            max_fee_lamports: req.max_fee_lamports,
+        }
+    }
+
+    /// Co-signs a counterparty-initiated `cancel_mutual` (item 7). The clock
+    /// vetoes of item 2 apply. For Bob, `LOCAL_ABORTED` is durable before this
+    /// returns `Ok`, and Bob never locks afterwards.
+    pub fn authorize_cancel<R: RngCore + CryptoRng>(
+        &mut self,
+        req: &CosignRequest<'_>,
+        lock_provably_dead: bool,
+        rng: &mut R,
+    ) -> Result<()> {
+        if !rules::clock_sane(req.clocks, req.device_utc) {
+            return Err(err!(Refused, "clock veto on cancel_mutual"));
+        }
+        let own = self.auth();
+        rules::inspect_cosign_message(req.msg, &self.cosign_context(EscrowIxKind::CancelMutual, req, &own))?;
+        if self.role == Role::Bob {
+            if self.st.recovered {
+                return Err(err!(Refused, "a recovered Bob never co-signs cancel_mutual"));
+            }
+            if self.st.secret == Some(SecretKind::Claim) {
+                return Err(err!(Refused, "Bob broadcast claim(s_b): never co-sign cancel_mutual"));
+            }
+            if (self.st.intent_lock || self.st.lock_tx.is_some()) && !lock_provably_dead {
+                return Err(err!(Refused, "a lock exists or can still appear"));
+            }
+            if !self.st.local_aborted {
+                self.record(WalRecord::LocalAborted, rng)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Early `close_settled_state` co-sign (item 12): only after a recorded
+    /// terminal state, a quorum-confirmed settlement, sane clocks and, for the
+    /// sweeping party, a confirmed own sweep.
+    pub fn authorize_close<R: RngCore + CryptoRng>(
+        &mut self,
+        req: &CosignRequest<'_>,
+        quorum_settled: bool,
+        rng: &mut R,
+    ) -> Result<()> {
+        if !quorum_settled {
+            return Err(err!(Refused, "vault_settled not confirmed at finalized on >= 2 RPCs"));
+        }
+        let Some(terminal) = self.st.terminal else {
+            return Err(err!(Refused, "no terminal state recorded: never co-sign the early close"));
+        };
+        if !rules::clock_sane(req.clocks, req.device_utc) {
+            return Err(err!(Refused, "clock veto on the early close"));
+        }
+        let sweeper = matches!((self.role, terminal), (Role::Alice, Status::Claimed) | (Role::Bob, Status::Refunded));
+        if sweeper && self.has_target() && self.st.sweep_tx.is_none() {
+            return Err(err!(Refused, "never co-sign the early close before the own sweep confirms"));
+        }
+        let own = self.auth();
+        rules::inspect_cosign_message(req.msg, &self.cosign_context(EscrowIxKind::CloseSettledState, req, &own))?;
+        if !self.st.close_cosigned {
+            self.record(WalRecord::CloseCosigned, rng)?;
+        }
+        Ok(())
+    }
+}
+
+/// The wire asset tag of a swap (`zephyr:ZPH` -> `"ZPH"`), from the adapter's
+/// single asset table.
+pub fn asset_wire_tag(t: &SwapTerms) -> Result<String> {
+    Ok(enabled_asset(t.asset_chain_tag.as_str())?.wire_asset.into())
+}

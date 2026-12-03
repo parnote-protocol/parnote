@@ -119,35 +119,113 @@ fn terms(ra: &WalletRoot, rb: &WalletRoot, ai: u32, bi: u32, n: u8, tag: &str) -
     }
 }
 
-/// A `gpa`-only RPC serving a fixed account set with real filter semantics.
+const OP_A: &str = "https://rpc.op-a.example";
+const OP_B: &str = "https://rpc.op-b.example2";
+
+/// Two independent RPC operators over one chain: real `getProgramAccounts`
+/// filter semantics, `getSignaturesForAddress` from a history set (history
+/// survives account closure), and `getMultipleAccounts` for quorum re-reads.
+/// Operator B can censor (omit every account) or fabricate one extra account.
 struct Gpa {
     accounts: Vec<(Pubkey, Pubkey, Vec<u8>)>,
+    /// Keys with finalized signature history (used indices, closed swaps included).
+    history: std::collections::BTreeSet<Pubkey>,
+    censor_b: bool,
+    fabricate_b: Option<(Pubkey, Pubkey, Vec<u8>)>,
     queries: RefCell<usize>,
 }
 
-impl HttpTransport for &Gpa {
-    async fn post(&self, _url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
-        let v: Value = serde_json::from_slice(body).unwrap();
-        assert_eq!(v["method"], "getProgramAccounts");
-        assert_eq!(v["params"][1]["commitment"], "finalized");
-        *self.queries.borrow_mut() += 1;
-        let program = Pubkey::from_base58(v["params"][0].as_str().unwrap()).unwrap();
-        let filters = v["params"][1]["filters"].as_array().unwrap();
-        let size = filters[0]["dataSize"].as_u64().unwrap() as usize;
-        let off = filters[1]["memcmp"]["offset"].as_u64().unwrap() as usize;
-        let bytes = bs58::decode(filters[1]["memcmp"]["bytes"].as_str().unwrap()).into_vec().unwrap();
-        let res: Vec<Value> = self
-            .accounts
-            .iter()
-            .filter(|(_, owner, d)| *owner == program && d.len() == size && d.get(off..off + bytes.len()) == Some(&bytes[..]))
-            .map(|(k, owner, d)| json!({"pubkey": k.to_base58(), "account": {"data": [base64_encode(d), "base64"], "owner": owner.to_base58(), "lamports": 3_000_000}}))
-            .collect();
-        Ok(HttpResponse {
-            status: 200,
-            retry_after_s: None,
-            body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": res})).unwrap(),
-        })
+impl Gpa {
+    fn new(accounts: Vec<(Pubkey, Pubkey, Vec<u8>)>, history: std::collections::BTreeSet<Pubkey>) -> Self {
+        Gpa { accounts, history, censor_b: false, fabricate_b: None, queries: RefCell::new(0) }
     }
+}
+
+fn reply(result: Value) -> Result<HttpResponse, TransportError> {
+    Ok(HttpResponse {
+        status: 200,
+        retry_after_s: None,
+        body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result})).unwrap(),
+    })
+}
+
+fn acc_json(owner: &Pubkey, d: &[u8]) -> Value {
+    json!({"data": [base64_encode(d), "base64"], "owner": owner.to_base58(), "lamports": 3_000_000})
+}
+
+impl HttpTransport for &Gpa {
+    async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
+        let v: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(v["params"][1]["commitment"], "finalized");
+        match v["method"].as_str().unwrap() {
+            "getProgramAccounts" => {
+                *self.queries.borrow_mut() += 1;
+                let program = Pubkey::from_base58(v["params"][0].as_str().unwrap()).unwrap();
+                let filters = v["params"][1]["filters"].as_array().unwrap();
+                let size = filters[0]["dataSize"].as_u64().unwrap() as usize;
+                let off = filters[1]["memcmp"]["offset"].as_u64().unwrap() as usize;
+                let bytes = bs58::decode(filters[1]["memcmp"]["bytes"].as_str().unwrap()).into_vec().unwrap();
+                let mut set: Vec<&(Pubkey, Pubkey, Vec<u8>)> = self.accounts.iter().collect();
+                if url == OP_B {
+                    if self.censor_b {
+                        set.clear();
+                    }
+                    if let Some(f) = &self.fabricate_b {
+                        set.push(f);
+                    }
+                }
+                let res: Vec<Value> = set
+                    .into_iter()
+                    .filter(|(_, owner, d)| {
+                        *owner == program && d.len() == size && d.get(off..off + bytes.len()) == Some(&bytes[..])
+                    })
+                    .map(|(k, owner, d)| json!({"pubkey": k.to_base58(), "account": acc_json(owner, d)}))
+                    .collect();
+                reply(json!(res))
+            }
+            "getSignaturesForAddress" => {
+                let k = Pubkey::from_base58(v["params"][0].as_str().unwrap()).unwrap();
+                let censored = url == OP_B && self.censor_b;
+                reply(if self.history.contains(&k) && !censored {
+                    json!([{"signature": "s", "slot": 1, "err": null}])
+                } else {
+                    json!([])
+                })
+            }
+            "getMultipleAccounts" => {
+                let keys = v["params"][0].as_array().unwrap();
+                let vals: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        let k = Pubkey::from_base58(k.as_str().unwrap()).unwrap();
+                        self.accounts.iter().find(|a| a.0 == k).map_or(Value::Null, |(_, o, d)| acc_json(o, d))
+                    })
+                    .collect();
+                reply(json!({"context": {"slot": 1_000}, "value": vals}))
+            }
+            m => panic!("unexpected method {m}"),
+        }
+    }
+}
+
+/// Every auth key that appears in an account (both roles, both layouts).
+fn history_of(accounts: &[(Pubkey, Pubkey, Vec<u8>)]) -> std::collections::BTreeSet<Pubkey> {
+    let mut h = std::collections::BTreeSet::new();
+    for (_, _, d) in accounts {
+        let (a, b) = if d.len() == 400 { (40, 72) } else { (24, 56) };
+        h.insert(Pubkey(d[a..a + 32].try_into().unwrap()));
+        h.insert(Pubkey(d[b..b + 32].try_into().unwrap()));
+    }
+    h
+}
+
+fn two_operator_router(gpa: &Gpa) -> Router<&Gpa, ManualClock> {
+    let tags = &["gpa", "bulk", "quorum"];
+    let eps = vec![
+        Endpoint::new(OP_A, "op-a", Caps::parse(tags).unwrap(), 10_000),
+        Endpoint::new(OP_B, "op-b", Caps::parse(tags).unwrap(), 10_000),
+    ];
+    Router::new(gpa, ManualClock::new(0), eps, RouterConfig::default()).unwrap()
 }
 
 #[test]
@@ -174,17 +252,12 @@ fn seed_only_recovery_restores_active_and_settled_swaps_without_a_wal() {
     decoy[6] = 1;
     accounts.push((Pubkey([0xdf; 32]), PROGRAM, decoy));
     accounts.push((Pubkey([0xe0; 32]), PROGRAM, settled_layout(&s1, 3, 0x01, s_b1)));
-    let gpa = Gpa { accounts, queries: RefCell::new(0) };
-    let ep = Endpoint {
-        url: "https://gpa.example".into(),
-        wss_url: None,
-        operator_id: "g".into(),
-        caps: Caps::parse(&["gpa"]).unwrap(),
-        rps_cap: 10_000,
-        daily_budget: None,
-        monthly_budget: None,
-    };
-    let router = Router::new(&gpa, ManualClock::new(0), vec![ep], RouterConfig::default()).unwrap();
+    let history = history_of(&accounts);
+    let mut gpa = Gpa::new(accounts, history);
+    // C-P1-8 / F-P1-06: operator B censors everything; the union with A still finds every swap.
+    gpa.censor_b = true;
+    let gpa = gpa;
+    let router = two_operator_router(&gpa);
 
     // Alice, from her seed alone (indices 3 and 4 are unused: found across the gap).
     let found = block_on(recovery::scan(&router, &PROGRAM, &ra, Some(20))).unwrap();
@@ -246,10 +319,45 @@ fn seed_only_recovery_restores_active_and_settled_swaps_without_a_wal() {
             (i, p) => panic!("unexpected Bob plan for index {i}: {p:?}"),
         }
     }
-    // A wrong seed finds nothing (and stops after the gap limit).
+    // A wrong seed finds nothing, stops after the gap limit, and never queries gpa for unused keys.
     let q0 = *gpa.queries.borrow();
     assert!(block_on(recovery::scan(&router, &PROGRAM, &root("stranger"), Some(5))).unwrap().is_empty());
-    assert_eq!(*gpa.queries.borrow() - q0, 2 * 5 * 2, "2 roles x 5 indices x 2 layouts");
+    assert_eq!(*gpa.queries.borrow() - q0, 0, "no gpa query for keys without signature history");
+}
+
+/// F-P1-06: the gap limit counts unused indices by signature history, which
+/// survives account closure: 25 closed swaps never hide the live one at 25.
+#[test]
+fn gap_limit_survives_closed_accounts() {
+    let (ra, rb) = (root("recover-alice"), root("recover-bob"));
+    let live = terms(&ra, &rb, 25, 0, 9, AssetChainTag::ZEPHYR_ZPH);
+    let accounts =
+        vec![(live.addresses(&PROGRAM).state, PROGRAM, full_layout(&live, 2, 0x01, live.t0 + 2_400, [0; 32]))];
+    let mut history = history_of(&accounts);
+    for i in 0..25 {
+        history.insert(address(&ra.alice_refund_auth(i)));
+    }
+    let gpa = Gpa::new(accounts, history);
+    let router = two_operator_router(&gpa);
+    let found = block_on(recovery::scan(&router, &PROGRAM, &ra, Some(20))).unwrap();
+    assert_eq!(found.iter().map(|f| (f.role, f.key_index)).collect::<Vec<_>>(), vec![(Role::Alice, 25)]);
+}
+
+/// C-P1-8: a fabricated gpa answer never reaches `plan`: every candidate is
+/// re-read through the two-operator quorum, which finds no such account.
+#[test]
+fn fabricated_gpa_candidates_are_dropped_by_the_quorum() {
+    let (ra, rb) = (root("recover-alice"), root("recover-bob"));
+    let real = terms(&ra, &rb, 0, 0, 1, AssetChainTag::ZEPHYR_ZPH);
+    let fake = terms(&ra, &rb, 0, 7, 8, AssetChainTag::ZEPHYR_ZPH);
+    let accounts = vec![(real.addresses(&PROGRAM).state, PROGRAM, full_layout(&real, 1, 0x00, 0, [0; 32]))];
+    let history = history_of(&accounts);
+    let mut gpa = Gpa::new(accounts, history);
+    gpa.fabricate_b = Some((Pubkey([0x66; 32]), PROGRAM, full_layout(&fake, 3, 0x01, 1, [0; 32])));
+    let router = two_operator_router(&gpa);
+    let found = block_on(recovery::scan(&router, &PROGRAM, &ra, Some(3))).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].state_address, real.addresses(&PROGRAM).state);
 }
 
 #[test]
@@ -313,11 +421,16 @@ fn recovered_terms_and_recovered_session_rules() {
     assert!(recovery::recover_terms(&full, s2.target_amount + 1, &PROGRAM, 1_000).is_none());
     // A recovered Alice in Ready: fresh monotonic timer, never set_ready.
     let dep = EscrowDeployment::new(PROGRAM, 0, Pubkey([0; 32])).unwrap();
-    let params = SessionParams { deployment: dep, destination: "a".into(), settle_destination: Pubkey([3; 32]) };
+    let params = SessionParams {
+        deployment: dep,
+        destination: "a".into(),
+        settle_destination: Pubkey([3; 32]),
+        t0_profile: parnote_sdk_core::escrow::T0Profile::Standard,
+    };
     let mut rng = TestRng::new("recovered-alice");
     let mut s = SwapSession::recovered(
         MemWal::default(),
-        ra.wal_key(),
+        *ra.wal_key(),
         Role::Alice,
         s2.clone(),
         1,
@@ -330,8 +443,9 @@ fn recovered_terms_and_recovered_session_rules() {
         quorum: Some(QuorumObs {
             state: Some(EscrowState::Full(full.clone())),
             clocks: Clocks { now_lo: now - 3, now_hi: now },
+            min_slot: 1,
         }),
-        finalized_block_height: Some(1),
+        quorum_height: None,
         landed: vec![],
         device_utc: now,
         monotonic_ms: mono,
@@ -364,4 +478,5 @@ fn recovered_terms_and_recovered_session_rules() {
     )
     .unwrap();
     assert!(matches!(s.decide(&mk_obs(s2.t2 - 1_500, 0), &mut rng).unwrap(), Action::NeedsUser(_)));
+    assert!(matches!(s.decide(&mk_obs(s2.t2 - 1_490, 10_000), &mut rng).unwrap(), Action::NeedsUser(_)), "sticky");
 }
