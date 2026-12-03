@@ -50,6 +50,48 @@ unused-allowed-license = "allow"
 [licenses.private]
 ignore = true
 
+# UniFFI (Mozilla) crates are licensed under MPL-2.0 (weak file-level copyleft,
+# compatible with static/dynamic linking into MIT/Apache mobile apps when the
+# unmodified UniFFI crate sources remain available). Scoped strictly to the
+# exact `uniffi*` crates pulled in by `parnote-ffi-uniffi`; `MPL-2.0` is never
+# added globally so `parnote-sdk-core` and `parnote-ffi-frb` remain 100% pure
+# permissive.
+[[licenses.exceptions]]
+name = "uniffi"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_bindgen"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_core"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_internal_macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_meta"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_parse_rs"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_pipeline"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "uniffi_udl"
+allow = ["MPL-2.0"]
+
 [bans]
 # Duplicate major versions are reported; wildcard requirements are refused.
 multiple-versions = "warn"

@@ -1,0 +1,121 @@
+# Parnote Android (Kotlin/Java) and iOS (Swift) Integration Guide
+
+`parnote-ffi-uniffi` exposes `parnote-sdk-core` (`MIT OR Apache-2.0`) through UniFFI with zero duplicated protocol logic. Every cryptographic check, quorum rule, pin verification, encrypted WAL invariant, and swap state transition executes inside `parnote-sdk-core`.
+
+## 1. Building `libparnote_ffi_uniffi.so` and Bindings
+
+```bash
+cd sdk
+# Build Android ARM64 shared library (requires Android NDK r30 env.sh):
+source <workrepo>/phases/phase1-circuit/mobile-bench/scripts/env.sh
+cargo build -p parnote-ffi-uniffi --release --target aarch64-linux-android
+
+# Optional native witnesscalc prover (pass dashed CC_aarch64-linux-android):
+env "CC_aarch64-linux-android=${CC_aarch64_linux_android}" \
+  cargo build -p parnote-ffi-uniffi --release --target aarch64-linux-android --features witnesscalc
+
+# Generate Kotlin and Swift bindings from the compiled host cdylib:
+cargo build -p parnote-ffi-uniffi --release
+cargo run -p parnote-ffi-uniffi --features cli --bin uniffi-bindgen -- \
+  generate --library target/release/libparnote_ffi_uniffi.so \
+  --language kotlin --out-dir target/bindings/kotlin
+cargo run -p parnote-ffi-uniffi --features cli --bin uniffi-bindgen -- \
+  generate --library target/release/libparnote_ffi_uniffi.so \
+  --language swift --out-dir target/bindings/swift
+```
+
+Place `libparnote_ffi_uniffi.so` under `app/src/main/jniLibs/arm64-v8a/` and copy the generated `parnote_ffi_uniffi.kt` into your Kotlin source tree (with `net.java.dev.jna:jna:5.14.0@aar`).
+
+## 2. Wiring the 7 `CryptoNoteChainWalletCallback` Methods (Kotlin)
+
+An Android wallet backed by a native `wallet2` JNI wrapper only needs to implement the 7 methods of `CryptoNoteChainWalletCallback` (plus optional `CryptoNoteChainWalletTwoPhaseCallback` for two-phase `get_tx_metadata` / `relay_tx` locks and `R3-C-I-1` recovery):
+
+```kotlin
+import uniffi.parnote_ffi_uniffi.*
+
+class NativeWallet2Adapter(private val w2: Wallet2Jni) : CryptoNoteChainWalletCallback {
+    override fun getChainTip(): ULong = w2.daemonHeight().toULong()
+    override fun isChainPaused(): Boolean = w2.isConversionOrDaemonPaused()
+    override fun getReceiveAddress(): String = w2.primaryAddress()
+    override fun estimateFee(amount: ULong): ULong = w2.estimateFee(amount.toLong()).toULong()
+    override fun sendToSplitAddress(split: FfiSplitAddress, amount: ULong) =
+        w2.transferSingleOutput(split.address, amount.toLong()).let { FfiLockReceipt(it.txHash, it.fee.toULong()) }
+    override fun checkLockOutput(req: FfiLockCheckRequest): FfiLockVerdict =
+        w2.verifySplitOutput(req.split.address, req.viewKeyHex, req.assetType, req.targetAmount.toLong(), req.targetMinConf, req.zephHeightHint.toLong())
+    override fun sweepSplitOutput(req: FfiSweepRequest): FfiSweepReceipt =
+        w2.sweepEphemeral(req.split.address, req.spendKeyHex, req.viewKeyHex, req.assetType, req.restoreHeight.toLong(), req.destination)
+}
+```
+
+## 3. Separated WAL `.head` Anti-Rollback Storage
+
+Store the encrypted WAL log in app files and place the MAC-ed `.head` commitment in Android Keystore / `EncryptedSharedPreferences` via `WalHeadStore` (or in `context.noBackupFilesDir` via `headPath`), so full-directory device backups cannot roll back a swap WAL:
+
+```kotlin
+class KeystoreHeadStore(private val prefs: SharedPreferences) : WalHeadStore {
+    override fun readHead(swapIdHex: String): ByteArray? =
+        prefs.getString("wal_head_$swapIdHex", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
+    override fun writeHead(swapIdHex: String, head: ByteArray) {
+        prefs.edit().putString("wal_head_$swapIdHex", Base64.encodeToString(head, Base64.NO_WRAP)).commit()
+    }
+}
+```
+
+## 4. End-to-End Devnet Swap in Under 30 Lines of Kotlin
+
+For Devnet soak testing, fund the wallet address from `https://faucet.parnote.org` and configure at least two distinct quorum operators (supporting optional `Authorization: Bearer` tokens for scoped gateways such as `https://sol-dev.parnote.org`):
+
+```kotlin
+val config = FfiClientConfig(
+    endpoints = listOf(
+        FfiEndpointConfig("https://sol-dev.parnote.org", "wss://sol-dev.parnote.org", "parnote-dev", listOf("quorum", "bulk", "gpa", "wss"), 20u, null, null, bearerToken = devnetToken),
+        FfiEndpointConfig("https://api.devnet.solana.com", null, "solana-labs", listOf("quorum", "bulk", "gpa"), 10u, null, null, bearerToken = null),
+    ),
+    registryUrl = null, registrySignerPubkey = null, safetyAllowRegistry = false,
+    allowPrivateUrls = false, httpTimeoutMs = 15_000uL, rentTtlMs = 600_000uL, maxCacheEntries = 4096u,
+)
+// Production builds use ParnoteClient.newMainnet(...); Devnet soak builds enable feature `devnet`.
+val client = ParnoteClient.newDevnet(mnemonic, "", null, config, devnetPins, null, null)
+val fee = client.deployerFeeDisclosure(terms.payoutAmount) // Display DEPLOYER_FEE_BPS before signing.
+val session = client.openSwapSession(
+    FfiCreateSwapParams(
+        role = FfiRole.BOB, terms = terms, keyIndex = 0u, opening = null,
+        t0Profile = FfiT0Profile.STANDARD, targetDestination = walletAdapter.getReceiveAddress(),
+        settleDestination = client.walletPublicSolanaAddress(),
+        walPath = "${context.filesDir}/swap_${swapId}.wal", headPath = "${context.noBackupFilesDir}/swap_${swapId}.head",
+    ),
+    headStore = KeystoreHeadStore(encryptedPrefs),
+)
+while (true) {
+    val step = session.step(walletAdapter, twoPhase = null)
+    if (step.action is FfiSwapAction.Done) break
+    if (step.action is FfiSwapAction.NeedsUser) session.confirmUser(FfiUserConfirmation.REFUND_FROM_READY_WITHOUT_FULL_TIMER)
+    delay(4_000)
+}
+```
+
+## 5. iOS (Swift) Boot-Time Monotonic Clock
+
+On Linux and Android, `SystemClock` reads `/proc/uptime` automatically so Section 6.4 item 2 timers keep advancing during device sleep. On iOS and macOS, pass a `MonotonicClockCallback` backed by `CLOCK_UPTIME_RAW` (or `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)`) to `ParnoteClient.newMainnet(...)` / `newDevnet(...)`.
+
+## 6. Seed-Only Recovery (`R3-C-I-1` Bob Helper)
+
+```kotlin
+val found = client.scanSeedOnlyRecovery(walletAdapter.getReceiveAddress(), gapLimit = 20u)
+for (swap in found) {
+    when (val plan = swap.plan) {
+        is FfiRecoveryPlan.Sweep -> walletAdapter.sweepSplitOutput(plan.request)
+        is FfiRecoveryPlan.Live -> {
+            val session = client.recoverSwapSession(
+                FfiRecoverSwapParams(swap, candidateAmounts = emptyList(), maxConf = 200u,
+                    targetDestination = walletAdapter.getReceiveAddress(),
+                    settleDestination = client.walletPublicSolanaAddress(),
+                    t0Profile = FfiT0Profile.STANDARD, walPath = walPath, headPath = headPath),
+                headStore, walletAdapter, twoPhaseAdapter,
+            )
+            // If Bob's wallet reported the split transfer amount, session.hasFullTerms() is true.
+        }
+        else -> Unit
+    }
+}
+```

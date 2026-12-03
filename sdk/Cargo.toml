@@ -6,7 +6,7 @@
 # crates join `members` here.
 [workspace]
 resolver = "3"
-members = ["parnote-sdk-core"]
+members = ["parnote-sdk-core", "parnote-ffi-uniffi", "parnote-ffi-frb"]
 
 [workspace.package]
 edition = "2024"
