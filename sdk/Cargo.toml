@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Parnote host SDK workspace. It is independent of `chains/solana/` (the
+# SBPF programs): no path dependency, no shared lock file and no shared
+# target directory. Future `parnote-ffi-uniffi` and `parnote-ffi-frb`
+# crates join `members` here.
+[workspace]
+resolver = "3"
+members = ["parnote-sdk-core"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[profile.test]
+opt-level = 2
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 3
+
+[profile.release]
+overflow-checks = true

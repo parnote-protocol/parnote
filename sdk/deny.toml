@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# License policy of the Parnote host SDK workspace (sdk/). Everything here is
+# MIT OR Apache-2.0 and is statically linked into iOS, Android and web
+# wallets, so the whole dependency tree, with every optional feature
+# enabled, must be permissive: no GPL, LGPL, AGPL, MPL, EUPL or SSPL.
+#
+#   cargo deny check licenses
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+# Permissive licenses compatible with MIT OR Apache-2.0 distribution.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true

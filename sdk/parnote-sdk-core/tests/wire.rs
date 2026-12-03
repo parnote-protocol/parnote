@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Wire identity with the Gate 2 frozen ELFs (`d01e224`).
+//!
+//! `tests/fixtures/elf_conformance.json` is written by
+//! `sdk/conformance/litesvm-elf`, which asserts every entry equal to the
+//! independent Gate 2 harness encoder and executes the SDK builders on the
+//! pinned ELFs. This suite rebuilds every recorded instruction from its
+//! recorded inputs with the current SDK and requires byte and meta equality,
+//! so an encoder change cannot pass `cargo test` without re-running the
+//! conformance tool.
+
+mod common;
+
+use common::*;
+use parnote_sdk_core::{
+    escrow::{SwapTerms, ix as eix},
+    pool::{PoolAccounts, TransactArgs, TransactKeys, transact_ix},
+    solana::{
+        Pubkey,
+        message::{AccountMeta, Instruction, LookupTable, Message, Transaction, decode_transaction},
+    },
+};
+use serde_json::Value;
+
+const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/elf_conformance.json");
+
+fn pk(s: &str) -> Pubkey {
+    Pubkey::from_base58(s).unwrap()
+}
+
+fn golden() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(GOLDEN).expect("golden fixture")).unwrap()
+}
+
+fn check(label: &str, ix: &Instruction, e: &Value) {
+    assert_eq!(ix.program_id.to_base58(), s(e, "program_id"), "{label}: program");
+    let want = e["accounts"].as_array().unwrap();
+    assert_eq!(ix.accounts.len(), want.len(), "{label}: account count");
+    for (i, (m, w)) in ix.accounts.iter().zip(want).enumerate() {
+        assert_eq!(
+            (m.pubkey.to_base58(), m.is_signer, m.is_writable),
+            (w[0].as_str().unwrap().to_string(), w[1].as_bool().unwrap(), w[2].as_bool().unwrap()),
+            "{label}: meta {i}"
+        );
+    }
+    assert_eq!(hx(&ix.data), s(e, "data_hex"), "{label}: data");
+}
+
+#[test]
+fn every_golden_instruction_is_rebuilt_byte_identically() {
+    let g = golden();
+    let escrow_pid = pk(s(&g, "escrow_program_id"));
+    let pool_pid = pk(s(&g, "pool_program_id"));
+    let entries = g["instructions"].as_array().unwrap();
+    assert!(entries.len() >= 119, "fixture covers every encoder");
+    let mut kinds = std::collections::BTreeSet::new();
+    for e in entries {
+        let label = s(e, "label");
+        let kind = label.split('/').next().unwrap();
+        kinds.insert(kind.to_string());
+        let inp = &e["inputs"];
+        if kind == "transact" {
+            let args = TransactArgs::decode(&bytes(inp, "args_data_hex")).unwrap();
+            let pa = PoolAccounts::new(pool_pid, pk(s(inp, "root_history")));
+            let payer = pk(s(inp, "payer"));
+            let k = if label.ends_with("deposit") {
+                TransactKeys {
+                    depositor: pk(s(inp, "depositor")),
+                    depositor_signs: true,
+                    ..TransactKeys::payer_only(payer)
+                }
+            } else {
+                TransactKeys {
+                    recipient: pk(s(inp, "recipient")),
+                    fee_recipient: pk(s(inp, "fee_recipient")),
+                    ..TransactKeys::payer_only(payer)
+                }
+            };
+            check(label, &transact_ix(&pa, &args, &k).unwrap(), e);
+            continue;
+        }
+        let bps = inp["build_bps"].as_u64().unwrap() as u16;
+        // The deployer fee recipient is the 5th account of settle_public.
+        let sp_entry = entries.iter().find(|x| s(x, "label") == format!("settle_public/sw0/bps{bps}")).unwrap();
+        let dfr = pk(sp_entry["accounts"][4][0].as_str().unwrap());
+        let d = eix::EscrowDeployment::new(escrow_pid, bps, dfr).unwrap();
+        let t = SwapTerms::from_bytes(&bytes(inp, "terms_hex")).unwrap();
+        let a = t.addresses(&escrow_pid);
+        let x = &inp["extra"];
+        let ix = match kind {
+            "open_swap_public" => eix::open_swap_public(&d, &pk(s(x, "payer")), &t, &a),
+            "create_swap" => eix::create_swap(&d, &pk(s(x, "payer")), &t, &a),
+            "set_ready" => eix::set_ready(&d, &t, &a),
+            "claim" => eix::claim(&d, &t, &a, &b32(x, "scalar")),
+            "refund" => eix::refund(&d, &t, &a, &b32(x, "scalar")),
+            "punish" => eix::punish(&d, &t, &a),
+            "cancel_mutual" => eix::cancel_mutual(&d, &t, &a),
+            "settle_public" => eix::settle_public(
+                &d,
+                &a.state,
+                &a.vault,
+                &t.bob_claim_auth,
+                &pk(s(x, "destination")),
+                &pk(s(x, "fee_payer")),
+            )
+            .unwrap(),
+            "close_settled_state" | "close_settled_state_cosigned" => {
+                let ix = eix::close_settled_state(
+                    &d,
+                    &a.state,
+                    &t.alice_refund_auth,
+                    &t.bob_claim_auth,
+                    x["cosigned"].as_bool().unwrap(),
+                );
+                assert_eq!((ix.accounts.len(), ix.data.as_slice()), (3, &[0x08u8][..]), "3 accounts, 1 byte (0x08)");
+                assert!(!ix.accounts.iter().any(|m| m.pubkey == a.vault), "never touches escrow_vault_pda");
+                ix
+            }
+            "close_unfunded" => eix::close_unfunded(&d, &t, &a),
+            "fund_swap_from_pool" => {
+                let mut args = TransactArgs::decode_fields(&bytes(x, "args_fields_hex")).unwrap();
+                args.adapter_data_hash = Some(b32(x, "adapter_data_hash"));
+                let pa = PoolAccounts::new(pool_pid, pk(s(x, "root_history")));
+                eix::fund_swap_from_pool(&d, &pa, &pk(s(x, "payer")), &a, &args, &pk(s(x, "pool_fee_recipient")))
+                    .unwrap()
+            }
+            "settle_to_pool" => {
+                let args = TransactArgs::decode_fields(&bytes(x, "args_fields_hex")).unwrap();
+                let pa = PoolAccounts::new(pool_pid, pk(s(x, "root_history")));
+                eix::settle_to_pool(
+                    &d,
+                    &pa,
+                    &a.state,
+                    &a.vault,
+                    &t.bob_claim_auth,
+                    &pk(s(x, "fee_payer")),
+                    &args,
+                    &pk(s(x, "pool_fee_recipient")),
+                )
+                .unwrap()
+            }
+            other => panic!("unknown kind {other}"),
+        };
+        check(label, &ix, e);
+    }
+    let want: std::collections::BTreeSet<String> = [
+        "open_swap_public",
+        "create_swap",
+        "set_ready",
+        "claim",
+        "refund",
+        "punish",
+        "cancel_mutual",
+        "settle_public",
+        "close_settled_state",
+        "close_settled_state_cosigned",
+        "close_unfunded",
+        "fund_swap_from_pool",
+        "settle_to_pool",
+        "transact",
+    ]
+    .iter()
+    .map(|x| x.to_string())
+    .collect();
+    assert_eq!(kinds, want, "all 12 escrow instructions plus top-level transact");
+    // The fixture records the ELF pins it was produced against.
+    let pins: Vec<&str> = g["elf_sha256"].as_array().unwrap().iter().map(|p| s(p, "sha256")).collect();
+    assert!(pins.contains(&"e962915e713592bf57c6888e2b5002f854ef9b66078729ed273aa5cb63e447f0"));
+    let sizes: Vec<u64> = g["v0_sizes"].as_array().unwrap().iter().map(|r| r["bytes"].as_u64().unwrap()).collect();
+    assert_eq!(sizes, vec![544, 876, 577, 879], "CPI_INTERFACE.md Section 7 rows");
+}
+
+#[test]
+fn deployer_fee_recipient_meta_follows_bps() {
+    let sys = Pubkey([0; 32]);
+    let d0 = eix::EscrowDeployment::new(Pubkey([1; 32]), 0, sys).unwrap();
+    assert!(!d0.deployer_fee_recipient_meta().is_writable, "0 bps: read-only System program");
+    let r = Pubkey([9; 32]);
+    let d5 = eix::EscrowDeployment::new(Pubkey([1; 32]), 5, r).unwrap();
+    assert!(d5.deployer_fee_recipient_meta().is_writable);
+    assert!(eix::EscrowDeployment::new(Pubkey([1; 32]), 201, r).is_err(), "bps above 200");
+    assert!(eix::EscrowDeployment::new(Pubkey([1; 32]), 0, r).is_err(), "0 bps must use the System program");
+}
+
+#[test]
+fn transaction_round_trip_and_external_signing() {
+    let payer = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+    let other = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let p = Pubkey(payer.verifying_key().to_bytes());
+    let o = Pubkey(other.verifying_key().to_bytes());
+    let prog = Pubkey([0x33; 32]);
+    let ix = Instruction {
+        program_id: prog,
+        accounts: vec![
+            AccountMeta::writable(Pubkey([0x44; 32]), false),
+            AccountMeta::readonly(o, true),
+            AccountMeta::readonly(Pubkey([0x55; 32]), false),
+        ],
+        data: vec![1, 2, 3],
+    };
+    let table = LookupTable { key: Pubkey([0x66; 32]), addresses: vec![Pubkey([0x55; 32]), Pubkey([0x44; 32])] };
+    let msg = Message::compile_v0(&p, &[ix], &[table], [7; 32]).unwrap();
+    assert_eq!(msg.signers(), &[p, o]);
+    assert_eq!(msg.loaded_writable, vec![Pubkey([0x44; 32])]);
+    assert_eq!(msg.loaded_readonly, vec![Pubkey([0x55; 32])]);
+    // External (Wallet Standard) signing: unsigned bytes out, signatures in.
+    let mut tx = Transaction::unsigned(msg.clone());
+    assert!(!tx.is_fully_signed());
+    use ed25519_dalek::Signer;
+    let bytes = msg.serialize();
+    tx.attach_signature(&p, payer.sign(&bytes).to_bytes()).unwrap();
+    assert!(tx.attach_signature(&o, payer.sign(&bytes).to_bytes()).is_err(), "a wrong signature is refused");
+    tx.sign(&[&other]).unwrap();
+    assert!(tx.is_fully_signed());
+    let wire = tx.serialize();
+    let d = decode_transaction(&wire).unwrap();
+    assert!(d.versioned);
+    assert_eq!(d.static_keys, msg.static_keys);
+    assert_eq!(d.signatures, tx.signatures);
+    assert!(decode_transaction(&wire[..wire.len() - 1]).is_err(), "truncated input never panics");
+}

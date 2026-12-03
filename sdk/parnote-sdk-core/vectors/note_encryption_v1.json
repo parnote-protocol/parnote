@@ -1,0 +1,116 @@
+{
+  "generated_by": "parnote-sdk-core tests/notes.rs (deterministic esk for vectors only)",
+  "kdf": "okm = HKDF-SHA256(salt = \"parnote-note-v3\", ikm = X25519(esk, view_pub), info = epk || view_pub, L = 45); key = okm[0..32], nonce = okm[32..44], view_tag = okm[44]",
+  "layout": "epk[32] || view_tag[1] || ChaCha20-Poly1305(key, nonce, u64_le(amount) || blind[32], aad = \"parnote-note-v3\" || epk || view_tag)[56] = 89 bytes",
+  "license": "MIT OR Apache-2.0",
+  "scheme": "parnote-note-v3",
+  "status": "FROZEN (Phase 3, MIRROR_AND_REGISTRY.md Section 7)",
+  "vectors": [
+    {
+      "expected": {
+        "ct_hex": "177898d1e5c0a22992bbfe8e7909c565d91cedd4d6cd4d6ad1f1fa0f6d667a266173e0cd71104462b04e92b19499e20a7d4954452516b93d53dc28abed93c48dd2006678849ddbd1a270c937925a3fe4bd77c1bc8862fc1d59",
+        "key_hex": "d6bfbdad655cfca891b249cac5ca5ba7d16a9013a04c940c193ae718eaba7cb9",
+        "nonce_hex": "9b59a8648962ef1e11f18906",
+        "shared_hex": "e5104f87f5ab2d91c170f3baa44da5dd7f7bba1a8165c4aac27ee0511d3ee467",
+        "view_tag": 97
+      },
+      "id": "zero_amount_zero_blind",
+      "input": {
+        "amount": "0",
+        "blind_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "esk_hex": "0d341671cd0490f95aa50b461ff46e088ef494c089dfdca027f474a837e946be",
+        "view_pub_hex": "04107aa66473bd41391a9c71b7bd39f4083fac8076caa127b96ada550ab9527a",
+        "view_secret_hex": "2c57c08b33539c13e2c258bfde6aa0c087511c5c50d8b4a9953d1f5b72354fa7"
+      }
+    },
+    {
+      "expected": {
+        "ct_hex": "a0a3866ccf80ff710fb04f45aba0ae14d622b3d1667bbd1f8a53d70b31d3b84e346961bf19f7d9bf57ab949296749435cf1929f4938ac8b2d325a5e7adc371edd55a9f0c12848e1d6f958fb7fb2085c38d8a763198a5620fcc",
+        "key_hex": "111990061d2e8b1070f0e60fb5b7dc302ddf27cbfaea39d80d2f5f1b8bd1bddc",
+        "nonce_hex": "88ae83e60b516c6d843c1644",
+        "shared_hex": "10743e0047230153a40f05c815cd1bc0aa29d23d571ced7ce61f052a4839120e",
+        "view_tag": 52
+      },
+      "id": "one_lamport",
+      "input": {
+        "amount": "1",
+        "blind_hex": "0dc96f776c8423e57a2785489a3f9c43fb6e756876d6ad9a9cac4aa4e72ec193",
+        "esk_hex": "fb60ab6678639dac2053b69822d6b79dee79e194ee6d0e0724f173acc5e85a7f",
+        "view_pub_hex": "dc4c5c550c1635ae0f0373a4626d6d7b983418bf1dd5c74b15af10b8e7f6ed2e",
+        "view_secret_hex": "4694e5d8a5d32abd7fa20e65fa9a90d35253af85df04845613753bd4a6cec344"
+      }
+    },
+    {
+      "expected": {
+        "ct_hex": "ade96a3431a4931df5198aed1abf02806a72d08b2498aa4434498765fd886577f992434141d6914572e1a4648a679d3f01dde40917f10830ebcbe004de1a5a2c362aa274d7797762d53794849c55c482c6d207322acf966440",
+        "key_hex": "bc183202cbe0e1a62bf6916aa9e39f49cd6514635dbee3e86f9512d5309dc714",
+        "nonce_hex": "23a5b1672b9058ded98bd9f1",
+        "shared_hex": "8b6ce21f2bf64104d093ca68866b0bcc67f8e408adb1f8fef5ea1b2be33b755c",
+        "view_tag": 249
+      },
+      "id": "two_sol",
+      "input": {
+        "amount": "2000000000",
+        "blind_hex": "0814d92093ac8a0f4a2163ab87dee509ba306a58f5888be0edcb2fcd0712028b",
+        "esk_hex": "db324c5d52647f8062c9d7b846cb9b25c9c07ed21bc3d7a89f02aeaa3f41dd6e",
+        "view_pub_hex": "c140e19a2d5b977b657c7b32321534e2df66036f6acb43d13b9badac3b293f53",
+        "view_secret_hex": "9e91cfd96cc64784a683d4e495f76945b6046f9d03d7a221c5dec97f5bdf3896"
+      }
+    },
+    {
+      "expected": {
+        "ct_hex": "7d50b3e127d7e1900c1336516af5f47d44a889f1b3331c7a631b53258774bc46aa120452e1ecc6243034b3d1cf7f439a6401034bbc0933c1885391df92715a5200aad463df1f5cf48ac312c254ce847a910c22372c1a79dcb7",
+        "key_hex": "12c62f8acdf57468045953c4111fb1b81465b88e6464d9a272501ca4f4f02dbe",
+        "nonce_hex": "8a288c07a005b20e8c50b404",
+        "shared_hex": "b4a932fdb6c6416edb54ff6301e3c31d994976a1013015b4402b1200606cd571",
+        "view_tag": 170
+      },
+      "id": "u64_max",
+      "input": {
+        "amount": "18446744073709551615",
+        "blind_hex": "06a8277347f52530e1cf979175a178980b3a180d176165c985d85f7e142f1eed",
+        "esk_hex": "2123612730d81e8c30ab87cb370168ac78f56c65dc72d00b6a97e06bf40c9278",
+        "view_pub_hex": "cf11444819dd646ae90b6f873a9a9990b7313d480b2440e14532d7447e90d647",
+        "view_secret_hex": "0d47d77b92190864a840651a304edbcefd8958df0cc9d455c694ff496d643853"
+      }
+    },
+    {
+      "expected": {
+        "ct_hex": "0708c1fc76e7c6f1512ec1d094382b22d439fbd8040ff6b599fff67184fcf7334ada67a79558987ac29fa14401df90a7e993f0b6d9357e1bf578223757bbd95fc85ef0a4954a9a395b41bd13fc1a0b894cd82fad1cf4d31d2c",
+        "key_hex": "0ac91dd6574fb27f7702de875d7a110a282e9b31aac4eaaff06bf51f41d0f831",
+        "nonce_hex": "8f836613a6736cfa15077615",
+        "shared_hex": "2696d199b28c2efeeda4a020ace10dd39fd293ebe2c9339b8587231453b02c45",
+        "view_tag": 74
+      },
+      "id": "blind_r_minus_1",
+      "input": {
+        "amount": "123456789",
+        "blind_hex": "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000",
+        "esk_hex": "4f5ecdf404d9f8aec85ded2386734a2cd7842c11b548760e7b625c05acbfad7e",
+        "view_pub_hex": "7c6f8b2f09072696ebe211403550ead9e243d54abea5f7c56d833b24f013d004",
+        "view_secret_hex": "831c7e8480f730c444c78eb67e3280e92b110ab1ef62117ea2864e2b4338963d"
+      }
+    },
+    {
+      "expected": {
+        "ct_hex": "bbb7a69570db459eefda21686a4366461752a54aed5914cec4d4990bb3f4ea3ccf6e2a3bea0a5f642c7d352592ac21ce61b9ceb68653a01423d053521deaf37cbfd1e6aca291b189854b50306dbbb03051a6f1e85700c5fdb7",
+        "key_hex": "9703ec74d5fe4a74c7fea08f5975759f74cd56cac9828beb8c436bc16a791b59",
+        "nonce_hex": "64a52d4bc4808a1dbfd10276",
+        "shared_hex": "0f7050e8bf165343c09bfaf5efc9314ff1d24f9f60a55ca8ed4b5b5e7d13b92c",
+        "view_tag": 207
+      },
+      "id": "rent_min_0_today",
+      "input": {
+        "amount": "650240",
+        "blind_hex": "0c5661974942379614b943d0593e4a5e3f85900ab3fb4ce064725c15ccb93a01",
+        "esk_hex": "bdf2eaef99bfddbd0b0a538daa7d8f11247d667e076d6f3a07becd506fb5614b",
+        "view_pub_hex": "8536fb77cd35d27dacfe5a8f4cfbc87d8e2b20c7aca447fb2951d0a093b39f30",
+        "view_secret_hex": "09a376fb008dc733885fe40cc67835817fd8f81d5d13e103d2c69f597d9f1591"
+      }
+    }
+  ],
+  "verified_by": [
+    "xcheck/note_xcheck.py (CPython standard library only)",
+    "xcheck/note_xcheck.mjs (Node built-in crypto)"
+  ]
+}

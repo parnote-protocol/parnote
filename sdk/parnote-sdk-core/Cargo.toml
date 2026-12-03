@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "parnote-sdk-core"
+description = "Parnote v3 platform-agnostic client core: keys, note encryption, mirror sync, multi-operator RPC router, swap engine with crash-safe WAL, seed-only recovery"
+version = "3.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["native"]
+# Host targets (Linux, macOS, Windows, Android, iOS): file WAL, system clock,
+# OS randomness, blocking HTTPS transport and the native circom-witnesscalc
+# witness generator with the multi-threaded prover.
+native = ["prover", "dep:ureq", "rand_core/getrandom", "ark-ff/asm", "ark-ff/parallel", "ark-ec/parallel", "ark-groth16/parallel", "ark-poly/parallel", "ark-std/parallel", "dep:rayon"]
+# wasm32-unknown-unknown: the protocol core and the prover; the embedder
+# supplies transport, storage, clock, randomness and the witness generator.
+wasm = ["prover"]
+# Groth16 proving (arkworks) behind the pluggable witness-generator trait.
+prover = ["dep:ark-groth16", "dep:ark-ec", "dep:ark-poly", "dep:ark-relations", "dep:ark-serialize", "dep:ark-std"]
+# Native circom-witnesscalc witness generator (Gate 1b). Its build script runs
+# bindgen, so it needs libclang at build time (see README).
+witnesscalc = ["native", "dep:circom-witnesscalc"]
+# Devnet program-ID / ELF-hash override. Never enable in a mainnet build.
+devnet = []
+
+[dependencies]
+sha2 = { version = "0.10.9", default-features = false }
+sha3 = { version = "0.10.8", default-features = false }
+hmac = { version = "0.12.1", default-features = false }
+hkdf = { version = "0.12.4", default-features = false }
+pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables"] }
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
+rand_core = { version = "0.6.4", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+bip39 = { version = "2.2.0", default-features = false, features = ["alloc"] }
+light-poseidon = "0.3.0"
+ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
+ark-ff = { version = "0.5.0", default-features = false }
+serde = { version = "1.0.219", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.140", default-features = false, features = ["alloc"] }
+bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
+
+ark-groth16 = { version = "0.5.0", default-features = false, optional = true }
+ark-ec = { version = "0.5.0", default-features = false, optional = true }
+ark-poly = { version = "0.5.0", default-features = false, optional = true }
+ark-relations = { version = "0.5.0", default-features = false, optional = true }
+ark-serialize = { version = "0.5.0", default-features = false, features = ["derive"], optional = true }
+ark-std = { version = "0.5.0", default-features = false, optional = true }
+
+circom-witnesscalc = { version = "=0.3.0", default-features = false, optional = true }
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"], optional = true }
+rayon = { version = "1.10", optional = true }
+
+[dev-dependencies]
+serde_json = "1.0.140"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

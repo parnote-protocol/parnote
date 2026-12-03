@@ -12,13 +12,13 @@ Everything in `spec/` is dedicated to the public domain under [`CC0-1.0`](LICENS
 | [`CPI_INTERFACE.md`](CPI_INTERFACE.md) | **FROZEN** (Gate 0) | `parnote-cpi` types, the rules for adapters that invoke `transact` (CPI-only withdrawals into adapter vaults), transaction size budgets |
 | [`ESCROW_ED25519.md`](ESCROW_ED25519.md) | **FROZEN** (Gate 0) | `parnote-escrow-ed25519` terms, curve rules, the 2-transaction shielded opening and `open_swap_public`, window guards, state machine, normative SDK signing rules, ADR-003 payouts, key derivation, target-chain lock verification, seed-only recovery, scope of the TLA+ proof |
 | [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json) | **FROZEN** (Gate 0) | Independent-provenance test vectors |
-| [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) | **DRAFT** (refined in Phase 3) | Mirror transport, `MakerAnnouncementV1`, `parnote-registry.json` |
+| [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) | **FROZEN** (Phase 3.1) | Mirror chunks and tail sync, `parnote-registry.json`, `MakerAnnouncementV1`, note encryption (`ND-25`), key derivation (`ND-24`), Read-Only Origin Receipt |
 | [`ref-state-machine/`](ref-state-machine/) | Supporting | Pure-Rust reference state machines with property tests (zero crypto dependencies) |
 | [`ref-vectors/`](ref-vectors/) | Supporting | Rust verifier for every vector (never generates them) |
 | [`vectors/gen/`](vectors/gen/) | Supporting | Independent JavaScript generator and Python cross-checker, plus the recorded KS1 / KS2 evidence they assert against |
 | [`model/`](model/) | Supporting | Two-chain TLA+ model (`escrow_two_chain.tla`) checked exhaustively with TLC (3 positive and 6 mutation configurations) |
 
-Note encryption (KDF, nonce and `view_tag` derivation inside the fixed `89 B` ciphertexts) is **DEFERRED TO PHASE 3 (SDK)**. The `89 B` wire length and its field layout are **FROZEN** (`PROTOCOL_POOL.md` Section 14).
+Note encryption (KDF, nonce and `view_tag` derivation inside the fixed `89 B` ciphertexts), deferred from Gate 0 to Phase 3, is fixed in [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) Section 7 with independent test vectors. The `89 B` wire length and its field layout are **FROZEN** by `PROTOCOL_POOL.md` Section 14.
 
 ## 2. Freeze Mechanics
 
