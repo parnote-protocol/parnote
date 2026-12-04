@@ -13,7 +13,7 @@
 //! - Publishes `registry_sha256` and indicative maker ranking in the **separate
 //!   signed document** (`parnote-directory-ranking-v1`).
 //! - Isolated persistent signer enforces process hardening (`RLIMIT_CORE = 0`,
-//!   `PR_SET_DUMPABLE = 0`), strict `0600` + `O_NOFOLLOW` key loading, pinned
+//!   `PR_SET_DUMPABLE = 0`), strict owner-only (`0400`/`0600`) + `O_NOFOLLOW` key loading, pinned
 //!   dev/prod pubkey check, and atomic `0600` `fsync`ed `sequence` persistence.
 
 use std::{
@@ -74,7 +74,7 @@ pub fn harden_directory_process() -> Result<(), String> {
     Ok(())
 }
 
-/// Strictly opens and reads a `0600` owner-only regular file (`O_NOFOLLOW`)
+/// Strictly opens and reads an owner-only (`0400` or `0600`) regular file (`O_NOFOLLOW`)
 /// containing a 32-byte hex Ed25519 directory signing key into `Zeroizing`.
 pub fn read_directory_key_file_strict(path: &Path) -> Result<SigningKey, String> {
     let mut f = OpenOptions::new()
@@ -91,10 +91,11 @@ pub fn read_directory_key_file_strict(path: &Path) -> Result<SigningKey, String>
             path.display()
         ));
     }
+    // Owner-readable, no group/world/exec bits: `0400` or `0600` (`G3-F1`).
     let mode = meta.mode() & 0o777;
-    if mode != 0o600 {
+    if (mode & 0o177) != 0 || (mode & 0o400) == 0 {
         return Err(format!(
-            "directory key {} permissions {:04o} != 0600",
+            "directory key {} permissions {:04o} not owner-only (0400 or 0600 required)",
             path.display(),
             mode
         ));
@@ -623,4 +624,35 @@ pub fn verify_ranking_document(doc: &Value, signer_pubkey: &Pubkey) -> Result<()
         return Err("ranking document strict Ed25519 verification failed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod key_mode_tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::read_directory_key_file_strict;
+
+    #[test]
+    fn key_file_accepts_0400_and_0600_rejects_group_world_exec() {
+        let dir = std::env::temp_dir().join(format!("parnote-keymode-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let key = dir.join("k");
+        fs::write(&key, hex::encode([0x42u8; 32])).expect("write");
+        for (mode, ok) in [
+            (0o400, true),
+            (0o600, true),
+            (0o644, false),
+            (0o640, false),
+            (0o604, false),
+            (0o700, false),
+            (0o500, false),
+            (0o200, false),
+        ] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(mode)).expect("chmod");
+            let res = read_directory_key_file_strict(&key);
+            assert_eq!(res.is_ok(), ok, "mode {mode:04o}: {:?}", res.err());
+        }
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

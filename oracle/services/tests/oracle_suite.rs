@@ -1421,6 +1421,7 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
         enabled_assets: &enabled,
         ever_observed_assets: &enabled,
         sol_usd: &sol_usd,
+        sol_usd_source: None,
     };
 
     let out = run_collector_cycle(
@@ -1514,6 +1515,56 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
     assert_eq!(payload2["expires_at"], json!(post_scan + 240));
     let verified2 = verify_snapshot_raw(&out2.signed_json, &policy, None, post_scan + 5).unwrap();
     assert_eq!(verified2.payload_sha256_hex, out2.payload_sha256);
+
+    // (c) C-P2-02: SOL/USD samples are fetched AFTER the full 45 s scan and
+    //     BEFORE the post-scan timestamp is stamped (exactly once per cycle).
+    let order_clock = AtomicI64::new(post_scan);
+    let events: std::cell::RefCell<Vec<(&'static str, i64)>> = std::cell::RefCell::new(Vec::new());
+    let order_now = || -> Result<i64, String> {
+        let t = order_clock.load(Ordering::SeqCst);
+        events.borrow_mut().push(("clock", t));
+        Ok(t)
+    };
+    let fetch_sol_usd = || -> Result<SolUsdInput, String> {
+        let t = order_clock.load(Ordering::SeqCst);
+        events.borrow_mut().push(("sol_usd", t));
+        // Fresh quote stamped at fetch time: would be 45 s stale if fetched pre-scan.
+        Ok(sol_usd_3_feeds(15_000_000_000, t, 209_995))
+    };
+    let slow1 = SlowScanRpc::new(&rpc1, &order_clock, 22);
+    let slow2 = SlowScanRpc::new(&rpc2, &order_clock, 23);
+    let ordered = CollectorCycleConfig {
+        timestamp: None,
+        sign_now_utc: None,
+        clock: Some(&order_now),
+        sol_usd_source: Some(&fetch_sol_usd),
+        ..cfg
+    };
+    let out3 = run_collector_cycle(&[&slow1, &slow2], &mut monitor, &mut signer, &ordered, None)
+        .expect("post-scan SOL/USD fetch must sign cleanly");
+    assert_eq!(out3.sequence, 3);
+    let ev = events.borrow().clone();
+    let scan_done = post_scan + 45;
+    assert_eq!(
+        ev.iter().filter(|(k, _)| *k == "sol_usd").count(),
+        1,
+        "SOL/USD must be fetched exactly once: {ev:?}"
+    );
+    assert_eq!(
+        ev[0],
+        ("sol_usd", scan_done),
+        "SOL/USD fetched before scan end: {ev:?}"
+    );
+    assert!(
+        ev[1..]
+            .iter()
+            .all(|(k, t)| *k == "clock" && *t == scan_done),
+        "timestamp must be stamped after the SOL/USD fetch: {ev:?}"
+    );
+    assert_eq!(
+        out3.signed_envelope["payload"]["timestamp"],
+        json!(scan_done)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

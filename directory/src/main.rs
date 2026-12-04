@@ -29,6 +29,7 @@ use parnote_directory::{
         RECOMMENDED_RESIGN_CADENCE_S, atomic_write_0600_fsync, harden_directory_process,
         read_directory_key_file_strict,
     },
+    rpc_auth::read_rpc_file,
 };
 use parnote_sdk_core::{pins::ProgramPin, solana::pubkey::Pubkey};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,9 @@ struct DirectoryConfigFile {
     escrow_program_id: String,
     deployer_fee_bps: u16,
     external_adapters_enabled: bool,
+    /// Optional in the public config: keyed RPC URLs belong in a `0400` secret
+    /// file passed via `--rpc-file` (`C-P1-01`, `C-P2-05`). `sign` never uses them.
+    #[serde(default)]
     rpc_urls: Vec<String>,
     maker_endpoints: Vec<String>,
     mirrors: Vec<OperatorMirrorConfig>,
@@ -68,9 +72,13 @@ fn print_usage() {
          and separate signed indicative ranking document.\n\
          Section 5.3 freshness window: {MAX_FRESHNESS_WINDOW_S}s (recommended re-sign cadence: {RECOMMENDED_RESIGN_CADENCE_S}s).\n\n\
          Subcommands:\n\
-           parnote-directory run   --env <dev|prod> --config <JSON> --key-file <0600> --state-file <0600> --out-registry <PATH> --out-ranking <PATH> [--anon-proxy <URL>] [--expected-pubkey <B58>] [--ttl-s <1..=3600>] [--init-genesis] [--allow-private-urls]\n\
-           parnote-directory probe --env <dev|prod> --config <JSON> --out-probed <PATH> [--anon-proxy <URL>] [--allow-private-urls]\n\
-           parnote-directory sign  --env <dev|prod> --config <JSON> --probed-file <PATH> --key-file <0600> --state-file <0600> --out-registry <PATH> --out-ranking <PATH> [--expected-pubkey <B58>] [--ttl-s <1..=3600>] [--init-genesis]"
+           parnote-directory run   --env <dev|prod> --config <JSON> --key-file <0400|0600> --state-file <0600> --out-registry <PATH> --out-ranking <PATH> [--rpc-file <PATH>] [--anon-proxy <URL>] [--expected-pubkey <B58>] [--ttl-s <1..=3600>] [--init-genesis] [--allow-private-urls]\n\
+           parnote-directory probe --env <dev|prod> --config <JSON> --out-probed <PATH> [--rpc-file <PATH>] [--anon-proxy <URL>] [--allow-private-urls]\n\
+           parnote-directory sign  --env <dev|prod> --config <JSON> --probed-file <PATH> --key-file <0400|0600> --state-file <0600> --out-registry <PATH> --out-ranking <PATH> [--expected-pubkey <B58>] [--ttl-s <1..=3600>] [--init-genesis]\n\n\
+         --rpc-file <PATH>: one Solana RPC URL per line (blank and # comment lines skipped), read\n\
+         in-process so keyed URLs never reach argv; replaces config rpc_urls. A URL may end with\n\
+         #bearer=<token>: the fragment is never sent and the token travels only as an\n\
+         Authorization: Bearer header. sign does not accept --rpc-file (zero network I/O)."
     );
 }
 
@@ -110,6 +118,12 @@ fn run_probe(
     allow_private_urls: bool,
     now_utc: i64,
 ) -> Result<ProbedBundleFile, String> {
+    if cfg.rpc_urls.is_empty() {
+        return Err(
+            "no Solana RPC URLs configured: pass --rpc-file <PATH> (or set rpc_urls in the config)"
+                .into(),
+        );
+    }
     let pool_id = Pubkey::from_base58(&cfg.pool_program_id)
         .map_err(|e| format!("invalid pool_program_id: {e}"))?;
     let escrow_id = Pubkey::from_base58(&cfg.escrow_program_id)
@@ -118,9 +132,8 @@ fn run_probe(
     let rpc_clients: Vec<UreqPoolStateRpc> = cfg
         .rpc_urls
         .iter()
-        .cloned()
-        .map(UreqPoolStateRpc::new)
-        .collect();
+        .map(|u| UreqPoolStateRpc::new(u))
+        .collect::<Result<_, _>>()?;
     let rpc_refs: Vec<&dyn PoolStateRpc> =
         rpc_clients.iter().map(|c| c as &dyn PoolStateRpc).collect();
     let quorum_pool = fetch_quorum_pool_state(&rpc_refs, &pool_id)?;
@@ -201,6 +214,24 @@ fn run_sign(
     Ok(())
 }
 
+/// Applies `--rpc-file` (`C-P2-05`): replaces `rpc_urls` for `run` and `probe`;
+/// rejected for `sign`, which performs zero network I/O and must never be handed
+/// keyed RPC URLs.
+fn apply_rpc_file(
+    subcmd: &str,
+    cfg: &mut DirectoryConfigFile,
+    rpc_file: Option<&Path>,
+) -> Result<(), String> {
+    let Some(path) = rpc_file else {
+        return Ok(());
+    };
+    if subcmd == "sign" {
+        return Err("--rpc-file is not accepted by sign (zero network I/O)".into());
+    }
+    cfg.rpc_urls = read_rpc_file(path)?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     if let Err(e) = harden_directory_process() {
         eprintln!("fatal: process hardening failed: {e}");
@@ -236,6 +267,7 @@ fn main() -> ExitCode {
     let mut allow_genesis_init = false;
     let mut allow_private_urls = false;
     let mut now_override: Option<i64> = None;
+    let mut rpc_file: Option<PathBuf> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -305,6 +337,13 @@ fn main() -> ExitCode {
             }
             "--out-ranking" => {
                 out_ranking = match next_val("--out-ranking", i) {
+                    Ok(v) => Some(PathBuf::from(v)),
+                    Err(c) => return c,
+                };
+                i += 2;
+            }
+            "--rpc-file" => {
+                rpc_file = match next_val("--rpc-file", i) {
                     Ok(v) => Some(PathBuf::from(v)),
                     Err(c) => return c,
                 };
@@ -390,13 +429,20 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let cfg: DirectoryConfigFile = match serde_json::from_str(&cfg_raw) {
+    let mut cfg: DirectoryConfigFile = match serde_json::from_str(&cfg_raw) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error parsing config {}: {e}", cfg_path.display());
             return ExitCode::from(1);
         }
     };
+    match apply_rpc_file(subcmd, &mut cfg, rpc_file.as_deref()) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    }
 
     let now_utc = match now_override {
         Some(ts) => ts,
@@ -500,5 +546,53 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn public_cfg() -> DirectoryConfigFile {
+        serde_json::from_str(
+            r#"{"cluster_genesis_hash":"g","pool_program_id":"p","escrow_program_id":"e",
+                "deployer_fee_bps":10,"external_adapters_enabled":false,
+                "maker_endpoints":[],"mirrors":[],"pinned_programs":[]}"#,
+        )
+        .expect("public-only config without rpc_urls parses")
+    }
+
+    #[test]
+    fn public_config_without_rpc_urls_parses() {
+        assert!(public_cfg().rpc_urls.is_empty());
+    }
+
+    #[test]
+    fn rpc_file_overrides_for_probe_and_is_rejected_for_sign() {
+        let dir = std::env::temp_dir().join(format!("parnote-dir-rpcfile-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("rpcs");
+        fs::write(
+            &f,
+            "# keyed\nhttps://a.example/a#bearer=secret-tok\nhttps://b.example\n",
+        )
+        .expect("write");
+        let mut cfg = public_cfg();
+        apply_rpc_file("probe", &mut cfg, Some(&f)).expect("probe");
+        assert_eq!(cfg.rpc_urls.len(), 2);
+        let mut cfg = public_cfg();
+        let e = apply_rpc_file("sign", &mut cfg, Some(&f)).expect_err("sign");
+        assert!(e.contains("sign") && !e.contains("secret-tok"));
+        assert!(cfg.rpc_urls.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_fails_closed_without_rpc_urls() {
+        let cfg = public_cfg();
+        let Err(e) = run_probe(DirectoryEnv::Dev, &cfg, None, true, 0) else {
+            panic!("must fail closed");
+        };
+        assert!(e.contains("--rpc-file"), "{e}");
     }
 }

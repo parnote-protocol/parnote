@@ -4,7 +4,7 @@
 //! Security properties:
 //! - Hardens process (`RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`) as the very first action.
 //! - Zero inbound network ports.
-//! - Strict `0600` + `O_NOFOLLOW` regular-file delegated key read into `Zeroizing`.
+//! - Strict owner-only (`0400`/`0600`) + `O_NOFOLLOW` regular-file delegated key read into `Zeroizing`.
 //! - Persists `(last_sequence, last_payload_sha256)` per `key_id` in an atomic
 //!   `0600` `O_NOFOLLOW` `fsync`ed state file across restarts.
 //! - Enforces wall-clock freshness (`|timestamp - now_utc| <= 30s`), delegation

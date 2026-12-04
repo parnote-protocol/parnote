@@ -72,6 +72,7 @@ use crate::{
     adr004::parse_wallet_root_secret,
     hygiene::WalletDirLock,
     output::{CliError, CliResult, FundMoveActual, FundMoveGuards},
+    rpc_auth::{RpcEndpoint, redact_url},
 };
 
 /// Cluster selector (`C-02`): defaults to `devnet` with explicit pins; `mainnet`
@@ -112,8 +113,9 @@ pub struct RecoveryConfig {
     /// `None` selects the per-plan default of [`effective_follow_max_wait_secs`]:
     /// `claim_window + 120` s (at least `1,920` s) for a recovered `Ready` plan,
     /// so the SDK's fresh `claim_window + 60` s refund timer can complete, and
-    /// [`FOLLOW_DEFAULT_MAX_WAIT_SECS`] otherwise. For `Ready` plans every value
-    /// is capped at `t2 - 900 - now` (`Round-3 N-C1`).
+    /// [`FOLLOW_DEFAULT_MAX_WAIT_SECS`] otherwise. Only the refunding party's
+    /// `Ready` default is capped at `t2 - 900 - now` (floored at the default);
+    /// an explicit value is honored as given (`Round-3 N-C1`, `C-P2-01`).
     pub max_wait_secs: Option<u64>,
     /// Poll interval in milliseconds between `--follow` steps.
     pub follow_poll_ms: u64,
@@ -152,44 +154,86 @@ pub const FOLLOW_DEFAULT_MAX_WAIT_SECS: u64 = 300;
 /// Margin added to `claim_window` for the `Ready` default (`claim_window + 60`
 /// s SDK timer plus `60` s of polling and confirmation slack).
 pub const FOLLOW_READY_MARGIN_SECS: u64 = 120;
-/// Consecutive zero-progress `step` errors tolerated by `--follow` before the
-/// item fails. Normal `Wait` ticks are never counted (`Round-3 N-C1`).
-pub const FOLLOW_MAX_CONSECUTIVE_STEP_ERRORS: u32 = 8;
+/// Continuous zero-progress `step` error span tolerated by `--follow` before
+/// the item fails (`C-P2-01`): the budget is time-based, so fast polling never
+/// exhausts it after a handful of transient RPC errors. Normal `Wait` ticks are
+/// never counted, and any successful step resets it (`Round-3 N-C1`).
+pub const FOLLOW_STEP_ERROR_BUDGET_MS: u64 = 60_000;
 
-/// Effective `--follow` deadline in seconds for one live plan (`Round-3 N-C1`).
+/// Time-based `--follow` step-error budget (`C-P2-01`). Fed with elapsed
+/// milliseconds from the (injectable) follow clock, so it is deterministic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowErrorBudget {
+    first_error_ms: Option<u64>,
+    consecutive: u32,
+}
+
+impl FollowErrorBudget {
+    /// A successful step ends the error streak.
+    pub fn on_success(&mut self) {
+        self.first_error_ms = None;
+        self.consecutive = 0;
+    }
+
+    /// Records a step error at `elapsed_ms`; returns `true` once errors have
+    /// persisted continuously for at least [`FOLLOW_STEP_ERROR_BUDGET_MS`].
+    pub fn on_error(&mut self, elapsed_ms: u64) -> bool {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let first = *self.first_error_ms.get_or_insert(elapsed_ms);
+        elapsed_ms.saturating_sub(first) >= FOLLOW_STEP_ERROR_BUDGET_MS
+    }
+
+    /// Number of consecutive error ticks in the current streak.
+    pub fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+
+    /// Length of the current error streak in milliseconds at `elapsed_ms`.
+    pub fn streak_ms(&self, elapsed_ms: u64) -> u64 {
+        self.first_error_ms
+            .map_or(0, |first| elapsed_ms.saturating_sub(first))
+    }
+}
+
+/// Effective `--follow` deadline in seconds for one live plan (`Round-3 N-C1`,
+/// `C-P2-01`).
 ///
 /// - `requested == Some(0)` always means a single step.
+/// - An explicit `requested == Some(secs)` is honored as given: the operator
+///   chose the deadline, so it is never cut off at `t2 - 900`.
 /// - A recovered `Ready` escrow defaults to `max(claim_window, 1,800) + 120`
-///   s (`>= 1,920` s) and every value is capped at `t2 - 900 - now_utc` while
-///   that bound is positive (no refund from `Ready` is possible past it).
-/// - Every other plan defaults to [`FOLLOW_DEFAULT_MAX_WAIT_SECS`] and is
-///   never capped.
+///   s (`>= 1,920` s). For the refunding party (`own_spend_ok == true`) that
+///   default is capped at `t2 - 900 - now_utc` (no refund from `Ready` is
+///   possible past it) but never below [`FOLLOW_DEFAULT_MAX_WAIT_SECS`], so
+///   the deadline shrinks continuously and has no jump at the cutoff. A
+///   recovered Bob plan (`own_spend_ok == false`) is never capped.
+/// - Every other plan defaults to [`FOLLOW_DEFAULT_MAX_WAIT_SECS`].
 pub fn effective_follow_max_wait_secs(
     requested: Option<u64>,
     state: Option<&EscrowState>,
+    own_spend_ok: bool,
     now_utc: i64,
 ) -> u64 {
-    if requested == Some(0) {
-        return 0;
+    if let Some(secs) = requested {
+        return secs;
     }
     let Some(EscrowState::Full(full)) = state else {
-        return requested.unwrap_or(FOLLOW_DEFAULT_MAX_WAIT_SECS);
+        return FOLLOW_DEFAULT_MAX_WAIT_SECS;
     };
     if full.status != Status::Ready {
-        return requested.unwrap_or(FOLLOW_DEFAULT_MAX_WAIT_SECS);
+        return FOLLOW_DEFAULT_MAX_WAIT_SECS;
+    }
+    let ready_default =
+        u64::from(full.claim_window.max(SDK_CLAIM_WINDOW_FLOOR)) + FOLLOW_READY_MARGIN_SECS;
+    if !own_spend_ok {
+        return ready_default;
     }
     let ceiling = full
         .t2
         .saturating_sub(SDK_REFUND_CUTOFF)
         .saturating_sub(now_utc);
-    if ceiling <= 0 {
-        return requested.unwrap_or(FOLLOW_DEFAULT_MAX_WAIT_SECS);
-    }
-    let ready_default =
-        u64::from(full.claim_window.max(SDK_CLAIM_WINDOW_FLOOR)) + FOLLOW_READY_MARGIN_SECS;
-    requested
-        .unwrap_or(ready_default)
-        .min(u64::try_from(ceiling).unwrap_or(u64::MAX))
+    let ceiling = u64::try_from(ceiling.max(0)).unwrap_or(0);
+    ready_default.min(ceiling.max(FOLLOW_DEFAULT_MAX_WAIT_SECS))
 }
 
 /// Monotonic time source of the `--follow` deadline: the injected host clock
@@ -312,17 +356,23 @@ pub fn build_recovery_endpoints(
     let mut seen_host_keys = BTreeSet::new();
     let mut out = Vec::with_capacity(rpc_urls.len());
     for (idx, raw) in rpc_urls.iter().enumerate() {
-        let hk = validate_recovery_url(raw, allow_private_urls)?;
+        // C-P1-01: `#bearer=<token>` is stripped from the wire URL and handed to
+        // the SDK as `bearer_token` (sent only as `Authorization: Bearer`).
+        let ep = RpcEndpoint::parse(raw).map_err(|e| CliError::usage("INVALID_RPC_URL", e))?;
+        let hk = validate_recovery_url(ep.wire_url(), allow_private_urls).map_err(|mut e| {
+            e.message = ep.scrub(&e.message);
+            e
+        })?;
         seen_host_keys.insert(hk.clone());
         out.push(CommonEndpointConfig {
-            url: raw.clone(),
+            url: ep.wire_url().to_string(),
             wss_url: None,
             operator_id: format!("user-op-{idx}-{hk}"),
             caps: vec!["quorum".into(), "bulk".into(), "gpa".into()],
             rps_cap: 50,
             daily_budget: None,
             monthly_budget: None,
-            bearer_token: None,
+            bearer_token: ep.bearer_token().map(ToString::to_string),
         });
     }
     if seen_host_keys.len() < 2 {
@@ -334,25 +384,36 @@ pub fn build_recovery_endpoints(
     Ok(out)
 }
 
+/// Solana JSON-RPC `POST` to one configured URL. A `#bearer=<token>` fragment
+/// is stripped from the wire URL and sent only as `Authorization: Bearer`
+/// (`C-P1-01`); errors name the endpoint only in redacted form.
 fn post_json_rpc(
     url: &str,
     transport: Option<&Arc<dyn HostHttpTransportCallback>>,
     req: &Value,
 ) -> CliResult<Value> {
+    let ep = RpcEndpoint::parse(url).map_err(|e| CliError::usage("INVALID_RPC_URL", e))?;
+    let red = ep.redacted();
     let body = serde_json::to_vec(req)
         .map_err(|e| CliError::rpc_quorum("RPC_ENCODE_ERROR", e.to_string()))?;
     let resp_bytes = if let Some(tp) = transport {
-        let headers = vec![CommonHttpHeader {
+        let mut headers = vec![CommonHttpHeader {
             name: "content-type".into(),
             value: "application/json".into(),
         }];
+        if let Some(h) = ep.authorization_header() {
+            headers.push(CommonHttpHeader {
+                name: "authorization".into(),
+                value: h.as_str().to_string(),
+            });
+        }
         let resp = tp
-            .post(url.to_string(), headers, body)
-            .map_err(|e| CliError::rpc_quorum("RPC_TRANSPORT_ERROR", e.to_string()))?;
+            .post(ep.wire_url().to_string(), headers, body)
+            .map_err(|e| CliError::rpc_quorum("RPC_TRANSPORT_ERROR", ep.scrub(&e.to_string())))?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(CliError::rpc_quorum(
                 "RPC_HTTP_ERROR",
-                format!("RPC {url} returned HTTP {}", resp.status),
+                format!("RPC {red} returned HTTP {}", resp.status),
             ));
         }
         resp.body
@@ -362,11 +423,13 @@ fn post_json_rpc(
             .timeout_read(Duration::from_secs(15))
             .timeout(Duration::from_secs(20))
             .build();
-        let resp = agent
-            .post(url)
+        let resp = ep
+            .post(&agent)
             .set("content-type", "application/json")
             .send_bytes(&body)
-            .map_err(|e| CliError::rpc_quorum("RPC_HTTP_ERROR", format!("RPC {url}: {e}")))?;
+            .map_err(|e| {
+                CliError::rpc_quorum("RPC_HTTP_ERROR", format!("RPC {}", ep.describe_error(&e)))
+            })?;
         let mut out = Vec::new();
         std::io::Read::take(resp.into_reader(), 1_048_576)
             .read_to_end(&mut out)
@@ -380,7 +443,7 @@ fn post_json_rpc(
     {
         return Err(CliError::rpc_quorum(
             "RPC_METHOD_ERROR",
-            format!("RPC {url} error: {err}"),
+            format!("RPC {red} error: {err}"),
         ));
     }
     Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
@@ -415,7 +478,7 @@ fn fetch_recent_blockhash(
                 }
                 last_err = Some(CliError::rpc_quorum(
                     "INVALID_BLOCKHASH",
-                    format!("RPC {url} returned invalid blockhash"),
+                    format!("RPC {} returned invalid blockhash", redact_url(url)),
                 ));
             }
             Err(e) => last_err = Some(e),
@@ -458,7 +521,10 @@ pub fn confirm_signature_on_rpcs(
     loop {
         let mut finalized_ops: BTreeSet<String> = BTreeSet::new();
         for url in rpc_urls {
-            let op_key = host_key(url).unwrap_or_else(|_| url.clone());
+            let wire = RpcEndpoint::parse(url)
+                .map(|ep| ep.wire_url().to_string())
+                .unwrap_or_else(|_| url.clone());
+            let op_key = host_key(&wire).unwrap_or(wire);
             match post_json_rpc(url, transport, &req) {
                 Ok(res) => {
                     let status_opt = res
@@ -1499,6 +1565,7 @@ pub fn run_seed_only_recovery_with_wallet(
                         let max_wait_secs = effective_follow_max_wait_secs(
                             cfg.max_wait_secs,
                             decoded_state.as_ref(),
+                            *own_spend_ok,
                             host_device_utc(follow_host_clock.as_ref()),
                         );
                         let max_wait_ms = max_wait_secs.saturating_mul(1000);
@@ -1513,7 +1580,7 @@ pub fn run_seed_only_recovery_with_wallet(
                                 std::thread::sleep(sleep_for);
                             }
                         };
-                        let mut consecutive_errors: u32 = 0;
+                        let mut error_budget = FollowErrorBudget::default();
                         let mut final_note: String;
 
                         loop {
@@ -1521,21 +1588,20 @@ pub fn run_seed_only_recovery_with_wallet(
                             *steps_taken = steps_taken.saturating_add(1);
                             let step = match sess.step(Arc::clone(&w), tp.clone()) {
                                 Ok(step) => {
-                                    consecutive_errors = 0;
+                                    error_budget.on_success();
                                     step
                                 }
                                 Err(e) => {
-                                    consecutive_errors = consecutive_errors.saturating_add(1);
                                     let elapsed = follow_clock.elapsed_ms();
-                                    if !follow_loop
-                                        || consecutive_errors >= FOLLOW_MAX_CONSECUTIVE_STEP_ERRORS
-                                        || elapsed >= max_wait_ms
-                                    {
+                                    let exhausted = error_budget.on_error(elapsed);
+                                    if !follow_loop || exhausted || elapsed >= max_wait_ms {
                                         return Err(CliError::rpc_quorum(
                                             "LIVE_RECOVERY_STEP_FAILED",
                                             format!(
-                                                "recovered session step {step_idx} failed for {} after {consecutive_errors} consecutive error tick(s): {e} (WAL preserved at {wal_str})",
-                                                item.state_address
+                                                "recovered session step {step_idx} failed for {} after {} consecutive error tick(s) over {} ms: {e} (WAL preserved at {wal_str})",
+                                                item.state_address,
+                                                error_budget.consecutive(),
+                                                error_budget.streak_ms(elapsed)
                                             ),
                                         ));
                                     }
@@ -1575,7 +1641,7 @@ pub fn run_seed_only_recovery_with_wallet(
                                 CommonSwapAction::Wait { reason } => {
                                     if !follow_loop {
                                         final_note = format!(
-                                            "waiting: {reason} (WAL preserved at {wal_str}); re-run with --follow to keep stepping until the --max-wait-secs deadline (default claim_window + 120 s, at least 1920 s, for Ready plans and {FOLLOW_DEFAULT_MAX_WAIT_SECS} s otherwise; Ready plans are capped at t2 - 900 - now; 0 = single step)"
+                                            "waiting: {reason} (WAL preserved at {wal_str}); re-run with --follow to keep stepping until the --max-wait-secs deadline (default claim_window + 120 s, at least 1920 s, for Ready plans and {FOLLOW_DEFAULT_MAX_WAIT_SECS} s otherwise; the refunding party's Ready default is capped at t2 - 900 - now but never below {FOLLOW_DEFAULT_MAX_WAIT_SECS} s; an explicit value is used as given; 0 = single step)"
                                         );
                                         break;
                                     }
@@ -1714,4 +1780,116 @@ pub fn default_gap_limit() -> u32 {
 /// Converts a [`RecoveryReport`] into JSON.
 pub fn recovery_report_json(report: &RecoveryReport) -> Value {
     json!(report)
+}
+
+#[cfg(test)]
+mod follow_error_budget_tests {
+    use super::{FOLLOW_STEP_ERROR_BUDGET_MS, FollowErrorBudget};
+
+    #[test]
+    fn fast_error_ticks_do_not_exhaust_the_time_budget() {
+        let mut b = FollowErrorBudget::default();
+        // 1,000 error ticks 1 ms apart (the old 8-tick budget would abort at tick 8).
+        for t in 0..1_000u64 {
+            assert!(!b.on_error(5_000 + t), "tick {t}");
+        }
+        assert_eq!(b.consecutive(), 1_000);
+        assert_eq!(b.streak_ms(5_999), 999);
+    }
+
+    #[test]
+    fn sixty_seconds_of_continuous_errors_exhausts_the_budget() {
+        let mut b = FollowErrorBudget::default();
+        assert!(!b.on_error(10_000));
+        assert!(!b.on_error(10_000 + FOLLOW_STEP_ERROR_BUDGET_MS - 1));
+        assert!(b.on_error(10_000 + FOLLOW_STEP_ERROR_BUDGET_MS));
+    }
+
+    #[test]
+    fn a_successful_step_resets_the_streak() {
+        let mut b = FollowErrorBudget::default();
+        assert!(!b.on_error(0));
+        assert!(!b.on_error(59_000));
+        b.on_success();
+        assert_eq!(b.consecutive(), 0);
+        assert!(!b.on_error(61_000), "streak restarts after success");
+        assert!(!b.on_error(120_999));
+        assert!(b.on_error(121_000));
+    }
+}
+
+#[cfg(test)]
+mod bearer_rpc_tests {
+    use super::{build_recovery_endpoints, post_json_rpc};
+    use crate::rpc_auth::test_support::{closed_port_url, serve_once};
+    use serde_json::json;
+
+    #[test]
+    fn post_json_rpc_sends_bearer_header_and_strips_fragment() {
+        let (base, h) = serve_once(200, r#"{"jsonrpc":"2.0","id":1,"result":9}"#);
+        let v =
+            post_json_rpc(&format!("{base}/a#bearer=secret-tok"), None, &json!({})).expect("rpc");
+        assert_eq!(v, json!(9));
+        let head = h.join().expect("join");
+        assert_eq!(head.lines().next(), Some("POST /a HTTP/1.1"));
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer secret-tok"))
+        );
+    }
+
+    #[test]
+    fn post_json_rpc_errors_do_not_leak_token() {
+        let (base, h) = serve_once(403, "{}");
+        let e = post_json_rpc(&format!("{base}/a#bearer=secret-tok"), None, &json!({}))
+            .expect_err("403");
+        h.join().expect("join");
+        assert!(
+            e.message.contains("403") && !e.message.contains("secret-tok"),
+            "{}",
+            e.message
+        );
+        let e = post_json_rpc(
+            &format!("{}/a#bearer=secret-tok", closed_port_url()),
+            None,
+            &json!({}),
+        )
+        .expect_err("refused");
+        assert!(!e.message.contains("secret-tok"), "{}", e.message);
+        let e = post_json_rpc(
+            "https://h.example/a#bearer=bad secret-tok",
+            None,
+            &json!({}),
+        )
+        .expect_err("bad fragment");
+        assert!(!e.message.contains("secret-tok"), "{}", e.message);
+    }
+
+    #[test]
+    fn recovery_endpoints_carry_wire_url_and_bearer_token() {
+        let eps = build_recovery_endpoints(
+            &[
+                "https://sol-dev.parnote.org/a#bearer=secret-tok".into(),
+                "https://rpc.second.example".into(),
+            ],
+            false,
+        )
+        .expect("endpoints");
+        assert_eq!(eps[0].url, "https://sol-dev.parnote.org/a");
+        assert_eq!(eps[0].bearer_token.as_deref(), Some("secret-tok"));
+        assert!(eps[1].bearer_token.is_none());
+        let e = build_recovery_endpoints(
+            &[
+                "http://sol.example.net/a?api-key=k1#bearer=secret-tok".into(),
+                "https://rpc.second.example".into(),
+            ],
+            false,
+        )
+        .expect_err("plain http public");
+        assert!(
+            !e.message.contains("secret-tok") && !e.message.contains("api-key"),
+            "{}",
+            e.message
+        );
+    }
 }

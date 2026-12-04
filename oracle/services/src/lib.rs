@@ -8,4 +8,5 @@ pub mod aggregator;
 pub mod api;
 pub mod collector;
 pub mod indexer;
+pub mod rpc_auth;
 pub mod signer;

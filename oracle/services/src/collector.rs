@@ -29,31 +29,37 @@ use crate::{
     adapters::{AdapterHealth, AdapterMonitor, CuratedAdaptersFile, atomic_write_0600_fsync},
     aggregator::{SnapshotBuildInput, SolUsdInput, build_snapshot_payload},
     indexer::{FinalizedTx, index_window_with_assets},
+    rpc_auth::{RpcEndpoint, redact_url},
     signer::{IsolatedOracleSigner, current_utc_seconds},
 };
 
 const MAX_RPC_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Standard Solana JSON-RPC HTTP client for `oracle-collector`.
+/// Standard Solana JSON-RPC HTTP client for `oracle-collector`. A configured
+/// `#bearer=<token>` fragment is stripped from the wire URL and delivered only
+/// as an `Authorization: Bearer` header (`C-P1-01`); errors name the endpoint
+/// only in redacted `scheme://host[:port]/<redacted>` form.
 pub struct LiveSolanaRpc {
-    url: String,
+    endpoint: RpcEndpoint,
     agent: ureq::Agent,
 }
 
 impl LiveSolanaRpc {
-    pub fn new(url: String) -> Self {
+    pub fn new(url: &str) -> Result<Self, String> {
+        let endpoint = RpcEndpoint::parse(url)?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
             .timeout(Duration::from_secs(45))
             .build();
-        Self { url, agent }
+        Ok(Self { endpoint, agent })
     }
 
     fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let red = self.endpoint.redacted();
         let resp = self
-            .agent
-            .post(&self.url)
+            .endpoint
+            .post(&self.agent)
             .set("content-type", "application/json")
             .send_json(json!({
                 "jsonrpc": "2.0",
@@ -61,18 +67,18 @@ impl LiveSolanaRpc {
                 "method": method,
                 "params": params,
             }))
-            .map_err(|e| format!("RPC {} {method} error: {e}", self.url))?;
+            .map_err(|e| format!("RPC {method}: {}", self.endpoint.describe_error(&e)))?;
         let mut buf = Vec::new();
         resp.into_reader()
             .take(MAX_RPC_BODY_BYTES)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("RPC {} {method} read: {e}", self.url))?;
-        let v: Value = serde_json::from_slice(&buf)
-            .map_err(|e| format!("RPC {} {method} json: {e}", self.url))?;
+            .map_err(|e| format!("RPC {red} {method} read: {e}"))?;
+        let v: Value =
+            serde_json::from_slice(&buf).map_err(|e| format!("RPC {red} {method} json: {e}"))?;
         if let Some(err) = v.get("error")
             && !err.is_null()
         {
-            return Err(format!("RPC {} {method} error: {err}", self.url));
+            return Err(format!("RPC {red} {method} error: {err}"));
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -81,20 +87,25 @@ impl LiveSolanaRpc {
     pub fn get_finalized_slot(&self) -> Result<u64, String> {
         self.rpc_call("getSlot", json!([{ "commitment": "finalized" }]))?
             .as_u64()
-            .ok_or_else(|| format!("RPC {} getSlot missing u64", self.url))
+            .ok_or_else(|| format!("RPC {} getSlot missing u64", self.endpoint.redacted()))
     }
 }
 
 impl StandardSolanaRpc for LiveSolanaRpc {
     fn endpoint_url(&self) -> &str {
-        &self.url
+        self.endpoint.wire_url()
     }
 
     fn get_genesis_hash(&self) -> Result<String, String> {
         self.rpc_call("getGenesisHash", json!([]))?
             .as_str()
             .map(ToString::to_string)
-            .ok_or_else(|| format!("RPC {} getGenesisHash missing string", self.url))
+            .ok_or_else(|| {
+                format!(
+                    "RPC {} getGenesisHash missing string",
+                    self.endpoint.redacted()
+                )
+            })
     }
 
     fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
@@ -111,7 +122,12 @@ impl StandardSolanaRpc for LiveSolanaRpc {
         res.get("blockhash")
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .ok_or_else(|| format!("RPC {} getBlock({slot}) missing blockhash", self.url))
+            .ok_or_else(|| {
+                format!(
+                    "RPC {} getBlock({slot}) missing blockhash",
+                    self.endpoint.redacted()
+                )
+            })
     }
 
     fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
@@ -222,6 +238,12 @@ pub struct CollectorCycleConfig<'a> {
     pub enabled_assets: &'a BTreeSet<String>,
     pub ever_observed_assets: &'a BTreeSet<String>,
     pub sol_usd: &'a SolUsdInput,
+    /// Optional live SOL/USD source (`C-P2-02`). When `Some`, it is invoked
+    /// exactly once AFTER every RPC scan has completed and immediately before
+    /// the post-scan `timestamp` is stamped, so a slow `216,000`-slot scan
+    /// never ages feed quotes against `max_feed_age_s`; its result replaces
+    /// `sol_usd`. When `None`, the pre-fetched `sol_usd` is used unchanged.
+    pub sol_usd_source: Option<&'a dyn Fn() -> Result<SolUsdInput, String>>,
 }
 
 /// Output of one end-to-end collector cycle.
@@ -256,7 +278,10 @@ pub fn run_collector_cycle(
     let mut seen_hks = BTreeSet::new();
     let mut agreed_blockhash: Option<String> = None;
     for rpc in rpcs {
-        let hk = host_key(rpc.endpoint_url())?;
+        let hk = host_key(rpc.endpoint_url()).map_err(|e| {
+            let wire = rpc.endpoint_url();
+            e.replace(wire, &redact_url(wire))
+        })?;
         if !seen_hks.insert(hk.clone()) {
             return Err(format!("RPC endpoints share registrable host_key '{hk}'"));
         }
@@ -264,7 +289,7 @@ pub fn run_collector_cycle(
         if genesis != cfg.expected_genesis_hash {
             return Err(format!(
                 "RPC '{}' genesis '{genesis}' != expected '{}'",
-                rpc.endpoint_url(),
+                redact_url(rpc.endpoint_url()),
                 cfg.expected_genesis_hash
             ));
         }
@@ -273,7 +298,7 @@ pub fn run_collector_cycle(
             if *base_bh != bh {
                 return Err(format!(
                     "RPC '{}' blockhash '{bh}' diverged from '{base_bh}' at slot {}",
-                    rpc.endpoint_url(),
+                    redact_url(rpc.endpoint_url()),
                     cfg.finalized_slot
                 ));
             }
@@ -316,7 +341,7 @@ pub fn run_collector_cycle(
             if *base != txs {
                 return Err(format!(
                     "RPC '{}' transaction stream diverged from baseline RPC",
-                    rpc.endpoint_url()
+                    redact_url(rpc.endpoint_url())
                 ));
             }
         } else {
@@ -342,6 +367,16 @@ pub fn run_collector_cycle(
             None => current_utc_seconds(),
         }
     };
+    // C-P2-02: fetch SOL/USD samples only now, after the full RPC scan and
+    // right before the post-scan stamp, so feed ages are measured fresh.
+    let fetched_sol_usd;
+    let sol_usd: &SolUsdInput = match cfg.sol_usd_source {
+        Some(source) => {
+            fetched_sol_usd = source()?;
+            &fetched_sol_usd
+        }
+        None => cfg.sol_usd,
+    };
     // N-O6: stamp `timestamp` / `expires_at` only now, after the full RPC scan.
     let timestamp = match cfg.timestamp {
         Some(ts) => ts,
@@ -366,7 +401,7 @@ pub fn run_collector_cycle(
         tracked_assets: cfg.tracked_assets,
         ever_observed_assets: cfg.ever_observed_assets,
         indexed: &indexed,
-        sol_usd: cfg.sol_usd,
+        sol_usd,
     })?;
 
     // 5. Sign via isolated stateful signer using fresh wall-clock time unless test override set
@@ -391,4 +426,43 @@ pub fn run_collector_cycle(
         signed_json,
         bilateral_claims_count: indexed.bilateral_claims.len(),
     })
+}
+
+#[cfg(test)]
+mod bearer_rpc_tests {
+    use parnote_oracle_verify::replay::StandardSolanaRpc;
+
+    use super::LiveSolanaRpc;
+    use crate::rpc_auth::test_support::{closed_port_url, serve_once};
+
+    #[test]
+    fn live_rpc_sends_bearer_header_and_strips_fragment() {
+        let (base, h) = serve_once(200, r#"{"jsonrpc":"2.0","id":1,"result":4242}"#);
+        let rpc = LiveSolanaRpc::new(&format!("{base}/a#bearer=secret-tok")).expect("new");
+        assert_eq!(rpc.endpoint_url(), format!("{base}/a"));
+        assert_eq!(rpc.get_finalized_slot().expect("slot"), 4242);
+        let head = h.join().expect("join");
+        assert_eq!(head.lines().next(), Some("POST /a HTTP/1.1"));
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer secret-tok"))
+        );
+    }
+
+    #[test]
+    fn live_rpc_errors_do_not_leak_token() {
+        let (base, h) = serve_once(403, "{}");
+        let rpc = LiveSolanaRpc::new(&format!("{base}/a#bearer=secret-tok")).expect("new");
+        let e = rpc.get_finalized_slot().expect_err("403");
+        h.join().expect("join");
+        assert!(
+            e.contains("403") && !e.contains("secret-tok") && !e.contains("/a"),
+            "{e}"
+        );
+        let rpc =
+            LiveSolanaRpc::new(&format!("{}/a#bearer=secret-tok", closed_port_url())).expect("new");
+        let e = rpc.get_finalized_slot().expect_err("refused");
+        assert!(!e.contains("secret-tok"), "{e}");
+        assert!(LiveSolanaRpc::new("https://h.example/a#bearer=").is_err());
+    }
 }

@@ -4,7 +4,7 @@
 //! Architecture & hardening:
 //! - Holds ONLY the short-lived delegated Ed25519 signing key (NEVER the offline root key).
 //! - Exposes ZERO inbound network ports.
-//! - Enforces `RLIMIT_CORE = 0`, Linux `PR_SET_DUMPABLE = 0`, strict `0600` + `O_NOFOLLOW`
+//! - Enforces `RLIMIT_CORE = 0`, Linux `PR_SET_DUMPABLE = 0`, strict owner-only (`0400`/`0600`) + `O_NOFOLLOW`
 //!   regular-file key loading into `Zeroizing` buffers.
 //! - Persists `(last_sequence, last_payload_sha256)` per `key_id` in a `0600`
 //!   `O_NOFOLLOW` `fsync`ed atomic state file across restarts (refusing missing
@@ -60,7 +60,7 @@ pub fn harden_signer_process() -> Result<(), String> {
     Ok(())
 }
 
-/// Strictly opens and reads a `0600` owner-only regular file (`O_NOFOLLOW`)
+/// Strictly opens and reads an owner-only (`0400` or `0600`) regular file (`O_NOFOLLOW`)
 /// containing a 32-byte hex Ed25519 delegated signing key (`O-12`).
 pub fn read_delegated_key_file_strict(path: &Path) -> Result<SigningKey, String> {
     let mut f = OpenOptions::new()
@@ -77,10 +77,11 @@ pub fn read_delegated_key_file_strict(path: &Path) -> Result<SigningKey, String>
             path.display()
         ));
     }
+    // Owner-readable, no group/world/exec bits: `0400` or `0600` (`G3-F1`).
     let mode = meta.mode() & 0o777;
-    if mode != 0o600 {
+    if (mode & 0o177) != 0 || (mode & 0o400) == 0 {
         return Err(format!(
-            "delegated key {} permissions {:04o} != 0600",
+            "delegated key {} permissions {:04o} not owner-only (0400 or 0600 required)",
             path.display(),
             mode
         ));
@@ -509,4 +510,35 @@ pub fn current_utc_seconds() -> Result<i64, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .map_err(|e| format!("system clock before UNIX_EPOCH: {e}"))
+}
+
+#[cfg(test)]
+mod key_mode_tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::read_delegated_key_file_strict;
+
+    #[test]
+    fn key_file_accepts_0400_and_0600_rejects_group_world_exec() {
+        let dir = std::env::temp_dir().join(format!("parnote-keymode-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let key = dir.join("k");
+        fs::write(&key, hex::encode([0x42u8; 32])).expect("write");
+        for (mode, ok) in [
+            (0o400, true),
+            (0o600, true),
+            (0o644, false),
+            (0o640, false),
+            (0o604, false),
+            (0o700, false),
+            (0o500, false),
+            (0o200, false),
+        ] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(mode)).expect("chmod");
+            let res = read_delegated_key_file_strict(&key);
+            assert_eq!(res.is_ok(), ok, "mode {mode:04o}: {:?}", res.err());
+        }
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

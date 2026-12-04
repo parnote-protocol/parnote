@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -17,6 +17,7 @@ use parnote_oracle_services::{
     adapters::{AdapterMonitor, CuratedAdaptersFile},
     aggregator::{SolUsdInput, SolUsdSample},
     collector::{CollectorCycleConfig, LiveSolanaRpc, run_collector_cycle},
+    rpc_auth::{RpcEndpoint, read_rpc_file},
     signer::{IsolatedOracleSigner, harden_signer_process, read_delegated_key_file_strict},
 };
 use parnote_oracle_verify::{
@@ -42,34 +43,104 @@ struct CollectorSolUsdInputFile {
 }
 
 fn validate_rpc_url(url: &str, env: OracleEnv) -> Result<(), String> {
-    let trimmed = url.trim();
+    let ep = RpcEndpoint::parse(url)?;
+    let wire = ep.wire_url();
+    let shown = ep.redacted();
     match env {
         OracleEnv::Prod => {
-            if !trimmed.starts_with("https://") {
+            if !wire.starts_with("https://") {
                 return Err(format!(
-                    "prod --rpc URL '{trimmed}' must use https:// (plaintext http:// forbidden)"
+                    "prod RPC URL '{shown}' must use https:// (plaintext http:// forbidden)"
                 ));
             }
         }
         OracleEnv::Dev => {
-            if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            if !wire.starts_with("https://") && !wire.starts_with("http://") {
                 return Err(format!(
-                    "invalid --rpc URL '{trimmed}' (expected https:// or http://)"
+                    "invalid RPC URL '{shown}' (expected https:// or http://)"
                 ));
             }
         }
     }
-    let _ = host_key(trimmed)?;
+    let _ = host_key(wire).map_err(|e| ep.scrub(&e))?;
     Ok(())
+}
+
+/// Loads the SOL/USD input from `--sol-usd-file` (or an empty input). Called by
+/// `run_collector_cycle` only AFTER the RPC scan has completed (`C-P2-02`).
+fn load_sol_usd_input(
+    path: Option<&Path>,
+    pyth_cluster: &str,
+    finalized_slot: u64,
+) -> Result<(SolUsdInput, BTreeMap<String, u64>), String> {
+    let pyth_cluster = pyth_cluster.to_string();
+    let Some(path) = path else {
+        return Ok((
+            SolUsdInput {
+                feeds: Vec::new(),
+                pyth_cluster,
+                pyth_price_e8: None,
+                pyth_slot: None,
+                sol_usd_at_last_swap_e8: None,
+                max_feed_age_s: 60,
+                trade_time_sol_usd_by_slot: BTreeMap::new(),
+            },
+            BTreeMap::new(),
+        ));
+    };
+    let raw = fs::read_to_string(path).map_err(|e| format!("reading sol-usd file: {e}"))?;
+    if let Ok(structured) = serde_json::from_str::<CollectorSolUsdInputFile>(&raw) {
+        let pyth_price_e8 = structured.pyth_price_e8.or_else(|| {
+            structured
+                .feeds
+                .iter()
+                .find(|s| s.source.eq_ignore_ascii_case("pyth"))
+                .map(|s| s.price_e8)
+        });
+        return Ok((
+            SolUsdInput {
+                feeds: structured.feeds,
+                pyth_cluster,
+                pyth_price_e8,
+                pyth_slot: structured.pyth_slot.or(Some(finalized_slot)),
+                sol_usd_at_last_swap_e8: structured.sol_usd_at_last_swap_e8,
+                max_feed_age_s: structured.max_feed_age_s.unwrap_or(60),
+                trade_time_sol_usd_by_slot: structured.trade_time_sol_usd_by_slot,
+            },
+            structured.avg_7d_daily_volume_lamports,
+        ));
+    }
+    let samples: Vec<SolUsdSample> =
+        serde_json::from_str(&raw).map_err(|e| format!("parsing sol-usd samples: {e}"))?;
+    let pyth_price_e8 = samples
+        .iter()
+        .find(|s| s.source.eq_ignore_ascii_case("pyth"))
+        .map(|s| s.price_e8);
+    Ok((
+        SolUsdInput {
+            feeds: samples,
+            pyth_cluster,
+            pyth_price_e8,
+            pyth_slot: Some(finalized_slot),
+            sol_usd_at_last_swap_e8: None,
+            max_feed_age_s: 60,
+            trade_time_sol_usd_by_slot: BTreeMap::new(),
+        },
+        BTreeMap::new(),
+    ))
 }
 
 fn print_usage() {
     eprintln!(
         "usage: oracle-collector --env <dev|prod> --adapters-file <PATH> --monitor-state <PATH> \
          --delegated-key-file <PATH> --delegation-cert-file <PATH> --signer-state <PATH> \
-         --out-dir <PATH> --rpc <URL1> --rpc <URL2> [--sol-usd-file <PATH>] \
+         --out-dir <PATH> (--rpc <URL> ... | --rpc-file <PATH>) [--sol-usd-file <PATH>] \
          [--window-slots <N>] [--ttl-s <180..300>] [--min-payout-lamports <N>] \
-         [--override-genesis <B58>] [--init-genesis]"
+         [--override-genesis <B58>] [--init-genesis]\n\
+         --rpc-file <PATH>: one Solana RPC URL per line (blank and # comment lines skipped), read \
+         in-process so keyed URLs never reach argv; added to any --rpc URLs. A URL may end with \
+         #bearer=<token>: the fragment is never sent and the token travels only as an \
+         Authorization: Bearer header. --delegated-key-file must be mode 0400 or 0600."
     );
 }
 
@@ -174,6 +245,20 @@ fn main() -> ExitCode {
                 };
                 i += 2;
             }
+            "--rpc-file" => {
+                let path = match next_val("--rpc-file", i) {
+                    Ok(v) => PathBuf::from(v),
+                    Err(c) => return c,
+                };
+                match read_rpc_file(&path) {
+                    Ok(urls) => rpc_urls.extend(urls),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             "--rpc" => {
                 match next_val("--rpc", i) {
                     Ok(v) => rpc_urls.push(v),
@@ -273,7 +358,7 @@ fn main() -> ExitCode {
     };
 
     if rpc_urls.len() < 2 {
-        eprintln!("error: at least 2 distinct-host --rpc URLs are required");
+        eprintln!("error: at least 2 distinct-host RPC URLs are required (--rpc or --rpc-file)");
         return ExitCode::from(2);
     }
     for url in &rpc_urls {
@@ -351,7 +436,17 @@ fn main() -> ExitCode {
     // N-O6: no pre-scan clock read. `run_collector_cycle` stamps `timestamp` and
     // `expires_at` after the RPC scan, immediately before `build_snapshot_payload`.
 
-    let rpc_clients: Vec<LiveSolanaRpc> = rpc_urls.into_iter().map(LiveSolanaRpc::new).collect();
+    let rpc_clients: Vec<LiveSolanaRpc> = match rpc_urls
+        .iter()
+        .map(|u| LiveSolanaRpc::new(u))
+        .collect::<Result<_, _>>()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let mut finalized_slot = u64::MAX;
     for client in &rpc_clients {
         match client.get_finalized_slot() {
@@ -365,68 +460,23 @@ fn main() -> ExitCode {
     let window_start_slot = finalized_slot.saturating_sub(window_slots);
 
     let pyth_cluster = match env {
-        OracleEnv::Dev => "devnet".to_string(),
-        OracleEnv::Prod => "mainnet-beta".to_string(),
+        OracleEnv::Dev => "devnet",
+        OracleEnv::Prod => "mainnet-beta",
     };
-    let mut avg_7d: BTreeMap<String, u64> = BTreeMap::new();
-    let sol_usd = if let Some(path) = sol_usd_file {
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
+    // Pre-scan read: validates the file and loads the slow-moving 7-day volume
+    // statistics. The SOL/USD quotes themselves are re-read post-scan below.
+    let (sol_usd, avg_7d) =
+        match load_sol_usd_input(sol_usd_file.as_deref(), pyth_cluster, finalized_slot) {
+            Ok(v) => v,
             Err(e) => {
-                eprintln!("error reading sol-usd file: {e}");
+                eprintln!("error: {e}");
                 return ExitCode::from(1);
             }
         };
-        if let Ok(structured) = serde_json::from_str::<CollectorSolUsdInputFile>(&raw) {
-            avg_7d = structured.avg_7d_daily_volume_lamports;
-            let pyth_price_e8 = structured.pyth_price_e8.or_else(|| {
-                structured
-                    .feeds
-                    .iter()
-                    .find(|s| s.source.eq_ignore_ascii_case("pyth"))
-                    .map(|s| s.price_e8)
-            });
-            SolUsdInput {
-                feeds: structured.feeds,
-                pyth_cluster,
-                pyth_price_e8,
-                pyth_slot: structured.pyth_slot.or(Some(finalized_slot)),
-                sol_usd_at_last_swap_e8: structured.sol_usd_at_last_swap_e8,
-                max_feed_age_s: structured.max_feed_age_s.unwrap_or(60),
-                trade_time_sol_usd_by_slot: structured.trade_time_sol_usd_by_slot,
-            }
-        } else {
-            let samples: Vec<SolUsdSample> = match serde_json::from_str(&raw) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error parsing sol-usd samples: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let pyth_price_e8 = samples
-                .iter()
-                .find(|s| s.source.eq_ignore_ascii_case("pyth"))
-                .map(|s| s.price_e8);
-            SolUsdInput {
-                feeds: samples,
-                pyth_cluster,
-                pyth_price_e8,
-                pyth_slot: Some(finalized_slot),
-                sol_usd_at_last_swap_e8: None,
-                max_feed_age_s: 60,
-                trade_time_sol_usd_by_slot: BTreeMap::new(),
-            }
-        }
-    } else {
-        SolUsdInput {
-            feeds: Vec::new(),
-            pyth_cluster,
-            pyth_price_e8: None,
-            pyth_slot: None,
-            sol_usd_at_last_swap_e8: None,
-            max_feed_age_s: 60,
-            trade_time_sol_usd_by_slot: BTreeMap::new(),
-        }
+    // C-P2-02: the cycle invokes this only after the full RPC scan completes,
+    // right before stamping the post-scan timestamp.
+    let sol_usd_source = || -> Result<SolUsdInput, String> {
+        load_sol_usd_input(sol_usd_file.as_deref(), pyth_cluster, finalized_slot).map(|(s, _)| s)
     };
 
     let tracked_assets: Vec<String> = enabled_assets.iter().cloned().collect();
@@ -451,6 +501,7 @@ fn main() -> ExitCode {
         enabled_assets: &enabled_assets,
         ever_observed_assets: &enabled_assets,
         sol_usd: &sol_usd,
+        sol_usd_source: Some(&sol_usd_source),
     };
 
     match run_collector_cycle(&rpc_refs, &mut monitor, &mut signer, &cfg, Some(&out_dir)) {
@@ -465,5 +516,55 @@ fn main() -> ExitCode {
             eprintln!("error running collector cycle: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rpc_url_accepts_bearer_fragment_and_never_echoes_secrets() {
+        assert!(
+            validate_rpc_url(
+                "https://sol-dev.parnote.org/a#bearer=secret-tok",
+                OracleEnv::Prod
+            )
+            .is_ok()
+        );
+        let e = validate_rpc_url(
+            "http://sol.example.net/a?api-key=k1#bearer=secret-tok",
+            OracleEnv::Prod,
+        )
+        .expect_err("prod http");
+        assert!(!e.contains("secret-tok") && !e.contains("api-key"), "{e}");
+        let e = validate_rpc_url("https://sol.example.net/a#token=secret-tok", OracleEnv::Dev)
+            .expect_err("bad fragment");
+        assert!(!e.contains("secret-tok"), "{e}");
+    }
+
+    #[test]
+    fn sol_usd_loader_rereads_file_for_post_scan_fetch() {
+        let dir = std::env::temp_dir().join(format!("parnote-solusd-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("sol-usd.json");
+        fs::write(
+            &f,
+            r#"{"feeds":[],"pyth_price_e8":100,"max_feed_age_s":30}"#,
+        )
+        .expect("w");
+        let (a, _) = load_sol_usd_input(Some(&f), "devnet", 7).expect("load");
+        assert_eq!(a.pyth_price_e8, Some(100));
+        assert_eq!(a.pyth_slot, Some(7));
+        fs::write(
+            &f,
+            r#"{"feeds":[],"pyth_price_e8":200,"max_feed_age_s":30}"#,
+        )
+        .expect("w");
+        let (b, _) = load_sol_usd_input(Some(&f), "devnet", 7).expect("reload");
+        assert_eq!(b.pyth_price_e8, Some(200));
+        let (none, avg) = load_sol_usd_input(None, "devnet", 7).expect("none");
+        assert!(none.feeds.is_empty() && avg.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

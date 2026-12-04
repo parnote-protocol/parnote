@@ -16,5 +16,6 @@ pub mod pow;
 pub mod pricing;
 pub mod retention;
 pub mod risk;
+pub mod rpc_auth;
 pub mod sponsor;
 pub mod wallet_pool;

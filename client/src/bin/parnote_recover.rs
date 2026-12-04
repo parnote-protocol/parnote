@@ -124,7 +124,8 @@ struct RecoverCli {
 
     /// Deadline in seconds for --follow (0 = single step). Default: claim_window + 120 s
     /// (at least 1920 s) for recovered Ready plans so the fresh claim_window + 60 s refund
-    /// timer completes, 300 s otherwise. Ready plans are capped at t2 - 900 - now.
+    /// timer completes, 300 s otherwise. The refunding party's Ready default is capped at
+    /// t2 - 900 - now (never below 300 s); an explicit value is used as given.
     #[arg(long)]
     max_wait_secs: Option<u64>,
 

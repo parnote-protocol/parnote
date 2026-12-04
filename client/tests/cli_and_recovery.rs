@@ -2385,33 +2385,56 @@ fn r3_n_c1_follow_has_no_step_cap_and_ready_alice_refunds_after_fresh_timer() {
         [0u8; 32],
     );
 
-    // Unit check of the per-plan deadline (default 1,920 s, cap t2 - 900 - now, 0 = single step).
+    // Unit check of the per-plan deadline (default 1,920 s; the refunding party's
+    // default is capped at t2 - 900 - now but floored at 300 s; explicit values are
+    // honored; recovered Bob plans are never capped; 0 = single step) (C-P2-01).
     let now_ts = tcd + 100;
     let decoded = EscrowState::decode(&full_ready).unwrap();
     assert_eq!(
-        effective_follow_max_wait_secs(None, Some(&decoded), now_ts),
+        effective_follow_max_wait_secs(None, Some(&decoded), true, now_ts),
         1_920
     );
     assert_eq!(
-        effective_follow_max_wait_secs(Some(0), Some(&decoded), now_ts),
+        effective_follow_max_wait_secs(Some(0), Some(&decoded), true, now_ts),
         0
     );
     assert_eq!(
-        effective_follow_max_wait_secs(Some(5_000), Some(&decoded), now_ts),
+        effective_follow_max_wait_secs(Some(5_000), Some(&decoded), true, now_ts),
         5_000
     );
     let near_t2 = terms.t2 - 900 - 600;
     assert_eq!(
-        effective_follow_max_wait_secs(Some(86_400), Some(&decoded), near_t2),
-        600,
-        "Ready plans are capped at t2 - 900 - now"
+        effective_follow_max_wait_secs(Some(86_400), Some(&decoded), true, near_t2),
+        86_400,
+        "an explicit --max-wait-secs is never cut off at t2 - 900"
     );
     assert_eq!(
-        effective_follow_max_wait_secs(None, Some(&decoded), near_t2),
+        effective_follow_max_wait_secs(None, Some(&decoded), true, near_t2),
         600
     );
     assert_eq!(
-        effective_follow_max_wait_secs(None, None, now_ts),
+        effective_follow_max_wait_secs(None, Some(&decoded), false, near_t2),
+        1_920,
+        "recovered Bob plans are never capped at t2 - 900"
+    );
+    // Continuity across the cutoff: the capped default declines to the 300 s
+    // floor and stays there (no jump when t2 - 900 - now reaches 0).
+    let mut prev = u64::MAX;
+    for offset in [700i64, 400, 301, 300, 299, 1, 0, -1, -10_000] {
+        let v = effective_follow_max_wait_secs(None, Some(&decoded), true, terms.t2 - 900 - offset);
+        assert!(
+            v <= prev,
+            "non-increasing toward the cutoff at offset {offset}"
+        );
+        assert!(v >= FOLLOW_DEFAULT_MAX_WAIT_SECS);
+        prev = v;
+    }
+    assert_eq!(
+        effective_follow_max_wait_secs(None, Some(&decoded), true, terms.t2 - 900 - 1),
+        effective_follow_max_wait_secs(None, Some(&decoded), true, terms.t2 - 900 + 1),
+    );
+    assert_eq!(
+        effective_follow_max_wait_secs(None, None, true, now_ts),
         FOLLOW_DEFAULT_MAX_WAIT_SECS
     );
     let open_state = EscrowState::decode(&encode_escrow_full_raw(
@@ -2426,7 +2449,7 @@ fn r3_n_c1_follow_has_no_step_cap_and_ready_alice_refunds_after_fresh_timer() {
     ))
     .unwrap();
     assert_eq!(
-        effective_follow_max_wait_secs(None, Some(&open_state), now_ts),
+        effective_follow_max_wait_secs(None, Some(&open_state), true, now_ts),
         FOLLOW_DEFAULT_MAX_WAIT_SECS
     );
 

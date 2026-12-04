@@ -73,6 +73,8 @@ use parnote_sdk_core::{
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use parnote_maker::rpc_auth::{RpcEndpoint, read_rpc_file};
+
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_sigusr1(_sig: libc::c_int) {
@@ -447,12 +449,49 @@ fn fetch_reference_mid_e8(url: &str) -> Option<u64> {
     None
 }
 
+/// SDK router endpoint for one configured Solana RPC URL: the wire URL (no
+/// fragment) plus the `#bearer=` token as `bearer_token`, which the SDK sends
+/// only as an `Authorization: Bearer` header (`C-P1-01`).
+fn solana_endpoint_config(raw: &str) -> Result<CommonEndpointConfig, String> {
+    let ep = RpcEndpoint::parse(raw)?;
+    let operator_id = host_key(ep.wire_url()).map_err(|e| {
+        format!(
+            "solana_rpc_url {}: {}",
+            ep.redacted(),
+            ep.scrub(&e.to_string())
+        )
+    })?;
+    Ok(CommonEndpointConfig {
+        url: ep.wire_url().to_string(),
+        wss_url: None,
+        operator_id,
+        caps: vec!["quorum".into(), "bulk".into(), "gpa".into()],
+        rps_cap: 50,
+        daily_budget: None,
+        monthly_budget: None,
+        bearer_token: ep.bearer_token().map(ToString::to_string),
+    })
+}
+
+/// Solana JSON-RPC `POST` with failover across `rpc_urls`. Each URL may carry
+/// `#bearer=<token>` (`C-P1-01`): the fragment is stripped from the wire URL,
+/// the token travels only as `Authorization: Bearer`, and errors name the
+/// endpoint only as `scheme://host[:port]/<redacted>`.
 fn rpc_post(rpc_urls: &[String], method: &str, params: Value) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(10))
         .timeout(Duration::from_secs(12))
         .build();
+    rpc_post_with_agent(&agent, rpc_urls, method, params)
+}
+
+fn rpc_post_with_agent(
+    agent: &ureq::Agent,
+    rpc_urls: &[String],
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -460,21 +499,29 @@ fn rpc_post(rpc_urls: &[String], method: &str, params: Value) -> Result<Value, S
         "params": params,
     });
     let mut last_err = "no Solana RPC URLs configured".to_string();
-    for url in rpc_urls {
-        match agent.post(url).send_json(body.clone()) {
+    for raw in rpc_urls {
+        let ep = match RpcEndpoint::parse(raw) {
+            Ok(ep) => ep,
+            Err(e) => {
+                last_err = format!("{method}: {e}");
+                continue;
+            }
+        };
+        let red = ep.redacted();
+        match ep.post(agent).send_json(body.clone()) {
             Ok(resp) => match resp.into_json::<Value>() {
                 Ok(v) => {
                     if let Some(err) = v.get("error")
                         && !err.is_null()
                     {
-                        last_err = format!("{url} {method}: {err}");
+                        last_err = format!("{red} {method}: {err}");
                         continue;
                     }
                     return Ok(v.get("result").cloned().unwrap_or(Value::Null));
                 }
-                Err(e) => last_err = format!("{url} {method} JSON: {e}"),
+                Err(e) => last_err = format!("{red} {method} JSON: {}", ep.scrub(&e.to_string())),
             },
-            Err(e) => last_err = format!("{url} {method}: {e}"),
+            Err(e) => last_err = format!("{method}: {}", ep.describe_error(&e)),
         }
     }
     Err(last_err)
@@ -624,7 +671,7 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "parnote-maker v{}\n\nUsage:\n  parnote-maker --config <PATH> (--secret-file <PATH> | --secret-fd <FD> | --secret-stdin)\n  parnote-maker --validate-only --config <PATH>\n  parnote-maker --check-config <PATH>\n\nSignals:\n  SIGUSR1          Engage operator kill switch immediately (halts new quotes/inits; open swaps continue)\n  SIGINT / SIGTERM Graceful daemon shutdown",
+            "parnote-maker v{}\n\nUsage:\n  parnote-maker --config <PATH> (--secret-file <PATH> | --secret-fd <FD> | --secret-stdin) [--rpc-file <PATH>]\n  parnote-maker --validate-only --config <PATH> [--rpc-file <PATH>]\n  parnote-maker --check-config <PATH> [--rpc-file <PATH>]\n\n  --rpc-file <PATH>  One Solana RPC URL per line (blank and # comment lines skipped), read in-process so\n                     keyed URLs never reach argv; replaces config solana_rpc_urls before validation.\n                     A URL may end with #bearer=<token>: the fragment is never sent and the token\n                     travels only as an Authorization: Bearer header.\n\nSignals:\n  SIGUSR1          Engage operator kill switch immediately (halts new quotes/inits; open swaps continue)\n  SIGINT / SIGTERM Graceful daemon shutdown",
             env!("CARGO_PKG_VERSION")
         );
         return ExitCode::SUCCESS;
@@ -658,7 +705,22 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let cfg = match MakerConfig::from_file(&path) {
+    let rpc_override = match args.windows(2).find(|w| w[0] == "--rpc-file") {
+        Some(w) => match read_rpc_file(std::path::Path::new(&w[1])) {
+            Ok(urls) => Some(urls),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None if args.last().is_some_and(|a| a == "--rpc-file") => {
+            eprintln!("error: --rpc-file requires a value");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
+
+    let cfg = match MakerConfig::from_file_with_rpc_override(&path, rpc_override) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
@@ -730,7 +792,9 @@ fn main() -> ExitCode {
     drop(raw_secret);
 
     if cfg.solana_rpc_urls.len() < 2 {
-        eprintln!("error: daemon mode requires at least 2 distinct solana_rpc_urls in config");
+        eprintln!(
+            "error: daemon mode requires at least 2 distinct Solana RPC URLs (config solana_rpc_urls or --rpc-file)"
+        );
         return ExitCode::from(2);
     }
     if cfg.wallet_rpc_urls.is_empty()
@@ -744,20 +808,18 @@ fn main() -> ExitCode {
     }
 
     // Build CommonClient with verified pins & quorum RPC router.
-    let rpc_endpoints: Vec<CommonEndpointConfig> = cfg
+    let rpc_endpoints: Vec<CommonEndpointConfig> = match cfg
         .solana_rpc_urls
         .iter()
-        .map(|u| CommonEndpointConfig {
-            url: u.clone(),
-            wss_url: None,
-            operator_id: host_key(u).unwrap_or_else(|_| u.clone()),
-            caps: vec!["quorum".into(), "bulk".into(), "gpa".into()],
-            rps_cap: 50,
-            daily_budget: None,
-            monthly_budget: None,
-            bearer_token: None,
-        })
-        .collect();
+        .map(|u| solana_endpoint_config(u))
+        .collect::<Result<_, _>>()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let _ = fs::create_dir_all(&cfg.data_dir);
     let client_cfg = CommonClientConfig {
         endpoints: rpc_endpoints,
@@ -1085,5 +1147,62 @@ fn main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Test-only re-inclusion of the library module so the binary's tests can use
+/// its `#[cfg(test)]` one-shot HTTP server helpers.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "rpc_auth.rs"]
+mod rpc_auth_for_tests;
+
+#[cfg(test)]
+mod bearer_rpc_tests {
+    use crate::rpc_auth_for_tests::test_support::{closed_port_url, serve_once};
+
+    use super::*;
+
+    #[test]
+    fn rpc_post_sends_bearer_header_and_strips_fragment() {
+        let (base, h) = serve_once(200, r#"{"jsonrpc":"2.0","id":1,"result":7}"#);
+        let urls = vec![format!("{base}/a#bearer=secret-tok")];
+        let v = rpc_post(&urls, "getSlot", json!([])).expect("rpc");
+        assert_eq!(v, json!(7));
+        let head = h.join().expect("join");
+        assert_eq!(head.lines().next(), Some("POST /a HTTP/1.1"));
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer secret-tok"))
+        );
+    }
+
+    #[test]
+    fn rpc_post_errors_do_not_leak_token() {
+        let (base, h) = serve_once(403, "{}");
+        let urls = vec![format!("{base}/a#bearer=secret-tok")];
+        let e = rpc_post(&urls, "getSlot", json!([])).expect_err("403");
+        h.join().expect("join");
+        assert!(
+            e.contains("403") && !e.contains("secret-tok") && !e.contains("/a"),
+            "{e}"
+        );
+        let urls = vec![
+            format!("{}/a#bearer=secret-tok", closed_port_url()),
+            "https://h.example/a#bearer=bad secret-tok".to_string(),
+        ];
+        let e = rpc_post(&urls, "getSlot", json!([])).expect_err("all fail");
+        assert!(!e.contains("secret-tok"), "{e}");
+    }
+
+    #[test]
+    fn sdk_endpoint_gets_wire_url_and_bearer_token() {
+        let ep = solana_endpoint_config("https://sol-dev.parnote.org/a#bearer=secret-tok")
+            .expect("endpoint");
+        assert_eq!(ep.url, "https://sol-dev.parnote.org/a");
+        assert_eq!(ep.bearer_token.as_deref(), Some("secret-tok"));
+        assert!(!format!("{ep:?}").contains("secret-tok"));
+        let ep = solana_endpoint_config("https://rpc.second.example").expect("endpoint");
+        assert!(ep.bearer_token.is_none());
     }
 }

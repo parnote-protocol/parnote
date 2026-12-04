@@ -5,3 +5,4 @@
 
 pub mod prober;
 pub mod registry;
+pub mod rpc_auth;

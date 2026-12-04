@@ -7,3 +7,4 @@ pub mod hygiene;
 pub mod ops;
 pub mod output;
 pub mod recover;
+pub mod rpc_auth;

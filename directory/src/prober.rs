@@ -48,6 +48,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::rpc_auth::{RpcEndpoint, redact_url};
+
 pub const INDICATIVE_QUOTE_DOMAIN: &[u8] = b"parnote-indicative-quote-v1\x00";
 /// Maximum allowed discrepancy (in bps) between directory-probe quote and
 /// anonymous-probe (or stateless `/quote`) before flagging probe discrimination.
@@ -126,36 +128,50 @@ pub struct QuorumPoolState {
 /// Minimal standard Solana JSON-RPC trait for quorum `PoolState` reads (`D-01`).
 pub trait PoolStateRpc {
     fn endpoint_url(&self) -> &str;
+    /// Credential-free endpoint name for errors and logs (defaults to the
+    /// redacted `scheme://host[:port]/<redacted>` form of `endpoint_url`).
+    fn display_url(&self) -> String {
+        redact_url(self.endpoint_url())
+    }
     /// `getAccountInfo(pubkey, {commitment: "finalized", encoding: "base64"})` -> `Some((owner_b58, data))`.
     fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String>;
 }
 
-/// Live `ureq` Solana JSON-RPC client for quorum `PoolState` reads.
+/// Live `ureq` Solana JSON-RPC client for quorum `PoolState` reads. A configured
+/// `#bearer=<token>` fragment is stripped from the wire URL and delivered only as
+/// an `Authorization: Bearer` header (`C-P1-01`); errors name the endpoint only
+/// in redacted form.
 pub struct UreqPoolStateRpc {
-    url: String,
+    endpoint: RpcEndpoint,
     agent: ureq::Agent,
 }
 
 impl UreqPoolStateRpc {
-    pub fn new(url: String) -> Self {
+    pub fn new(url: &str) -> Result<Self, String> {
+        let endpoint = RpcEndpoint::parse(url)?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(READ_TIMEOUT)
             .timeout(OVERALL_TIMEOUT)
             .build();
-        Self { url, agent }
+        Ok(Self { endpoint, agent })
     }
 }
 
 impl PoolStateRpc for UreqPoolStateRpc {
     fn endpoint_url(&self) -> &str {
-        &self.url
+        self.endpoint.wire_url()
+    }
+
+    fn display_url(&self) -> String {
+        self.endpoint.redacted().to_string()
     }
 
     fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        let red = self.endpoint.redacted();
         let resp = self
-            .agent
-            .post(&self.url)
+            .endpoint
+            .post(&self.agent)
             .set("content-type", "application/json")
             .send_json(json!({
                 "jsonrpc": "2.0",
@@ -163,14 +179,14 @@ impl PoolStateRpc for UreqPoolStateRpc {
                 "method": "getAccountInfo",
                 "params": [pubkey_b58, { "commitment": "finalized", "encoding": "base64" }],
             }))
-            .map_err(|e| format!("RPC {} getAccountInfo: {e}", self.url))?;
+            .map_err(|e| format!("RPC getAccountInfo: {}", self.endpoint.describe_error(&e)))?;
         let raw_bytes = read_body_capped(resp.into_reader(), MAX_RESPONSE_BYTES)?;
         let v: Value = serde_json::from_slice(&raw_bytes)
-            .map_err(|e| format!("RPC {} getAccountInfo JSON: {e}", self.url))?;
+            .map_err(|e| format!("RPC {red} getAccountInfo JSON: {e}"))?;
         if let Some(err) = v.get("error")
             && !err.is_null()
         {
-            return Err(format!("RPC {} getAccountInfo error: {err}", self.url));
+            return Err(format!("RPC {red} getAccountInfo error: {err}"));
         }
         let Some(val) = v
             .get("result")
@@ -216,8 +232,13 @@ pub fn fetch_quorum_pool_state(
     let mut seen_hks = BTreeSet::new();
     let mut agreed: Option<([u8; 32], u64)> = None;
     for rpc in rpcs {
-        let hk = host_key(rpc.endpoint_url())
-            .map_err(|e| format!("host_key('{}'): {e}", rpc.endpoint_url()))?;
+        let shown = rpc.display_url();
+        let hk = host_key(rpc.endpoint_url()).map_err(|e| {
+            format!(
+                "host_key('{shown}'): {}",
+                e.to_string().replace(rpc.endpoint_url(), &shown)
+            )
+        })?;
         if !seen_hks.insert(hk.clone()) {
             return Err(format!(
                 "PoolState quorum RPCs share registrable host_key '{hk}'"
@@ -225,21 +246,21 @@ pub fn fetch_quorum_pool_state(
         }
         let (owner, raw) = rpc
             .get_account_info_raw(&pool_pda)?
-            .ok_or_else(|| format!("RPC '{}' missing PoolState {pool_pda}", rpc.endpoint_url()))?;
+            .ok_or_else(|| format!("RPC '{}' missing PoolState {pool_pda}", shown))?;
         if owner != expected_owner {
             return Err(format!(
                 "RPC '{}' PoolState owner '{owner}' != '{expected_owner}'",
-                rpc.endpoint_url()
+                shown
             ));
         }
         let state = PoolState::decode(&raw)
-            .map_err(|e| format!("RPC '{}' PoolState decode: {e}", rpc.endpoint_url()))?;
+            .map_err(|e| format!("RPC '{}' PoolState decode: {e}", shown))?;
         let obs = (state.sync_accumulator, state.next_leaf_index);
         if let Some(prev) = agreed {
             if prev != obs {
                 return Err(format!(
                     "RPC '{}' PoolState diverged from quorum baseline",
-                    rpc.endpoint_url()
+                    shown
                 ));
             }
         } else {
@@ -1059,4 +1080,41 @@ pub fn probe_mirror(
         next_leaf_index: sample.next_leaf_index,
         sync_accumulator_hex: hex::encode(expected_pool.sync_accumulator),
     })
+}
+
+#[cfg(test)]
+mod bearer_rpc_tests {
+    use super::{PoolStateRpc, UreqPoolStateRpc};
+    use crate::rpc_auth::test_support::{closed_port_url, serve_once};
+
+    #[test]
+    fn pool_state_rpc_sends_bearer_header_and_strips_fragment() {
+        let (base, h) = serve_once(200, r#"{"jsonrpc":"2.0","id":1,"result":{"value":null}}"#);
+        let rpc = UreqPoolStateRpc::new(&format!("{base}/a#bearer=secret-tok")).expect("new");
+        assert_eq!(rpc.endpoint_url(), format!("{base}/a"));
+        assert!(rpc.get_account_info_raw("x").expect("ok").is_none());
+        let head = h.join().expect("join");
+        assert_eq!(head.lines().next(), Some("POST /a HTTP/1.1"));
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer secret-tok"))
+        );
+    }
+
+    #[test]
+    fn pool_state_rpc_errors_do_not_leak_token() {
+        let (base, h) = serve_once(403, "{}");
+        let rpc = UreqPoolStateRpc::new(&format!("{base}/a#bearer=secret-tok")).expect("new");
+        let e = rpc.get_account_info_raw("x").expect_err("403");
+        h.join().expect("join");
+        assert!(
+            e.contains("403") && !e.contains("secret-tok") && !e.contains("/a"),
+            "{e}"
+        );
+        let rpc = UreqPoolStateRpc::new(&format!("{}/a#bearer=secret-tok", closed_port_url()))
+            .expect("new");
+        let e = rpc.get_account_info_raw("x").expect_err("refused");
+        assert!(!e.contains("secret-tok"), "{e}");
+        assert!(UreqPoolStateRpc::new("https://h.example/a#bearer=").is_err());
+    }
 }

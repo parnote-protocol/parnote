@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{MakerError, Result},
     lease::dirs_equal_or_nested,
+    rpc_auth::RpcEndpoint,
 };
 
 /// Default aggregate sub-60-conf reorg exposure cap (`15 SOL`).
@@ -298,10 +299,24 @@ impl MakerConfig {
 
     /// Loads config from a JSON file path (outside git).
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
+        Self::from_file_with_rpc_override(path, None)
+    }
+
+    /// Loads config from `path`, replaces `solana_rpc_urls` with
+    /// `solana_rpc_override` (the in-process `--rpc-file` contents, `C-P2-05`)
+    /// when given, and only then validates. This keeps keyed Solana RPC URLs out
+    /// of the public config file (which may carry `"solana_rpc_urls": []`).
+    pub fn from_file_with_rpc_override(
+        path: &std::path::Path,
+        solana_rpc_override: Option<Vec<String>>,
+    ) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| MakerError::Config(format!("read {}: {e}", path.display())))?;
-        let cfg: MakerConfig = serde_json::from_str(&raw)
+        let mut cfg: MakerConfig = serde_json::from_str(&raw)
             .map_err(|e| MakerError::Config(format!("parse config: {e}")))?;
+        if let Some(urls) = solana_rpc_override {
+            cfg.solana_rpc_urls = urls;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -476,19 +491,34 @@ impl MakerConfig {
                 MakerError::Config(format!("invalid announced_endpoint {ep:?}: {e}"))
             })?;
         }
-        for ep in &self.solana_rpc_urls {
-            validate_endpoint_url(ep, self.allow_private_urls)
-                .map_err(|e| MakerError::Config(format!("invalid solana_rpc_url {ep:?}: {e}")))?;
+        // C-P1-01: Solana RPC URLs may carry `#bearer=<token>`; validate the wire
+        // URL and redact every error to `scheme://host[:port]/<redacted>`.
+        for raw in &self.solana_rpc_urls {
+            let ep = RpcEndpoint::parse(raw)
+                .map_err(|e| MakerError::Config(format!("invalid solana_rpc_url: {e}")))?;
+            validate_endpoint_url(ep.wire_url(), self.allow_private_urls).map_err(|e| {
+                MakerError::Config(format!(
+                    "invalid solana_rpc_url {}: {}",
+                    ep.redacted(),
+                    ep.scrub(&e.to_string())
+                ))
+            })?;
         }
         if let Some(url) = &self.reference_feed_url {
             validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
-                MakerError::Config(format!("invalid reference_feed_url {url:?}: {e}"))
+                MakerError::Config(redacted_url_error(
+                    "reference_feed_url",
+                    url,
+                    &e.to_string(),
+                ))
             })?;
         }
         if let Some(url) = &self.jito_bundle_url {
-            validate_endpoint_url(url, self.allow_private_urls)
-                .map_err(|e| MakerError::Config(format!("invalid jito_bundle_url {url:?}: {e}")))?;
+            validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
+                MakerError::Config(redacted_url_error("jito_bundle_url", url, &e.to_string()))
+            })?;
         }
+        self.validate_target_daemon_urls()?;
         if let Some(pk) = &self.jito_tip_pubkey {
             Pubkey::from_base58(pk)
                 .map_err(|e| MakerError::Config(format!("invalid jito_tip_pubkey {pk:?}: {e}")))?;
@@ -529,6 +559,36 @@ impl MakerConfig {
         Ok(())
     }
 
+    /// `G3-F2` / `C-P1-04`: `env == "prod"` requires `>= 2` distinct target-chain
+    /// daemons (independent `zephyrd` cross-verification); the single-daemon
+    /// fallback is permitted only for `env == "dev"`. Duplicate endpoints are
+    /// rejected in every environment. Distinctness is decided on a normalized
+    /// form (lowercase scheme and host, explicit default port, no trailing `/`).
+    pub fn validate_target_daemon_urls(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in &self.target_daemon_urls {
+            let key = normalize_daemon_url(raw).ok_or_else(|| {
+                MakerError::Config(format!(
+                    "invalid target_daemon_url {}",
+                    crate::rpc_auth::redact_url(raw)
+                ))
+            })?;
+            if !seen.insert(key) {
+                return Err(MakerError::Config(format!(
+                    "target_daemon_urls must be distinct: {} is listed twice",
+                    crate::rpc_auth::redact_url(raw)
+                )));
+            }
+        }
+        if self.env == "prod" && seen.len() < 2 {
+            return Err(MakerError::Config(format!(
+                "env='prod' requires >= 2 distinct target_daemon_urls (got {}); the single-daemon fallback is dev-only",
+                seen.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Selects the required confirmation count for `payout_amount`, never below
     /// `ESCROW_ED25519.md` Section 10.3 floor.
     pub fn confirmations_for(&self, payout_amount: u64) -> u32 {
@@ -543,5 +603,155 @@ impl MakerConfig {
             .map(|t| t.confirmations)
             .unwrap_or(60)
             .max(floor)
+    }
+}
+
+/// Normalized identity of a daemon URL for distinctness checks: lowercase
+/// scheme and host, explicit (default) port, path without trailing `/`.
+fn normalize_daemon_url(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") || u.fragment().is_some() {
+        return None;
+    }
+    let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = u.port_or_known_default()?;
+    let path = u.path().trim_end_matches('/');
+    Some(format!("{}://{host}:{port}{path}", u.scheme()))
+}
+
+/// Config error naming a URL only as `scheme://host[:port]/<redacted>`.
+fn redacted_url_error(field: &str, url: &str, err: &str) -> String {
+    let shown = crate::rpc_auth::redact_url(url);
+    format!("invalid {field} {shown}: {}", err.replace(url, &shown))
+}
+
+#[cfg(test)]
+mod daemon_and_rpc_url_tests {
+    use super::*;
+
+    fn base() -> MakerConfig {
+        let root = std::env::temp_dir().join(format!("parnote-maker-cfgt-{}", std::process::id()));
+        let (data, head) = (root.join("data"), root.join("head"));
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        std::fs::create_dir_all(&head).expect("mkdir head");
+        MakerConfig::dev_default(data, head, "11111111111111111111111111111112".into(), 10)
+    }
+
+    fn cfg_with(env: &str, daemons: &[&str]) -> MakerConfig {
+        MakerConfig {
+            env: env.into(),
+            target_daemon_urls: daemons.iter().map(|s| s.to_string()).collect(),
+            ..base()
+        }
+    }
+
+    #[test]
+    fn prod_rejects_single_daemon() {
+        let e = cfg_with("prod", &["https://zephyrd-a.example:17767"])
+            .validate_target_daemon_urls()
+            .expect_err("prod with 1 daemon");
+        assert!(e.to_string().contains(">= 2 distinct"), "{e}");
+        let e = cfg_with("prod", &[])
+            .validate_target_daemon_urls()
+            .expect_err("prod with 0");
+        assert!(e.to_string().contains(">= 2 distinct"), "{e}");
+    }
+
+    #[test]
+    fn prod_rejects_duplicate_daemons_including_trivial_respellings() {
+        for pair in [
+            ["http://zephyrd:17767", "http://zephyrd:17767"],
+            ["http://zephyrd:17767", "HTTP://ZephyrD:17767/"],
+            ["https://zephyrd.example", "https://zephyrd.example:443/"],
+            ["http://zephyrd.example/", " http://zephyrd.example:80 "],
+        ] {
+            let e = cfg_with("prod", &pair)
+                .validate_target_daemon_urls()
+                .expect_err("duplicate daemons");
+            assert!(e.to_string().contains("distinct"), "{pair:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn prod_accepts_two_distinct_daemons_and_dev_allows_single() {
+        cfg_with(
+            "prod",
+            &[
+                "http://maker-zephyr-gate:17767",
+                "http://maker-zephyr-gate-secondary:17767",
+            ],
+        )
+        .validate_target_daemon_urls()
+        .expect("2 distinct daemons in prod");
+        cfg_with("dev", &["http://maker-zephyr-gate:17767"])
+            .validate_target_daemon_urls()
+            .expect("dev single-daemon fallback");
+        assert!(
+            cfg_with("dev", &["http://a:1", "http://A:1/"])
+                .validate_target_daemon_urls()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn solana_rpc_bearer_urls_validate_and_errors_are_redacted() {
+        let mut cfg = MakerConfig {
+            solana_rpc_urls: vec![
+                "https://sol-dev.parnote.org/a#bearer=secret-tok".into(),
+                "https://rpc.second.example/?api-key=k1".into(),
+            ],
+            ..base()
+        };
+        cfg.validate().expect("bearer fragment accepted");
+        for bad in [
+            "https://sol-dev.parnote.org/a#bearer=",
+            "https://sol-dev.parnote.org/a#token=secret-tok",
+            "ftp://sol-dev.parnote.org/a?api-key=k1#bearer=secret-tok",
+        ] {
+            cfg.solana_rpc_urls = vec![bad.into(), "https://rpc.second.example".into()];
+            let e = cfg.validate().expect_err(bad).to_string();
+            assert!(
+                !e.contains("secret-tok") && !e.contains("api-key") && !e.contains("/a"),
+                "{e}"
+            );
+        }
+        cfg.solana_rpc_urls = Vec::new();
+        cfg.reference_feed_url = Some("ftp://feed.example/x?api-key=k1".into());
+        let e = cfg.validate().expect_err("bad feed").to_string();
+        assert!(!e.contains("api-key"), "{e}");
+    }
+
+    #[test]
+    fn rpc_override_replaces_empty_public_list_before_validation() {
+        let dir = std::env::temp_dir().join(format!("parnote-maker-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let p = dir.join("maker.json");
+        let mut v = serde_json::to_value(base()).expect("ser");
+        v["solana_rpc_urls"] = serde_json::json!([]);
+        v["reference_feed_url"] =
+            serde_json::json!("https://REFERENCE_FEED_PLACEHOLDER.invalid/sol-usd");
+        std::fs::write(&p, serde_json::to_vec(&v).expect("json")).expect("write");
+        let cfg = MakerConfig::from_file(&p).expect("public-only config validates");
+        assert!(cfg.solana_rpc_urls.is_empty());
+        let cfg = MakerConfig::from_file_with_rpc_override(
+            &p,
+            Some(vec![
+                "https://sol-dev.parnote.org/a#bearer=secret-tok".into(),
+                "https://rpc.second.example".into(),
+            ]),
+        )
+        .expect("override validates");
+        assert_eq!(cfg.solana_rpc_urls.len(), 2);
+        let e = MakerConfig::from_file_with_rpc_override(
+            &p,
+            Some(vec!["https://sol-dev.parnote.org/a#bearer=bad tok".into()]),
+        )
+        .expect_err("bad override")
+        .to_string();
+        assert!(!e.contains("bad tok"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
