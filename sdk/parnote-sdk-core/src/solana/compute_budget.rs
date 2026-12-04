@@ -75,6 +75,16 @@ impl Default for PriorityFeePolicy {
 /// that every attempt lands and fails.
 pub const DEADLINE_IX_CU_LIMIT: u32 = 20_000;
 
+/// Conservative extra compute budget for a `<= 90 B`, 0-account top-level SPL
+/// Memo v2 instruction (`ORACLE_AND_MEMO.md` Section 3.1; measured ~5-8k CU).
+pub const ORACLE_MEMO_EXTRA_CU: u32 = 15_000;
+
+/// Fixed compute limit for a memo-bearing `claim` or `set_ready` transaction.
+pub const DEADLINE_IX_WITH_MEMO_CU_LIMIT: u32 = DEADLINE_IX_CU_LIMIT + ORACLE_MEMO_EXTRA_CU;
+
+/// Fixed compute limit for a memo-bearing `set_ready` transaction.
+pub const SET_READY_WITH_MEMO_CU_LIMIT: u32 = DEADLINE_IX_WITH_MEMO_CU_LIMIT;
+
 /// Hard ceiling of a deadline-aware priority fee as a share of the payout
 /// (basis points): an urgent reveal never spends more than `2 %` of the swap.
 pub const URGENT_FEE_MAX_BPS: u64 = 200;
@@ -156,6 +166,16 @@ pub fn with_budget(ixs: &[Instruction], cu_limit: u32, unit_price: u64) -> Vec<I
     if unit_price > 0 {
         out.push(set_compute_unit_price(unit_price));
     }
+    out.extend_from_slice(ixs);
+    out
+}
+
+/// Prepends `[SetComputeUnitLimit, SetComputeUnitPrice]` unconditionally (even
+/// when `unit_price == 0`) so memo-bearing transactions preserve the canonical
+/// 4-instruction order `[setComputeUnitLimit, setComputeUnitPrice, escrow_ix,
+/// spl_memo_v2_ix]` (`ORACLE_AND_MEMO.md` Section 3.1).
+pub fn with_budget_explicit_price(ixs: &[Instruction], cu_limit: u32, unit_price: u64) -> Vec<Instruction> {
+    let mut out = alloc::vec![set_compute_unit_limit(cu_limit), set_compute_unit_price(unit_price)];
     out.extend_from_slice(ixs);
     out
 }

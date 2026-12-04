@@ -15,6 +15,9 @@ Everything in `spec/` is dedicated to the public domain under [`CC0-1.0`](LICENS
 | [`MIRROR_AND_REGISTRY.md`](MIRROR_AND_REGISTRY.md) | **FROZEN** (Phase 3.1, revision 4) | Mirror chunks and tail sync, `parnote-registry.json`, `MakerAnnouncementV1`, note encryption (`ND-25`), key derivation (`ND-24`), Read-Only Origin Receipt |
 | [`vectors/note_encryption_v1.json`](vectors/note_encryption_v1.json) | **FROZEN** (Phase 3.1, revision 2) | Note encryption vectors with negative vectors (`MIRROR_AND_REGISTRY.md` Section 7.4) |
 | [`vectors/origin_receipt_v1.json`](vectors/origin_receipt_v1.json) | **FROZEN** (Phase 3.1, revision 4) | Origin Receipt vectors, including the mixed-deposit receipt and negative receipts (`MIRROR_AND_REGISTRY.md` Section 9.4) |
+| [`ORACLE_AND_MEMO.md`](ORACLE_AND_MEMO.md) | **DRAFT** (Phase 3.3) | `ADR-005` bilateral `PNQ1` SPL Memo v2 encoding, integer-only `PRICE_E8` formula, `50 bps` tick grid, `SwapTermsV3` ratio cross-check, SDK omission rules, and `parnote-oracle-v1` snapshot schema |
+| [`MAKER_API.md`](MAKER_API.md) | **DRAFT** (Phase 3.3) | Canonical HTTP/JSON wire API for `parnote-maker` (`/announcement`, `/quote`, `/quote/indicative`, `/swap/init`, `?probe=1`, `/swap/cosign`, `/swap/sponsor`) and mirror `/health` |
+| [`vectors/oracle_memo_v1.json`](vectors/oracle_memo_v1.json) | **DRAFT** (Phase 3.3) | Independent-provenance `PNQ1` memo, tick grid, `PRICE_E8`, ratio cross-check, negative corpus, and `claims_root_sha256` vectors (`vectors/gen/xcheck_oracle_memo.py`) |
 | [`ref-state-machine/`](ref-state-machine/) | Supporting | Pure-Rust reference state machines with property tests (zero crypto dependencies) |
 | [`ref-vectors/`](ref-vectors/) | Supporting | Rust verifier for every vector (never generates them) |
 | [`vectors/gen/`](vectors/gen/) | Supporting | Independent JavaScript generator and Python cross-checker, plus the recorded KS1 / KS2 evidence they assert against |

@@ -1,0 +1,290 @@
+# Parnote Maker and Mirror HTTP API (`DRAFT`)
+
+- **Status:** `DRAFT` (Phase 3.3, pending Gate review)
+- **License:** `CC0-1.0`
+- **Dependencies:** `ESCROW_ED25519.md` (`FROZEN`, Gate 0), `MIRROR_AND_REGISTRY.md` (`FROZEN`, Phase 3.1 rev 4), `ORACLE_AND_MEMO.md` (`DRAFT`)
+
+## 1. Scope and General Conventions
+
+This document defines the canonical HTTP/JSON wire interfaces for:
+
+1. Headless swap makers (`parnote-maker`): `GET /announcement`, `GET /quote`, `GET /quote/indicative`, `POST /swap/init`, `POST /swap/init?probe=1`, `POST /swap/cosign`, and `POST /swap/sponsor`.
+2. Pool mirrors: `GET /health` (consumed by `parnote-directory` and clients).
+
+### 1.1 Wire Hygiene Rules
+
+- **Zero JSON Floats:** Every price, lamport amount, target-chain atomic amount, and fee MUST be encoded as a base-10 integer or canonical base-10 integer string (`^[0-9]+$`). Any JSON floating-point number MUST be rejected.
+- **Canonical Signatures:** Every Ed25519 signature uses strict RFC 8032 verification (rejecting small-order keys and non-canonical `S`). JSON-signed payloads use integer-only RFC 8785 JCS (`MIRROR_AND_REGISTRY.md` Section 5.2).
+- **Transport:** Production makers MUST serve HTTPS (with valid TLS) and/or Tor `.onion` (`http://*.onion`). Rate limits MUST key on PoW-bound session tokens; `CF-Connecting-IP` MAY be used only as a soft signal on HTTPS and MUST NOT break Tor clients.
+- **Error Envelope:** All non-2xx responses return JSON:
+  ```json
+  {
+    "error": {
+      "code": "PRICE_STALE",
+      "message": "upstream reference price exceeds max_feed_age"
+    }
+  }
+  ```
+
+| HTTP Status | Code | Meaning |
+| :--- | :--- | :--- |
+| `400` | `INVALID_REQUEST` | Malformed JSON, unsupported asset, invalid terms/floors, or unilateral memo mismatch |
+| `401` | `POW_INVALID` | Missing, expired (`> 120 s`), reused, or insufficient PoW solution |
+| `404` | `NOT_FOUND` | Unknown swap or quote |
+| `409` | `CONFLICT` | Duplicate swap state or conflicting transition |
+| `429` | `RATE_LIMITED` | Session or global rate limit exceeded; includes `Retry-After` header |
+| `503` | `PRICE_STALE` | Reference feed exceeds `max_feed_age` |
+| `503` | `SPONSOR_UNAVAILABLE` | No atomic sponsorship path (Tx v1 or Jito bundle) available; fail-closed |
+| `503` | `PAUSED` | Target chain paused, dual-daemon divergence, or operator kill switch active |
+| `503` | `CAPACITY_EXHAUSTED` | `max_pending_negotiations`, `max_locked_sol`, `max_open_swaps`, or inventory floor reached |
+
+## 2. `GET /announcement`
+
+Returns the maker's current Ed25519-signed `MakerAnnouncementV1` (`MIRROR_AND_REGISTRY.md` Section 6).
+
+- If `Accept: application/octet-stream`, returns raw binary `MakerAnnouncementV1` bytes.
+- Otherwise returns `application/json`:
+  ```json
+  {
+    "announcement_hex": "<hex-encoded MakerAnnouncementV1>",
+    "escrow_program_id": "<base58>",
+    "expires_at": 1796353600,
+    "maker_key": "<base58>",
+    "sequence": 42
+  }
+  ```
+
+Clients MUST verify the raw `announcement_hex` bytes using `parnote-sdk-core`'s `MakerAnnouncementV1` decoder and strict signature verifier; JSON helper fields are informational only.
+
+## 3. `GET /quote` (Stateless)
+
+Stateless quote endpoint. MUST allocate zero swap key indices and persist zero state.
+
+### Request Query Parameters
+
+| Parameter | Required | Description |
+| :--- | :--- | :--- |
+| `direction` | Yes | `"sol_to_zph"` (taker is Alice, maker is Bob) or `"zph_to_sol"` (taker is Bob, maker is Alice) |
+| `asset` | Yes | Escrow `asset_chain_tag` (e.g. `"zephyr:ZPH"`) |
+| `payout_amount` | One of `payout_amount` or `target_amount` | Desired net `SOL` payout in lamports (base-10 integer string) |
+| `target_amount` | One of `payout_amount` or `target_amount` | Desired target-chain atomic units (base-10 integer string) |
+
+### Response (`200 OK`)
+
+```json
+{
+  "ask_e8": "5025000000",
+  "asset": "zephyr:ZPH",
+  "bid_e8": "4975124378",
+  "claim_stipend_lamports": "5000000",
+  "claim_window_s": 1800,
+  "deployer_fee_bps": 50,
+  "deployer_fee_lamports": "5000000",
+  "direction": "sol_to_zph",
+  "escrow_program_id": "<base58>",
+  "expires_at": 1796350120,
+  "include_oracle_memo_default": true,
+  "maker_key": "<base58>",
+  "payout_amount": "1000000000",
+  "pow_challenge": {
+    "expires_at": 1796350120,
+    "maker_key": "<base58>",
+    "nonce_hex": "<32-char hex (16 bytes)>",
+    "pow_bits": 16
+  },
+  "price_e8": "4975124378",
+  "quote_id": "<32-char hex>",
+  "t0_offset_s": 3600,
+  "t2_offset_s": 14400,
+  "target_amount": "49875000000000",
+  "target_min_conf": 10
+}
+```
+
+`bid_e8` and `ask_e8` MUST already be snapped to the `ORACLE_AND_MEMO.md` Section 5 `50 bps` tick grid with spread `<= 500 bps`.
+
+## 4. `GET /quote/indicative` (`SOL/ZPH` Only)
+
+Signed indicative two-sided quote for `parnote-directory` and quote aggregators. Strictly restricted to `SOL/ZPH` (`asset == "zephyr:ZPH"`). If a query specifies another asset, the maker MUST return `400 INVALID_REQUEST`.
+
+### Response (`200 OK`)
+
+```json
+{
+  "payload": {
+    "ask_e8": "5025000000",
+    "asset": "zephyr:ZPH",
+    "bid_e8": "4975124378",
+    "cluster_genesis_hash": "<base58>",
+    "deployer_fee_bps": 50,
+    "domain": "parnote-indicative-quote-v1",
+    "env": "dev",
+    "escrow_program_id": "<base58>",
+    "expires_at": 1796350060,
+    "maker_key": "<base58>",
+    "max_payout_lamports": "5000000000",
+    "min_payout_lamports": "100000000",
+    "timestamp": 1796350000
+  },
+  "signature": "<128-char hex>"
+}
+```
+
+### Signature Rule
+
+- Domain separator: `b"parnote-indicative-quote-v1\x00"`
+- Signing preimage: `b"parnote-indicative-quote-v1\x00" || utf8(JCS(payload))`
+- Key: `maker_key` (`m/44'/501'/20558'/4'/0'`, matching `MakerAnnouncementV1.maker_key`).
+- Zero floats allowed; `bid_e8` and `ask_e8` MUST be integer-scaled base-10 strings on the `50 bps` tick grid (`0 < bid_e8 <= ask_e8`, spread `<= 500 bps`).
+- `env` MUST be `"dev"` or `"prod"` and `cluster_genesis_hash` MUST match the cluster genesis hash.
+
+## 5. `POST /swap/init` and Dry-Run `POST /swap/init?probe=1`
+
+### 5.1 PoW Challenge Binding
+
+Before reserving a swap key index on `POST /swap/init` (when `probe != 1`), the taker MUST solve the single-use PoW challenge returned by `GET /quote`:
+
+1. `request_hash = SHA256(JCS(request_body_without_pow_solution))` (32 bytes).
+2. Find `pow_solution` (`8..=32` bytes, hex-encoded) such that:
+   ```text
+   digest = SHA256(b"parnote-pow-v1" || maker_key[32] || nonce[16] || request_hash[32] || pow_solution)
+   ```
+   has at least `pow_bits` leading zero bits.
+3. The maker enforces:
+   - `nonce` was issued by this maker and has not expired (`now_utc <= challenge.expires_at`, lifetime `<= 120 s`),
+   - `nonce` has NEVER been used before (single-use consumption BEFORE allocating a key index),
+   - `pow_bits >= current_pow_bits`,
+   - `digest` satisfies the leading-zero-bit check.
+
+### 5.2 Request Body
+
+```json
+{
+  "asset": "zephyr:ZPH",
+  "direction": "sol_to_zph",
+  "include_oracle_memo": true,
+  "opening": "open_swap_public",
+  "payout_amount": "1000000000",
+  "pow": {
+    "nonce_hex": "<32-char hex>",
+    "solution_hex": "<16-char hex>"
+  },
+  "quote_id": "<32-char hex>",
+  "taker_auth_pubkey": "<base58>",
+  "taker_offer": {
+    "salt_hex": "<32-char hex>",
+    "spend_pub_hex": "<64-char hex>",
+    "view_pub_hex": "<64-char hex>"
+  },
+  "target_amount": "49875000000000"
+}
+```
+
+- `include_oracle_memo` is optional on the wire and defaults to `true` when omitted.
+- Effective bilateral setting: `effective_memo = taker_include_oracle_memo && maker_include_oracle_memo`.
+
+### 5.3 Response (`200 OK`)
+
+```json
+{
+  "bid_e8": "4975124378",
+  "ask_e8": "5025000000",
+  "expires_at": 1796350060,
+  "include_oracle_memo": true,
+  "maker_poks": {
+    "spend_pok_hex": "<192-char hex>",
+    "view_pok_hex": "<192-char hex>"
+  },
+  "oracle_memo": "PNQ1:ZPH:<STATE_PDA_B58>:4975124378:5025000000",
+  "session_token": "<opaque base64url token>",
+  "state_pda": "<base58>",
+  "swap_id_hex": "<64-char hex>",
+  "terms_hex": "<608-char hex (304 bytes)>"
+}
+```
+
+When `include_oracle_memo == false`, `oracle_memo` MUST be `null`.
+When `include_oracle_memo == true`, `oracle_memo` MUST be the exact canonical `PNQ1` string validated against `terms_hex` and `state_pda` per `ORACLE_AND_MEMO.md` Section 6.
+
+### 5.4 Dry-Run Probe (`POST /swap/init?probe=1`)
+
+Used by `parnote-directory` and clients to verify maker liveness, PoW verification, quote consistency, and memo negotiation without consuming swap key indices or WAL storage.
+
+- MUST NOT allocate any swap key index (`KeyAllocatorManager` untouched).
+- MUST NOT create or modify any WAL file or open-swap reservation.
+- Returns `200 OK`:
+  ```json
+  {
+    "deployer_fee_bps": 50,
+    "escrow_program_id": "<base58>",
+    "include_oracle_memo_default": true,
+    "maker_key": "<base58>",
+    "probe": true,
+    "status": "ready"
+  }
+  ```
+
+## 6. `POST /swap/confirm` (Taker PoKs Handoff)
+
+After verifying `terms_hex` and `maker_poks`, the taker posts its own `PartyPoks` (and `session_token`) so the maker verifies `check_agreed_terms` before opening (when maker is Alice) or before locking (when maker is Bob):
+
+```json
+{
+  "session_token": "<opaque token>",
+  "swap_id_hex": "<64-char hex>",
+  "taker_poks": {
+    "spend_pok_hex": "<192-char hex>",
+    "view_pok_hex": "<192-char hex>"
+  }
+}
+```
+
+## 7. `POST /swap/cosign` and `POST /swap/sponsor`
+
+### 7.1 `POST /swap/cosign`
+
+Requests counterparty co-signature on `cancel_mutual` (`ESCROW_ED25519.md` Section 6.4 item 7) or early `close_settled_state` (item 12). The maker MUST run `SwapSession::authorize_cancel` / `SwapSession::authorize_close` (which refuses any message containing a Memo instruction or foreign program) before returning its 64-byte Ed25519 signature.
+
+### 7.2 `POST /swap/sponsor` (`NEW-3` Atomic Sponsorship)
+
+Requests atomic sponsorship of a shielded `create_swap` + `fund_swap_from_pool` opening (`ESCROW_ED25519.md` Section 6.4 item 13):
+
+```json
+{
+  "create_swap_terms_hex": "<608-char hex>",
+  "fund_transact_args_hex": "<hex-encoded TransactArgs>",
+  "root_history": "<base58>",
+  "session_token": "<opaque token>"
+}
+```
+
+The maker MUST verify off-chain:
+1. Groth16 proof validity against the pinned verifying key,
+2. Root membership in `RootHistory`,
+3. Both nullifiers unspent,
+4. `bind_fee_recipient == 1` and `fee_recipient == maker_fee_recipient`,
+5. `recipient == escrow_vault_pda` and `adapter_data_hash == terms_hash`,
+6. `public_out >= vault_required`,
+7. `fee >= state_rent + 2 * rent_min_0 + gas_and_tip` (using live queried rent floors).
+
+Submission MUST be strictly atomic (single Solana Tx v1 if supported by cluster, or Jito bundle with any tip in a separate bundle transaction). If no atomic path is available, the maker MUST fail closed with `503 SPONSOR_UNAVAILABLE` and NEVER fall back to non-atomic sequential submission.
+
+## 8. Mirror `GET /health`
+
+Served by pool mirror nodes and probed by `parnote-directory`:
+
+```json
+{
+  "budget_remaining_pct": 92,
+  "checked_at": 1796350000,
+  "next_leaf_index": 1248,
+  "pool_program_id": "<base58>",
+  "rps_avg_60s": 14,
+  "rps_cap": 100,
+  "slot": 250000,
+  "sync_accumulator_hex": "<64-char hex>",
+  "version": 1
+}
+```
+
+`parnote-directory` verifies `sync_accumulator_hex` and `next_leaf_index` against on-chain `PoolState` read via quorum RPC before listing a mirror as healthy.

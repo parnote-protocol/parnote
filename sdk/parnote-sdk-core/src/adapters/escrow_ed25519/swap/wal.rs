@@ -103,6 +103,14 @@ pub enum Ed25519WalRecord {
         /// authoritative `terms_hash`. The target-chain fields of `terms_hex`
         /// (`target_amount`, `target_min_conf`) are then unknown.
         terms_hash_hex: Option<String>,
+        /// `ADR-005`: bilaterally negotiated memo inclusion (persisted before
+        /// any signature). Defaults to `false` when loading pre-ADR-005 WALs.
+        #[serde(default)]
+        include_oracle_memo: bool,
+        /// `ADR-005`: exact canonical `PNQ1:...` memo string persisted from
+        /// negotiation when `include_oracle_memo == true`.
+        #[serde(default)]
+        oracle_memo: Option<String>,
     },
     /// The chain was observed ahead of this log (a restored or truncated
     /// WAL): the recovered-party rules apply from here on.

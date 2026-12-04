@@ -25,6 +25,10 @@ use parnote_sdk_core::{
     swap::{
         engine::{Action, Outcome, Prepared},
         negotiation::{PartyOffer, PartyPoks},
+        oracle_memo::{
+            DEFAULT_INCLUDE_ORACLE_MEMO, OracleMemo, OracleMemoConfig, asset_memo_info, realized_price_e8, snap_ask,
+            snap_bid,
+        },
         recovery::{Found, Plan},
         wal::{Role, UserConfirmation},
     },
@@ -1466,6 +1470,109 @@ pub struct CommonCreateSwapParams {
     /// Mandatory token returned by `check_agreed_terms` for these exact terms,
     /// role, and `t0_profile` (`P32-F-P2-08`).
     pub checked_terms_token: CommonCheckedTermsToken,
+    /// `ADR-005`: bilaterally negotiated memo flag (persisted in WAL before
+    /// signing). Must match `oracle_memo.is_some()`.
+    pub include_oracle_memo: bool,
+    /// `ADR-005`: exact canonical `PNQ1:...` memo string when
+    /// `include_oracle_memo == true`, or `None` when opted out.
+    pub oracle_memo: Option<String>,
+}
+
+/// Parsed `ADR-005` `PNQ1` bilateral quote memo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonOracleMemo {
+    pub asset: String,
+    pub state_pda: String,
+    pub bid_e8: u64,
+    pub ask_e8: u64,
+    pub canonical_memo: String,
+}
+
+/// Result of bilateral `ADR-005` memo negotiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonOracleMemoConfig {
+    pub include_oracle_memo: bool,
+    pub oracle_memo: Option<String>,
+}
+
+/// Returns the SDK default for `include_oracle_memo` (`true`, `ADR-005`).
+pub fn default_include_oracle_memo() -> bool {
+    DEFAULT_INCLUDE_ORACLE_MEMO
+}
+
+/// Builds and validates a canonical `PNQ1` memo string against `terms`,
+/// snapping raw `bid_e8` down and `ask_e8` up onto the `50 bps` tick grid.
+pub fn build_oracle_memo(
+    terms: CommonSwapTerms,
+    escrow_program_id: String,
+    deployer_fee_bps: u16,
+    raw_bid_e8: u64,
+    raw_ask_e8: u64,
+) -> CommonResult<CommonOracleMemo> {
+    let core_terms = terms.to_core()?;
+    let prog = parse_pubkey(&escrow_program_id)?;
+    let addrs = core_terms.addresses(&prog);
+    let (asset, _dec) = asset_memo_info(core_terms.asset_chain_tag.as_str()).map_err(CommonError::from)?;
+    let bid = snap_bid(raw_bid_e8).map_err(CommonError::from)?;
+    let ask = snap_ask(raw_ask_e8).map_err(CommonError::from)?;
+    let memo = OracleMemo::new(asset, addrs.state, bid, ask).map_err(CommonError::from)?;
+    let _ = memo.validate_against_terms(&core_terms, &addrs.state, deployer_fee_bps).map_err(CommonError::from)?;
+    Ok(CommonOracleMemo {
+        asset: memo.asset.clone(),
+        state_pda: memo.state_pda.to_base58(),
+        bid_e8: memo.bid_e8,
+        ask_e8: memo.ask_e8,
+        canonical_memo: memo.encode(),
+    })
+}
+
+/// Strictly parses a canonical `PNQ1:...` memo string.
+pub fn parse_oracle_memo(memo_str: String) -> CommonResult<CommonOracleMemo> {
+    let memo = OracleMemo::parse(memo_str.as_bytes()).map_err(CommonError::from)?;
+    Ok(CommonOracleMemo {
+        asset: memo.asset.clone(),
+        state_pda: memo.state_pda.to_base58(),
+        bid_e8: memo.bid_e8,
+        ask_e8: memo.ask_e8,
+        canonical_memo: memo.encode(),
+    })
+}
+
+/// Computes the exact integer-only realized `PRICE_E8` for a swap.
+pub fn compute_realized_price_e8(
+    asset_chain_tag: String,
+    target_amount: u64,
+    payout_amount: u64,
+    deployer_fee_bps: u16,
+) -> CommonResult<u64> {
+    let (_, dec) = asset_memo_info(&asset_chain_tag).map_err(CommonError::from)?;
+    realized_price_e8(target_amount, payout_amount, dec, deployer_fee_bps).map_err(CommonError::from)
+}
+
+/// Runs the bilateral `ADR-005` 2x2 opt-in negotiation (`local_opt_in` defaults
+/// to `true` when `None`) and validates any negotiated memo against `terms`.
+#[allow(clippy::too_many_arguments)]
+pub fn negotiate_oracle_memo(
+    local_opt_in: Option<bool>,
+    peer_opt_in: bool,
+    memo_str: Option<String>,
+    terms: CommonSwapTerms,
+    escrow_program_id: String,
+    deployer_fee_bps: u16,
+) -> CommonResult<CommonOracleMemoConfig> {
+    let core_terms = terms.to_core()?;
+    let prog = parse_pubkey(&escrow_program_id)?;
+    let addrs = core_terms.addresses(&prog);
+    let cfg = OracleMemoConfig::negotiate(
+        local_opt_in.unwrap_or(DEFAULT_INCLUDE_ORACLE_MEMO),
+        peer_opt_in,
+        memo_str.as_deref(),
+        &core_terms,
+        &addrs.state,
+        deployer_fee_bps,
+    )
+    .map_err(CommonError::from)?;
+    Ok(CommonOracleMemoConfig { include_oracle_memo: cfg.include_oracle_memo, oracle_memo: cfg.memo })
 }
 
 impl CommonCreateSwapParams {

@@ -59,6 +59,16 @@ impl ParnoteSwapSession {
         guard_ffi(|| Ok(self.inner.deployer_fee_bps()))
     }
 
+    /// `ADR-005`: true if both parties opted into attaching the `PNQ1` oracle memo.
+    pub fn include_oracle_memo(&self) -> FfiResult<bool> {
+        guard_ffi(|| Ok(self.inner.include_oracle_memo()))
+    }
+
+    /// `ADR-005`: canonical `PNQ1:...` memo string persisted in WAL, if enabled.
+    pub fn oracle_memo(&self) -> FfiResult<Option<String>> {
+        guard_ffi(|| Ok(self.inner.oracle_memo()))
+    }
+
     /// Fetches a finalized blockhash from the router and registers it on this
     /// session for an upcoming co-sign exchange (`P32-F-I-05`).
     pub fn fetch_cosign_blockhash(&self) -> FfiResult<String> {

@@ -38,10 +38,10 @@ use parnote_sdk_core::{
     platform::{block_on, native::OsRng},
     pool::{PoolAccounts, TransactArgs},
     solana::{
-        build::{TxParams, unsigned},
+        build::{TxParams, unsigned, unsigned_memo_with_fallback},
         compute_budget::{PriorityFeePolicy, default_limit},
         message::{Message, decode_transaction},
-        pubkey::Pubkey,
+        pubkey::{Pubkey, well_known},
         rent::check_credit,
     },
     swap::{
@@ -143,6 +143,8 @@ pub struct CommonSwapSession {
     state_address: String,
     vault_address: String,
     deployer_fee_bps: u16,
+    include_oracle_memo: bool,
+    oracle_memo: Option<String>,
     // P32-F-I-04: track owning thread and router worker thread to refuse
     // re-entrant non-cached calls from host callbacks instead of deadlocking.
     router_worker_thread_id: ThreadId,
@@ -156,12 +158,16 @@ impl CommonSwapSession {
         let state_address = inner.session.addresses().state.to_base58();
         let vault_address = inner.session.addresses().vault.to_base58();
         let deployer_fee_bps = inner.session.deployment().deployer_fee_bps;
+        let include_oracle_memo = inner.session.include_oracle_memo();
+        let oracle_memo = inner.session.oracle_memo().map(String::from);
         let router_worker_thread_id = inner.router.worker_thread_id();
         CommonSwapSession {
             swap_id_hex,
             state_address,
             vault_address,
             deployer_fee_bps,
+            include_oracle_memo,
+            oracle_memo,
             router_worker_thread_id,
             active_owner_thread: Mutex::new(None),
             inner: Mutex::new(inner),
@@ -583,7 +589,12 @@ impl CommonSwapSession {
             unit_price,
             tables: Vec::new(),
         };
-        let mut tx = unsigned(&ixs, &tx_params).map_err(CommonError::from)?;
+        let mut tx = if ixs.len() == 2 && ixs[1].program_id == well_known::spl_memo_v2() {
+            let (t, _) = unsigned_memo_with_fallback(&ixs[0], Some(&ixs[1]), &tx_params).map_err(CommonError::from)?;
+            t
+        } else {
+            unsigned(&ixs, &tx_params).map_err(CommonError::from)?
+        };
         Self::sign_transaction(&mut tx, payer, &auth_sk, false)?;
 
         let wire = tx.serialize();
@@ -621,6 +632,14 @@ impl CommonSwapSession {
 
     pub fn deployer_fee_bps(&self) -> u16 {
         self.deployer_fee_bps
+    }
+
+    pub fn include_oracle_memo(&self) -> bool {
+        self.include_oracle_memo
+    }
+
+    pub fn oracle_memo(&self) -> Option<String> {
+        self.oracle_memo.clone()
     }
 
     pub fn is_recovered(&self) -> CommonResult<bool> {

@@ -1,0 +1,348 @@
+{
+  "version": 1,
+  "spec": "ORACLE_AND_MEMO.md",
+  "tick_grid": {
+    "anchor_e8": 100000000,
+    "grid_len": 6077,
+    "first_tick_e8": 1,
+    "last_tick_e8": 996656552585840,
+    "anchor_prev_e8": 99502488,
+    "anchor_next_e8": 100500000,
+    "snap_samples": [
+      {
+        "raw_e8": 1,
+        "snap_bid_e8": 1,
+        "snap_ask_e8": 1
+      },
+      {
+        "raw_e8": 50,
+        "snap_bid_e8": 50,
+        "snap_ask_e8": 50
+      },
+      {
+        "raw_e8": 100,
+        "snap_bid_e8": 100,
+        "snap_ask_e8": 100
+      },
+      {
+        "raw_e8": 101,
+        "snap_bid_e8": 101,
+        "snap_ask_e8": 101
+      },
+      {
+        "raw_e8": 99750000,
+        "snap_bid_e8": 99502488,
+        "snap_ask_e8": 100000000
+      },
+      {
+        "raw_e8": 100000000,
+        "snap_bid_e8": 100000000,
+        "snap_ask_e8": 100000000
+      },
+      {
+        "raw_e8": 5000000000,
+        "snap_bid_e8": 4991055603,
+        "snap_ask_e8": 5016010881
+      },
+      {
+        "raw_e8": 12345678901,
+        "snap_bid_e8": 12309760013,
+        "snap_ask_e8": 12371308813
+      },
+      {
+        "raw_e8": 996656552585840,
+        "snap_bid_e8": 996656552585840,
+        "snap_ask_e8": 996656552585840
+      }
+    ]
+  },
+  "price_e8_vectors": [
+    {
+      "name": "exact_0bps_50zph_per_sol",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "50000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "expected_price_e8": "5000000000"
+    },
+    {
+      "name": "fee_5bps_50zph_per_sol",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "50000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 5,
+      "expected_price_e8": "4998750312"
+    },
+    {
+      "name": "fee_50bps_50zph_per_sol",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "50000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 50,
+      "expected_price_e8": "4987531172"
+    },
+    {
+      "name": "fee_200bps_100zph_per_sol",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "100000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 200,
+      "expected_price_e8": "9900990099"
+    },
+    {
+      "name": "ties_to_even_down",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "25",
+      "payout_amount": "1000000",
+      "deployer_fee_bps": 0,
+      "expected_price_e8": "2"
+    },
+    {
+      "name": "ties_to_even_up",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "35",
+      "payout_amount": "1000000",
+      "deployer_fee_bps": 0,
+      "expected_price_e8": "4"
+    },
+    {
+      "name": "half_sol_min_payout",
+      "asset_chain_tag": "zephyr:ZPH",
+      "memo_asset": "ZPH",
+      "target_decimals": 12,
+      "target_amount": "25125000000000",
+      "payout_amount": "500000000",
+      "deployer_fee_bps": 50,
+      "expected_price_e8": "5012468828"
+    }
+  ],
+  "valid_memos": [
+    {
+      "name": "zph_standard_50bps_adapter",
+      "memo": "PNQ1:ZPH:5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf:4991055603:5041090935",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf",
+      "target_amount": "50000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 50,
+      "bid_e8": "4991055603",
+      "ask_e8": "5041090935",
+      "expected_realized_e8": "4987531172",
+      "ratio_in_band": true
+    },
+    {
+      "name": "zph_zero_spread_at_anchor",
+      "memo": "PNQ1:ZPH:4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "1000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "bid_e8": "100000000",
+      "ask_e8": "100000000",
+      "expected_realized_e8": "100000000",
+      "ratio_in_band": true
+    },
+    {
+      "name": "zph_exact_lower_bound_bid_minus_1_tick",
+      "memo": "PNQ1:ZPH:4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "995024880000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "bid_e8": "100000000",
+      "ask_e8": "100000000",
+      "expected_realized_e8": "99502488",
+      "ratio_in_band": true
+    },
+    {
+      "name": "zph_exact_upper_bound_ask_plus_1_tick",
+      "memo": "PNQ1:ZPH:4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "1005000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "bid_e8": "100000000",
+      "ask_e8": "100000000",
+      "expected_realized_e8": "100500000",
+      "ratio_in_band": true
+    },
+    {
+      "name": "max_90_byte_boundary",
+      "memo": "PNQ1:ABCDEFGH:JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG:996656552585840:996656552585840",
+      "asset_chain_tag": null,
+      "state_pda_b58": "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG",
+      "target_amount": null,
+      "payout_amount": null,
+      "deployer_fee_bps": null,
+      "bid_e8": "996656552585840",
+      "ask_e8": "996656552585840",
+      "expected_realized_e8": null,
+      "ratio_in_band": null
+    }
+  ],
+  "ratio_rejects": [
+    {
+      "name": "one_unit_below_bid_minus_1_tick",
+      "memo": "PNQ1:ZPH:4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "995024870000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "reason": "realized_ratio_out_of_band"
+    },
+    {
+      "name": "one_unit_above_ask_plus_1_tick",
+      "memo": "PNQ1:ZPH:4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "1005000010000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "reason": "realized_ratio_out_of_band"
+    },
+    {
+      "name": "wrong_state_pda",
+      "memo": "PNQ1:ZPH:5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "1000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "reason": "state_pda_mismatch"
+    },
+    {
+      "name": "wrong_asset_token",
+      "memo": "PNQ1:ZSD:4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw:100000000:100000000",
+      "asset_chain_tag": "zephyr:ZPH",
+      "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+      "target_amount": "1000000000000",
+      "payout_amount": "1000000000",
+      "deployer_fee_bps": 0,
+      "reason": "asset_mismatch"
+    }
+  ],
+  "invalid_memos": [
+    {
+      "name": "empty",
+      "raw_hex": "",
+      "reason": "length"
+    },
+    {
+      "name": "len_91_bytes",
+      "raw_hex": "504e51313a41424344454647483a4a454b4e566e6b626f336a6d61356e524542424a43446f584656654b6b4435365633784b7276526d577846473a3939363635363535323538353834303a39393636353635353235383538343030",
+      "reason": "length_exceeds_90"
+    },
+    {
+      "name": "non_ascii_utf8",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a313030303030303030c3a9",
+      "reason": "non_ascii"
+    },
+    {
+      "name": "trailing_newline",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a3130303030303030300a",
+      "reason": "whitespace"
+    },
+    {
+      "name": "wrong_prefix",
+      "raw_hex": "504e51323a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a313030303030303030",
+      "reason": "prefix"
+    },
+    {
+      "name": "lowercase_asset",
+      "raw_hex": "504e51313a7a70683a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a313030303030303030",
+      "reason": "asset"
+    },
+    {
+      "name": "leading_zero_bid",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a303130303030303030303a313030303030303030",
+      "reason": "leading_zero"
+    },
+    {
+      "name": "zero_bid",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a303a313030303030303030",
+      "reason": "zero_price"
+    },
+    {
+      "name": "bid_gt_ask",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303530303030303a313030303030303030",
+      "reason": "bid_gt_ask"
+    },
+    {
+      "name": "spread_gt_500bps",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a313035313134303135",
+      "reason": "spread_gt_500bps"
+    },
+    {
+      "name": "off_tick_bid",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030313a313030353030303030",
+      "reason": "off_tick"
+    },
+    {
+      "name": "off_tick_ask",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a313030303030303031",
+      "reason": "off_tick"
+    },
+    {
+      "name": "bad_base58_pda",
+      "raw_hex": "504e51313a5a50483a304f496c496e76616c69644261736535383a3130303030303030303a313030303030303030",
+      "reason": "bad_pda"
+    },
+    {
+      "name": "extra_colon_field",
+      "raw_hex": "504e51313a5a50483a3554655753736a6732676278437957566e695865436d774d3755744854434b3773767a4a723578594a7a48663a3130303030303030303a3130303030303030303a6578747261",
+      "reason": "field_count"
+    }
+  ],
+  "claims_root_vector": {
+    "claims": [
+      {
+        "claim_slot": 200500,
+        "init_slot": 200200,
+        "adapter_program_id_b58": "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2",
+        "state_pda_b58": "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw",
+        "asset": "ZPH",
+        "payout_lamports": 1000000000,
+        "target_amount": 50000000000000,
+        "bid_e8": 4991055603,
+        "ask_e8": 5041090935
+      },
+      {
+        "claim_slot": 200300,
+        "init_slot": 200100,
+        "adapter_program_id_b58": "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2",
+        "state_pda_b58": "5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf",
+        "asset": "ZPH",
+        "payout_lamports": 2000000000,
+        "target_amount": 100000000000000,
+        "bid_e8": 4991055603,
+        "ask_e8": 5041090935
+      }
+    ],
+    "expected_claims_root_sha256": "4800cc05f7baa842a0cda3a288dfac8c314a6a4c97c41d22cf718d651ed52f4f",
+    "sample_payload": {
+      "version": 1,
+      "domain": "parnote-oracle-v1",
+      "env": "dev",
+      "sequence": 1,
+      "claims_root_sha256": "4800cc05f7baa842a0cda3a288dfac8c314a6a4c97c41d22cf718d651ed52f4f"
+    },
+    "expected_payload_jcs": "{\"claims_root_sha256\":\"4800cc05f7baa842a0cda3a288dfac8c314a6a4c97c41d22cf718d651ed52f4f\",\"domain\":\"parnote-oracle-v1\",\"env\":\"dev\",\"sequence\":1,\"version\":1}",
+    "expected_preimage_sha256": "ea23cc45559dc96bc4ced19cc817b10a796ff842f898b246e0f4b7fad7bf9a15"
+  }
+}

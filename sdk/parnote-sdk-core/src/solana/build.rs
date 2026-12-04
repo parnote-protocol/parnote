@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::{
     error::{Result, err},
     solana::{
-        compute_budget::with_budget,
+        compute_budget::{with_budget, with_budget_explicit_price},
         message::{Instruction, LookupTable, Message, PACKET_LIMIT, Transaction},
         pubkey::Pubkey,
     },
@@ -38,6 +38,43 @@ pub fn unsigned(ixs: &[Instruction], p: &TxParams) -> Result<Transaction> {
         return Err(err!(Refused, "transaction exceeds the 1,232-byte packet limit"));
     }
     Ok(tx)
+}
+
+/// Builds an unsigned Tx v0 with explicit `[SetComputeUnitLimit,
+/// SetComputeUnitPrice]` ordering (`ORACLE_AND_MEMO.md` Section 3.1).
+pub fn unsigned_with_explicit_price(ixs: &[Instruction], p: &TxParams) -> Result<Transaction> {
+    let all = with_budget_explicit_price(ixs, p.cu_limit, p.unit_price);
+    let msg = Message::compile_v0(&p.fee_payer, &all, &p.tables, p.recent_blockhash)?;
+    let tx = Transaction::unsigned(msg);
+    if tx.serialize().len() > PACKET_LIMIT {
+        return Err(err!(Refused, "transaction exceeds the 1,232-byte packet limit"));
+    }
+    Ok(tx)
+}
+
+/// Builds a memo-bearing escrow transaction with fixed instruction order
+/// `[SetComputeUnitLimit, SetComputeUnitPrice, escrow_ix, spl_memo_v2_ix]`.
+/// If attaching the memo would exceed Solana's `1,232 B` packet limit,
+/// automatically omits the memo and falls back to `[escrow_ix]` so swap
+/// liveness always dominates (`ORACLE_AND_MEMO.md` Section 7).
+///
+/// Returns `(tx, memo_attached)`.
+pub fn unsigned_memo_with_fallback(
+    escrow_ix: &Instruction,
+    memo_ix: Option<&Instruction>,
+    p: &TxParams,
+) -> Result<(Transaction, bool)> {
+    if let Some(memo) = memo_ix {
+        let pair = [escrow_ix.clone(), memo.clone()];
+        let all = with_budget_explicit_price(&pair, p.cu_limit, p.unit_price);
+        let msg = Message::compile_v0(&p.fee_payer, &all, &p.tables, p.recent_blockhash)?;
+        let tx = Transaction::unsigned(msg);
+        if tx.serialize().len() <= PACKET_LIMIT {
+            return Ok((tx, true));
+        }
+    }
+    let tx = unsigned(core::slice::from_ref(escrow_ix), p)?;
+    Ok((tx, false))
 }
 
 /// The simulation twin: same instructions with a provisional 1,400,000-unit

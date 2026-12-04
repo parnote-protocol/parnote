@@ -119,4 +119,9 @@ pub mod well_known {
     pub fn address_lookup_table() -> Pubkey {
         Pubkey::from_base58("AddressLookupTab1e1111111111111111111111111").expect("static")
     }
+
+    /// SPL Memo v2 (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`).
+    pub fn spl_memo_v2() -> Pubkey {
+        Pubkey::from_base58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr").expect("static")
+    }
 }

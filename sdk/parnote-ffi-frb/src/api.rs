@@ -15,9 +15,10 @@ use crate::{
     types::{
         FfiBroadcastResult, FfiCheckedTermsToken, FfiClientConfig, FfiCreateSwapParams, FfiDecodedShieldedAddress,
         FfiDevnetPinsConfig, FfiEndpointCallCount, FfiFeeDisclosure, FfiFoundSwap, FfiLockVerdict, FfiNetwork,
-        FfiOriginReceiptRequest, FfiOwnedNote, FfiPartyOffer, FfiPartyPoks, FfiReceiptReport, FfiRecoverSwapParams,
-        FfiRegistrySummary, FfiResumeSwapParams, FfiRole, FfiRouterStats, FfiShieldedBalance, FfiSignedTransaction,
-        FfiSplitAddress, FfiSubscriptionMode, FfiSwapTerms, FfiSyncSummary, FfiT0Profile,
+        FfiOracleMemo, FfiOracleMemoConfig, FfiOriginReceiptRequest, FfiOwnedNote, FfiPartyOffer, FfiPartyPoks,
+        FfiReceiptReport, FfiRecoverSwapParams, FfiRegistrySummary, FfiResumeSwapParams, FfiRole, FfiRouterStats,
+        FfiShieldedBalance, FfiSignedTransaction, FfiSplitAddress, FfiSubscriptionMode, FfiSwapTerms, FfiSyncSummary,
+        FfiT0Profile,
     },
 };
 
@@ -202,6 +203,68 @@ pub fn evaluate_lock_verdict_dual(
             target_min_conf,
             bound_tx_hash,
             bound_output_key,
+        )
+        .map(Into::into)
+        .map_err(ParnoteError::from)
+    })
+}
+
+#[frb(sync)]
+pub fn default_include_oracle_memo() -> bool {
+    parnote_ffi_common::default_include_oracle_memo()
+}
+
+#[frb(sync)]
+pub fn build_oracle_memo(
+    terms: FfiSwapTerms,
+    escrow_program_id: String,
+    deployer_fee_bps: u16,
+    raw_bid_e8: u64,
+    raw_ask_e8: u64,
+) -> FfiResult<FfiOracleMemo> {
+    guard_ffi(|| {
+        parnote_ffi_common::build_oracle_memo(terms.into(), escrow_program_id, deployer_fee_bps, raw_bid_e8, raw_ask_e8)
+            .map(Into::into)
+            .map_err(ParnoteError::from)
+    })
+}
+
+#[frb(sync)]
+pub fn parse_oracle_memo(memo_str: String) -> FfiResult<FfiOracleMemo> {
+    guard_ffi(|| parnote_ffi_common::parse_oracle_memo(memo_str).map(Into::into).map_err(ParnoteError::from))
+}
+
+#[frb(sync)]
+pub fn compute_realized_price_e8(
+    asset_chain_tag: String,
+    target_amount: u64,
+    payout_amount: u64,
+    deployer_fee_bps: u16,
+) -> FfiResult<u64> {
+    guard_ffi(|| {
+        parnote_ffi_common::compute_realized_price_e8(asset_chain_tag, target_amount, payout_amount, deployer_fee_bps)
+            .map_err(ParnoteError::from)
+    })
+}
+
+#[frb(sync)]
+#[allow(clippy::too_many_arguments)]
+pub fn negotiate_oracle_memo(
+    local_opt_in: Option<bool>,
+    peer_opt_in: bool,
+    memo_str: Option<String>,
+    terms: FfiSwapTerms,
+    escrow_program_id: String,
+    deployer_fee_bps: u16,
+) -> FfiResult<FfiOracleMemoConfig> {
+    guard_ffi(|| {
+        parnote_ffi_common::negotiate_oracle_memo(
+            local_opt_in,
+            peer_opt_in,
+            memo_str,
+            terms.into(),
+            escrow_program_id,
+            deployer_fee_bps,
         )
         .map(Into::into)
         .map_err(ParnoteError::from)

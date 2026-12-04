@@ -202,9 +202,16 @@ pub fn inspect_cosign_message(msg: &Message, cx: &CosignContext<'_>) -> Result<(
         return Err(err!(Refused, "the co-signer must never be the fee payer of a counterparty request"));
     }
     let cb = well_known::compute_budget();
+    let memo_prog = well_known::spl_memo_v2();
     let allowed = [payer, *cx.state, *cx.alice_refund_auth, *cx.bob_claim_auth, *cx.escrow_program, cb];
     let mut seen: alloc::vec::Vec<Pubkey> = alloc::vec::Vec::new();
     for k in &msg.static_keys {
+        if *k == memo_prog {
+            return Err(err!(
+                Refused,
+                "oracle memo is strictly forbidden on co-signed cancel_mutual or close_settled_state"
+            ));
+        }
         if !allowed.contains(k) {
             return Err(err!(Refused, "unexpected account {k} in a co-signed message"));
         }
@@ -240,6 +247,12 @@ pub fn inspect_cosign_message(msg: &Message, cx: &CosignContext<'_>) -> Result<(
             }
             continue;
         }
+        if p == memo_prog {
+            return Err(err!(
+                Refused,
+                "oracle memo is strictly forbidden on co-signed cancel_mutual or close_settled_state"
+            ));
+        }
         if p != *cx.escrow_program {
             return Err(err!(Refused, "foreign instruction for program {p}"));
         }
@@ -265,4 +278,44 @@ pub fn inspect_cosign_message(msg: &Message, cx: &CosignContext<'_>) -> Result<(
         return Err(err!(Refused, "priority fee {fee} lamports above the {} lamport ceiling", cx.max_fee_lamports));
     }
     Ok(())
+}
+
+/// `ADR-005` / `ORACLE_AND_MEMO.md` Section 7 item 3: returns `true` iff the
+/// `claim(s_b)` transaction may attach `spl_memo_v2_ix`.
+///
+/// Strictly omits the memo on ANY re-sign (`attempt > 0` or
+/// `secret_already_broadcast`), whenever `quorum_clocks` or `t_claim_deadline`
+/// is unavailable, or whenever `now_hi > t_claim_deadline - 900`.
+pub fn claim_memo_allowed(
+    clocks: Option<&Clocks>,
+    t_claim_deadline: Option<i64>,
+    attempt: u32,
+    secret_already_broadcast: bool,
+) -> bool {
+    if attempt > 0 || secret_already_broadcast {
+        return false;
+    }
+    match (clocks, t_claim_deadline) {
+        (Some(c), Some(tcd)) => c.now_hi <= tcd.saturating_sub(crate::swap::oracle_memo::CLAIM_MEMO_CUTOFF_S),
+        _ => false,
+    }
+}
+
+/// `ADR-005` / `ORACLE_AND_MEMO.md` Section 7 item 4: returns
+/// `(attach_memo, escalate_fee)` for `set_ready`.
+///
+/// Attempt 0 uses the normal fee policy and attaches the memo when enabled.
+/// On re-signs (`attempt > 0`) near `t_ready_deadline`
+/// (`now_hi > t_ready_deadline - 900` or clocks unavailable), fee escalation is
+/// enabled and the memo is dropped so swap liveness dominates.
+pub fn set_ready_memo_and_escalation(clocks: Option<&Clocks>, t_ready_deadline: i64, attempt: u32) -> (bool, bool) {
+    if attempt == 0 {
+        return (true, false);
+    }
+    match clocks {
+        Some(c) if c.now_hi <= t_ready_deadline.saturating_sub(crate::swap::oracle_memo::SET_READY_MEMO_CUTOFF_S) => {
+            (true, false)
+        }
+        _ => (false, true),
+    }
 }

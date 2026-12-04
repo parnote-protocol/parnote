@@ -8,11 +8,12 @@ use std::sync::Arc;
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_ffi_uniffi::{
     FfiBuiltLock, FfiClientConfig, FfiDevnetPinsConfig, FfiDisclosedDummyInput, FfiDisclosedNoteInput,
-    FfiEndpointConfig, FfiHttpHeader, FfiLockCheckRequest, FfiNetwork, FfiPreparedStep, FfiSplitAddress,
-    FfiSweepRequest, ParnoteClient, ParnoteError, SecretBytes, SecretString, decode_shielded_address,
+    FfiEndpointConfig, FfiHttpHeader, FfiLockCheckRequest, FfiNetwork, FfiPreparedStep, FfiSplitAddress, FfiSwapTerms,
+    FfiSweepRequest, ParnoteClient, ParnoteError, SecretBytes, SecretString, build_oracle_memo,
+    compute_realized_price_e8, decode_shielded_address, default_include_oracle_memo,
     derive_cryptonote_spend_key_from_mnemonic, derive_external_signer_root, derive_external_signer_root_checked,
     derive_parnote_mnemonic_from_external, derive_target_wallet_seed_from_mnemonic, external_signer_derivation_message,
-    generate_mnemonic_24, sdk_version, validate_wss_endpoint_url,
+    generate_mnemonic_24, negotiate_oracle_memo, parse_oracle_memo, sdk_version, validate_wss_endpoint_url,
 };
 
 fn dummy_devnet_pins() -> FfiDevnetPinsConfig {
@@ -354,6 +355,40 @@ fn p32_c_p2_2_uniffi_redacted_debug_and_checked_external_signer() {
     assert!(
         derive_external_signer_root_checked(w, FfiNetwork::Devnet, p, sig, bad_sig, Some("pw".into()), false).is_err()
     );
+}
+
+#[test]
+fn or_01_uniffi_oracle_memo_helpers_default_on() {
+    assert!(default_include_oracle_memo());
+    let esc = bs58::encode([0x44u8; 32]).into_string();
+    let terms = FfiSwapTerms {
+        asset_chain_tag: "zephyr:ZPH".into(),
+        alice_refund_auth: bs58::encode([0x11u8; 32]).into_string(),
+        bob_claim_auth: bs58::encode([0x22u8; 32]).into_string(),
+        s_a_hex: "01".repeat(32),
+        s_b_hex: "02".repeat(32),
+        u_a_hex: "03".repeat(32),
+        u_b_hex: "04".repeat(32),
+        alice_salt_hex: "aa".repeat(16),
+        bob_salt_hex: "bb".repeat(16),
+        zeph_height_hint: 100,
+        payout_amount: 1_000_000_000,
+        claim_stipend: 5_000_000,
+        target_amount: 50_000_000_000_000,
+        t0: 1_900_003_600,
+        t_ready_deadline: 1_900_007_200,
+        t2: 1_900_020_000,
+        claim_window: 1_800,
+        target_min_conf: 10,
+    };
+    let realized =
+        compute_realized_price_e8("zephyr:ZPH".into(), terms.target_amount, terms.payout_amount, 50).unwrap();
+    let m = build_oracle_memo(terms.clone(), esc.clone(), 50, realized, realized).unwrap();
+    assert_eq!(parse_oracle_memo(m.canonical_memo.clone()).unwrap(), m);
+    let neg_on =
+        negotiate_oracle_memo(None, true, Some(m.canonical_memo.clone()), terms.clone(), esc.clone(), 50).unwrap();
+    assert!(neg_on.include_oracle_memo);
+    assert!(negotiate_oracle_memo(Some(false), true, Some(m.canonical_memo), terms, esc, 50).is_err());
 }
 
 #[cfg(feature = "devnet")]
@@ -1464,6 +1499,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 Some(head_store_a),
                 None,
@@ -1484,6 +1521,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 Some(head_store_b),
                 None,
@@ -1689,6 +1728,8 @@ mod devnet_e2e {
                         head_path: Some(head_path.to_string_lossy().into_owned()),
                         settle_shielded: false,
                         forbid_main_account_linkage: None,
+                        include_oracle_memo: false,
+                        oracle_memo: None,
                     },
                     None,
                     None,
@@ -1856,6 +1897,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: true,
                     forbid_main_account_linkage: None, // defaults true for shielded!
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 Some(relayer.clone()),
@@ -1876,6 +1919,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: true,
                     forbid_main_account_linkage: None, // defaults true for settle_shielded!
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 Some(relayer),
@@ -2172,6 +2217,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -2193,6 +2240,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -2315,6 +2364,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -2773,6 +2824,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -2915,6 +2968,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -2960,6 +3015,8 @@ mod devnet_e2e {
                 head_path: None,
                 settle_shielded: false,
                 forbid_main_account_linkage: None,
+                include_oracle_memo: false,
+                oracle_memo: None,
             },
             None,
             None,
@@ -3052,6 +3109,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -3134,6 +3193,8 @@ mod devnet_e2e {
                 head_path: None,
                 settle_shielded: false,
                 forbid_main_account_linkage: None,
+                include_oracle_memo: false,
+                oracle_memo: None,
             },
             None,
             None,
@@ -3155,6 +3216,8 @@ mod devnet_e2e {
                 head_path: None,
                 settle_shielded: false,
                 forbid_main_account_linkage: None,
+                include_oracle_memo: false,
+                oracle_memo: None,
             },
             None,
             None,
@@ -3270,6 +3333,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -3330,6 +3395,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: Some(true),
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -3720,6 +3787,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -3858,6 +3927,8 @@ mod devnet_e2e {
             head_path: Some(head_path.to_string_lossy().into_owned()),
             settle_shielded: false,
             forbid_main_account_linkage: None,
+            include_oracle_memo: false,
+            oracle_memo: None,
         };
 
         // 2. Direct open_swap_session retry for the SAME swap MUST adopt the header-only WAL
@@ -3979,6 +4050,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -3996,5 +4069,148 @@ mod devnet_e2e {
         let _ = sess.step(tw.clone(), Some(tw)).unwrap();
         bob.mark_swap_key_abandoned(FfiRole::Bob, 0).unwrap();
         assert_eq!(bob.allocate_swap_key_index(FfiRole::Bob).unwrap(), 1, "retried evidence write must retire index 0");
+    }
+
+    #[test]
+    fn or_01_uniffi_bilateral_oracle_memo_e2e_and_2x2_matrix() {
+        assert!(super::default_include_oracle_memo());
+        let clock = SimClock::new(START_TS);
+        let (pool_id, pool_elf, esc_id, esc_elf, pins_cfg) = setup_pins(50);
+        let rpc = Arc::new(SimSolanaRpc::new(clock.clone(), pool_id, &pool_elf, esc_id, &esc_elf, 50, 0));
+        let alice = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x71u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg.clone(),
+            Some(Arc::new(clock.clone())),
+            Some(rpc.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        let bob = ParnoteClient::new_devnet(
+            None,
+            String::new(),
+            Some(vec![0x72u8; 64]),
+            make_client_config(None, None, None, None),
+            pins_cfg,
+            Some(Arc::new(clock)),
+            Some(rpc),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let a_offer = alice.new_swap_offer(FfiRole::Alice).unwrap();
+        let b_offer = bob.new_swap_offer(FfiRole::Bob).unwrap();
+        let terms = FfiSwapTerms {
+            asset_chain_tag: "zephyr:ZPH".into(),
+            alice_refund_auth: alice.wallet_swap_auth_address(FfiRole::Alice, 0),
+            bob_claim_auth: bob.wallet_swap_auth_address(FfiRole::Bob, 0),
+            s_a_hex: a_offer.spend_pub_hex.clone(),
+            s_b_hex: b_offer.spend_pub_hex.clone(),
+            u_a_hex: a_offer.view_pub_hex.clone(),
+            u_b_hex: b_offer.view_pub_hex.clone(),
+            alice_salt_hex: a_offer.salt_hex.clone(),
+            bob_salt_hex: b_offer.salt_hex.clone(),
+            zeph_height_hint: 100,
+            payout_amount: 1_000_000_000,
+            claim_stipend: 5_000_000,
+            target_amount: 50_000_000_000_000,
+            t0: START_TS + 3_600,
+            t_ready_deadline: START_TS + 9_000,
+            t2: START_TS + 20_000,
+            claim_window: 1_800,
+            target_min_conf: 20,
+        };
+        let esc_b58 = esc_id.to_base58();
+        let realized =
+            super::compute_realized_price_e8("zephyr:ZPH".into(), terms.target_amount, terms.payout_amount, 50)
+                .unwrap();
+        let built = super::build_oracle_memo(terms.clone(), esc_b58.clone(), 50, realized, realized).unwrap();
+        let parsed = super::parse_oracle_memo(built.canonical_memo.clone()).unwrap();
+        assert_eq!(parsed, built);
+
+        // 2x2 negotiation matrix
+        let neg_on = super::negotiate_oracle_memo(
+            None,
+            true,
+            Some(built.canonical_memo.clone()),
+            terms.clone(),
+            esc_b58.clone(),
+            50,
+        )
+        .unwrap();
+        assert!(neg_on.include_oracle_memo);
+        assert_eq!(neg_on.oracle_memo.as_deref(), Some(built.canonical_memo.as_str()));
+
+        let neg_off = super::negotiate_oracle_memo(None, false, None, terms.clone(), esc_b58.clone(), 50).unwrap();
+        assert!(!neg_off.include_oracle_memo);
+        assert!(neg_off.oracle_memo.is_none());
+
+        // Unilateral memo MUST fail closed
+        assert!(
+            super::negotiate_oracle_memo(
+                Some(false),
+                true,
+                Some(built.canonical_memo.clone()),
+                terms.clone(),
+                esc_b58.clone(),
+                50
+            )
+            .is_err()
+        );
+
+        // Open Alice & Bob sessions with bilateral memo ON and verify accessors
+        let tok_a = checked_token_for(&alice, &bob, FfiRole::Alice, &terms, FfiT0Profile::Standard, 100);
+        let tok_b = checked_token_for(&bob, &alice, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
+        let a_sess = alice
+            .open_swap_session(
+                FfiCreateSwapParams {
+                    role: FfiRole::Alice,
+                    terms: terms.clone(),
+                    checked_terms_token: tok_a,
+                    key_index: 0,
+                    opening: Some(FfiOpeningKind::OpenSwapPublic),
+                    target_destination: "ALICE_ZPH".into(),
+                    settle_destination: alice.wallet_public_solana_address(),
+                    t0_profile: FfiT0Profile::Standard,
+                    wal_path: None,
+                    head_path: None,
+                    settle_shielded: false,
+                    forbid_main_account_linkage: None,
+                    include_oracle_memo: neg_on.include_oracle_memo,
+                    oracle_memo: neg_on.oracle_memo.clone(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(a_sess.include_oracle_memo().unwrap());
+        assert_eq!(a_sess.oracle_memo().unwrap().as_deref(), Some(built.canonical_memo.as_str()));
+
+        // Opening with include_oracle_memo=false but Some(memo) MUST fail closed
+        let err = bob.open_swap_session(
+            FfiCreateSwapParams {
+                role: FfiRole::Bob,
+                terms,
+                checked_terms_token: tok_b,
+                key_index: 0,
+                opening: None,
+                target_destination: "BOB_ZPH".into(),
+                settle_destination: bob.wallet_public_solana_address(),
+                t0_profile: FfiT0Profile::Standard,
+                wal_path: None,
+                head_path: None,
+                settle_shielded: false,
+                forbid_main_account_linkage: None,
+                include_oracle_memo: false,
+                oracle_memo: Some(built.canonical_memo),
+            },
+            None,
+            None,
+        );
+        assert!(err.is_err());
     }
 }

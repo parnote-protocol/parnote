@@ -58,7 +58,9 @@ use parnote_sdk_core::{
     },
     swap::{
         engine::{SessionParams, SwapSession},
-        negotiation, recovery,
+        negotiation,
+        oracle_memo::OracleMemoConfig,
+        recovery,
         rules::{Clocks, clock_sane},
         wal::Role,
     },
@@ -1241,6 +1243,16 @@ impl CommonClient {
             params.t0_profile,
             &addrs.terms_hash,
         )?;
+        // ADR-005: validate bilaterally negotiated oracle memo before reserving
+        // a key index or creating a WAL.
+        let memo_cfg = OracleMemoConfig::from_negotiated(
+            params.include_oracle_memo,
+            params.oracle_memo.as_deref(),
+            &core_terms,
+            &addrs.state,
+            session_params.deployment.deployer_fee_bps,
+        )
+        .map_err(CommonError::from)?;
 
         let swap_id_hex = hex::encode(&addrs.terms_hash);
         let role: Role = params.role.into();
@@ -1274,7 +1286,7 @@ impl CommonClient {
         let wal_key = *self.root.wal_key();
         let seed = self.root.swap_seed();
         let opening = params.opening.map(EscrowIxKind::from);
-        let session = match SwapSession::create_verified(
+        let session = match SwapSession::create_verified_with_memo(
             storage,
             wal_key,
             role,
@@ -1284,6 +1296,7 @@ impl CommonClient {
             &seed,
             &self.verified_pins,
             &session_params,
+            &memo_cfg,
             &mut OsRng,
         ) {
             Ok(s) => s,

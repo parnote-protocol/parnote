@@ -8,11 +8,11 @@ use std::sync::Arc;
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_ffi_frb::{
     FfiBuiltLock, FfiClientConfig, FfiDevnetPinsConfig, FfiEndpointConfig, FfiHttpHeader, FfiLockCheckRequest,
-    FfiNetwork, FfiPreparedStep, FfiSplitAddress, FfiSweepRequest, ParnoteClient, ParnoteError,
-    decode_shielded_address, derive_cryptonote_spend_key_from_mnemonic, derive_external_signer_root,
-    derive_external_signer_root_checked, derive_parnote_mnemonic_from_external,
-    derive_target_wallet_seed_from_mnemonic, external_signer_derivation_message, generate_mnemonic_24, sdk_version,
-    validate_wss_endpoint_url,
+    FfiNetwork, FfiPreparedStep, FfiSplitAddress, FfiSwapTerms, FfiSweepRequest, ParnoteClient, ParnoteError,
+    build_oracle_memo, compute_realized_price_e8, decode_shielded_address, default_include_oracle_memo,
+    derive_cryptonote_spend_key_from_mnemonic, derive_external_signer_root, derive_external_signer_root_checked,
+    derive_parnote_mnemonic_from_external, derive_target_wallet_seed_from_mnemonic, external_signer_derivation_message,
+    generate_mnemonic_24, negotiate_oracle_memo, parse_oracle_memo, sdk_version, validate_wss_endpoint_url,
 };
 
 fn dummy_devnet_pins() -> FfiDevnetPinsConfig {
@@ -293,6 +293,40 @@ fn p32_c_p2_2_frb_redacted_debug_and_checked_external_signer() {
         64
     );
     assert!(derive_external_signer_root_checked(w, FfiNetwork::Devnet, p, sig, bad, Some("pw".into()), false).is_err());
+}
+
+#[test]
+fn or_01_frb_oracle_memo_helpers_and_default_on() {
+    assert!(default_include_oracle_memo());
+    let esc = bs58::encode([0x44u8; 32]).into_string();
+    let terms = FfiSwapTerms {
+        asset_chain_tag: "zephyr:ZPH".into(),
+        alice_refund_auth: bs58::encode([0x11u8; 32]).into_string(),
+        bob_claim_auth: bs58::encode([0x22u8; 32]).into_string(),
+        s_a_hex: "01".repeat(32),
+        s_b_hex: "02".repeat(32),
+        u_a_hex: "03".repeat(32),
+        u_b_hex: "04".repeat(32),
+        alice_salt_hex: "aa".repeat(16),
+        bob_salt_hex: "bb".repeat(16),
+        zeph_height_hint: 100,
+        payout_amount: 1_000_000_000,
+        claim_stipend: 5_000_000,
+        target_amount: 50_000_000_000_000,
+        t0: 1_900_003_600,
+        t_ready_deadline: 1_900_007_200,
+        t2: 1_900_020_000,
+        claim_window: 1_800,
+        target_min_conf: 10,
+    };
+    let realized =
+        compute_realized_price_e8("zephyr:ZPH".into(), terms.target_amount, terms.payout_amount, 50).unwrap();
+    let m = build_oracle_memo(terms.clone(), esc.clone(), 50, realized, realized).unwrap();
+    assert_eq!(parse_oracle_memo(m.canonical_memo.clone()).unwrap(), m);
+    let neg_on =
+        negotiate_oracle_memo(None, true, Some(m.canonical_memo.clone()), terms.clone(), esc.clone(), 50).unwrap();
+    assert!(neg_on.include_oracle_memo);
+    assert!(negotiate_oracle_memo(Some(false), true, Some(m.canonical_memo), terms, esc, 50).is_err());
 }
 
 #[cfg(feature = "devnet")]
@@ -1116,6 +1150,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 Some(hs_cb.clone()),
                 None,
@@ -1137,6 +1173,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: false,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 None,
@@ -1469,6 +1507,8 @@ mod devnet_e2e {
                     head_path: None,
                     settle_shielded: true,
                     forbid_main_account_linkage: None,
+                    include_oracle_memo: false,
+                    oracle_memo: None,
                 },
                 None,
                 Some(dart_fee_payer),

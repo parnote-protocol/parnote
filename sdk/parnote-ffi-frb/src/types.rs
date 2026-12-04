@@ -1268,6 +1268,39 @@ impl From<FfiCheckedTermsToken> for CommonCheckedTermsToken {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiOracleMemo {
+    pub asset: String,
+    pub state_pda: String,
+    pub bid_e8: u64,
+    pub ask_e8: u64,
+    pub canonical_memo: String,
+}
+
+impl From<CommonOracleMemo> for FfiOracleMemo {
+    fn from(m: CommonOracleMemo) -> Self {
+        FfiOracleMemo {
+            asset: m.asset,
+            state_pda: m.state_pda,
+            bid_e8: m.bid_e8,
+            ask_e8: m.ask_e8,
+            canonical_memo: m.canonical_memo,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiOracleMemoConfig {
+    pub include_oracle_memo: bool,
+    pub oracle_memo: Option<String>,
+}
+
+impl From<CommonOracleMemoConfig> for FfiOracleMemoConfig {
+    fn from(c: CommonOracleMemoConfig) -> Self {
+        FfiOracleMemoConfig { include_oracle_memo: c.include_oracle_memo, oracle_memo: c.oracle_memo }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiCreateSwapParams {
     pub role: FfiRole,
     pub terms: FfiSwapTerms,
@@ -1281,6 +1314,8 @@ pub struct FfiCreateSwapParams {
     pub settle_shielded: bool,
     pub forbid_main_account_linkage: Option<bool>,
     pub checked_terms_token: FfiCheckedTermsToken,
+    pub include_oracle_memo: bool,
+    pub oracle_memo: Option<String>,
 }
 
 impl From<FfiCreateSwapParams> for CommonCreateSwapParams {
@@ -1298,6 +1333,8 @@ impl From<FfiCreateSwapParams> for CommonCreateSwapParams {
             settle_shielded: p.settle_shielded,
             forbid_main_account_linkage: p.forbid_main_account_linkage,
             checked_terms_token: p.checked_terms_token.into(),
+            include_oracle_memo: p.include_oracle_memo,
+            oracle_memo: p.oracle_memo,
         }
     }
 }

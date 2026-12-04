@@ -46,11 +46,14 @@ use crate::{
     platform::WalStorage,
     rpc::quorum::{base64_decode, base64_encode},
     solana::{
-        compute_budget::{DEADLINE_IX_CU_LIMIT, PriorityFeePolicy},
+        compute_budget::{
+            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, PriorityFeePolicy, SET_READY_WITH_MEMO_CU_LIMIT,
+        },
         message::{Instruction, Message, decode_transaction},
         pubkey::Pubkey,
     },
     swap::{
+        oracle_memo::{OracleMemo, OracleMemoConfig},
         rules::{self, Clocks, CosignContext},
         wal::{Role, SecretKind, SwapWal, UserConfirmation, WalRecord, ZeroizedString},
     },
@@ -340,6 +343,10 @@ pub struct SwapSession<W: WalStorage> {
     last_clocks: Option<Clocks>,
     /// Observed on-chain `EscrowFull.t_claim_deadline` from `Status::Ready`.
     last_t_claim_deadline: Option<i64>,
+    /// `ADR-005`: bilaterally negotiated memo flag (persisted in WAL before signing).
+    include_oracle_memo: bool,
+    /// `ADR-005`: exact canonical `PNQ1:...` memo string (persisted in WAL).
+    oracle_memo: Option<String>,
     destination: String,
     settle_destination: Pubkey,
 }
@@ -443,6 +450,7 @@ impl<W: WalStorage> SwapSession<W> {
         Ok(sc)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn negotiated(
         role: Role,
         terms: &SwapTerms,
@@ -451,6 +459,7 @@ impl<W: WalStorage> SwapSession<W> {
         t0_profile: T0Profile,
         recovered: bool,
         terms_hash: Option<[u8; 32]>,
+        memo_cfg: &OracleMemoConfig,
     ) -> WalRecord {
         WalRecord::Negotiated {
             role,
@@ -460,6 +469,8 @@ impl<W: WalStorage> SwapSession<W> {
             t0_profile,
             recovered,
             terms_hash_hex: terms_hash.map(|h| hex::encode(&h)),
+            include_oracle_memo: memo_cfg.include_oracle_memo,
+            oracle_memo: memo_cfg.memo.clone(),
         }
     }
 
@@ -486,8 +497,39 @@ impl<W: WalStorage> SwapSession<W> {
         p: &SessionParams,
         rng: &mut R,
     ) -> Result<Self> {
+        Self::create_verified_with_memo(
+            storage,
+            wal_key,
+            role,
+            terms,
+            key_index,
+            opening,
+            seed,
+            pins,
+            p,
+            &OracleMemoConfig::disabled(),
+            rng,
+        )
+    }
+
+    /// Starts a new swap with a bilaterally negotiated `ADR-005`
+    /// [`OracleMemoConfig`] using a verified on-chain [`VerifiedPins`] witness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_verified_with_memo<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        key_index: u32,
+        opening: Option<EscrowIxKind>,
+        seed: &SwapSeed,
+        pins: &VerifiedPins,
+        p: &SessionParams,
+        memo_cfg: &OracleMemoConfig,
+        rng: &mut R,
+    ) -> Result<Self> {
         Self::check_verified_pins(pins, p)?;
-        Self::create(storage, wal_key, role, terms, key_index, opening, seed, p, rng)
+        Self::create_with_memo(storage, wal_key, role, terms, key_index, opening, seed, p, memo_cfg, rng)
     }
 
     /// Resumes from the WAL using a verified on-chain [`VerifiedPins`] witness.
@@ -555,7 +597,45 @@ impl<W: WalStorage> SwapSession<W> {
         p: &SessionParams,
         rng: &mut R,
     ) -> Result<Self> {
+        Self::create_with_memo(
+            storage,
+            wal_key,
+            role,
+            terms,
+            key_index,
+            opening,
+            seed,
+            p,
+            &OracleMemoConfig::disabled(),
+            rng,
+        )
+    }
+
+    /// Starts a new swap with an explicit bilaterally negotiated `ADR-005`
+    /// [`OracleMemoConfig`], validating the memo against `terms`, `state_pda`,
+    /// and `deployer_fee_bps` and persisting it in `WalRecord::Negotiated`
+    /// BEFORE any transaction signature is produced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_memo<R: RngCore + CryptoRng>(
+        storage: W,
+        wal_key: [u8; 32],
+        role: Role,
+        terms: SwapTerms,
+        key_index: u32,
+        opening: Option<EscrowIxKind>,
+        seed: &SwapSeed,
+        p: &SessionParams,
+        memo_cfg: &OracleMemoConfig,
+        rng: &mut R,
+    ) -> Result<Self> {
         let addrs = terms.addresses(&p.deployment.program_id);
+        let validated_memo = OracleMemoConfig::from_negotiated(
+            memo_cfg.include_oracle_memo,
+            memo_cfg.memo.as_deref(),
+            &terms,
+            &addrs.state,
+            p.deployment.deployer_fee_bps,
+        )?;
         let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
         if role == Role::Alice
             && !matches!(opening, Some(EscrowIxKind::OpenSwapPublic) | Some(EscrowIxKind::CreateSwap))
@@ -563,13 +643,29 @@ impl<W: WalStorage> SwapSession<W> {
             return Err(err!(Config, "Alice opens with OpenSwapPublic or CreateSwap"));
         }
         let mut wal = SwapWal::create(storage, wal_key, addrs.terms_hash, rng)?;
-        wal.append(&Self::negotiated(role, &terms, key_index, opening, p.t0_profile, false, None), rng)?;
-        Ok(Self::assemble(wal, WalState::default(), role, terms, false, addrs, key_index, opening, scalars, p, rng))
+        wal.append(
+            &Self::negotiated(role, &terms, key_index, opening, p.t0_profile, false, None, &validated_memo),
+            rng,
+        )?;
+        Ok(Self::assemble(
+            wal,
+            WalState::default(),
+            role,
+            terms,
+            false,
+            addrs,
+            key_index,
+            opening,
+            scalars,
+            validated_memo,
+            p,
+            rng,
+        ))
     }
 
     /// Resumes from the WAL after a restart. Monotonic timers start fresh;
-    /// the recovered-party rules, the `t0` profile and every durable record
-    /// are restored.
+    /// the recovered-party rules, the `t0` profile, the persisted `ADR-005`
+    /// memo config, and every durable record are restored.
     pub fn resume<R: RngCore + CryptoRng>(
         storage: W,
         wal_key: [u8; 32],
@@ -580,8 +676,17 @@ impl<W: WalStorage> SwapSession<W> {
     ) -> Result<Self> {
         let (wal, recs): (SwapWal<W>, Vec<WalRecord>) = SwapWal::open(storage, wal_key, swap_id)?;
         let first = recs.first().cloned().ok_or_else(|| err!(Wal, "empty WAL"))?;
-        let WalRecord::Negotiated { role, terms_hex, key_index, opening, t0_profile, terms_hash_hex, .. } =
-            first.clone()
+        let WalRecord::Negotiated {
+            role,
+            terms_hex,
+            key_index,
+            opening,
+            t0_profile,
+            terms_hash_hex,
+            include_oracle_memo,
+            oracle_memo,
+            ..
+        } = first.clone()
         else {
             return Err(err!(Wal, "WAL does not start with Negotiated"));
         };
@@ -593,6 +698,17 @@ impl<W: WalStorage> SwapSession<W> {
         if addrs.terms_hash != swap_id {
             return Err(err!(Wal, "WAL terms do not hash to the swap id"));
         }
+        let validated_memo = if partial {
+            OracleMemoConfig::disabled()
+        } else {
+            OracleMemoConfig::from_negotiated(
+                include_oracle_memo,
+                oracle_memo.as_deref(),
+                &terms,
+                &addrs.state,
+                p.deployment.deployer_fee_bps,
+            )?
+        };
         let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
         let mut st = WalState::default();
         st.apply(&first)?;
@@ -601,7 +717,20 @@ impl<W: WalStorage> SwapSession<W> {
         }
         let mut params = p.clone();
         params.t0_profile = t0_profile;
-        Ok(Self::assemble(wal, st, role, terms, partial, addrs, key_index, opening, scalars, &params, rng))
+        Ok(Self::assemble(
+            wal,
+            st,
+            role,
+            terms,
+            partial,
+            addrs,
+            key_index,
+            opening,
+            scalars,
+            validated_memo,
+            &params,
+            rng,
+        ))
     }
 
     /// A party restored by seed-only recovery with complete terms (no WAL
@@ -693,6 +822,7 @@ impl<W: WalStorage> SwapSession<W> {
                 p.t0_profile,
                 true,
                 partial.then_some(addrs.terms_hash),
+                &OracleMemoConfig::disabled(),
             );
             wal.append(&rec, rng)?;
             st.apply(&rec)?;
@@ -706,7 +836,20 @@ impl<W: WalStorage> SwapSession<W> {
                 st.apply(&rec)?;
             }
         }
-        Ok(Self::assemble(wal, st, role, terms, partial, addrs, key_index, None, scalars, p, rng))
+        Ok(Self::assemble(
+            wal,
+            st,
+            role,
+            terms,
+            partial,
+            addrs,
+            key_index,
+            None,
+            scalars,
+            OracleMemoConfig::disabled(),
+            p,
+            rng,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -720,6 +863,7 @@ impl<W: WalStorage> SwapSession<W> {
         key_index: u32,
         opening: Option<EscrowIxKind>,
         scalars: SwapScalars,
+        memo_cfg: OracleMemoConfig,
         p: &SessionParams,
         rng: &mut R,
     ) -> Self {
@@ -745,6 +889,8 @@ impl<W: WalStorage> SwapSession<W> {
             last_height: None,
             last_clocks: None,
             last_t_claim_deadline: None,
+            include_oracle_memo: memo_cfg.include_oracle_memo,
+            oracle_memo: memo_cfg.memo,
             destination: p.destination.clone(),
             settle_destination: p.settle_destination,
         }
@@ -796,6 +942,29 @@ impl<W: WalStorage> SwapSession<W> {
 
     pub fn t0_profile(&self) -> T0Profile {
         self.t0_profile
+    }
+
+    /// `ADR-005`: `true` iff both parties opted into attaching the `PNQ1` memo.
+    pub fn include_oracle_memo(&self) -> bool {
+        self.include_oracle_memo
+    }
+
+    /// `ADR-005`: exact canonical `PNQ1:...` memo string persisted in WAL.
+    pub fn oracle_memo(&self) -> Option<&str> {
+        self.oracle_memo.as_deref()
+    }
+
+    fn validated_memo_instruction(&self) -> Result<Option<Instruction>> {
+        if !self.include_oracle_memo {
+            return Ok(None);
+        }
+        let raw = self
+            .oracle_memo
+            .as_deref()
+            .ok_or_else(|| err!(Refused, "include_oracle_memo is true but WAL lacks oracle_memo"))?;
+        let parsed = OracleMemo::parse(raw.as_bytes())?;
+        parsed.validate_against_terms(&self.terms, &self.addrs.state, self.deployment.deployer_fee_bps)?;
+        Ok(Some(parsed.to_instruction()))
     }
 
     /// The recovered-party rules apply (durable).
@@ -1469,22 +1638,48 @@ impl<W: WalStorage> SwapSession<W> {
                         if self.in_flight_of(EscrowIxKind::Refund) {
                             return Err(err!(Refused, "never set_ready and refund in flight together"));
                         }
-                        (alloc::vec![eix::set_ready(&d, &t, &a)], None, default, false)
+                        let (want_memo, escalate_set_ready) = rules::set_ready_memo_and_escalation(
+                            self.last_clocks.as_ref(),
+                            t.t_ready_deadline,
+                            attempt,
+                        );
+                        let sr_ix = eix::set_ready(&d, &t, &a);
+                        if self.include_oracle_memo && want_memo {
+                            let memo_ix = self.validated_memo_instruction()?.ok_or_else(|| {
+                                err!(Refused, "include_oracle_memo is true but memo instruction unavailable")
+                            })?;
+                            (alloc::vec![sr_ix, memo_ix], Some(SET_READY_WITH_MEMO_CU_LIMIT), default, false)
+                        } else if escalate_set_ready {
+                            let secs_left = self.last_clocks.map(|c| t.t_ready_deadline.saturating_sub(c.now_hi));
+                            let sr_urgent = PriorityFeePolicy::deadline_aware(t.payout_amount, secs_left, attempt);
+                            (alloc::vec![sr_ix], Some(DEADLINE_IX_CU_LIMIT), sr_urgent, true)
+                        } else {
+                            (alloc::vec![sr_ix], None, default, false)
+                        }
                     }
                     EscrowIxKind::Claim => {
                         if self.role != Role::Bob {
                             return Err(err!(Refused, "only Bob claims"));
                         }
-                        if self.st.secret != Some(SecretKind::Claim) {
+                        let secret_already_broadcast = self.st.secret == Some(SecretKind::Claim);
+                        let attach_memo = self.include_oracle_memo
+                            && rules::claim_memo_allowed(
+                                self.last_clocks.as_ref(),
+                                self.last_t_claim_deadline,
+                                attempt,
+                                secret_already_broadcast,
+                            );
+                        let memo_ix = if attach_memo { self.validated_memo_instruction()? } else { None };
+                        if !secret_already_broadcast {
                             self.record(WalRecord::SecretBroadcast { kind: SecretKind::Claim }, rng)?;
                         }
                         self.last_secret_prepare_ms = Some(mono);
-                        (
-                            alloc::vec![eix::claim(&d, &t, &a, &self.scalars.s.to_bytes())],
-                            Some(DEADLINE_IX_CU_LIMIT),
-                            urgent,
-                            true,
-                        )
+                        let claim_ix = eix::claim(&d, &t, &a, &self.scalars.s.to_bytes());
+                        if let Some(m) = memo_ix {
+                            (alloc::vec![claim_ix, m], Some(DEADLINE_IX_WITH_MEMO_CU_LIMIT), urgent, true)
+                        } else {
+                            (alloc::vec![claim_ix], Some(DEADLINE_IX_CU_LIMIT), urgent, true)
+                        }
                     }
                     EscrowIxKind::Refund => {
                         if self.role != Role::Alice {

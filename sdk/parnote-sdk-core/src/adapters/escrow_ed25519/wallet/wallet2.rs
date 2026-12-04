@@ -485,19 +485,27 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
             let remaining_balance = async {
                 self.rpc(eph, "refresh", json!({})).await.ok()?;
                 let bal = self.rpc(eph, "get_balance", json!({"account_index": 0, "all_assets": true})).await.ok()?;
-                Some(
-                    bal.get("balances")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter(|b| {
-                                    b.get("asset_type").and_then(Value::as_str) == Some(req.asset_type.as_str())
-                                })
-                                .filter_map(|b| b.get("balance").and_then(Value::as_u64))
-                                .fold(0u64, |s, x| s.saturating_add(x))
-                        })
-                        .unwrap_or_else(|| bal.get("balance").and_then(Value::as_u64).unwrap_or(u64::MAX)),
-                )
+                if let Some(arr) = bal.get("balances").and_then(Value::as_array) {
+                    Some(
+                        arr.iter()
+                            .filter(|b| b.get("asset_type").and_then(Value::as_str) == Some(req.asset_type.as_str()))
+                            .filter_map(|b| b.get("balance").and_then(Value::as_u64))
+                            .fold(0u64, |s, x| s.saturating_add(x)),
+                    )
+                } else if let Some(b) = bal.get("balance").and_then(Value::as_u64) {
+                    Some(b)
+                } else if bal.as_object().is_some_and(|m| {
+                    m.is_empty()
+                        || m.contains_key("multisig_import_needed")
+                        || m.contains_key("blocks_to_unlock")
+                        || m.contains_key("per_subaddress")
+                }) {
+                    // Stock Zephyr v2.3 `wallet2` `get_balance(all_assets: true)` returns
+                    // `{}` (omitting `balances`) when all outputs have been swept to 0 (live C5 finding).
+                    Some(0)
+                } else {
+                    None
+                }
             }
             .await;
             // Broadcast only: the caller records the hashes (SweepSent) and
