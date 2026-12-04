@@ -1498,3 +1498,132 @@ fn sync_tail_precise_penalties_and_prefix_only_caching() {
     assert!(rp.evict_transaction(&sig1), "verified prefix tx sig1 must be cached");
     assert!(!rp.evict_transaction(&sig2), "unverified suffix tx sig2 must NOT be cached");
 }
+
+/// P32-R3-F-P2-01 / R3-P32-C-P2-1: cooperative sliced tail sync replays a
+/// backlog strictly larger than `max_txs_per_slice` (7 transactions, including
+/// 2 sharing the same final slot) with `slice_size = 2`, yielding `InProgress`
+/// between slices and finishing with `Verified::Head`, all 7 records, and zero
+/// false bulk endpoint penalties.
+#[test]
+fn cooperative_sliced_tail_sync_completes_backlog_larger_than_slice_with_same_final_slot() {
+    use parnote_sdk_core::{
+        mirror::{
+            ReplayHead,
+            tail::{TailSyncStep, Verified},
+        },
+        pool::{PoolAccounts, TransactArgs, TransactKeys, sync_step, transact_ix},
+        solana::Message,
+    };
+
+    let pool_prog = Pubkey([0x76; 32]);
+    let pool = PoolAccounts::new(pool_prog, Pubkey([0x77; 32]));
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[0x39; 32]);
+    let payer = Pubkey(signer.verifying_key().to_bytes());
+
+    let slots: [u64; 7] = [100, 101, 102, 103, 104, 105, 105];
+    let mut acc = [0u8; 32];
+    let mut txs: Vec<(String, u64, Vec<u8>)> = Vec::new();
+    for (idx, &slot) in slots.iter().enumerate() {
+        let b = (idx + 1) as u8;
+        let mut cm0 = [0u8; 32];
+        cm0[31] = b * 4;
+        let mut cm1 = [0u8; 32];
+        cm1[31] = b * 4 + 1;
+        let mut nf0 = [0u8; 32];
+        nf0[31] = b * 4 + 2;
+        let mut nf1 = [0u8; 32];
+        nf1[31] = b * 4 + 3;
+        let t_args = TransactArgs {
+            proof: [0; 128],
+            root: cm0,
+            nf_0: nf0,
+            nf_1: nf1,
+            cm_0: cm0,
+            cm_1: cm1,
+            public_in: 1_000_000,
+            public_out: 0,
+            fee: 0,
+            root_index: 0,
+            flags: 0,
+            ct_0: [b; 89],
+            ct_1: [b.wrapping_add(10); 89],
+            adapter_data_hash: None,
+        };
+        let keys = TransactKeys { depositor: payer, depositor_signs: true, ..TransactKeys::payer_only(payer) };
+        let ix = transact_ix(&pool, &t_args, &keys).unwrap();
+        let msg = Message::compile_legacy(&payer, &[ix], [b; 32]).unwrap();
+        let mut tx = parnote_sdk_core::solana::Transaction::unsigned(msg);
+        tx.sign(&[&signer]).unwrap();
+        let wire = tx.serialize();
+        let sig = bs58::encode(tx.signature()).into_string();
+        acc = sync_step(&acc, true, &t_args);
+        txs.push((sig, slot, wire));
+    }
+
+    let mut ps_tip = vec![0u8; 1_144];
+    ps_tip[0] = 1;
+    ps_tip[1] = 3;
+    ps_tip[16..24].copy_from_slice(&14u64.to_le_bytes());
+    ps_tip[1112..1144].copy_from_slice(&acc);
+
+    // RPC getSignaturesForAddress returns newest-first order.
+    let sig_list: Vec<Value> =
+        txs.iter().rev().map(|(sig, slot, _)| json!({"signature": sig, "slot": slot, "err": null})).collect();
+    let tx_map: std::collections::BTreeMap<String, (u64, Vec<u8>)> =
+        txs.iter().map(|(sig, slot, wire)| (sig.clone(), (*slot, wire.clone()))).collect();
+
+    let m = Mock::new();
+    let ps_a = ps_tip.clone();
+    let ps_b = ps_tip.clone();
+    m.on("https://slice.op1.example", move |method, params| match method {
+        "getSignaturesForAddress" => ok(Value::Array(sig_list.clone())),
+        "getTransaction" => {
+            let s = params[0].as_str().unwrap();
+            let (slot, wire) = tx_map.get(s).expect("known tx");
+            ok(json!({
+                "slot": slot,
+                "transaction": [base64_encode(wire), "base64"],
+                "meta": {"err": null}
+            }))
+        }
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 105}, "value": [acct(&ps_a, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+    m.on("https://slice.op2.example2", move |method, _| match method {
+        "getMultipleAccounts" => ok(json!({"context": {"slot": 105}, "value": [acct(&ps_b, &pool_prog)]})),
+        other => panic!("unexpected {other}"),
+    });
+
+    let r = router(
+        &m,
+        ManualClock::new(0),
+        vec![
+            ep("https://slice.op1.example", "op1", &["quorum", "bulk"], 100),
+            ep("https://slice.op2.example2", "op2", &["quorum"], 100),
+        ],
+    );
+
+    let mut state = r.begin_tail_sync(pool_prog, pool.pool_state, ReplayHead::genesis(), None);
+    // Reject max_txs_per_slice == 0 cleanly.
+    assert!(matches!(block_on(r.step_tail_sync(&mut state, 0)), Err(parnote_sdk_core::Error::Refused(_))));
+
+    let mut in_progress_steps = Vec::new();
+    let (head, recs, verified) = loop {
+        match block_on(r.step_tail_sync(&mut state, 2)).unwrap() {
+            TailSyncStep::InProgress { replayed, total } => {
+                in_progress_steps.push((replayed, total));
+            }
+            TailSyncStep::Done(head, recs, verified) => break (head, recs, verified),
+            other => panic!("unexpected step {other:?}"),
+        }
+    };
+    assert_eq!(in_progress_steps, vec![(2, 7), (4, 7), (6, 7)]);
+    assert_eq!(verified, Verified::Head);
+    assert_eq!(recs.len(), 7);
+    assert_eq!(head.acc, acc);
+    assert_eq!(head.last_slot, 105);
+    assert_eq!(r.candidates(Route::Bulk).len(), 2, "no false bulk endpoint penalty");
+    assert!(r.candidates(Route::Bulk).contains(&0), "primary bulk endpoint remains healthy");
+    // Calling step_tail_sync after Done must return Refused.
+    assert!(matches!(block_on(r.step_tail_sync(&mut state, 2)), Err(parnote_sdk_core::Error::Refused(_))));
+}

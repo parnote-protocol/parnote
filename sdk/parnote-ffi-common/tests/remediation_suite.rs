@@ -22,7 +22,7 @@ use parnote_ffi_common::{
     error::{CommonError, CommonResult},
     evaluate_lock_verdict, evaluate_lock_verdict_dual, external_signer_derivation_message,
     router_actor::{RouterActor, RouterPriority},
-    transport::{FfiHttpTransport, is_public_ip, redact_url_for_error},
+    transport::{FfiHttpTransport, is_public_ip, redact_url_for_error, scrub_url_in_err},
     types::{
         CommonBuiltLock, CommonClientConfig, CommonDisclosedDummyInput, CommonDisclosedNoteInput, CommonEndpointConfig,
         CommonHttpHeader, CommonHttpResponse, CommonLockCheckRequest, CommonLockVerdict, CommonNetwork,
@@ -85,19 +85,34 @@ fn p32_c_p2_1_is_public_ip_and_transport_caps() {
     assert!(!is_public_ip(IpAddr::V6("fd12:3456::1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("::ffff:10.0.0.1".parse().unwrap())));
-    // P32-F-I-08: NAT64, 6to4, and IPv4-compatible IPv6 must also be rejected.
+    // P32-F-I-08 / R3-P32-C-I-1(2): well-known NAT64 (64:ff9b::/96, iOS DNS64)
+    // delegates to is_public_ipv4 on the embedded IPv4 address (allowing public
+    // destinations while still blocking private/loopback/link-local), while
+    // local-use NAT64 (64:ff9b:1::/48), 6to4, and IPv4-compatible IPv6 stay blocked.
+    assert!(is_public_ip(IpAddr::V6("64:ff9b::1.1.1.1".parse().unwrap())));
+    assert!(!is_public_ip(IpAddr::V6("64:ff9b::10.0.0.1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("64:ff9b::127.0.0.1".parse().unwrap())));
+    assert!(!is_public_ip(IpAddr::V6("64:ff9b:1::1.1.1.1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("64:ff9b:1::10.0.0.1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("2002:7f00:0001::1".parse().unwrap())));
     assert!(!is_public_ip(IpAddr::V6("::1.2.3.4".parse().unwrap())));
     assert!(is_public_ip(IpAddr::V6("2606:4700:4700::1111".parse().unwrap())));
 
-    // P32-F-I-08: URL redaction must strip API keys in path, query, and userinfo.
-    let redacted = redact_url_for_error("https://user:pass@rpc.example.com:8443/v1/secret_key?api-key=TOPSECRET#frag");
+    // P32-F-I-08 / R3-P32-C-I-1(2): URL redaction and normalized URL scrubbing
+    // must strip API keys in path, query, and userinfo even when ureq normalizes
+    // the URL (for example adding a trailing slash or default port omission).
+    let raw_secret_url = "https://user:pass@rpc.example.com:8443/v1/secret_key?api-key=TOPSECRET#frag";
+    let redacted = redact_url_for_error(raw_secret_url);
     assert_eq!(redacted, "https://rpc.example.com:8443/<redacted>");
     assert!(!redacted.contains("TOPSECRET"));
     assert!(!redacted.contains("secret_key"));
     assert!(!redacted.contains("pass"));
+
+    let unnormalized = "https://RPC.EXAMPLE.COM:443?api-key=SECRET_KEY_42";
+    let normalized_in_err = format!("http failed for {}", url::Url::parse(unnormalized).unwrap().as_str());
+    let scrubbed = scrub_url_in_err(normalized_in_err, unnormalized);
+    assert!(!scrubbed.contains("SECRET_KEY_42"), "normalized URL in error must be scrubbed: {scrubbed}");
+    assert!(scrubbed.contains("https://rpc.example.com/<redacted>"));
 
     // Host transport must route fetch_get through `get(...)` and enforce the 32 MiB cap.
     struct MockHostHttp {
@@ -143,12 +158,12 @@ fn p32_c_p1_3_all_zero_root_and_wal_head_rules() {
     assert!(matches!(zero_res, Err(CommonError::Refused { .. })));
 
     // Reject providing both head_path and head_store simultaneously.
-    let both = FfiWalStorage::open(
-        Some("/tmp/unused_parnote_both.wal"),
-        Some("/tmp/unused_parnote_both.head"),
-        "aa".repeat(32),
-        Some(Arc::new(DummyHeadStore)),
-    );
+    let tmp_dir = std::env::temp_dir();
+    let wal_both = tmp_dir.join("unused_parnote_both.wal");
+    let head_both = tmp_dir.join("unused_parnote_both.head");
+    let wal_no_head = tmp_dir.join("unused_no_head.wal");
+    let both =
+        FfiWalStorage::open(wal_both.to_str(), head_both.to_str(), "aa".repeat(32), Some(Arc::new(DummyHeadStore)));
     assert!(both.is_err());
 
     // In production builds (`not(feature = "devnet")`), reject volatile MemWal and
@@ -156,10 +171,11 @@ fn p32_c_p1_3_all_zero_root_and_wal_head_rules() {
     #[cfg(not(feature = "devnet"))]
     {
         assert!(FfiWalStorage::open(None, None, "aa".repeat(32), None).is_err());
-        assert!(FfiWalStorage::open(Some("/tmp/unused_no_head.wal"), None, "aa".repeat(32), None).is_err());
+        assert!(FfiWalStorage::open(wal_no_head.to_str(), None, "aa".repeat(32), None).is_err());
         let burned = parnote_sdk_core::note::burned::BurnedKeys::new();
         assert!(matches!(BurnedKeysBackend::None.save_atomic(&burned), Err(CommonError::Config { .. })));
     }
+    let _ = wal_no_head;
     let _ = BurnedKeysBackend::None;
 }
 
@@ -816,7 +832,9 @@ fn p32_f_p2_02_key_allocator_manager_persists_and_enforces_exclusivity() {
         let mut mgr = KeyAllocatorManager::new(Some(&path_str), None).unwrap();
         assert_eq!(mgr.allocate(Role::Alice).unwrap(), 0);
         assert_eq!(mgr.allocate(Role::Alice).unwrap(), 1);
-        mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_a").unwrap();
+        assert!(mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_a").unwrap());
+        // P32-R3-F-I-03: idempotent retry for the SAME swap_id returns Ok(false) (not newly reserved).
+        assert!(!mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_a").unwrap());
         // Re-using in-use index 0 for a different swap must fail.
         assert!(matches!(mgr.bind_or_reserve_for_open(Role::Alice, 0, "swap_b"), Err(CommonError::Refused { .. })));
         // Recording on-chain evidence on index 0 permanently prevents reuse even after mark_abandoned.

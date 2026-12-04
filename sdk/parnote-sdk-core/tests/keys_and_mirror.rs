@@ -95,11 +95,18 @@ fn adr004_seed_bridging_deterministic_vectors_and_guards() {
     let non_canonical_secret: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
 
     // Direction 1: external 32-byte secret -> 24-word English BIP-39 mnemonic.
+    // Known-answer vectors independently verified via Python ADR-004 (HMAC-SHA512 + BIP-39 + SLIP-10 Ed25519).
     let zph_mnemonic = derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap();
     let xmr_mnemonic = derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap();
+    assert_eq!(
+        &*zph_mnemonic,
+        "town happy camera usage actual remind country lyrics supreme knife join canyon can purse airport adult field basket hover cattle earth meadow gate opera"
+    );
+    assert_eq!(
+        &*xmr_mnemonic,
+        "husband chronic pumpkin join help end era present shine limit mail puzzle text toy occur rude travel hint rare cloud invest hobby satisfy twist"
+    );
     assert_ne!(&*zph_mnemonic, &*xmr_mnemonic, "domain separation between ZPH and XMR");
-    assert_eq!(zph_mnemonic.split_whitespace().count(), 24);
-    assert_eq!(xmr_mnemonic.split_whitespace().count(), 24);
 
     // P32-F-I-03: non-canonical CryptoNote scalars (>= L) are refused for ZPH/XMR,
     // while arbitrary non-zero 32-byte secrets remain accepted for non-CryptoNote tags.
@@ -108,11 +115,13 @@ fn adr004_seed_bridging_deterministic_vectors_and_guards() {
     assert!(derive_bip39_mnemonic_from_external("BTC", &non_canonical_secret).is_ok());
 
     // Cross-check derived mnemonics parse via WalletRoot::from_mnemonic and yield
-    // valid m/44'/501'/0'/0' Solana main accounts.
+    // the exact known-answer m/44'/501'/0'/0' Solana main accounts.
     let zph_root = WalletRoot::from_mnemonic(&zph_mnemonic, "").unwrap();
     let xmr_root = WalletRoot::from_mnemonic(&xmr_mnemonic, "").unwrap();
     let zph_sol = address(&zph_root.solana_main_account()).to_base58();
     let xmr_sol = address(&xmr_root.solana_main_account()).to_base58();
+    assert_eq!(zph_sol, "FdCDDkirRBdrjinrfMyZxF8pxq7DWL2LHZzYYiXe6x6v");
+    assert_eq!(xmr_sol, "Ch3eN6KGUoFhNJtWmR4RQ8Cjx6fbbiNBCk9tYaz23L11");
     assert_ne!(zph_sol, xmr_sol);
 
     // Deterministic repeatability for canonical ext_secret ([1..=31, 0x0f]).

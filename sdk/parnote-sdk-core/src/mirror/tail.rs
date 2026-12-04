@@ -19,8 +19,9 @@ use crate::{
     solana::{message::decode_transaction, pubkey::Pubkey},
 };
 
-/// Default per-call signature cap for bounded mobile/FFI tail sync (`P32-F-P2-05`).
-pub const DEFAULT_SYNC_TAIL_MAX_SIGNATURES: usize = 256;
+/// Default number of finalized transactions fetched and replayed per
+/// cooperative tail-sync slice (`P32-R3-F-P2-01` / `R3-P32-C-P2-1`).
+pub const DEFAULT_SYNC_SLICE_SIGNATURES: usize = 32;
 
 /// `(program_id_index, account indices, data)` of one inner instruction.
 type InnerIx = (u8, Vec<u8>, Vec<u8>);
@@ -304,7 +305,91 @@ fn verify_head_at(
     Ok(Verified::Prefix(0))
 }
 
+/// Result of one cooperative slice of [`Router::step_tail_sync`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TailSyncStep {
+    /// Partial progress within the current sync pass; the caller may yield a
+    /// shared worker thread to higher-priority swap jobs and call
+    /// [`Router::step_tail_sync`] again with the same [`TailSyncState`].
+    InProgress { replayed: usize, total: usize },
+    /// Complete pass verified against `>= 2`-operator `PoolState.sync_accumulator`.
+    Done(ReplayHead, Vec<SyncRecord>, Verified),
+}
+
+#[derive(Debug)]
+struct SavedPrefix {
+    head: ReplayHead,
+    records: Vec<SyncRecord>,
+    verified: Verified,
+    fetched: Vec<(String, Value, usize)>,
+    sig_eps: BTreeSet<usize>,
+    sig_set: BTreeSet<String>,
+    first_pass_min_ahead_slot: u64,
+    head_slot: u64,
+    records_len: usize,
+}
+
+#[derive(Debug)]
+struct ActiveTailPass {
+    pass: u32,
+    skip_registry: bool,
+    sigs: Vec<(String, u64)>,
+    sig_eps: BTreeSet<usize>,
+    next_idx: usize,
+    tx_eps: BTreeSet<usize>,
+    fetched: Vec<(String, Value, usize)>,
+    head: ReplayHead,
+    records: Vec<SyncRecord>,
+    covered_slot: u64,
+}
+
+/// Resumable state for cooperative sliced tail sync (`P32-R3-F-P2-01` /
+/// `R3-P32-C-P2-1`), driven via [`Router::step_tail_sync`].
+#[derive(Debug)]
+pub struct TailSyncState {
+    pool_program: Pubkey,
+    pool_state: Pubkey,
+    start: ReplayHead,
+    until_signature: Option<String>,
+    pass: u32,
+    last_err: Option<crate::Error>,
+    saved_prefix: Option<SavedPrefix>,
+    active: Option<ActiveTailPass>,
+    finished: bool,
+}
+
+impl TailSyncState {
+    /// Creates a new cooperative tail-sync driver starting from `start` after
+    /// `until_signature`.
+    pub fn new(pool_program: Pubkey, pool_state: Pubkey, start: ReplayHead, until_signature: Option<String>) -> Self {
+        TailSyncState {
+            pool_program,
+            pool_state,
+            start,
+            until_signature,
+            pass: 0,
+            last_err: None,
+            saved_prefix: None,
+            active: None,
+            finished: false,
+        }
+    }
+}
+
 impl<T: HttpTransport, C: Clock> Router<T, C> {
+    fn cache_verified_tail(&self, fetched: Vec<(String, Value, usize)>, verified: Verified, total_recs: usize) {
+        let verified_recs = match verified {
+            Verified::Head => total_recs,
+            Verified::Prefix(p) => p,
+        };
+        for (s, v, end_rec) in fetched {
+            if matches!(verified, Verified::Head) || (verified_recs > 0 && end_rec <= verified_recs) {
+                self.cache_put(Self::tx_cache_key(&s), v);
+            }
+        }
+    }
+
     /// `"finalized"` `PoolState` accumulator from `>= 2` operators (never cached).
     pub async fn accumulator_observations(
         &self,
@@ -368,11 +453,24 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         signatures.iter().filter(|s| self.evict_transaction(s)).count()
     }
 
+    /// Creates a resumable cooperative tail-sync state (`P32-R3-F-P2-01` /
+    /// `R3-P32-C-P2-1`) to be advanced by [`Self::step_tail_sync`].
+    pub fn begin_tail_sync(
+        &self,
+        pool_program: Pubkey,
+        pool_state: Pubkey,
+        start: ReplayHead,
+        until_signature: Option<String>,
+    ) -> TailSyncState {
+        TailSyncState::new(pool_program, pool_state, start, until_signature)
+    }
+
     /// Tail sync end to end: stream the finalized tail after
     /// `until_signature`, replay it from `start`, and verify the result
     /// against fresh two-operator accumulator observations.
     ///
-    /// Equivalent to [`Self::sync_tail_bounded`] with `max_signatures = None`.
+    /// Implemented directly over [`Self::step_tail_sync`] with
+    /// `max_txs_per_slice = usize::MAX`.
     pub async fn sync_tail(
         &self,
         pool_program: &Pubkey,
@@ -380,212 +478,280 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         start: &ReplayHead,
         until_signature: Option<&str>,
     ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
-        self.sync_tail_bounded(pool_program, pool_state, start, until_signature, None).await
+        let mut state = self.begin_tail_sync(*pool_program, *pool_state, *start, until_signature.map(String::from));
+        loop {
+            match self.step_tail_sync(&mut state, usize::MAX).await? {
+                TailSyncStep::InProgress { .. } => continue,
+                TailSyncStep::Done(head, records, verified) => return Ok((head, records, verified)),
+            }
+        }
     }
 
-    /// Bounded tail sync (`P32-F-P2-05`): like [`Self::sync_tail`], with an
-    /// optional `max_signatures` per-call cap so one sync job cannot monopolize
-    /// a shared router worker indefinitely. When more finalized signatures
-    /// remain after `max_signatures`, returns `Verified::Prefix(...)` cleanly.
+    /// Advances a cooperative tail sync by at most `max_txs_per_slice` (`>= 1`)
+    /// finalized transactions (`P32-R3-F-P2-01` / `R3-P32-C-P2-1`).
     ///
-    /// Transactions are cached only after `parse_transacts` and `verify_head`
-    /// succeed. On a tampered `meta` or accumulator mismatch (`Error::Mirror`,
-    /// `Error::Rpc`, `Error::Encoding`), the serving bulk endpoint's circuit
-    /// breaker is tripped immediately, cached tail entries are evicted, and
-    /// subsequent passes prefer non-registry bulk endpoints (up to 4 passes).
-    pub async fn sync_tail_bounded(
-        &self,
-        pool_program: &Pubkey,
-        pool_state: &Pubkey,
-        start: &ReplayHead,
-        until_signature: Option<&str>,
-        max_signatures: Option<usize>,
-    ) -> Result<(ReplayHead, Vec<SyncRecord>, Verified)> {
-        if max_signatures == Some(0) {
-            return Err(err!(Refused, "max_signatures must be >= 1 when specified"));
+    /// Never truncates the signature list before verifying against on-chain
+    /// `PoolState.sync_accumulator`: when more finalized signatures remain in
+    /// the current pass, returns [`TailSyncStep::InProgress`] so callers can
+    /// release a shared worker thread between slices to higher-priority swap
+    /// jobs. Once all signatures for the pass are replayed, runs
+    /// `accumulator_observations` + `verify_head_at`, caches verified
+    /// transactions, and returns [`TailSyncStep::Done`].
+    ///
+    /// Preserves the full 4-pass retry, pass-0 registry-fallback
+    /// (`saved_prefix`), endpoint-health penalty (`Bulk` vs `Quorum`), and
+    /// cache-eviction rules.
+    pub async fn step_tail_sync(&self, state: &mut TailSyncState, max_txs_per_slice: usize) -> Result<TailSyncStep> {
+        if max_txs_per_slice == 0 {
+            return Err(err!(Refused, "max_txs_per_slice must be >= 1"));
         }
-        struct SavedPrefix {
-            head: ReplayHead,
-            records: Vec<SyncRecord>,
-            verified: Verified,
-            fetched: Vec<(String, Value, usize)>,
-            sig_eps: BTreeSet<usize>,
-            sig_set: BTreeSet<String>,
-            first_pass_min_ahead_slot: u64,
-            head_slot: u64,
-            records_len: usize,
+        if state.finished {
+            return Err(err!(Refused, "tail sync state already finished"));
         }
 
-        let cache_verified = |fetched: Vec<(String, Value, usize)>, verified: Verified, total_recs: usize| {
-            let verified_recs = match verified {
-                Verified::Head => total_recs,
-                Verified::Prefix(p) => p,
-            };
-            for (s, v, end_rec) in fetched {
-                if matches!(verified, Verified::Head) || (verified_recs > 0 && end_rec <= verified_recs) {
-                    self.cache_put(Self::tx_cache_key(&s), v);
+        enum AttemptErr {
+            Bulk(crate::Error),
+            Quorum(crate::Error),
+        }
+
+        loop {
+            if state.active.is_none() {
+                if state.pass >= 4 {
+                    state.finished = true;
+                    if let Some(prev) = state.saved_prefix.take() {
+                        self.cache_verified_tail(prev.fetched, prev.verified, prev.records.len());
+                        return Ok(TailSyncStep::Done(prev.head, prev.records, prev.verified));
+                    }
+                    return Err(state.last_err.take().unwrap_or_else(|| err!(Mirror, "tail sync failed")));
                 }
-            }
-        };
 
-        let mut last_err = None;
-        let mut saved_prefix: Option<SavedPrefix> = None;
-        for pass in 0..4u32 {
-            // Prefer user-configured non-registry bulk endpoints on retry passes
-            // when any non-registry bulk endpoint is available. When retrying
-            // after a saved pass-0 registry prefix, never loop back to registry
-            // endpoints if non-registry candidates are exhausted.
-            let non_reg_available = !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty();
-            if saved_prefix.is_some() && !non_reg_available {
-                break;
-            }
-            let skip_registry = saved_prefix.is_some() || (pass > 0 && non_reg_available);
-            let (mut sigs, sig_eps) =
-                match self.tail_signatures_tracked(pool_state, until_signature, skip_registry).await {
+                // Prefer user-configured non-registry bulk endpoints on retry passes
+                // when any non-registry bulk endpoint is available. When retrying
+                // after a saved pass-0 registry prefix, never loop back to registry
+                // endpoints if non-registry candidates are exhausted.
+                let non_reg_available = !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty();
+                if state.saved_prefix.is_some() && !non_reg_available {
+                    state.pass = 4;
+                    continue;
+                }
+                let skip_registry = state.saved_prefix.is_some() || (state.pass > 0 && non_reg_available);
+                let (sigs, sig_eps) = match self
+                    .tail_signatures_tracked(&state.pool_state, state.until_signature.as_deref(), skip_registry)
+                    .await
+                {
                     Ok(v) => v,
                     Err(e @ (crate::Error::Rpc(_) | crate::Error::Encoding(_) | crate::Error::NoEndpoint(_))) => {
-                        last_err = Some(e);
+                        state.last_err = Some(e);
+                        state.pass += 1;
+                        if max_txs_per_slice < usize::MAX && state.pass < 4 {
+                            return Ok(TailSyncStep::InProgress { replayed: 0, total: 0 });
+                        }
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        state.finished = true;
+                        return Err(e);
+                    }
                 };
-            let truncated = if let Some(cap) = max_signatures
-                && sigs.len() > cap
-            {
-                sigs.truncate(cap);
-                true
-            } else {
-                false
+                let covered_slot = sigs.iter().map(|(_, sl)| *sl).max().unwrap_or(state.start.last_slot);
+                state.active = Some(ActiveTailPass {
+                    pass: state.pass,
+                    skip_registry,
+                    sigs,
+                    sig_eps,
+                    next_idx: 0,
+                    tx_eps: BTreeSet::new(),
+                    fetched: Vec::new(),
+                    head: state.start,
+                    records: Vec::new(),
+                    covered_slot,
+                });
+            }
+
+            let mut act = state.active.take().expect("active pass initialized");
+            let slice_end = act.next_idx.saturating_add(max_txs_per_slice).min(act.sigs.len());
+            let mut slice_err: Option<AttemptErr> = None;
+
+            for idx in act.next_idx..slice_end {
+                let (s, sig_slot) = &act.sigs[idx];
+                let fetched_tx = match self.fetch_finalized_transaction(s, act.skip_registry, false).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        slice_err = Some(AttemptErr::Bulk(e));
+                        break;
+                    }
+                };
+                let (v, ep_opt) = fetched_tx;
+                if let Some(ep) = ep_opt {
+                    act.tx_eps.insert(ep);
+                }
+                if v.is_null() {
+                    slice_err =
+                        Some(AttemptErr::Bulk(err!(Mirror, "finalized transaction {s} missing from bulk node")));
+                    break;
+                }
+                if !v.pointer("/meta/err").is_none_or(Value::is_null) {
+                    slice_err = Some(AttemptErr::Bulk(err!(
+                        Mirror,
+                        "finalized transaction {s} reports meta.err despite err=null signature"
+                    )));
+                    break;
+                }
+                let (slot, sig, found) = match parse_transacts(&v, &state.pool_program) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        slice_err = Some(AttemptErr::Bulk(e));
+                        break;
+                    }
+                };
+                if slot != *sig_slot {
+                    slice_err = Some(AttemptErr::Bulk(err!(
+                        Mirror,
+                        "finalized transaction {s} slot {slot} != signature slot {sig_slot}"
+                    )));
+                    break;
+                }
+                let recs = match records_from(&mut act.head, slot, sig, &found) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        slice_err = Some(AttemptErr::Bulk(e));
+                        break;
+                    }
+                };
+                act.records.extend(recs);
+                if ep_opt.is_some() {
+                    act.fetched.push((s.clone(), v, act.records.len()));
+                }
+                act.next_idx = idx + 1;
+            }
+
+            // If this slice succeeded and more signatures remain in the current pass,
+            // pause here and return `InProgress` so the caller can yield its worker.
+            if slice_err.is_none() && act.next_idx < act.sigs.len() {
+                let replayed = act.next_idx;
+                let total = act.sigs.len();
+                state.active = Some(act);
+                return Ok(TailSyncStep::InProgress { replayed, total });
+            }
+
+            // Either the pass encountered a slice error or finished replaying all
+            // signatures for the pass: run quorum accumulator verification if clean.
+            let attempt = match slice_err {
+                Some(err) => Err(err),
+                None => {
+                    // R3-F-I-04: quorum read errors (including `observations_from_legs`)
+                    // originate in the quorum layer and must NOT penalize bulk endpoints.
+                    match self.accumulator_observations(&state.pool_program, &state.pool_state).await {
+                        Err(e) => Err(AttemptErr::Quorum(e)),
+                        Ok(obs) => match verify_head_at(&state.start, &act.records, &obs, act.covered_slot) {
+                            Ok(verified) => Ok((verified, obs)),
+                            Err(e) => Err(AttemptErr::Bulk(e)),
+                        },
+                    }
+                }
             };
-            let mut tx_eps: BTreeSet<usize> = BTreeSet::new();
-            let mut fetched: Vec<(String, Value, usize)> = Vec::new();
-            let covered_slot = sigs.iter().map(|(_, sl)| *sl).max().unwrap_or(start.last_slot);
-            enum AttemptErr {
-                Bulk(crate::Error),
-                Quorum(crate::Error),
-            }
-            let attempt = async {
-                let mut head = *start;
-                let mut records = Vec::new();
-                for (s, sig_slot) in &sigs {
-                    let (v, ep_opt) =
-                        self.fetch_finalized_transaction(s, skip_registry, false).await.map_err(AttemptErr::Bulk)?;
-                    if let Some(ep) = ep_opt {
-                        tx_eps.insert(ep);
-                    }
-                    if v.is_null() {
-                        return Err(AttemptErr::Bulk(err!(Mirror, "finalized transaction {s} missing from bulk node")));
-                    }
-                    if !v.pointer("/meta/err").is_none_or(Value::is_null) {
-                        return Err(AttemptErr::Bulk(err!(
-                            Mirror,
-                            "finalized transaction {s} reports meta.err despite err=null signature"
-                        )));
-                    }
-                    let (slot, sig, found) = parse_transacts(&v, pool_program).map_err(AttemptErr::Bulk)?;
-                    if slot != *sig_slot {
-                        return Err(AttemptErr::Bulk(err!(
-                            Mirror,
-                            "finalized transaction {s} slot {slot} != signature slot {sig_slot}"
-                        )));
-                    }
-                    records.extend(records_from(&mut head, slot, sig, &found).map_err(AttemptErr::Bulk)?);
-                    if ep_opt.is_some() {
-                        fetched.push((s.clone(), v, records.len()));
-                    }
-                }
-                // R3-F-I-04: quorum read errors (including `observations_from_legs`)
-                // originate in the quorum layer and must NOT penalize bulk endpoints.
-                let obs = self.accumulator_observations(pool_program, pool_state).await.map_err(AttemptErr::Quorum)?;
-                let mut verified = verify_head_at(start, &records, &obs, covered_slot).map_err(AttemptErr::Bulk)?;
-                if truncated && matches!(verified, Verified::Head) {
-                    verified = Verified::Prefix(records.len());
-                }
-                Ok::<_, AttemptErr>((head, records, verified, obs))
-            }
-            .await;
+
             match attempt {
-                Ok((head, records, verified, obs)) => {
-                    let head_slot = covered_slot.max(head.last_slot);
+                Ok((verified, obs)) => {
+                    let head_slot = act.covered_slot.max(act.head.last_slot);
                     let min_ahead_slot =
-                        obs.iter().filter(|o| o.slot > head_slot && o.acc != head.acc).map(|o| o.slot).min();
-                    if pass == 0
-                        && !skip_registry
-                        && !truncated
+                        obs.iter().filter(|o| o.slot > head_slot && o.acc != act.head.acc).map(|o| o.slot).min();
+                    if act.pass == 0
+                        && !act.skip_registry
                         && let Some(first_pass_min_ahead_slot) = min_ahead_slot
                         && matches!(verified, Verified::Prefix(_))
-                        && sig_eps.iter().any(|&ep| self.is_registry_endpoint(ep))
+                        && act.sig_eps.iter().any(|&ep| self.is_registry_endpoint(ep))
                         && !self.candidates_filtered(crate::rpc::Route::Bulk, true).is_empty()
                     {
-                        let records_len = records.len();
-                        let sig_set: BTreeSet<String> = sigs.into_iter().map(|(s, _)| s).collect();
-                        saved_prefix = Some(SavedPrefix {
-                            head,
-                            records,
+                        let records_len = act.records.len();
+                        let sig_set: BTreeSet<String> = act.sigs.into_iter().map(|(s, _)| s).collect();
+                        state.saved_prefix = Some(SavedPrefix {
+                            head: act.head,
+                            records: act.records,
                             verified,
-                            fetched,
-                            sig_eps,
+                            fetched: act.fetched,
+                            sig_eps: act.sig_eps,
                             sig_set,
                             first_pass_min_ahead_slot,
                             head_slot,
                             records_len,
                         });
+                        state.pass += 1;
+                        if max_txs_per_slice < usize::MAX {
+                            return Ok(TailSyncStep::InProgress { replayed: 0, total: 0 });
+                        }
                         continue;
                     }
-                    if let Some(prev) = saved_prefix {
+                    if let Some(prev) = state.saved_prefix.take() {
                         // R3-F-I-04: penalize the pass-0 registry bulk endpoint
                         // ONLY when the non-registry retry discovers a signature
                         // at `slot <= first_pass_min_ahead_slot` that the registry
                         // endpoint provably omitted (not merely newer slots).
-                        let provably_omitted = sigs
+                        let provably_omitted = act
+                            .sigs
                             .iter()
                             .any(|(s, sl)| *sl <= prev.first_pass_min_ahead_slot && !prev.sig_set.contains(s));
                         if provably_omitted {
                             for ep in prev.sig_eps {
-                                if self.is_registry_endpoint(ep) && !sig_eps.contains(&ep) {
+                                if self.is_registry_endpoint(ep) && !act.sig_eps.contains(&ep) {
                                     self.penalize_endpoint(ep);
                                 }
                             }
-                        } else if prev.records_len > records.len() || prev.head_slot > head_slot {
-                            cache_verified(prev.fetched, prev.verified, prev.records.len());
-                            return Ok((prev.head, prev.records, prev.verified));
+                        } else if prev.records_len > act.records.len() || prev.head_slot > head_slot {
+                            self.cache_verified_tail(prev.fetched, prev.verified, prev.records.len());
+                            state.finished = true;
+                            return Ok(TailSyncStep::Done(prev.head, prev.records, prev.verified));
                         }
                     }
-                    cache_verified(fetched, verified, records.len());
-                    return Ok((head, records, verified));
+                    self.cache_verified_tail(act.fetched, verified, act.records.len());
+                    state.finished = true;
+                    return Ok(TailSyncStep::Done(act.head, act.records, verified));
                 }
                 Err(AttemptErr::Bulk(
                     e @ (crate::Error::Mirror(_) | crate::Error::Rpc(_) | crate::Error::Encoding(_)),
                 )) => {
-                    for ep in tx_eps {
+                    for ep in act.tx_eps {
                         self.penalize_endpoint(ep);
                     }
                     if matches!(e, crate::Error::Mirror(_)) {
-                        for ep in sig_eps {
+                        for ep in act.sig_eps {
                             self.penalize_endpoint(ep);
                         }
                     }
-                    let sig_only: Vec<String> = sigs.into_iter().map(|(s, _)| s).collect();
+                    let sig_only: Vec<String> = act.sigs.into_iter().map(|(s, _)| s).collect();
                     self.evict_tail(&sig_only);
-                    last_err = Some(e);
+                    state.last_err = Some(e);
+                    state.pass += 1;
+                    if max_txs_per_slice < usize::MAX && state.pass < 4 {
+                        return Ok(TailSyncStep::InProgress { replayed: 0, total: 0 });
+                    }
                 }
-                Err(AttemptErr::Quorum(e)) if saved_prefix.is_some() => {
-                    last_err = Some(e);
+                Err(AttemptErr::Quorum(e)) if state.saved_prefix.is_some() => {
+                    state.last_err = Some(e);
+                    state.pass += 1;
+                    if max_txs_per_slice < usize::MAX && state.pass < 4 {
+                        return Ok(TailSyncStep::InProgress { replayed: 0, total: 0 });
+                    }
                 }
-                Err(AttemptErr::Quorum(e)) => return Err(e),
+                Err(AttemptErr::Quorum(e)) => {
+                    state.finished = true;
+                    return Err(e);
+                }
                 Err(AttemptErr::Bulk(e @ (crate::Error::NoEndpoint(_) | crate::Error::Quorum(_))))
-                    if saved_prefix.is_some() =>
+                    if state.saved_prefix.is_some() =>
                 {
-                    last_err = Some(e);
+                    state.last_err = Some(e);
+                    state.pass += 1;
+                    if max_txs_per_slice < usize::MAX && state.pass < 4 {
+                        return Ok(TailSyncStep::InProgress { replayed: 0, total: 0 });
+                    }
                 }
-                Err(AttemptErr::Bulk(e)) => return Err(e),
+                Err(AttemptErr::Bulk(e)) => {
+                    state.finished = true;
+                    return Err(e);
+                }
             }
         }
-        if let Some(prev) = saved_prefix {
-            cache_verified(prev.fetched, prev.verified, prev.records.len());
-            return Ok((prev.head, prev.records, prev.verified));
-        }
-        Err(last_err.unwrap_or_else(|| err!(Mirror, "tail sync failed")))
     }
 
     /// Fetches the tail after `until_signature` (exclusive, the last event of

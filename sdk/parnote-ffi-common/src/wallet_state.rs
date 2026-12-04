@@ -235,15 +235,39 @@ impl KeyAllocatorManager {
     }
 
     /// Enforces allocator reservation when opening a new swap session:
-    /// - If `key_index` was previously returned by [`Self::allocate`] and not yet
-    ///   bound to any swap, binds it to `swap_id_hex`.
+    /// - If `key_index` is already bound to the exact same `swap_id_hex` and
+    ///   has no on-chain evidence (`P32-R3-F-I-03` / `R3-P32-C-I-1`), allows an
+    ///   idempotent retry (for example after a crash between reservation and
+    ///   header-only WAL creation) and returns `Ok(false)` (meaning this call
+    ///   did NOT newly reserve the key, so an error during WAL open must NOT
+    ///   release/abandon the key).
+    /// - If `key_index` was previously returned by [`Self::allocate`] and not
+    ///   yet bound to any swap, binds it to `swap_id_hex` and returns `Ok(true)`.
     /// - Otherwise calls `KeyIndexAllocator::reserve_explicit(key_index)` (which
-    ///   rejects in-use, evidenced, or out-of-gap-window indices) and binds it.
+    ///   rejects in-use, evidenced, or out-of-gap-window indices), binds it, and
+    ///   returns `Ok(true)`.
     ///
     /// Persists atomically before committing in memory.
-    pub fn bind_or_reserve_for_open(&mut self, role: Role, key_index: u32, swap_id_hex: &str) -> CommonResult<()> {
+    pub fn bind_or_reserve_for_open(&mut self, role: Role, key_index: u32, swap_id_hex: &str) -> CommonResult<bool> {
         let mut staged = self.state.clone();
         let (alloc, pending, bound) = staged.role_parts_mut(role);
+        if bound.get(&key_index).map(String::as_str) == Some(swap_id_hex) {
+            if alloc.evidenced().contains(&key_index) {
+                return Err(CommonError::Refused {
+                    message: format!("key index {key_index} already has on-chain evidence and cannot be reused"),
+                });
+            }
+            let mut changed = pending.remove(&key_index);
+            if !alloc.in_use().contains(&key_index) {
+                alloc.reserve_explicit(key_index).map_err(CommonError::from)?;
+                changed = true;
+            }
+            if changed {
+                self.backend.save_atomic(&staged)?;
+                self.state = staged;
+            }
+            return Ok(false);
+        }
         if pending.remove(&key_index) {
             if alloc.evidenced().contains(&key_index) {
                 return Err(CommonError::Refused {
@@ -262,7 +286,7 @@ impl KeyAllocatorManager {
         }
         self.backend.save_atomic(&staged)?;
         self.state = staged;
-        Ok(())
+        Ok(true)
     }
 
     /// Re-reserves or validates `key_index` when resuming an existing swap WAL.

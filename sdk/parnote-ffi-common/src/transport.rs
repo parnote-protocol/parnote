@@ -87,11 +87,19 @@ pub fn redact_url_for_error(raw: &str) -> String {
     }
 }
 
-fn scrub_url_in_err(msg: String, raw_url: &str) -> String {
+pub fn scrub_url_in_err(msg: String, raw_url: &str) -> String {
     if raw_url.is_empty() {
         return msg;
     }
-    msg.replace(raw_url, &redact_url_for_error(raw_url))
+    let redacted = redact_url_for_error(raw_url);
+    let mut out = msg.replace(raw_url, &redacted);
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        let norm = parsed.as_str();
+        if norm != raw_url {
+            out = out.replace(norm, &redacted);
+        }
+    }
+    out
 }
 
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
@@ -102,10 +110,18 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return false;
     }
     let segs = ip.segments();
+    // Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052, used by iOS IPv6-only
+    // cellular DNS64): extract embedded IPv4 from the low 32 bits and apply
+    // `is_public_ipv4` so public destinations work while private/loopback/
+    // link-local targets remain blocked (`R3-P32-C-I-1`).
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let embedded =
+            Ipv4Addr::new((segs[6] >> 8) as u8, (segs[6] & 0xff) as u8, (segs[7] >> 8) as u8, (segs[7] & 0xff) as u8);
+        return is_public_ipv4(embedded);
+    }
     // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10,
-    // documentation 2001:db8::/32, NAT64 64:ff9b::/96 & 64:ff9b:1::/48,
+    // documentation 2001:db8::/32, local-use NAT64 64:ff9b:1::/48,
     // 6to4 2002::/16, and IPv4-compatible ::/96 (P32-F-I-08).
-    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
     let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
     let is_6to4 = segs[0] == 0x2002;
     let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
@@ -113,7 +129,6 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80
         || (segs[0] & 0xffc0) == 0xfec0
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-        || is_nat64_well_known
         || is_nat64_local
         || is_6to4
         || is_ipv4_compat

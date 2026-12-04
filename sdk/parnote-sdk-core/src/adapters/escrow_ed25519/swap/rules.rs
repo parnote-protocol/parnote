@@ -59,13 +59,6 @@ pub fn refund_from_ready_window(c: &Clocks, tcd: i64, t2: i64) -> bool {
     tcd.saturating_add(SDK_REFUND_START_DELAY) <= c.now_lo && c.now_hi <= t2.saturating_sub(SDK_REFUND_CUTOFF)
 }
 
-/// The item 2 timer rule: interactive confirmation is needed only when a fresh
-/// timer started now cannot complete before the refund cutoff.
-pub fn fresh_timer_needs_user(c: &Clocks, claim_window: u32, t2: i64) -> bool {
-    c.now_hi.saturating_add(claim_window as i64).saturating_add(SDK_REFUND_START_DELAY)
-        > t2.saturating_sub(SDK_REFUND_CUTOFF)
-}
-
 /// Generalized item 2 timer rule (`P32-F-P2-03` / `R2-P32-C-P2-1`): returns
 /// `true` whenever the unelapsed portion of the monotonic `Ready` refund timer
 /// `(claim_window + 60) * 1000 - elapsed_ms` cannot finish before `t2 - 900`,

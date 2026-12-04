@@ -162,9 +162,15 @@ fn frb_adr004_seed_bridging_ffi_parity_and_typed_errors() {
     let zph_phrase = derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
     let xmr_phrase = derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()).unwrap();
 
-    assert_eq!(zph_phrase.split_whitespace().count(), 24);
-    assert_eq!(xmr_phrase.split_whitespace().count(), 24);
-    assert_ne!(zph_phrase, xmr_phrase);
+    // Known-answer vectors independently verified via Python ADR-004 (HMAC-SHA512 + BIP-39 + SLIP-10 Ed25519).
+    assert_eq!(
+        zph_phrase,
+        "town happy camera usage actual remind country lyrics supreme knife join canyon can purse airport adult field basket hover cattle earth meadow gate opera"
+    );
+    assert_eq!(
+        xmr_phrase,
+        "husband chronic pumpkin join help end era present shine limit mail puzzle text toy occur rude travel hint rare cloud invest hobby satisfy twist"
+    );
     assert_eq!(zph_phrase, *derive_bip39_mnemonic_from_external("ZPH", &ext_secret).unwrap());
     assert_eq!(xmr_phrase, *derive_bip39_mnemonic_from_external("XMR", &ext_secret).unwrap());
 
@@ -1260,14 +1266,6 @@ mod devnet_e2e {
         ext_secret[31] = 0x0f;
         let bridged_phrase =
             parnote_ffi_frb::derive_parnote_mnemonic_from_external("ZPH".into(), ext_secret.to_vec()).unwrap();
-        let expected_sol = Pubkey(
-            parnote_sdk_core::keys::WalletRoot::from_mnemonic(&bridged_phrase, "")
-                .unwrap()
-                .solana_main_account()
-                .verifying_key()
-                .to_bytes(),
-        )
-        .to_base58();
         let bridged_client = ParnoteClient::new_devnet(
             Some(bridged_phrase),
             String::new(),
@@ -1280,7 +1278,23 @@ mod devnet_e2e {
             None,
         )
         .unwrap();
-        assert_eq!(bridged_client.wallet_public_solana_address(), expected_sol);
+        assert_eq!(bridged_client.wallet_public_solana_address(), "FdCDDkirRBdrjinrfMyZxF8pxq7DWL2LHZzYYiXe6x6v");
+
+        let xmr_phrase =
+            parnote_ffi_frb::derive_parnote_mnemonic_from_external("XMR".into(), ext_secret.to_vec()).unwrap();
+        let xmr_client = ParnoteClient::new_devnet(
+            Some(xmr_phrase),
+            String::new(),
+            None,
+            make_client_config(None, None, None, None),
+            pins_cfg.clone(),
+            Some(FrbClockCallback::from_arc(Arc::new(clock.clone()))),
+            Some(FrbHttpTransportCallback::from_arc(rpc.clone())),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(xmr_client.wallet_public_solana_address(), "Ch3eN6KGUoFhNJtWmR4RQ8Cjx6fbbiNBCk9tYaz23L11");
 
         let ref_client = ParnoteClient::new_devnet(
             Some("abandon ".repeat(23) + "art"),

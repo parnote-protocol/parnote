@@ -28,6 +28,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use parnote_sdk_core::{
     consts::{CU_MAX_REQUEST, CU_TRANSACT_PATH_LIMIT},
     escrow::{
+        Status,
         ix::{self as eix, EscrowDeployment, EscrowIxKind},
         state::EscrowState,
     },
@@ -279,40 +280,44 @@ impl CommonSwapSession {
         let ext_pk_opt = ext_info.as_ref().map(|(pk, _)| *pk);
         let query_main = !forbid_main && ext_pk_opt.is_none();
 
-        let (rent_lamports, auth_bal, ext_bal, main_bal) = inner.router.exec_high(move |router, _, _| {
-            let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?.lamports();
-            let mut keys = Vec::with_capacity(3);
-            let auth_idx = if check_auth {
-                let idx = keys.len();
-                keys.push(auth_pk);
-                Some(idx)
-            } else {
-                None
-            };
-            let ext_idx = ext_pk_opt.map(|epk| {
-                let idx = keys.len();
-                keys.push(epk);
-                idx
-            });
-            let main_idx = if query_main {
-                let idx = keys.len();
-                keys.push(main_pk);
-                Some(idx)
-            } else {
-                None
-            };
-            let bals = if keys.is_empty() {
-                Vec::new()
-            } else if require_funded {
-                block_on(router.quorum_balances(&keys)).map_err(CommonError::from)?
-            } else {
-                block_on(router.quorum_balances(&keys)).unwrap_or_else(|_| vec![0; keys.len()])
-            };
-            let ab = auth_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
-            let eb = ext_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
-            let mb = main_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
-            Ok((rent, ab, eb, mb))
-        })?;
+        let (rent_lamports, auth_bal, ext_bal, main_bal, bal_read_ok) =
+            inner.router.exec_high(move |router, _, _| {
+                let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?.lamports();
+                let mut keys = Vec::with_capacity(3);
+                let auth_idx = if check_auth {
+                    let idx = keys.len();
+                    keys.push(auth_pk);
+                    Some(idx)
+                } else {
+                    None
+                };
+                let ext_idx = ext_pk_opt.map(|epk| {
+                    let idx = keys.len();
+                    keys.push(epk);
+                    idx
+                });
+                let main_idx = if query_main {
+                    let idx = keys.len();
+                    keys.push(main_pk);
+                    Some(idx)
+                } else {
+                    None
+                };
+                let (bals, ok) = if keys.is_empty() {
+                    (Vec::new(), true)
+                } else if require_funded {
+                    (block_on(router.quorum_balances(&keys)).map_err(CommonError::from)?, true)
+                } else {
+                    match block_on(router.quorum_balances(&keys)) {
+                        Ok(b) => (b, true),
+                        Err(_) => (vec![0; keys.len()], false),
+                    }
+                };
+                let ab = auth_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+                let eb = ext_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+                let mb = main_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+                Ok((rent, ab, eb, mb, ok))
+            })?;
 
         let min_keep_and_base = rent_lamports.saturating_add(BASE_SIGNATURE_FEE_LAMPORTS);
         let needed = min_keep_and_base.saturating_add(fee_policy.max_total_lamports);
@@ -328,7 +333,9 @@ impl CommonSwapSession {
 
         if let Some((ext_pk, cb)) = ext_info {
             if ext_bal >= needed || !require_funded {
-                let policy = if ext_bal >= needed { *fee_policy } else { cap_for(ext_bal) };
+                // P32-R3-F-I-06: when balance quorum read fails on a non-funding-gated
+                // action, preserve the configured fee policy instead of clamping to 0.
+                let policy = if ext_bal >= needed || !bal_read_ok { *fee_policy } else { cap_for(ext_bal) };
                 return Ok((SelectedFeePayer::External { pubkey: ext_pk, cb }, policy));
             }
             if kind == EscrowIxKind::Refund {
@@ -655,18 +662,26 @@ impl CommonSwapSession {
         let bridge = CommonWalletBridge { core: wallet, two_phase };
         let obs = Self::observe_world(&mut inner, &bridge)?;
 
-        // P32-F-P2-02: automatically record durable on-chain evidence in the
-        // KeyIndexAllocator whenever the quorum observes an on-chain escrow state.
-        if !inner.key_evidenced_recorded && obs.quorum.as_ref().and_then(|q| q.state.as_ref()).is_some() {
+        // P32-F-P2-02 / R3-P32-C-P2-2 / P32-R3-F-I-04: record durable on-chain
+        // evidence in KeyIndexAllocator whenever quorum observes a relevant
+        // EscrowState, skipping (Role::Bob, Status::Unfunded) because neither
+        // create_swap nor close_unfunded references bob_claim_auth. Persistence
+        // errors are best-effort here so a transiently failing KeyAllocatorStore
+        // never stalls a live claim/refund (it retries on the next step).
+        if !inner.key_evidenced_recorded
+            && let Some(state) = obs.quorum.as_ref().and_then(|q| q.state.as_ref())
+        {
             let role = inner.session.role();
-            let key_index = inner.session.key_index();
-            let mut alloc = inner
-                .key_allocator
-                .lock()
-                .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
-            alloc.record_on_chain_evidence(role, key_index)?;
-            drop(alloc);
-            inner.key_evidenced_recorded = true;
+            if !(role == Role::Bob && state.status() == Status::Unfunded) {
+                let key_index = inner.session.key_index();
+                let recorded = inner
+                    .key_allocator
+                    .lock()
+                    .is_ok_and(|mut alloc| alloc.record_on_chain_evidence(role, key_index).is_ok());
+                if recorded {
+                    inner.key_evidenced_recorded = true;
+                }
+            }
         }
 
         let action = inner.session.decide(&obs, &mut OsRng).map_err(CommonError::from)?;

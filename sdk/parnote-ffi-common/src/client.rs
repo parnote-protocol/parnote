@@ -26,7 +26,7 @@ use parnote_sdk_core::{
     consts::{CT_LEN, FLAG_BIND_FEE_RECIPIENT, SDK_HINT_RESCAN_MARGIN},
     crypto::ed25519::{SwapRole, SwapScalars, split_sum, view_key},
     escrow::{
-        ProfileCheck, deployer_fee,
+        ProfileCheck, Status, deployer_fee,
         ix::{EscrowDeployment, EscrowIxKind},
         state::EscrowState,
     },
@@ -35,7 +35,7 @@ use parnote_sdk_core::{
     mirror::{
         chunk::{ReplayHead, SyncRecord},
         registry::{RegistryPolicy, endpoints_from_nodes, select_weighted, verify_registry},
-        tail::{DEFAULT_SYNC_TAIL_MAX_SIGNATURES, Verified},
+        tail::{DEFAULT_SYNC_SLICE_SIGNATURES, TailSyncState, TailSyncStep, Verified},
     },
     note::{
         address::ShieldedAddress,
@@ -97,8 +97,8 @@ use crate::{
         CommonOriginReceiptRequest, CommonOwnedNote, CommonPartyOffer, CommonPartyPoks, CommonReceiptReport,
         CommonRecoverSwapParams, CommonRecoveryPlan, CommonRegistrySummary, CommonResumeSwapParams, CommonRole,
         CommonRouterStats, CommonShieldedBalance, CommonSignedTransaction, CommonSplitAddress, CommonSubscriptionMode,
-        CommonSwapTerms, CommonSyncSummary, CommonT0Profile, CommonTailVerified, parse_hex_n, parse_pubkey,
-        parse_sig64_b58, wallet_root_from_mnemonic_or_bytes,
+        CommonSwapStatus, CommonSwapTerms, CommonSyncSummary, CommonT0Profile, CommonTailVerified, parse_hex_n,
+        parse_pubkey, parse_sig64_b58, wallet_root_from_mnemonic_or_bytes,
     },
     wal_storage::FfiWalStorage,
     wallet_state::{KeyAllocatorManager, WalletState},
@@ -550,8 +550,11 @@ impl CommonClient {
         &self,
         until_signature: Option<String>,
         view_accounts: &[u32],
-        max_signatures: Option<usize>,
+        max_signatures_per_slice: usize,
     ) -> CommonResult<(CommonSyncSummary, Verified)> {
+        if max_signatures_per_slice == 0 {
+            return Err(CommonError::Refused { message: "max_signatures_per_slice must be >= 1".into() });
+        }
         let pool_prog = self.verified_pins.pins().pool().program_id;
         let (ps_pda, _) = pool_state_pda(&pool_prog);
         let (start_head, effective_until): (ReplayHead, Option<String>) = {
@@ -563,16 +566,26 @@ impl CommonClient {
                 until_signature.or_else(|| ws.last_synced_signature.map(|sig| bs58::encode(sig).into_string()));
             (ws.head, cursor)
         };
-        let (new_head, recs, verified) = self.router.exec(move |router, _, _| {
-            block_on(router.sync_tail_bounded(
-                &pool_prog,
-                &ps_pda,
-                &start_head,
-                effective_until.as_deref(),
-                max_signatures,
-            ))
-            .map_err(CommonError::from)
-        })?;
+        // P32-R3-F-P2-01 / R3-P32-C-P2-1: cooperatively slice background tail
+        // replay across RouterActor::exec calls so queued High-priority swap
+        // jobs preempt between slices without ever truncating the tail before
+        // quorum accumulator verification.
+        let mut sync_state = TailSyncState::new(pool_prog, ps_pda, start_head, effective_until);
+        let (new_head, recs, verified) = loop {
+            let (next_state, step) = self.router.exec(move |router, _, _| {
+                let step = block_on(router.step_tail_sync(&mut sync_state, max_signatures_per_slice))
+                    .map_err(CommonError::from)?;
+                Ok((sync_state, step))
+            })?;
+            sync_state = next_state;
+            match step {
+                TailSyncStep::InProgress { .. } => continue,
+                TailSyncStep::Done(new_head, recs, verified) => break (new_head, recs, verified),
+                _ => {
+                    return Err(CommonError::Mirror { message: "unexpected cooperative tail sync step".into() });
+                }
+            }
+        };
 
         let mut ws = self
             .wallet_state
@@ -593,27 +606,28 @@ impl CommonClient {
         Ok((summary, verified))
     }
 
-    /// Serialized, prefix-authenticated, incrementally-cursored, bounded wallet
-    /// sync (`P32-C-P1-1`, `P32-F-P2-05`).
+    /// Serialized, prefix-authenticated, incrementally-cursored, cooperatively
+    /// sliced wallet sync (`P32-C-P1-1`, `P32-R3-F-P2-01`, `R3-P32-C-P2-1`).
     ///
-    /// Defaults `max_signatures` to `256` (`DEFAULT_SYNC_TAIL_MAX_SIGNATURES`)
-    /// so a single `sync_wallet` call cannot monopolize the router worker
-    /// indefinitely; returns `Verified::Prefix` cleanly when more signatures
-    /// remain. Runs at `RouterPriority::Background`.
+    /// Defaults `max_signatures_per_slice` to `32`
+    /// (`DEFAULT_SYNC_SLICE_SIGNATURES`) so background tail replay yields the
+    /// `RouterActor` worker thread to `RouterPriority::High` swap jobs between
+    /// slices without ever truncating the backlog before accumulator
+    /// verification.
     pub fn sync_wallet(
         &self,
         until_signature: Option<String>,
         view_accounts: Vec<u32>,
-        max_signatures: Option<u32>,
+        max_signatures_per_slice: Option<u32>,
     ) -> CommonResult<CommonSyncSummary> {
         let _sync_guard =
             self.sync_lock.lock().map_err(|_| CommonError::Other { message: "sync lock poisoned".into() })?;
-        let cap = match max_signatures {
-            Some(0) => return Err(CommonError::Refused { message: "max_signatures must be >= 1".into() }),
-            Some(n) => Some(n as usize),
-            None => Some(DEFAULT_SYNC_TAIL_MAX_SIGNATURES),
+        let slice_size = match max_signatures_per_slice {
+            Some(0) => return Err(CommonError::Refused { message: "max_signatures_per_slice must be >= 1".into() }),
+            Some(n) => n as usize,
+            None => DEFAULT_SYNC_SLICE_SIGNATURES,
         };
-        let (summary, _) = self.sync_wallet_locked(until_signature, &view_accounts, cap)?;
+        let (summary, _) = self.sync_wallet_locked(until_signature, &view_accounts, slice_size)?;
         Ok(summary)
     }
 
@@ -976,9 +990,8 @@ impl CommonClient {
         }
         let view_accounts: Vec<u32> = accounts.into_iter().collect();
         let mut reached_head = false;
-        for _ in 0..16 {
-            let (summary, verified) =
-                self.sync_wallet_locked(None, &view_accounts, Some(DEFAULT_SYNC_TAIL_MAX_SIGNATURES))?;
+        for _ in 0..4 {
+            let (summary, verified) = self.sync_wallet_locked(None, &view_accounts, DEFAULT_SYNC_SLICE_SIGNATURES)?;
             if verified == Verified::Head {
                 reached_head = true;
                 break;
@@ -1233,13 +1246,16 @@ impl CommonClient {
         let role: Role = params.role.into();
         let key_index = params.key_index;
 
-        // P32-F-P2-02: hold the key allocator lock across reservation + WAL creation
-        // so allocator state is persisted durably and cannot race or leak on error.
+        // P32-F-P2-02 / P32-R3-F-I-03 / R3-P32-C-I-1: hold the key allocator
+        // lock across reservation + WAL creation so allocator state is persisted
+        // durably, allows idempotent retry of a header-only WAL for the same
+        // swap, and ONLY rolls back the reservation if this call newly reserved
+        // the key (never releasing an already-live swap's key on duplicate open).
         let mut alloc = self
             .key_allocator
             .lock()
             .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
-        alloc.bind_or_reserve_for_open(role, key_index, &swap_id_hex)?;
+        let newly_reserved = alloc.bind_or_reserve_for_open(role, key_index, &swap_id_hex)?;
 
         let storage = match FfiWalStorage::open(
             params.wal_path.as_deref(),
@@ -1249,7 +1265,9 @@ impl CommonClient {
         ) {
             Ok(s) => s,
             Err(e) => {
-                let _ = alloc.mark_abandoned(role, key_index);
+                if newly_reserved {
+                    let _ = alloc.mark_abandoned(role, key_index);
+                }
                 return Err(CommonError::from(e));
             }
         };
@@ -1270,7 +1288,9 @@ impl CommonClient {
         ) {
             Ok(s) => s,
             Err(e) => {
-                let _ = alloc.mark_abandoned(role, key_index);
+                if newly_reserved {
+                    let _ = alloc.mark_abandoned(role, key_index);
+                }
                 return Err(CommonError::from(e));
             }
         };
@@ -1383,9 +1403,15 @@ impl CommonClient {
             }
             Ok(out)
         })?;
-        // R3-F-P2-04 / P32-F-P2-02: durably advance KeyIndexAllocator on-chain evidence.
-        if !found_with_raw.is_empty() {
-            let items: Vec<(Role, u32)> = found_with_raw.iter().map(|f| (f.role.into(), f.key_index)).collect();
+        // R3-F-P2-04 / P32-F-P2-02 / R3-P32-C-P2-2: durably advance
+        // KeyIndexAllocator on-chain evidence, skipping (Role::Bob, Status::Unfunded)
+        // because neither create_swap nor close_unfunded references bob_claim_auth.
+        let items: Vec<(Role, u32)> = found_with_raw
+            .iter()
+            .filter(|f| !(f.role == CommonRole::Bob && f.status == CommonSwapStatus::Unfunded))
+            .map(|f| (f.role.into(), f.key_index))
+            .collect();
+        if !items.is_empty() {
             let mut alloc = self
                 .key_allocator
                 .lock()
@@ -1523,8 +1549,10 @@ impl CommonClient {
                 false,
             ),
         };
-        // P32-F-P2-02: durably record on-chain evidence for the recovered swap.
-        {
+        // P32-F-P2-02 / R3-P32-C-P2-2: durably record on-chain evidence for
+        // the recovered swap, skipping (Role::Bob, Status::Unfunded).
+        let should_record_evidence = !(role == Role::Bob && full.status == Status::Unfunded);
+        if should_record_evidence {
             let mut alloc = self
                 .key_allocator
                 .lock()
@@ -1539,7 +1567,7 @@ impl CommonClient {
             router: Arc::clone(&self.router),
             clock: Arc::clone(&self.clock),
             key_allocator: Arc::clone(&self.key_allocator),
-            key_evidenced_recorded: true,
+            key_evidenced_recorded: should_record_evidence,
             recovered_full_terms,
             bound_lock: None,
             settle_shielded: params.settle_shielded,

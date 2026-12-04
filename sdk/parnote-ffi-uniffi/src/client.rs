@@ -154,11 +154,11 @@ impl ParnoteClient {
         &self,
         until_signature: Option<String>,
         view_accounts: Vec<u32>,
-        max_signatures: Option<u32>,
+        max_signatures_per_slice: Option<u32>,
     ) -> FfiResult<FfiSyncSummary> {
         guard_ffi(|| {
             self.inner
-                .sync_wallet(until_signature, view_accounts, max_signatures)
+                .sync_wallet(until_signature, view_accounts, max_signatures_per_slice)
                 .map(Into::into)
                 .map_err(ParnoteError::from)
         })
