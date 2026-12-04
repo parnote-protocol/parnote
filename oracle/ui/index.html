@@ -6,43 +6,105 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' https://oracle-api-dev.parnote.org https://oracle-api.parnote.org">
   <meta name="robots" content="noindex, nofollow">
   <title>Parnote Oracle Transparency Dashboard</title>
-  <link rel="stylesheet" href="styles.css">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F6F3EC" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121513" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/ibm-plex-sans-latin-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/ibm-plex-sans-latin-600.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css?v=33eb9776">
+  <script src="theme.js?v=f710e9c1"></script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <div id="dev-banner" class="dev-banner">
     DEV ENVIRONMENT - TESTNET / DEVNET DATA ONLY - NOT FOR PRODUCTION PRICING
   </div>
 
-  <main class="container">
-    <header class="header">
-      <h1>Parnote Oracle Transparency</h1>
-      <div id="verify-badge" class="verify-badge">UNVERIFIED - run oracle-verify</div>
-      <p class="subtitle">Signed, integer-only, replay-verifiable bilateral swap price oracle (<code>parnote-oracle-v1</code>)</p>
-      <div class="controls">
-        <label for="api-url">Oracle API URL</label>
-        <input id="api-url" type="url" value="https://oracle-api-dev.parnote.org" autocomplete="off">
-        <button id="refresh-btn" type="button">Refresh Snapshot</button>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="https://parnote.org/" aria-label="Parnote">
+        <svg class="lockup" viewBox="13 11 235 42" width="157" height="28" aria-hidden="true" focusable="false">
+          <path d="M13 11 H41 A14 14 0 0 1 55 25 H47 A6 6 0 0 0 41 19 H21 V53 H13 Z"/>
+          <rect class="bar" x="27" y="31" width="28" height="8"/>
+          <rect class="bar" x="27" y="45" width="28" height="8"/>
+          <g transform="translate(0 3.5)">
+            <path fill-rule="evenodd" d="M76 14 H89.5 A8.5 8.5 0 0 1 89.5 31 H80 V43 H76 Z M80 18 H89.5 A4.5 4.5 0 0 1 89.5 27 H80 Z"/>
+            <path fill-rule="evenodd" d="M115 21 A11 11 0 1 0 115 43 A11 11 0 1 0 115 21 Z M115 25 A7 7 0 1 1 115 39 A7 7 0 1 1 115 25 Z"/>
+            <rect x="122" y="21" width="4" height="22"/>
+            <rect x="133" y="21" width="4" height="22"/>
+            <path d="M133 33 A12 12 0 0 1 145 21 H147 V25 H145 A8 8 0 0 0 137 33 Z"/>
+            <rect x="152" y="21" width="4" height="22"/>
+            <path d="M152 31 A10 10 0 0 1 172 31 V43 H168 V31 A6 6 0 0 0 156 31 Z"/>
+            <path fill-rule="evenodd" d="M189 21 A11 11 0 1 0 189 43 A11 11 0 1 0 189 21 Z M189 25 A7 7 0 1 1 189 39 A7 7 0 1 1 189 25 Z"/>
+            <rect x="205" y="21" width="14" height="4"/>
+            <path d="M209 14 H213 V35 A4 4 0 0 0 217 39 H220 V43 H217 A8 8 0 0 1 209 35 Z"/>
+            <path fill-rule="evenodd" d="M246.82 34 A11 11 0 1 0 244.43 39.07 L241.36 36.5 A7 7 0 0 1 229.29 34 H246.82 Z M229.29 30 A7 7 0 0 1 242.71 30 Z"/>
+          </g>
+        </svg>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <ul>
+          <li><a href="https://parnote.org/">Protocol</a></li>
+          <li><a href="https://github.com/parnote-protocol" rel="noopener">GitHub</a></li>
+        </ul>
+      </nav>
+      <button class="theme-toggle" type="button" aria-label="Switch to dark theme" aria-pressed="false" hidden>
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" focusable="false">
+          <circle cx="10" cy="10" r="7.25" class="ring"/>
+          <path d="M10 2.75 A7.25 7.25 0 0 1 10 17.25 Z" class="half"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap">
+        <p class="overline">Oracle · Transparency</p>
+        <h1 id="hero-title">Oracle Transparency.</h1>
+        <div class="hero-meta">
+          <div id="verify-badge" class="verify-badge">UNVERIFIED - run oracle-verify</div>
+          <p class="subtitle">Signed, integer-only, replay-verifiable bilateral swap price oracle (<code>parnote-oracle-v1</code>)</p>
+        </div>
+        <div class="frame controls">
+          <div class="field">
+            <label for="api-url">Oracle API URL</label>
+            <input id="api-url" type="url" value="https://oracle-api-dev.parnote.org" autocomplete="off" spellcheck="false">
+          </div>
+          <button id="refresh-btn" type="button">Refresh Snapshot</button>
+        </div>
       </div>
-    </header>
-
-    <section id="snapshot-meta" class="card">
-      <h2>Snapshot Metadata</h2>
-      <div id="meta-grid" class="meta-grid">Loading...</div>
     </section>
 
-    <section id="assets-section" class="card">
-      <h2>Tracked Assets</h2>
-      <div id="assets-container">Loading...</div>
-    </section>
+    <div class="wrap sections">
+      <section id="snapshot-meta" class="card">
+        <h2>Snapshot Metadata</h2>
+        <div id="meta-grid" class="meta-grid">Loading...</div>
+      </section>
 
-    <section id="verify-section" class="card">
-      <h2>Independent CLI Verification (<code>oracle-verify</code>)</h2>
-      <p>Browser display is unverified. Always verify this snapshot locally against compiled-in pinned root keys and replay <code>[window_start_slot, finalized_slot]</code> across at least 2 independent finalized Solana RPCs:</p>
-      <pre id="verify-cmd" class="code-block">Loading...</pre>
-      <button id="copy-cmd-btn" type="button">Copy CLI Command</button>
-    </section>
+      <section id="assets-section" class="card">
+        <h2>Tracked Assets</h2>
+        <div id="assets-container">Loading...</div>
+      </section>
+
+      <section id="verify-section" class="card">
+        <h2>Independent CLI Verification (<code>oracle-verify</code>)</h2>
+        <p>Browser display is unverified. Always verify this snapshot locally against compiled-in pinned root keys and replay <code>[window_start_slot, finalized_slot]</code> across at least 2 independent finalized Solana RPCs:</p>
+        <pre id="verify-cmd" class="code-block">Loading...</pre>
+        <button id="copy-cmd-btn" class="secondary" type="button">Copy CLI Command</button>
+      </section>
+    </div>
   </main>
 
-  <script src="app.js"></script>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <p>Parnote Oracle</p>
+      <p><a href="https://parnote.org/">parnote.org</a> <span aria-hidden="true">·</span> <a href="https://github.com/parnote-protocol" rel="noopener">GitHub</a></p>
+    </div>
+  </footer>
+
+  <script src="app.js?v=564b7f4b"></script>
 </body>
 </html>
