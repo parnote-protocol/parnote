@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "parnote-cli"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "AGPL-3.0-or-later"
+description = "Reference CLI client and standalone seed-only recovery tool for Parnote v3"
+publish = false
+
+[features]
+default = ["devnet"]
+devnet = ["parnote-sdk-core/devnet", "parnote-ffi-common/devnet"]
+
+[[bin]]
+name = "parnote-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "parnote-recover"
+path = "src/bin/parnote_recover.rs"
+
+[dependencies]
+parnote-sdk-core = { path = "../sdk/parnote-sdk-core", features = ["native", "prover"] }
+parnote-ffi-common = { path = "../sdk/parnote-ffi-common" }
+bs58 = "0.5"
+clap = { version = "4.6", features = ["derive"] }
+ed25519-dalek = "2.2"
+hex = "0.4"
+libc = "0.2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+url = "2.5"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[profile.test]
+opt-level = 2
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true

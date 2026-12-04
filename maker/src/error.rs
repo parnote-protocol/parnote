@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Typed error and alert definitions for `parnote-maker`.
+
+use core::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpErrorCode {
+    InvalidRequest,
+    PowInvalid,
+    NotFound,
+    Conflict,
+    RateLimited,
+    PriceStale,
+    SponsorUnavailable,
+    Paused,
+    CapacityExhausted,
+    Internal,
+}
+
+impl HttpErrorCode {
+    pub fn status(self) -> u16 {
+        match self {
+            HttpErrorCode::InvalidRequest => 400,
+            HttpErrorCode::PowInvalid => 401,
+            HttpErrorCode::NotFound => 404,
+            HttpErrorCode::Conflict => 409,
+            HttpErrorCode::RateLimited => 429,
+            HttpErrorCode::PriceStale
+            | HttpErrorCode::SponsorUnavailable
+            | HttpErrorCode::Paused
+            | HttpErrorCode::CapacityExhausted => 503,
+            HttpErrorCode::Internal => 500,
+        }
+    }
+
+    pub fn code_str(self) -> &'static str {
+        match self {
+            HttpErrorCode::InvalidRequest => "INVALID_REQUEST",
+            HttpErrorCode::PowInvalid => "POW_INVALID",
+            HttpErrorCode::NotFound => "NOT_FOUND",
+            HttpErrorCode::Conflict => "CONFLICT",
+            HttpErrorCode::RateLimited => "RATE_LIMITED",
+            HttpErrorCode::PriceStale => "PRICE_STALE",
+            HttpErrorCode::SponsorUnavailable => "SPONSOR_UNAVAILABLE",
+            HttpErrorCode::Paused => "PAUSED",
+            HttpErrorCode::CapacityExhausted => "CAPACITY_EXHAUSTED",
+            HttpErrorCode::Internal => "INTERNAL",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum MakerError {
+    Config(String),
+    LeaseHeld(String),
+    Io(String),
+    WalRollback {
+        swap_id_hex: String,
+        reason: String,
+    },
+    Http {
+        code: HttpErrorCode,
+        message: String,
+        retry_after_s: Option<u64>,
+    },
+    Sdk(String),
+    WalletPool(String),
+}
+
+impl MakerError {
+    pub fn http(code: HttpErrorCode, message: impl Into<String>) -> Self {
+        MakerError::Http {
+            code,
+            message: message.into(),
+            retry_after_s: None,
+        }
+    }
+
+    pub fn rate_limited(message: impl Into<String>, retry_after_s: u64) -> Self {
+        MakerError::Http {
+            code: HttpErrorCode::RateLimited,
+            message: message.into(),
+            retry_after_s: Some(retry_after_s),
+        }
+    }
+
+    pub fn http_status_and_code(&self) -> (u16, &'static str, Option<u64>) {
+        match self {
+            MakerError::Http {
+                code,
+                retry_after_s,
+                ..
+            } => (code.status(), code.code_str(), *retry_after_s),
+            MakerError::LeaseHeld(_) | MakerError::WalRollback { .. } => (503, "PAUSED", None),
+            _ => (500, "INTERNAL", None),
+        }
+    }
+}
+
+impl fmt::Display for MakerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MakerError::Config(m) => write!(f, "config: {m}"),
+            MakerError::LeaseHeld(m) => write!(f, "lease_held: {m}"),
+            MakerError::Io(m) => write!(f, "io: {m}"),
+            MakerError::WalRollback {
+                swap_id_hex,
+                reason,
+            } => {
+                write!(f, "CRITICAL wal_rollback ({swap_id_hex}): {reason}")
+            }
+            MakerError::Http { code, message, .. } => write!(f, "{}: {message}", code.code_str()),
+            MakerError::Sdk(m) => write!(f, "sdk: {m}"),
+            MakerError::WalletPool(m) => write!(f, "wallet_pool: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for MakerError {}
+
+impl From<parnote_sdk_core::Error> for MakerError {
+    fn from(e: parnote_sdk_core::Error) -> Self {
+        MakerError::Sdk(e.to_string())
+    }
+}
+
+impl From<parnote_ffi_common::error::CommonError> for MakerError {
+    fn from(e: parnote_ffi_common::error::CommonError) -> Self {
+        MakerError::Sdk(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, MakerError>;
+
+/// Critical operator alert emitted by the headless maker runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperatorAlert {
+    WalRollback {
+        swap_id_hex: String,
+        reason: String,
+    },
+    ManualConfirmationRequired {
+        swap_id_hex: String,
+        reason: String,
+    },
+    MempoolStall {
+        swap_id_hex: String,
+        elapsed_s: i64,
+        double_spend_seen: bool,
+    },
+    DualDaemonDivergence {
+        reason: String,
+    },
+    KillSwitchEngaged {
+        reason: String,
+    },
+    FsyncFailure {
+        swap_id_hex: String,
+        reason: String,
+    },
+    WalletWorkerHung {
+        worker_id: usize,
+        method: String,
+    },
+}
