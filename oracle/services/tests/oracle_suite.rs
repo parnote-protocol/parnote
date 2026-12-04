@@ -20,7 +20,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -1410,8 +1410,9 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
         expected_genesis_hash: GENESIS,
         window_start_slot: 200_000,
         finalized_slot: 210_000,
-        timestamp: now,
+        timestamp: Some(now),
         sign_now_utc: Some(now),
+        clock: None,
         ttl_s: 240,
         min_payout_lamports: 500_000_000,
         adapters_file: &adapters_file,
@@ -1445,7 +1446,7 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
     assert_eq!(verified.payload_sha256_hex, out.payload_sha256);
 
     let replay_ctx = ReplayContext {
-        enabled_assets: Some(enabled),
+        enabled_assets: Some(enabled.clone()),
         sol_usd_at_last_swap_e8: sol_usd.sol_usd_at_last_swap_e8,
         max_feed_age_s: Some(sol_usd.max_feed_age_s),
         ..ReplayContext::default()
@@ -1461,7 +1462,110 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
     assert!(replay_ok.exact_payload_match);
     assert_eq!(replay_ok.claims_count, 1);
 
+    // N-O6: a simulated 45 s RPC scan (22 s + 23 s across the two RPC legs).
+    // (a) Negative control: a timestamp stamped BEFORE the scan is rejected by the
+    //     signer's <= 30 s clock-skew check once the scan has taken 45 s.
+    let pre_scan = now + 1;
+    let stale_clock = AtomicI64::new(pre_scan);
+    let stale_now = || -> Result<i64, String> { Ok(stale_clock.load(Ordering::SeqCst)) };
+    let slow1 = SlowScanRpc::new(&rpc1, &stale_clock, 22);
+    let slow2 = SlowScanRpc::new(&rpc2, &stale_clock, 23);
+    let pre_stamped = CollectorCycleConfig {
+        timestamp: Some(pre_scan),
+        sign_now_utc: None,
+        clock: Some(&stale_now),
+        ..cfg
+    };
+    let err = run_collector_cycle(
+        &[&slow1, &slow2],
+        &mut monitor,
+        &mut signer,
+        &pre_stamped,
+        None,
+    )
+    .err()
+    .expect("a pre-scan timestamp must fail the 30 s skew check after a 45 s scan");
+    assert!(err.contains("by 45s"), "unexpected error: {err}");
+    assert_eq!(stale_clock.load(Ordering::SeqCst), pre_scan + 45);
+
+    // (b) Production path (timestamp None): stamped after the scan, signs cleanly.
+    let sim_clock = AtomicI64::new(pre_scan);
+    let sim_now = || -> Result<i64, String> { Ok(sim_clock.load(Ordering::SeqCst)) };
+    let slow1 = SlowScanRpc::new(&rpc1, &sim_clock, 22);
+    let slow2 = SlowScanRpc::new(&rpc2, &sim_clock, 23);
+    let post_stamped = CollectorCycleConfig {
+        timestamp: None,
+        sign_now_utc: None,
+        clock: Some(&sim_now),
+        ..cfg
+    };
+    let out2 = run_collector_cycle(
+        &[&slow1, &slow2],
+        &mut monitor,
+        &mut signer,
+        &post_stamped,
+        Some(&out_dir),
+    )
+    .expect("post-scan timestamp must sign cleanly after a 45 s scan");
+    assert_eq!(out2.sequence, 2);
+    let post_scan = pre_scan + 45;
+    let payload2 = &out2.signed_envelope["payload"];
+    assert_eq!(payload2["timestamp"], json!(post_scan));
+    assert_eq!(payload2["expires_at"], json!(post_scan + 240));
+    let verified2 = verify_snapshot_raw(&out2.signed_json, &policy, None, post_scan + 5).unwrap();
+    assert_eq!(verified2.payload_sha256_hex, out2.payload_sha256);
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// RPC wrapper that advances a simulated wall clock once, on its first
+/// `getSignaturesForAddress` page, to model a long `216,000`-slot scan.
+struct SlowScanRpc<'a> {
+    inner: &'a MockRawSolanaRpc,
+    clock: &'a AtomicI64,
+    delay_s: i64,
+    advanced: AtomicBool,
+}
+
+impl<'a> SlowScanRpc<'a> {
+    fn new(inner: &'a MockRawSolanaRpc, clock: &'a AtomicI64, delay_s: i64) -> Self {
+        Self {
+            inner,
+            clock,
+            delay_s,
+            advanced: AtomicBool::new(false),
+        }
+    }
+}
+
+impl StandardSolanaRpc for SlowScanRpc<'_> {
+    fn endpoint_url(&self) -> &str {
+        self.inner.endpoint_url()
+    }
+    fn get_genesis_hash(&self) -> Result<String, String> {
+        self.inner.get_genesis_hash()
+    }
+    fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
+        self.inner.get_blockhash_at_slot(slot)
+    }
+    fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        self.inner.get_account_info_raw(pubkey_b58)
+    }
+    fn get_signatures_for_address(
+        &self,
+        address_b58: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RpcSignatureInfo>, String> {
+        if !self.advanced.swap(true, Ordering::SeqCst) {
+            self.clock.fetch_add(self.delay_s, Ordering::SeqCst);
+        }
+        self.inner
+            .get_signatures_for_address(address_b58, before, limit)
+    }
+    fn get_transaction_raw(&self, signature: &str) -> Result<Option<Value>, String> {
+        self.inner.get_transaction_raw(signature)
+    }
 }
 
 #[test]

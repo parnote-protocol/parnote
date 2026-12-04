@@ -17,10 +17,7 @@ use parnote_oracle_services::{
     adapters::{AdapterMonitor, CuratedAdaptersFile},
     aggregator::{SolUsdInput, SolUsdSample},
     collector::{CollectorCycleConfig, LiveSolanaRpc, run_collector_cycle},
-    signer::{
-        IsolatedOracleSigner, current_utc_seconds, harden_signer_process,
-        read_delegated_key_file_strict,
-    },
+    signer::{IsolatedOracleSigner, harden_signer_process, read_delegated_key_file_strict},
 };
 use parnote_oracle_verify::{
     jcs::parse_integer_json,
@@ -351,13 +348,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let now_utc = match current_utc_seconds() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("error reading clock: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    // N-O6: no pre-scan clock read. `run_collector_cycle` stamps `timestamp` and
+    // `expires_at` after the RPC scan, immediately before `build_snapshot_payload`.
 
     let rpc_clients: Vec<LiveSolanaRpc> = rpc_urls.into_iter().map(LiveSolanaRpc::new).collect();
     let mut finalized_slot = u64::MAX;
@@ -448,8 +440,9 @@ fn main() -> ExitCode {
         expected_genesis_hash: &genesis,
         window_start_slot,
         finalized_slot,
-        timestamp: now_utc,
+        timestamp: None,
         sign_now_utc: None,
+        clock: None,
         ttl_s,
         min_payout_lamports,
         adapters_file: &adapters,

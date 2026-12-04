@@ -26,9 +26,9 @@ use parnote_cli::{
     },
     output::{CliExitCode, FundMoveActual, FundMoveGuards, check_secret_reveal},
     recover::{
-        LiveRecoveryWallet2, RecoveryCluster, RecoveryConfig, build_recovery_endpoints,
-        confirm_signature_on_rpcs, run_seed_only_recovery, run_seed_only_recovery_with_wallet,
-        validate_recovery_url,
+        FOLLOW_DEFAULT_MAX_WAIT_SECS, LiveRecoveryWallet2, RecoveryCluster, RecoveryConfig,
+        build_recovery_endpoints, confirm_signature_on_rpcs, effective_follow_max_wait_secs,
+        run_seed_only_recovery, run_seed_only_recovery_with_wallet, validate_recovery_url,
     },
 };
 use parnote_ffi_common::{
@@ -46,7 +46,7 @@ use parnote_ffi_common::{
 use parnote_sdk_core::{
     consts::LAMPORTS_PER_SOL,
     crypto::ed25519::{SwapRole, SwapScalars},
-    escrow::{AssetChainTag, Status, SwapTerms, deployer_fee},
+    escrow::{AssetChainTag, Status, SwapTerms, deployer_fee, state::EscrowState},
     keys::{WalletRoot, address, derive_bip39_mnemonic_from_external},
     note::{burned::BurnedKeys, receipt::OriginReceipt},
     solana::{
@@ -1306,7 +1306,7 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
         execute_settle: false,
         execute_sweep: false,
         follow: false,
-        max_wait_secs: 0,
+        max_wait_secs: Some(0),
         follow_poll_ms: 10,
         confirm_timeout_secs: 2,
         confirm_poll_ms: 10,
@@ -1659,7 +1659,7 @@ fn r2_m2_p1_01_ephemeral_wallet_rpc_required_disjoint_and_incoming_amounts_for_s
         execute_settle: false,
         execute_sweep: true,
         follow: false,
-        max_wait_secs: 0,
+        max_wait_secs: Some(0),
         follow_poll_ms: 10,
         confirm_timeout_secs: 2,
         confirm_poll_ms: 10,
@@ -2082,7 +2082,7 @@ fn r2_m2_p1_03_finalized_quorum_polling_and_per_item_error_preservation() {
         execute_settle: false,
         execute_sweep: true,
         follow: false,
-        max_wait_secs: 0,
+        max_wait_secs: Some(0),
         follow_poll_ms: 10,
         confirm_timeout_secs: 2,
         confirm_poll_ms: 10,
@@ -2217,7 +2217,7 @@ fn r2_m2_p1_03_n_c1_n_c2_durable_wallet_dir_live_recovery_and_ready_alice_follow
         execute_settle: true,
         execute_sweep: false,
         follow: true,
-        max_wait_secs: 1,
+        max_wait_secs: Some(1),
         follow_poll_ms: 25,
         confirm_timeout_secs: 2,
         confirm_poll_ms: 10,
@@ -2297,4 +2297,261 @@ fn r2_m2_p1_03_n_c1_n_c2_durable_wallet_dir_live_recovery_and_ready_alice_follow
     .unwrap();
     assert_eq!(rep2.found_count, 1);
     assert!(expected_wal.exists(), "WAL must remain intact after resume");
+}
+
+/// Injected monotonic clock that advances a fixed step on every read, so a
+/// `claim_window + 60` s SDK timer elapses in milliseconds of real time.
+struct SteppingClock {
+    mono_ms: std::sync::atomic::AtomicU64,
+    step_ms: u64,
+    utc: i64,
+    reads: AtomicUsize,
+}
+
+impl SteppingClock {
+    fn new(utc: i64, step_ms: u64) -> Self {
+        Self {
+            mono_ms: std::sync::atomic::AtomicU64::new(50_000),
+            step_ms,
+            utc,
+            reads: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HostClockCallback for SteppingClock {
+    fn monotonic_ms(&self) -> CommonResult<u64> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.mono_ms.fetch_add(self.step_ms, Ordering::SeqCst))
+    }
+    fn device_utc(&self) -> CommonResult<i64> {
+        Ok(self.utc)
+    }
+}
+
+#[test]
+fn r3_n_c1_follow_has_no_step_cap_and_ready_alice_refunds_after_fresh_timer() {
+    let pool_id = Pubkey([0x11; 32]);
+    let esc_id = Pubkey([0x22; 32]);
+    let pool_elf = b"parnote-pool-r3-nc1";
+    let esc_elf = b"parnote-escrow-r3-nc1";
+    let fee_rec = Pubkey([0x33; 32]);
+
+    let alice_root = WalletRoot::from_bytes([0x66; 64]);
+    let bob_root = WalletRoot::from_bytes([0x76; 64]);
+    let a_salt = [0xC3; 16];
+    let b_salt = [0xD3; 16];
+    let sc_a = SwapScalars::derive(
+        SwapRole::Alice,
+        &alice_root.swap_seed().0,
+        &esc_id.0,
+        &a_salt,
+    )
+    .unwrap();
+    let sc_b =
+        SwapScalars::derive(SwapRole::Bob, &bob_root.swap_seed().0, &esc_id.0, &b_salt).unwrap();
+
+    let terms = SwapTerms {
+        asset_chain_tag: AssetChainTag::new("zephyr:ZPH").unwrap(),
+        alice_refund_auth: address(&alice_root.alice_refund_auth(0)),
+        bob_claim_auth: address(&bob_root.bob_claim_auth(0)),
+        S_a: sc_a.spend_pub(),
+        S_b: sc_b.spend_pub(),
+        U_a: sc_a.view_pub(),
+        U_b: sc_b.view_pub(),
+        alice_salt: a_salt,
+        bob_salt: b_salt,
+        zeph_height_hint: 500_000,
+        payout_amount: LAMPORTS_PER_SOL,
+        claim_stipend: 20_000_000,
+        target_amount: 50_000_000_000_000,
+        t0: 1_900_001_000,
+        t_ready_deadline: 1_900_006_000,
+        t2: 1_900_030_000,
+        claim_window: 1_800,
+        target_min_conf: 20,
+    };
+    let addrs = terms.addresses(&esc_id);
+    let df = deployer_fee(terms.payout_amount, 50).unwrap();
+    let tcd = 1_900_005_000;
+    let full_ready = encode_escrow_full_raw(
+        &terms,
+        &esc_id,
+        df,
+        Status::Ready,
+        0x01,
+        1_900_000_000,
+        tcd,
+        [0u8; 32],
+    );
+
+    // Unit check of the per-plan deadline (default 1,920 s, cap t2 - 900 - now, 0 = single step).
+    let now_ts = tcd + 100;
+    let decoded = EscrowState::decode(&full_ready).unwrap();
+    assert_eq!(
+        effective_follow_max_wait_secs(None, Some(&decoded), now_ts),
+        1_920
+    );
+    assert_eq!(
+        effective_follow_max_wait_secs(Some(0), Some(&decoded), now_ts),
+        0
+    );
+    assert_eq!(
+        effective_follow_max_wait_secs(Some(5_000), Some(&decoded), now_ts),
+        5_000
+    );
+    let near_t2 = terms.t2 - 900 - 600;
+    assert_eq!(
+        effective_follow_max_wait_secs(Some(86_400), Some(&decoded), near_t2),
+        600,
+        "Ready plans are capped at t2 - 900 - now"
+    );
+    assert_eq!(
+        effective_follow_max_wait_secs(None, Some(&decoded), near_t2),
+        600
+    );
+    assert_eq!(
+        effective_follow_max_wait_secs(None, None, now_ts),
+        FOLLOW_DEFAULT_MAX_WAIT_SECS
+    );
+    let open_state = EscrowState::decode(&encode_escrow_full_raw(
+        &terms,
+        &esc_id,
+        df,
+        Status::Open,
+        0x00,
+        1_900_000_000,
+        0,
+        [0u8; 32],
+    ))
+    .unwrap();
+    assert_eq!(
+        effective_follow_max_wait_secs(None, Some(&open_state), now_ts),
+        FOLLOW_DEFAULT_MAX_WAIT_SECS
+    );
+
+    let mut accounts = BTreeMap::new();
+    for (k, v) in make_program_accounts(pool_id, pool_elf) {
+        accounts.insert(k, v);
+    }
+    for (k, v) in make_program_accounts(esc_id, esc_elf) {
+        accounts.insert(k, v);
+    }
+    accounts.insert(addrs.state, (esc_id, full_ready));
+    let pins = CommonDevnetPinsConfig {
+        pool_program_id: pool_id.to_base58(),
+        pool_elf_len: pool_elf.len() as u32,
+        pool_elf_sha256_hex: hex::encode(Sha256::digest(pool_elf)),
+        escrow_program_id: esc_id.to_base58(),
+        escrow_elf_len: esc_elf.len() as u32,
+        escrow_elf_sha256_hex: hex::encode(Sha256::digest(esc_elf)),
+        deployer_fee_bps: 50,
+        deployer_fee_recipient: fee_rec.to_base58(),
+    };
+    let ok_wallet = Arc::new(MockRecoveryWallet::new(false));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = RecoveryConfig {
+        cluster: RecoveryCluster::Devnet,
+        rpc_urls: vec![
+            "https://op1.example.com".into(),
+            "https://op2.example.org".into(),
+        ],
+        target_daemon_url: "http://127.0.0.1:17767".into(),
+        target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
+        ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
+        wallet_dir: Some(tmp.path().join("short_deadline")),
+        target_destination: "ZPH_DEST_ADDR".into(),
+        settle_destination: None,
+        gap_limit: 2,
+        execute_settle: true,
+        execute_sweep: false,
+        follow: true,
+        max_wait_secs: Some(1_000),
+        follow_poll_ms: 1,
+        confirm_timeout_secs: 2,
+        confirm_poll_ms: 10,
+        allow_private_urls: true,
+        devnet_pins: Some(pins),
+        guards: FundMoveGuards {
+            yes: true,
+            max_amount: Some(LAMPORTS_PER_SOL),
+            expected_escrow_program: Some(esc_id.to_base58()),
+            expected_deployer_fee_bps: Some(50),
+        },
+    };
+    let alice_hex = hex::encode(alice_root.as_bytes());
+
+    // 1. Negative control: a 1,000 s deadline is shorter than the fresh 1,860 s timer, so
+    //    the loop times out honestly, broadcasts nothing and preserves the WAL.
+    let short_rpc = Arc::new(MockRecoveryRpc::new(accounts.clone(), now_ts));
+    let short_clock = Arc::new(SteppingClock::new(now_ts, 1_000));
+    let short = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &alice_hex,
+        Some(short_rpc.clone()),
+        Some(short_clock),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(short.found_count, 1);
+    assert_eq!(short.failed_count, 0);
+    assert!(!short.items[0].executed);
+    assert!(
+        short.items[0]
+            .execution_note
+            .starts_with("wait_timeout (1000s)"),
+        "unexpected note: {}",
+        short.items[0].execution_note
+    );
+    assert!(short_rpc.sent_txs.lock().unwrap().is_empty());
+    assert!(
+        std::path::Path::new(short.items[0].wal_path.as_deref().unwrap()).exists(),
+        "non-terminal WAL must survive a --follow timeout"
+    );
+
+    // 2. Default deadline (None -> claim_window + 120 = 1,920 s): the fresh timer completes
+    //    across far more than 64 Wait iterations and the recovered Alice broadcasts refund.
+    cfg.wallet_dir = Some(tmp.path().join("default_deadline"));
+    cfg.max_wait_secs = None;
+    let rpc = Arc::new(MockRecoveryRpc::new(accounts, now_ts));
+    let clock = Arc::new(SteppingClock::new(now_ts, 1_000));
+    let rep = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &alice_hex,
+        Some(rpc.clone()),
+        Some(clock.clone()),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet),
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep.found_count, 1);
+    assert_eq!(rep.failed_count, 0, "note: {}", rep.items[0].execution_note);
+    let steps = rep.items[0].follow_steps.unwrap();
+    assert!(
+        steps > 64,
+        "the --follow loop must not stop at the old 64-step cap (steps = {steps})"
+    );
+    assert!(
+        rep.items[0].executed,
+        "recovered Ready Alice must refund once the fresh timer completes; note={}",
+        rep.items[0].execution_note
+    );
+    assert!(!rep.items[0].tx_hashes.is_empty());
+    let sent = rpc.sent_txs.lock().unwrap();
+    assert!(!sent.is_empty(), "refund must be broadcast");
+    let refund_tx = decode_transaction(&sent[0]).unwrap();
+    assert!(
+        refund_tx
+            .instructions
+            .iter()
+            .any(
+                |ix| refund_tx.static_keys[ix.program_id_index as usize] == esc_id
+                    && ix.data.first() == Some(&0x03)
+            ),
+        "broadcast tx must contain refund (0x03)"
+    );
+    assert!(clock.reads.load(Ordering::SeqCst) as u64 * 1_000 >= 1_860_000);
 }

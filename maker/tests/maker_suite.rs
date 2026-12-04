@@ -743,6 +743,18 @@ struct TestEnv {
     wallet: Arc<SimTargetWallet>,
 }
 
+/// Serializes every test of this suite: `GLOBAL_SIGUSR1_KILL_SWITCH` is a
+/// process-wide latch, so a test that raises it would otherwise pause daemons
+/// of tests running in parallel. Also clears the latch for the caller.
+fn serial_test() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let guard = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_sigusr1_kill_switch();
+    guard
+}
+
 fn setup_env(deployer_fee_bps: u16, maker_memo_opt_in: bool) -> TestEnv {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(SimClock::new(START_TS, 1_000));
@@ -963,6 +975,7 @@ fn build_solved_init_body(
 
 #[test]
 fn mk_01_and_mk_02_wal_restart_and_wal_head_rollback_alert() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let (body, _) = build_solved_init_body(
         &env,
@@ -1074,6 +1087,7 @@ fn mk_01_and_mk_02_wal_restart_and_wal_head_rollback_alert() {
 
 #[test]
 fn mk_03_split_brain_flock_boot_id_lease_refuses_second_instance() {
+    let _serial = serial_test();
     let tmp = tempfile::tempdir().unwrap();
     let lease1 = SingleWriterLease::acquire(tmp.path()).unwrap();
     assert!(!lease1.boot_id.is_empty());
@@ -1092,6 +1106,7 @@ fn mk_03_split_brain_flock_boot_id_lease_refuses_second_instance() {
 
 #[test]
 fn mk_04_new_1_alice_ready_restart_manual_confirmation_alert() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let (body, _) = build_solved_init_body(
         &env,
@@ -1172,6 +1187,7 @@ fn mk_04_new_1_alice_ready_restart_manual_confirmation_alert() {
 
 #[test]
 fn mk_05_and_mk_06_fee_escalation_reserve_invariant_and_secret_budget_bypass() {
+    let _serial = serial_test();
     let tmp = tempfile::tempdir().unwrap();
     let cfg = MakerConfig::dev_default(
         tmp.path().join("d"),
@@ -1329,6 +1345,7 @@ fn build_sponsor_txs_with_real_groth16(
 
 #[test]
 fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let (body, _) = build_solved_init_body(
         &env,
@@ -1686,6 +1703,7 @@ fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
 
 #[test]
 fn mk_08_pow_flood_probe_zero_allocation_and_signed_indicative_quote() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
     let mut server =
@@ -1781,6 +1799,7 @@ fn mk_08_pow_flood_probe_zero_allocation_and_signed_indicative_quote() {
 
 #[test]
 fn mk_09_100_abandoned_negotiations_recycle_without_hitting_gap_limit() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     // Run 100 abandoned negotiations across 10 waves of 10 (< max_pending 16 < gap_limit 20).
     for wave in 0..10 {
@@ -1831,6 +1850,7 @@ fn mk_09_100_abandoned_negotiations_recycle_without_hitting_gap_limit() {
 
 #[test]
 fn mk_10_item_9_15m_mempool_watchdog_and_double_grief_charge() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let (body, _) = build_solved_init_body(
         &env,
@@ -1890,6 +1910,7 @@ fn mk_10_item_9_15m_mempool_watchdog_and_double_grief_charge() {
 
 #[test]
 fn mk_11_kill_switch_dual_daemon_pause_and_retention_schedule() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     // Start a real swap BEFORE engaging kill switch
     let (body, _) = build_solved_init_body(
@@ -1992,6 +2013,7 @@ fn mk_11_kill_switch_dual_daemon_pause_and_retention_schedule() {
 
 #[test]
 fn mk_12_wallet_rpc_hang_recovery_and_failover() {
+    let _serial = serial_test();
     struct HungWallet {
         send_calls: Arc<AtomicUsize>,
     }
@@ -2227,6 +2249,7 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
 
 #[test]
 fn mk_13_e2e_sol_zph_and_zph_sol_fee_tiers_0_5_50_and_memo_matrix() {
+    let _serial = serial_test();
     // Exercise 0 bps, 5 bps, and 50 (>= 10) bps adapters across BOTH directions and memo ON / OFF / mixed!
     let matrix = [
         (0u16, "sol_to_zph", true, true, true),
@@ -2441,6 +2464,7 @@ fn mk_13_e2e_sol_zph_and_zph_sol_fee_tiers_0_5_50_and_memo_matrix() {
 
 #[test]
 fn mk_14_stale_feed_503_quote_tolerance_drift_and_float_rejection() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     // Feed age > max_feed_age_s (30s) -> 503 PRICE_STALE
     env.clock.advance(40);
@@ -2497,6 +2521,7 @@ fn mk_14_stale_feed_503_quote_tolerance_drift_and_float_rejection() {
 
 #[test]
 fn mk_13b_shielded_opening_create_swap_fund_from_pool_and_settle() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let (body, _) = build_solved_init_body(
         &env,
@@ -2691,6 +2716,7 @@ fn mk_13b_shielded_opening_create_swap_fund_from_pool_and_settle() {
 
 #[test]
 fn r1_m2_p1_01_02_boot_recovery_sigusr1_and_admin_uds_isolation() {
+    let _serial = serial_test();
     reset_sigusr1_kill_switch();
     let env = setup_env(50, true);
     let data_dir = env._tmp.path().join("maker-data");
@@ -2847,6 +2873,7 @@ fn r1_m2_p1_01_02_boot_recovery_sigusr1_and_admin_uds_isolation() {
 
 #[test]
 fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
+    let _serial = serial_test();
     // 1. WAL rollback -> recovered-party mode keeps swap active and steppable (`M2-P1-04`)
     let env = setup_env(50, true);
     let (body, _) = build_solved_init_body(
@@ -3172,6 +3199,7 @@ fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
 
 #[test]
 fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
+    let _serial = serial_test();
     // 1. Completing > max_open_swaps (12) swaps removes Done swaps cleanly so #13..#15 succeed!
     let env = setup_env(50, true);
     let mut last_alice_settled_swap = None;
@@ -3346,6 +3374,7 @@ fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
 
 #[test]
 fn r1_m2_p1_07_one_sided_quote_rejection_and_feed_sanity() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     // Feed sanity: reject mid == 0 and > 10% single-sample jump (`M2-P2-09`)
     assert!(env.daemon.update_reference_feed(0, START_TS + 1).is_err());
@@ -3409,6 +3438,7 @@ fn r1_m2_p1_07_one_sided_quote_rejection_and_feed_sanity() {
 
 #[test]
 fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announcement_seq() {
+    let _serial = serial_test();
     let env = setup_env(50, true);
     let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
     let mut server =
@@ -3585,6 +3615,7 @@ fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announce
 
 #[test]
 fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed() {
+    let _serial = serial_test();
     reset_sigusr1_kill_switch();
 
     // 1. MakerConfig validates disjoint ephemeral_wallet_rpc_urls paired 1:1 with wallet_rpc_urls!
@@ -3798,6 +3829,7 @@ fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed(
 
 #[test]
 fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
+    let _serial = serial_test();
     reset_sigusr1_kill_switch();
     let env = setup_env(50, true);
     let pinned_jito_tip_pk = Pubkey([0x7A; 32]);
@@ -4007,8 +4039,42 @@ fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
             .is_err()
     );
 
-    // 5. Valid POST /swap/sponsor -> co-signs tx1 & tx2 + builds signed internal tip_tx to pinned_jito_tip_pk!
+    // 4b. R3-M2-P2-01: every intake pause (not only the kill switch) halts sponsorship
+    //     with 503 PAUSED, before any verification, co-signing or submission.
     let good_body = solve_sponsor_body(&init.swap_id_hex, &init.session_token, None);
+    let expect_paused = |label: &str| {
+        let err = env
+            .daemon
+            .handle_sponsor_http(&good_body, START_TS, None)
+            .unwrap_err();
+        assert_eq!(
+            err.http_status_and_code().0,
+            503,
+            "POST /swap/sponsor must return 503 while {label}: {err:?}"
+        );
+        assert_eq!(err.http_status_and_code().1, "PAUSED");
+        assert!(
+            captured.lock().unwrap().is_none(),
+            "nothing may be submitted while {label}"
+        );
+    };
+    env.daemon
+        .engage_auto_pause("live SOL balance fell below required open-swap fee reserve");
+    let st = env.daemon.status_snapshot(START_TS);
+    assert_eq!(st["auto_paused"], json!(true));
+    assert_eq!(st["kill_switched"], json!(false));
+    expect_paused("auto_paused == true");
+    env.daemon.resume_from_admin();
+    env.daemon.set_chain_paused(true);
+    expect_paused("chain_paused == true");
+    env.daemon.set_chain_paused(false);
+    env.daemon
+        .record_dual_daemon_divergence("tip mismatch > 2 blocks");
+    expect_paused("dual_daemon_diverged == true");
+    env.daemon.clear_dual_daemon_divergence();
+    assert!(!env.daemon.is_paused());
+
+    // 5. Valid POST /swap/sponsor -> co-signs tx1 & tx2 + builds signed internal tip_tx to pinned_jito_tip_pk!
     let sub = env
         .daemon
         .handle_sponsor_http(&good_body, START_TS, None)
@@ -4053,6 +4119,7 @@ fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
 #[test]
 fn r2_m2_p2_robustness_cached_tip_cosign_restart_auto_pause_admin_resume_and_corrupt_housekeeping()
 {
+    let _serial = serial_test();
     reset_sigusr1_kill_switch();
 
     // 1. R2-M2-P2-01: CachedApiClockTip rejects swap intake (503 PAUSED) when uninitialized/stale!

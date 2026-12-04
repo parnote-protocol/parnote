@@ -915,6 +915,14 @@ impl MakerDaemon {
         g.risk.engage_kill_switch(reason);
     }
 
+    /// Engages the self-clearing automatic intake pause (`R2-M2-P2-05`), as the
+    /// live fee-reserve monitor does when the SOL balance falls below the
+    /// open-swap reserve. Halts quotes, inits, confirms and sponsorship
+    /// (`R3-M2-P2-01`); open swaps keep stepping.
+    pub fn engage_auto_pause(&self, reason: &str) {
+        self.lock_state().risk.engage_auto_pause(reason);
+    }
+
     /// Clears operator kill switch and automatic intake pause (`R2-M2-P2-05`).
     pub fn resume_from_admin(&self) {
         self.kill_switch.store(false, Ordering::SeqCst);
@@ -999,6 +1007,11 @@ impl MakerDaemon {
 
     pub fn record_dual_daemon_divergence(&self, reason: &str) {
         self.lock_state().risk.record_dual_daemon_divergence(reason);
+    }
+
+    /// Clears the dual-daemon divergence intake pause once both daemons agree again.
+    pub fn clear_dual_daemon_divergence(&self) {
+        self.lock_state().risk.clear_dual_daemon_divergence();
     }
 
     pub fn alerts(&self) -> Vec<OperatorAlert> {
@@ -2344,10 +2357,12 @@ impl MakerDaemon {
         // 1. Briefly lock global state to snapshot detached verifier + signing key (zero crypto/IO under lock!)
         let (detached, fee_payer_sk) = {
             let mut g = self.lock_state();
-            if g.risk.is_kill_switched() {
+            // R3-M2-P2-01: every intake pause (kill switch, low-reserve auto pause,
+            // chain pause, dual-daemon divergence) also halts rent/tip sponsorship.
+            if g.risk.is_intake_paused() {
                 return Err(MakerError::http(
                     HttpErrorCode::Paused,
-                    "maker kill switch active",
+                    "maker intake paused; sponsorship unavailable",
                 ));
             }
             g.sponsor.prune_expired_leases(now_utc);
@@ -2448,10 +2463,11 @@ impl MakerDaemon {
 
         let (ctx_provider, submitter, requester_id) = {
             let mut g = self.lock_state();
-            if g.risk.is_kill_switched() {
+            // R3-M2-P2-01: same intake-pause gate as `handle_sponsor_with_expected_swap`.
+            if g.risk.is_intake_paused() {
                 return Err(MakerError::http(
                     HttpErrorCode::Paused,
-                    "maker kill switch active",
+                    "maker intake paused; sponsorship unavailable",
                 ));
             }
             let effective_cf_ip = if g.cfg.trust_cloudflare_headers {

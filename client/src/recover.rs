@@ -23,7 +23,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use curve25519_dalek::scalar::Scalar;
@@ -44,8 +44,9 @@ use parnote_ffi_common::{
 };
 use parnote_sdk_core::{
     adapters::escrow_ed25519::wallet::wallet2::{Wallet2, Wallet2Config},
-    consts::{SDK_HINT_RESCAN_MARGIN, SDK_QUORUM_MIN},
+    consts::{SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_RESCAN_MARGIN, SDK_QUORUM_MIN, SDK_REFUND_CUTOFF},
     escrow::{
+        Status,
         ix::{self as eix, EscrowDeployment},
         state::EscrowState,
     },
@@ -104,10 +105,16 @@ pub struct RecoveryConfig {
     pub gap_limit: u32,
     pub execute_settle: bool,
     pub execute_sweep: bool,
-    /// Drive `CommonRecoveryPlan::Live` in a bounded wait/step loop (`N-C2`).
+    /// Drive `CommonRecoveryPlan::Live` in a deadline-bounded wait/step loop (`N-C2`).
     pub follow: bool,
-    /// Maximum seconds `--follow` waits on SDK wait hints (`0` = single step).
-    pub max_wait_secs: u64,
+    /// Deadline in seconds for the `--follow` loop (`Some(0)` = single step).
+    ///
+    /// `None` selects the per-plan default of [`effective_follow_max_wait_secs`]:
+    /// `claim_window + 120` s (at least `1,920` s) for a recovered `Ready` plan,
+    /// so the SDK's fresh `claim_window + 60` s refund timer can complete, and
+    /// [`FOLLOW_DEFAULT_MAX_WAIT_SECS`] otherwise. For `Ready` plans every value
+    /// is capped at `t2 - 900 - now` (`Round-3 N-C1`).
+    pub max_wait_secs: Option<u64>,
     /// Poll interval in milliseconds between `--follow` steps.
     pub follow_poll_ms: u64,
     /// Finalized quorum polling timeout in seconds (`R2-M2-P1-03`).
@@ -135,6 +142,94 @@ pub struct RecoveryItemReport {
     pub wal_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    /// Number of recovered-party `step` calls driven for a live plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_steps: Option<u32>,
+}
+
+/// `--follow` deadline for live plans that are not in `Ready` (seconds).
+pub const FOLLOW_DEFAULT_MAX_WAIT_SECS: u64 = 300;
+/// Margin added to `claim_window` for the `Ready` default (`claim_window + 60`
+/// s SDK timer plus `60` s of polling and confirmation slack).
+pub const FOLLOW_READY_MARGIN_SECS: u64 = 120;
+/// Consecutive zero-progress `step` errors tolerated by `--follow` before the
+/// item fails. Normal `Wait` ticks are never counted (`Round-3 N-C1`).
+pub const FOLLOW_MAX_CONSECUTIVE_STEP_ERRORS: u32 = 8;
+
+/// Effective `--follow` deadline in seconds for one live plan (`Round-3 N-C1`).
+///
+/// - `requested == Some(0)` always means a single step.
+/// - A recovered `Ready` escrow defaults to `max(claim_window, 1,800) + 120`
+///   s (`>= 1,920` s) and every value is capped at `t2 - 900 - now_utc` while
+///   that bound is positive (no refund from `Ready` is possible past it).
+/// - Every other plan defaults to [`FOLLOW_DEFAULT_MAX_WAIT_SECS`] and is
+///   never capped.
+pub fn effective_follow_max_wait_secs(
+    requested: Option<u64>,
+    state: Option<&EscrowState>,
+    now_utc: i64,
+) -> u64 {
+    if requested == Some(0) {
+        return 0;
+    }
+    let Some(EscrowState::Full(full)) = state else {
+        return requested.unwrap_or(FOLLOW_DEFAULT_MAX_WAIT_SECS);
+    };
+    if full.status != Status::Ready {
+        return requested.unwrap_or(FOLLOW_DEFAULT_MAX_WAIT_SECS);
+    }
+    let ceiling = full
+        .t2
+        .saturating_sub(SDK_REFUND_CUTOFF)
+        .saturating_sub(now_utc);
+    if ceiling <= 0 {
+        return requested.unwrap_or(FOLLOW_DEFAULT_MAX_WAIT_SECS);
+    }
+    let ready_default =
+        u64::from(full.claim_window.max(SDK_CLAIM_WINDOW_FLOOR)) + FOLLOW_READY_MARGIN_SECS;
+    requested
+        .unwrap_or(ready_default)
+        .min(u64::try_from(ceiling).unwrap_or(u64::MAX))
+}
+
+/// Monotonic time source of the `--follow` deadline: the injected host clock
+/// when one is supplied (deterministic tests, mobile hosts), else `Instant`.
+struct FollowClock {
+    host: Option<Arc<dyn HostClockCallback>>,
+    host_start_ms: Option<u64>,
+    start: Instant,
+}
+
+impl FollowClock {
+    fn start(host: Option<Arc<dyn HostClockCallback>>) -> Self {
+        let host_start_ms = host.as_ref().and_then(|h| h.monotonic_ms().ok());
+        Self {
+            host,
+            host_start_ms,
+            start: Instant::now(),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        if let (Some(h), Some(start)) = (&self.host, self.host_start_ms)
+            && let Ok(now) = h.monotonic_ms()
+        {
+            return now.saturating_sub(start);
+        }
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+fn host_device_utc(host: Option<&Arc<dyn HostClockCallback>>) -> i64 {
+    if let Some(h) = host
+        && let Ok(t) = h.device_utc()
+    {
+        return t;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Full structured report returned by `parnote-recover`.
@@ -964,6 +1059,8 @@ pub fn run_seed_only_recovery_with_wallet(
     }
 
     let root = parse_wallet_root_secret(wallet_secret)?;
+    // Kept for the `--follow` deadline; the SDK client owns the original handle.
+    let follow_host_clock = clock.clone();
 
     // Strictly ZERO maker, ZERO registry, ZERO mirror configuration!
     let client_cfg = CommonClientConfig {
@@ -1097,6 +1194,7 @@ pub fn run_seed_only_recovery_with_wallet(
 
         let mut item_wal_path: Option<String> = None;
         let mut item_error_code: Option<String> = None;
+        let mut item_follow_steps: Option<u32> = None;
 
         let (planned_action, executed, tx_hashes, execution_note) = match &item.plan {
             CommonRecoveryPlan::Sweep { request } => {
@@ -1297,6 +1395,8 @@ pub fn run_seed_only_recovery_with_wallet(
                 let plan_label = format!("live(own_spend_ok={own_spend_ok})");
                 if cfg.execute_settle || cfg.execute_sweep {
                     let mut collected_hashes: Vec<String> = Vec::new();
+                    let mut steps_count: u32 = 0;
+                    let steps_taken = &mut steps_count;
                     let step_res: CliResult<(bool, String)> = (|| {
                         cfg.guards.enforce(
                             &FundMoveActual {
@@ -1392,24 +1492,57 @@ pub fn run_seed_only_recovery_with_wallet(
                                 })?
                         };
 
-                        // N-C1 / N-C2: Drive recovered session in a bounded --follow loop;
-                        // NEVER delete non-terminal WALs on Wait / NeedsUser / timeout!
-                        let max_wait = Duration::from_secs(cfg.max_wait_secs);
+                        // N-C1 / N-C2 / Round-3 N-C1: drive the recovered session until the
+                        // --follow deadline (no step cap); only consecutive zero-progress
+                        // error ticks are bounded. NEVER delete non-terminal WALs on Wait /
+                        // NeedsUser / timeout!
+                        let max_wait_secs = effective_follow_max_wait_secs(
+                            cfg.max_wait_secs,
+                            decoded_state.as_ref(),
+                            host_device_utc(follow_host_clock.as_ref()),
+                        );
+                        let max_wait_ms = max_wait_secs.saturating_mul(1000);
+                        let follow_loop = cfg.follow && max_wait_secs > 0;
                         let poll_sleep = Duration::from_millis(cfg.follow_poll_ms.max(1));
-                        let loop_start = Instant::now();
-                        let max_steps: usize = if cfg.follow { 64 } else { 1 };
-                        let mut final_note = String::new();
+                        let follow_clock = FollowClock::start(follow_host_clock.clone());
+                        let sleep_until_next = |elapsed_ms: u64| {
+                            let remaining =
+                                Duration::from_millis(max_wait_ms.saturating_sub(elapsed_ms));
+                            let sleep_for = poll_sleep.min(remaining);
+                            if !sleep_for.is_zero() {
+                                std::thread::sleep(sleep_for);
+                            }
+                        };
+                        let mut consecutive_errors: u32 = 0;
+                        let mut final_note: String;
 
-                        for step_idx in 0..max_steps {
-                            let step = sess.step(Arc::clone(&w), tp.clone()).map_err(|e| {
-                                CliError::rpc_quorum(
-                                    "LIVE_RECOVERY_STEP_FAILED",
-                                    format!(
-                                        "recovered session step {} failed for {}: {e}",
-                                        step_idx, item.state_address
-                                    ),
-                                )
-                            })?;
+                        loop {
+                            let step_idx = *steps_taken;
+                            *steps_taken = steps_taken.saturating_add(1);
+                            let step = match sess.step(Arc::clone(&w), tp.clone()) {
+                                Ok(step) => {
+                                    consecutive_errors = 0;
+                                    step
+                                }
+                                Err(e) => {
+                                    consecutive_errors = consecutive_errors.saturating_add(1);
+                                    let elapsed = follow_clock.elapsed_ms();
+                                    if !follow_loop
+                                        || consecutive_errors >= FOLLOW_MAX_CONSECUTIVE_STEP_ERRORS
+                                        || elapsed >= max_wait_ms
+                                    {
+                                        return Err(CliError::rpc_quorum(
+                                            "LIVE_RECOVERY_STEP_FAILED",
+                                            format!(
+                                                "recovered session step {step_idx} failed for {} after {consecutive_errors} consecutive error tick(s): {e} (WAL preserved at {wal_str})",
+                                                item.state_address
+                                            ),
+                                        ));
+                                    }
+                                    sleep_until_next(elapsed);
+                                    continue;
+                                }
+                            };
                             if let Some(sig) = step.tx_signature_b58
                                 && !collected_hashes.contains(&sig)
                             {
@@ -1440,46 +1573,41 @@ pub fn run_seed_only_recovery_with_wallet(
                                     break;
                                 }
                                 CommonSwapAction::Wait { reason } => {
-                                    if !cfg.follow || cfg.max_wait_secs == 0 {
+                                    if !follow_loop {
                                         final_note = format!(
-                                            "waiting: {reason} (WAL preserved at {wal_str}; pass --follow to continue waiting)"
+                                            "waiting: {reason} (WAL preserved at {wal_str}); re-run with --follow to keep stepping until the --max-wait-secs deadline (default claim_window + 120 s, at least 1920 s, for Ready plans and {FOLLOW_DEFAULT_MAX_WAIT_SECS} s otherwise; Ready plans are capped at t2 - 900 - now; 0 = single step)"
                                         );
                                         break;
                                     }
-                                    let elapsed = loop_start.elapsed();
-                                    if elapsed >= max_wait {
+                                    let elapsed = follow_clock.elapsed_ms();
+                                    if elapsed >= max_wait_ms {
                                         final_note = format!(
-                                            "wait_timeout ({}s): {reason} (WAL preserved at {wal_str})",
-                                            cfg.max_wait_secs
+                                            "wait_timeout ({max_wait_secs}s): {reason} (WAL preserved at {wal_str}; re-run with --follow to resume)"
                                         );
                                         break;
                                     }
-                                    let sleep_for =
-                                        poll_sleep.min(max_wait.saturating_sub(elapsed));
-                                    if !sleep_for.is_zero() {
-                                        std::thread::sleep(sleep_for);
-                                    }
-                                    if step_idx + 1 == max_steps {
-                                        final_note = format!(
-                                            "wait_step_cap: {reason} (WAL preserved at {wal_str})"
-                                        );
-                                    }
+                                    sleep_until_next(elapsed);
                                 }
                                 other => {
                                     final_note = format!(
                                         "recovered-party step completed: {other:?} (WAL preserved at {wal_str})"
                                     );
-                                    if !cfg.follow {
+                                    if !follow_loop {
                                         break;
                                     }
-                                    if cfg.max_wait_secs > 0 && loop_start.elapsed() >= max_wait {
+                                    let elapsed = follow_clock.elapsed_ms();
+                                    if elapsed >= max_wait_ms {
                                         break;
                                     }
+                                    sleep_until_next(elapsed);
                                 }
                             }
                         }
                         Ok((!collected_hashes.is_empty(), final_note))
                     })();
+                    if steps_count > 0 {
+                        item_follow_steps = Some(steps_count);
+                    }
                     match step_res {
                         Ok((did_exec, note)) => (plan_label, did_exec, collected_hashes, note),
                         Err(e) => {
@@ -1539,6 +1667,7 @@ pub fn run_seed_only_recovery_with_wallet(
             execution_note,
             wal_path: item_wal_path,
             error_code: item_error_code,
+            follow_steps: item_follow_steps,
         });
     }
 

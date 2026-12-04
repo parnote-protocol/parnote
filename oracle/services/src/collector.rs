@@ -199,11 +199,21 @@ pub struct CollectorCycleConfig<'a> {
     pub expected_genesis_hash: &'a str,
     pub window_start_slot: u64,
     pub finalized_slot: u64,
-    pub timestamp: i64,
+    /// Optional explicit payload `timestamp` (testing and replay only).
+    ///
+    /// When `None` (production), `run_collector_cycle` stamps `timestamp` and
+    /// `expires_at = timestamp + ttl_s` from `clock` AFTER every RPC scan has
+    /// completed, immediately before `build_snapshot_payload`, so a normal
+    /// `216,000`-slot scan longer than `30` s never trips the signer's
+    /// `<= 30` s clock-skew check (`N-O6`).
+    pub timestamp: Option<i64>,
     /// Optional wall-clock override for `sign_snapshot_at` (testing only).
-    /// When `None`, `run_collector_cycle` queries fresh `current_utc_seconds()`
-    /// right before signing (`N-O1`).
+    /// When `None`, `run_collector_cycle` reads `clock` again right before
+    /// signing (`N-O1`).
     pub sign_now_utc: Option<i64>,
+    /// Wall-clock source (UTC seconds) for post-scan stamping and signing;
+    /// `None` uses [`current_utc_seconds`]. Tests inject a simulated clock.
+    pub clock: Option<&'a dyn Fn() -> Result<i64, String>>,
     pub ttl_s: i64,
     pub min_payout_lamports: u64,
     pub adapters_file: &'a CuratedAdaptersFile,
@@ -326,6 +336,17 @@ pub fn run_collector_cycle(
         cfg.enabled_assets,
     );
 
+    let read_clock = || -> Result<i64, String> {
+        match cfg.clock {
+            Some(clock) => clock(),
+            None => current_utc_seconds(),
+        }
+    };
+    // N-O6: stamp `timestamp` / `expires_at` only now, after the full RPC scan.
+    let timestamp = match cfg.timestamp {
+        Some(ts) => ts,
+        None => read_clock()?,
+    };
     let seq = signer.next_sequence();
     let prev_sha = signer.prev_snapshot_sha256().to_string();
     let payload = build_snapshot_payload(&SnapshotBuildInput {
@@ -334,7 +355,7 @@ pub fn run_collector_cycle(
         finalized_slot: cfg.finalized_slot,
         finalized_blockhash: &finalized_blockhash,
         window_start_slot: cfg.window_start_slot,
-        timestamp: cfg.timestamp,
+        timestamp,
         ttl_s: cfg.ttl_s,
         sequence: seq,
         prev_snapshot_sha256: &prev_sha,
@@ -351,7 +372,7 @@ pub fn run_collector_cycle(
     // 5. Sign via isolated stateful signer using fresh wall-clock time unless test override set
     let sign_now = match cfg.sign_now_utc {
         Some(ts) => ts,
-        None => current_utc_seconds()?,
+        None => read_clock()?,
     };
     let (payload_sha256, signed_envelope) = signer.sign_snapshot_at(&payload, sign_now)?;
     let signed_json = serde_json::to_string_pretty(&signed_envelope)

@@ -122,9 +122,11 @@ struct RecoverCli {
     #[arg(long)]
     follow: bool,
 
-    /// Maximum seconds --follow waits on SDK wait hints before exiting cleanly (0 = single step).
-    #[arg(long, default_value_t = 300)]
-    max_wait_secs: u64,
+    /// Deadline in seconds for --follow (0 = single step). Default: claim_window + 120 s
+    /// (at least 1920 s) for recovered Ready plans so the fresh claim_window + 60 s refund
+    /// timer completes, 300 s otherwise. Ready plans are capped at t2 - 900 - now.
+    #[arg(long)]
+    max_wait_secs: Option<u64>,
 
     /// Timeout in seconds for finalized quorum polling on Solana settlement transactions.
     #[arg(long, default_value_t = 45)]
