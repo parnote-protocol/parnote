@@ -8,7 +8,7 @@ use parnote_sdk_core::{
     consts::{SDK_CLAIM_WINDOW_FLOOR, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB},
     escrow::{AssetChainTag, deployer_fee},
     mirror::registry::MakerAnnouncement,
-    solana::pubkey::Pubkey,
+    solana::{message::verify_strict, pubkey::Pubkey},
     swap::oracle_memo::{
         MAX_SPREAD_BPS, asset_memo_info, realized_price_e8, round_half_even, snap_ask, snap_bid,
     },
@@ -23,6 +23,22 @@ use crate::{
 };
 
 pub const INDICATIVE_QUOTE_DOMAIN: &[u8] = b"parnote-indicative-quote-v1\x00";
+pub const MAKER_QUOTE_DOMAIN: &[u8] = b"parnote-maker-quote-v1\x00";
+
+/// Maker-signed quote echo sent back on `POST /swap/init` (`M2-P1-07`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedQuoteEcho {
+    pub quote_id: String,
+    pub direction: String,
+    pub asset: String,
+    pub bid_e8: String,
+    pub ask_e8: String,
+    pub price_e8: String,
+    pub payout_amount: String,
+    pub target_amount: String,
+    pub expires_at: i64,
+    pub signature_hex: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +60,13 @@ impl SwapDirection {
             )),
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwapDirection::SolToZph => "sol_to_zph",
+            SwapDirection::ZphToSol => "zph_to_sol",
+        }
+    }
 }
 
 /// Snapshot of upstream reference price (`1e8`-scaled ZPH per 1 SOL, integer-only).
@@ -51,6 +74,64 @@ impl SwapDirection {
 pub struct ReferenceFeed {
     pub mid_price_e8: u64,
     pub updated_at_utc: i64,
+}
+
+/// Validates a new reference price sample against bounds and jump guards (`M2-P2-09`).
+pub fn validate_reference_feed_update(
+    cfg: &MakerConfig,
+    prev: Option<ReferenceFeed>,
+    mid_price_e8: u64,
+    updated_at_utc: i64,
+) -> Result<ReferenceFeed> {
+    if mid_price_e8 == 0
+        || mid_price_e8 < cfg.min_reference_price_e8
+        || mid_price_e8 > cfg.max_reference_price_e8
+    {
+        return Err(MakerError::http(
+            HttpErrorCode::PriceStale,
+            format!(
+                "reference feed mid_price_e8={mid_price_e8} outside sanity band [{}..={}]",
+                cfg.min_reference_price_e8, cfg.max_reference_price_e8
+            ),
+        ));
+    }
+    if updated_at_utc <= 0 {
+        return Err(MakerError::http(
+            HttpErrorCode::PriceStale,
+            "reference feed timestamp must be positive",
+        ));
+    }
+    if let Some(p) = prev {
+        if updated_at_utc < p.updated_at_utc {
+            return Err(MakerError::http(
+                HttpErrorCode::PriceStale,
+                "reference feed timestamp regressed",
+            ));
+        }
+        // Check single-sample jump when previous sample is recent (<= 600 s).
+        if updated_at_utc.saturating_sub(p.updated_at_utc) <= 600 && p.mid_price_e8 > 0 {
+            let diff = mid_price_e8.abs_diff(p.mid_price_e8) as u128;
+            let jump_num = diff
+                .checked_mul(10_000)
+                .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "jump overflow"))?;
+            let max_num = (p.mid_price_e8 as u128)
+                .checked_mul(cfg.max_feed_jump_bps as u128)
+                .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "jump cap overflow"))?;
+            if jump_num > max_num {
+                return Err(MakerError::http(
+                    HttpErrorCode::PriceStale,
+                    format!(
+                        "reference feed single-sample jump from {} to {} exceeds {} bps",
+                        p.mid_price_e8, mid_price_e8, cfg.max_feed_jump_bps
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(ReferenceFeed {
+        mid_price_e8,
+        updated_at_utc,
+    })
 }
 
 /// Computed two-sided tick-snapped quote.
@@ -77,7 +158,21 @@ pub fn compute_bid_ask(
             "no reference price feed available",
         )
     })?;
-    let age = now_utc.saturating_sub(f.updated_at_utc);
+    if f.mid_price_e8 == 0
+        || f.mid_price_e8 < cfg.min_reference_price_e8
+        || f.mid_price_e8 > cfg.max_reference_price_e8
+    {
+        return Err(MakerError::http(
+            HttpErrorCode::PriceStale,
+            "reference feed mid price out of sanity bounds",
+        ));
+    }
+    let age = now_utc.checked_sub(f.updated_at_utc).ok_or_else(|| {
+        MakerError::http(
+            HttpErrorCode::PriceStale,
+            "reference feed timestamp overflow",
+        )
+    })?;
     if age < 0 || age > cfg.max_feed_age_s {
         return Err(MakerError::http(
             HttpErrorCode::PriceStale,
@@ -89,8 +184,16 @@ pub fn compute_bid_ask(
     }
     let mid = f.mid_price_e8 as u128;
     let hs = cfg.half_spread_bps as u128;
-    let raw_bid = ((mid * (10_000 - hs)) / 10_000).max(1) as u64;
-    let raw_ask = ((mid * (10_000 + hs)).div_ceil(10_000)).max(raw_bid as u128) as u64;
+    let bid_num = mid
+        .checked_mul(10_000u128.saturating_sub(hs))
+        .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "bid math overflow"))?;
+    let ask_num = mid
+        .checked_mul(10_000u128 + hs)
+        .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "ask math overflow"))?;
+    let raw_bid = u64::try_from((bid_num / 10_000).max(1))
+        .map_err(|_| MakerError::http(HttpErrorCode::PriceStale, "bid u64 overflow"))?;
+    let raw_ask = u64::try_from(ask_num.div_ceil(10_000).max(raw_bid as u128))
+        .map_err(|_| MakerError::http(HttpErrorCode::PriceStale, "ask u64 overflow"))?;
     let bid_e8 = snap_bid(raw_bid)?;
     let ask_e8 = snap_ask(raw_ask)?;
     if ((ask_e8.saturating_sub(bid_e8)) as u128) * 10_000 > (bid_e8 as u128) * MAX_SPREAD_BPS {
@@ -140,10 +243,18 @@ pub fn price_swap(
                 ));
             }
             let df = deployer_fee(p, cfg.deployer_fee_bps)? as u128;
-            let sol_twice = (p as u128) * 2 + df;
-            // Solve realized_price_e8 ~= side_price_e8:
-            // target = round_half_even(side_price_e8 * sol_twice, 2 * scale)
-            let t = round_half_even((side_price_e8 as u128) * sol_twice, 2 * scale)?;
+            let sol_twice = (p as u128)
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(df))
+                .ok_or_else(|| {
+                    MakerError::http(HttpErrorCode::InvalidRequest, "sol_twice overflow")
+                })?;
+            let num = (side_price_e8 as u128)
+                .checked_mul(sol_twice)
+                .ok_or_else(|| {
+                    MakerError::http(HttpErrorCode::InvalidRequest, "target numerator overflow")
+                })?;
+            let t = round_half_even(num, 2 * scale)?;
             let t_u64 = u64::try_from(t).map_err(|_| {
                 MakerError::http(HttpErrorCode::InvalidRequest, "target_amount overflow")
             })?;
@@ -156,9 +267,14 @@ pub fn price_swap(
                     "target_amount must be > 0",
                 ));
             }
-            // Approx payout from t * 2 * scale / (side_price_e8 * (2 + bps/10_000))
-            let num = (t as u128) * 2 * scale * 10_000;
-            let den = (side_price_e8 as u128) * (20_000 + cfg.deployer_fee_bps as u128);
+            let num = (t as u128).checked_mul(2 * scale * 10_000).ok_or_else(|| {
+                MakerError::http(HttpErrorCode::InvalidRequest, "payout numerator overflow")
+            })?;
+            let den = (side_price_e8 as u128)
+                .checked_mul(20_000 + cfg.deployer_fee_bps as u128)
+                .ok_or_else(|| {
+                    MakerError::http(HttpErrorCode::InvalidRequest, "payout denominator overflow")
+                })?;
             let p = round_half_even(num, den)?;
             let p_u64 = u64::try_from(p).map_err(|_| {
                 MakerError::http(HttpErrorCode::InvalidRequest, "payout_amount overflow")
@@ -194,8 +310,161 @@ pub fn price_swap(
     })
 }
 
-/// Checks whether a taker's requested `(payout_amount, target_amount)` is still
-/// within `cfg.quote_tolerance_bps` of the live side price (`MK-14`).
+#[allow(clippy::too_many_arguments)]
+fn signed_quote_preimage(
+    cfg: &MakerConfig,
+    maker_key_b58: &str,
+    quote_id: &str,
+    direction: &str,
+    asset: &str,
+    bid_e8: &str,
+    ask_e8: &str,
+    price_e8: &str,
+    payout_amount: &str,
+    target_amount: &str,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    let payload = json!({
+        "ask_e8": ask_e8,
+        "asset": asset,
+        "bid_e8": bid_e8,
+        "cluster_genesis_hash": cfg.cluster_genesis_hash,
+        "deployer_fee_bps": cfg.deployer_fee_bps,
+        "direction": direction,
+        "env": cfg.env,
+        "escrow_program_id": cfg.escrow_program_id,
+        "expires_at": expires_at,
+        "maker_key": maker_key_b58,
+        "payout_amount": payout_amount,
+        "price_e8": price_e8,
+        "quote_id": quote_id,
+        "target_amount": target_amount,
+    });
+    let jcs = to_jcs_string(&payload)?;
+    let mut preimage = Vec::with_capacity(MAKER_QUOTE_DOMAIN.len() + jcs.len());
+    preimage.extend_from_slice(MAKER_QUOTE_DOMAIN);
+    preimage.extend_from_slice(jcs.as_bytes());
+    Ok(preimage)
+}
+
+/// Signs a `GET /quote` response with the maker's Ed25519 key (`M2-P1-07`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_quote(
+    cfg: &MakerConfig,
+    maker_sk: &SigningKey,
+    quote_id: &str,
+    direction: SwapDirection,
+    asset: &str,
+    snapped: &SnappedQuote,
+    expires_at: i64,
+) -> Result<SignedQuoteEcho> {
+    let maker_key_b58 = bs58::encode(maker_sk.verifying_key().to_bytes()).into_string();
+    let bid_s = snapped.bid_e8.to_string();
+    let ask_s = snapped.ask_e8.to_string();
+    let price_s = snapped.price_e8.to_string();
+    let payout_s = snapped.payout_amount.to_string();
+    let target_s = snapped.target_amount.to_string();
+    let preimage = signed_quote_preimage(
+        cfg,
+        &maker_key_b58,
+        quote_id,
+        direction.as_str(),
+        asset,
+        &bid_s,
+        &ask_s,
+        &price_s,
+        &payout_s,
+        &target_s,
+        expires_at,
+    )?;
+    let sig = maker_sk.sign(&preimage).to_bytes();
+    Ok(SignedQuoteEcho {
+        quote_id: quote_id.to_string(),
+        direction: direction.as_str().to_string(),
+        asset: asset.to_string(),
+        bid_e8: bid_s,
+        ask_e8: ask_s,
+        price_e8: price_s,
+        payout_amount: payout_s,
+        target_amount: target_s,
+        expires_at,
+        signature_hex: hex::encode(sig),
+    })
+}
+
+/// Verifies an echoed maker-signed quote strictly (`M2-P1-07`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_quote(
+    cfg: &MakerConfig,
+    maker_pk: &Pubkey,
+    echo: &SignedQuoteEcho,
+    direction: SwapDirection,
+    asset: &str,
+    payout_amount: u64,
+    target_amount: u64,
+    now_utc: i64,
+) -> Result<()> {
+    if echo.expires_at < now_utc {
+        return Err(MakerError::http(
+            HttpErrorCode::PriceStale,
+            "signed quote expired",
+        ));
+    }
+    if echo.direction != direction.as_str()
+        || echo.asset != asset
+        || echo.payout_amount != payout_amount.to_string()
+        || echo.target_amount != target_amount.to_string()
+    {
+        return Err(MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            "signed quote fields do not match swap/init request",
+        ));
+    }
+    let sig_vec = hex::decode(&echo.signature_hex).map_err(|_| {
+        MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            "malformed signed quote signature_hex",
+        )
+    })?;
+    let sig: [u8; 64] = sig_vec.try_into().map_err(|_| {
+        MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            "signed quote signature must be 64 bytes",
+        )
+    })?;
+    let maker_key_b58 = maker_pk.to_base58();
+    let preimage = signed_quote_preimage(
+        cfg,
+        &maker_key_b58,
+        &echo.quote_id,
+        &echo.direction,
+        &echo.asset,
+        &echo.bid_e8,
+        &echo.ask_e8,
+        &echo.price_e8,
+        &echo.payout_amount,
+        &echo.target_amount,
+        echo.expires_at,
+    )?;
+    if !verify_strict(maker_pk, &preimage, &sig) {
+        return Err(MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            "signed quote Ed25519 verification failed",
+        ));
+    }
+    Ok(())
+}
+
+/// Enforces strictly one-sided price protection (`M2-P1-07`):
+/// - Without a verified maker-signed quote (`signed_quote_verified == false`),
+///   adverse drift tolerance is `0 bps` (accepts ONLY prices equal to or better
+///   for the maker than the live snapped side price, within 1 atomic unit of
+///   rounding).
+/// - With a verified maker-signed quote (`signed_quote_verified == true`),
+///   adverse drift is strictly bounded by `cfg.quote_tolerance_bps <= cfg.half_spread_bps`
+///   so a taker can NEVER cross the maker's mid price.
+/// - Large stale favorable moves (`> 200 bps` from current snapped side) are also
+///   rejected `503 PRICE_STALE` so quotes from a major market move refresh cleanly.
 pub fn check_quote_tolerance(
     cfg: &MakerConfig,
     feed: Option<ReferenceFeed>,
@@ -203,23 +472,73 @@ pub fn check_quote_tolerance(
     direction: SwapDirection,
     payout_amount: u64,
     target_amount: u64,
+    signed_quote_verified: bool,
 ) -> Result<(u64, u64)> {
     let (bid_e8, ask_e8) = compute_bid_ask(cfg, feed, now_utc)?;
     let realized = realized_price_e8(target_amount, payout_amount, 12, cfg.deployer_fee_bps)?;
-    let ref_side = match direction {
-        SwapDirection::SolToZph => bid_e8,
-        SwapDirection::ZphToSol => ask_e8,
+    let adverse_tol_bps: u128 = if signed_quote_verified {
+        cfg.quote_tolerance_bps.min(cfg.half_spread_bps) as u128
+    } else {
+        0
     };
-    let diff = realized.abs_diff(ref_side) as u128;
-    let max_diff = ((ref_side as u128) * (cfg.quote_tolerance_bps as u128)) / 10_000;
-    if diff > max_diff {
-        return Err(MakerError::http(
-            HttpErrorCode::PriceStale,
-            format!(
-                "requested realized price {realized} drifted beyond {} bps tolerance from current side {ref_side}",
-                cfg.quote_tolerance_bps
-            ),
-        ));
+
+    match direction {
+        SwapDirection::SolToZph => {
+            // Maker pays ZPH, receives SOL: higher ZPH/SOL (`realized > bid_e8`) is ADVERSE to maker!
+            if realized > bid_e8 {
+                let adverse = (realized - bid_e8) as u128;
+                // Allow 1 unit of integer rounding noise when adverse_tol_bps == 0
+                let max_adverse = if adverse_tol_bps == 0 {
+                    1
+                } else {
+                    ((bid_e8 as u128) * adverse_tol_bps) / 10_000
+                };
+                if adverse > max_adverse {
+                    return Err(MakerError::http(
+                        HttpErrorCode::PriceStale,
+                        format!(
+                            "adverse sol_to_zph price {realized} exceeds bid {bid_e8} by more than {adverse_tol_bps} bps"
+                        ),
+                    ));
+                }
+            } else {
+                // Favorable to maker; reject only if quote is wildly stale (> 200 bps away)
+                let fav = (bid_e8 - realized) as u128;
+                if fav * 10_000 > (bid_e8 as u128) * 200 {
+                    return Err(MakerError::http(
+                        HttpErrorCode::PriceStale,
+                        "quoted price drifted > 200 bps from current market",
+                    ));
+                }
+            }
+        }
+        SwapDirection::ZphToSol => {
+            // Maker receives ZPH, pays SOL: lower ZPH/SOL (`realized < ask_e8`) is ADVERSE to maker!
+            if realized < ask_e8 {
+                let adverse = (ask_e8 - realized) as u128;
+                let max_adverse = if adverse_tol_bps == 0 {
+                    1
+                } else {
+                    ((ask_e8 as u128) * adverse_tol_bps) / 10_000
+                };
+                if adverse > max_adverse {
+                    return Err(MakerError::http(
+                        HttpErrorCode::PriceStale,
+                        format!(
+                            "adverse zph_to_sol price {realized} below ask {ask_e8} by more than {adverse_tol_bps} bps"
+                        ),
+                    ));
+                }
+            } else {
+                let fav = (realized - ask_e8) as u128;
+                if fav * 10_000 > (ask_e8 as u128) * 200 {
+                    return Err(MakerError::http(
+                        HttpErrorCode::PriceStale,
+                        "quoted price drifted > 200 bps from current market",
+                    ));
+                }
+            }
+        }
     }
     Ok((bid_e8, ask_e8))
 }

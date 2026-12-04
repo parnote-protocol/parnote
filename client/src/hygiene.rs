@@ -14,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         io::{AsRawFd, FromRawFd},
     },
     path::{Path, PathBuf},
@@ -48,6 +48,51 @@ pub const FORBIDDEN_SECRET_ENV_VARS: &[&str] = &[
     "PARNOTE_PASSPHRASE",
 ];
 
+/// Hard cap on secret material read into pre-allocated zeroizing buffers so
+/// `Vec`/`String` growth can never leave unwiped heap copies (`C-05`).
+pub const MAX_SECRET_BYTES: usize = 4096;
+
+fn read_capped_secret_zeroizing(
+    mut reader: impl Read,
+    label: &str,
+) -> CliResult<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES));
+    let mut chunk = Zeroizing::new([0u8; 256]);
+    loop {
+        let n = reader.read(&mut chunk[..]).map_err(|e| {
+            CliError::usage(
+                "SECRET_READ_FAILED",
+                format!("failed to read secret from {label}: {e}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_SECRET_BYTES {
+            return Err(CliError::usage(
+                "SECRET_TOO_LARGE",
+                format!("secret from {label} exceeds {MAX_SECRET_BYTES}-byte safety cap"),
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let text = std::str::from_utf8(raw.as_slice()).map_err(|_| {
+        CliError::usage(
+            "SECRET_INVALID_UTF8",
+            format!("secret from {label} is not valid UTF-8"),
+        )
+    })?;
+    let trimmed_slice = text.trim();
+    if trimmed_slice.is_empty() {
+        return Err(CliError::usage(
+            "EMPTY_SECRET",
+            format!("secret from {label} must not be empty"),
+        ));
+    }
+    let mut out = Zeroizing::new(String::with_capacity(trimmed_slice.len()));
+    out.push_str(trimmed_slice);
+    Ok(out)
+}
 /// Verified outcome of [`harden_process`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessHardeningReport {
@@ -241,7 +286,7 @@ pub fn read_secret_file_strict(path: &Path) -> CliResult<Zeroizing<String>> {
         ));
     }
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
@@ -292,21 +337,7 @@ pub fn read_secret_file_strict(path: &Path) -> CliResult<Zeroizing<String>> {
         ));
     }
 
-    let mut raw = Zeroizing::new(String::new());
-    file.read_to_string(&mut raw).map_err(|e| {
-        CliError::usage(
-            "SECRET_FILE_READ_FAILED",
-            format!("failed to read secret file {}: {e}", path.display()),
-        )
-    })?;
-    let trimmed = Zeroizing::new(raw.trim().to_string());
-    if trimmed.is_empty() {
-        return Err(CliError::usage(
-            "EMPTY_SECRET",
-            "secret file must not be empty",
-        ));
-    }
-    Ok(trimmed)
+    read_capped_secret_zeroizing(file, &path.display().to_string())
 }
 
 /// Reads a secret from an inherited file descriptor (`--secret-fd N`), dup-ing
@@ -324,38 +355,13 @@ pub fn read_secret_from_fd(fd: i32) -> CliResult<Zeroizing<String>> {
         ));
     }
     // SAFETY: `dup_fd` is a freshly duplicated valid file descriptor owned by us.
-    let mut file = unsafe { File::from_raw_fd(dup_fd) };
-    let mut raw = Zeroizing::new(String::new());
-    file.read_to_string(&mut raw).map_err(|e| {
-        CliError::usage(
-            "SECRET_FD_READ_FAILED",
-            format!("failed to read --secret-fd {fd}: {e}"),
-        )
-    })?;
-    let trimmed = Zeroizing::new(raw.trim().to_string());
-    if trimmed.is_empty() {
-        return Err(CliError::usage(
-            "EMPTY_SECRET",
-            "secret fd returned empty input",
-        ));
-    }
-    Ok(trimmed)
+    let file = unsafe { File::from_raw_fd(dup_fd) };
+    read_capped_secret_zeroizing(file, &format!("--secret-fd {fd}"))
 }
 
 /// Reads a secret from stdin (`--secret-stdin`).
 pub fn read_secret_from_stdin() -> CliResult<Zeroizing<String>> {
-    let mut raw = Zeroizing::new(String::new());
-    io::stdin().read_to_string(&mut raw).map_err(|e| {
-        CliError::usage(
-            "SECRET_STDIN_READ_FAILED",
-            format!("failed to read secret from stdin: {e}"),
-        )
-    })?;
-    let trimmed = Zeroizing::new(raw.trim().to_string());
-    if trimmed.is_empty() {
-        return Err(CliError::usage("EMPTY_SECRET", "stdin secret was empty"));
-    }
-    Ok(trimmed)
+    read_capped_secret_zeroizing(io::stdin(), "stdin")
 }
 
 /// RAII guard restoring terminal flags when no-echo prompt exits or errors.
@@ -405,18 +411,37 @@ pub fn read_secret_from_tty_no_echo(prompt: &str) -> CliResult<Zeroizing<String>
     let mut stderr = io::stderr();
     let _ = write!(stderr, "{prompt}");
     let _ = stderr.flush();
-    let mut line = Zeroizing::new(String::new());
-    io::stdin().read_line(&mut line).map_err(|e| {
-        CliError::usage(
-            "TTY_READ_FAILED",
-            format!("failed reading secret from TTY: {e}"),
-        )
-    })?;
+    // Pre-allocated capped Zeroizing buffer prevents unwiped heap reallocations (`C-05`).
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES));
+    let mut byte = [0u8; 1];
+    let mut stdin = io::stdin();
+    loop {
+        let n = stdin.read(&mut byte).map_err(|e| {
+            CliError::usage(
+                "TTY_READ_FAILED",
+                format!("failed reading secret from TTY: {e}"),
+            )
+        })?;
+        if n == 0 || byte[0] == b'\n' {
+            break;
+        }
+        if raw.len() >= MAX_SECRET_BYTES {
+            return Err(CliError::usage(
+                "SECRET_TOO_LARGE",
+                "TTY secret exceeds 4096-byte safety cap",
+            ));
+        }
+        raw.push(byte[0]);
+    }
     let _ = writeln!(stderr);
-    let trimmed = Zeroizing::new(line.trim().to_string());
-    if trimmed.is_empty() {
+    let text = std::str::from_utf8(raw.as_slice())
+        .map_err(|_| CliError::usage("SECRET_INVALID_UTF8", "TTY secret is not valid UTF-8"))?;
+    let trimmed_slice = text.trim();
+    if trimmed_slice.is_empty() {
         return Err(CliError::usage("EMPTY_SECRET", "empty secret entered"));
     }
+    let mut trimmed = Zeroizing::new(String::with_capacity(trimmed_slice.len()));
+    trimmed.push_str(trimmed_slice);
     Ok(trimmed)
 }
 
@@ -463,6 +488,7 @@ pub fn write_secret_file_exclusive(path: &Path, secret: &[u8]) -> CliResult<()> 
 
 /// Advisory OS `flock` guard preventing concurrent CLI/recovery writers on the
 /// same wallet directory.
+#[derive(Debug)]
 pub struct WalletDirLock {
     _file: File,
     lock_path: PathBuf,
@@ -470,12 +496,54 @@ pub struct WalletDirLock {
 
 impl WalletDirLock {
     pub fn acquire(wallet_dir: &Path) -> CliResult<Self> {
-        std::fs::create_dir_all(wallet_dir).map_err(|e| {
+        // C-04: create wallet directory strictly with mode 0700 and verify owner + permissions!
+        let mut db = std::fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(wallet_dir).map_err(|e| {
             CliError::safety_veto(
                 "WALLET_DIR_CREATE_FAILED",
                 format!("cannot create wallet dir {}: {e}", wallet_dir.display()),
             )
         })?;
+        let dir_meta = std::fs::symlink_metadata(wallet_dir).map_err(|e| {
+            CliError::safety_veto(
+                "WALLET_DIR_STAT_FAILED",
+                format!("cannot stat wallet dir {}: {e}", wallet_dir.display()),
+            )
+        })?;
+        if !dir_meta.file_type().is_dir() {
+            return Err(CliError::safety_veto(
+                "WALLET_DIR_NOT_DIR",
+                format!(
+                    "wallet dir {} must be a real directory (not a symlink)",
+                    wallet_dir.display()
+                ),
+            ));
+        }
+        // SAFETY: `geteuid()` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if dir_meta.uid() != euid {
+            return Err(CliError::safety_veto(
+                "WALLET_DIR_BAD_OWNER",
+                format!(
+                    "wallet dir {} owner uid {} does not match current euid {}",
+                    wallet_dir.display(),
+                    dir_meta.uid(),
+                    euid
+                ),
+            ));
+        }
+        let dir_perms = dir_meta.mode() & 0o777;
+        if dir_perms & 0o077 != 0 {
+            return Err(CliError::safety_veto(
+                "WALLET_DIR_BAD_PERMS",
+                format!(
+                    "wallet dir {} has insecure mode {:04o}; expected 0700 (no group/other access)",
+                    wallet_dir.display(),
+                    dir_perms
+                ),
+            ));
+        }
         let lock_path = wallet_dir.join(".parnote-wallet.lock");
         let file = OpenOptions::new()
             .create(true)

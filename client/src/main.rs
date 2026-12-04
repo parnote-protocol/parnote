@@ -3,16 +3,17 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use parnote_cli::{
     adr004::{SPEND_AUTHORITY_WARNING, run_derive_from_external, run_derive_target_seed},
     hygiene::{
-        SecretSource, WalletDirLock, harden_process, reject_forbidden_cli_args,
-        reject_forbidden_env_vars, stdin_is_tty, stdout_is_tty,
+        ProcessHardeningReport, SecretSource, WalletDirLock, harden_process,
+        reject_forbidden_cli_args, reject_forbidden_env_vars, stdin_is_tty, stdout_is_tty,
     },
     ops::{
-        RelayExampleMode, build_close_settled_state_tx, build_relay_example, build_swap_preview,
-        inspect_origin_receipt_hex, plan_pool_action, run_wallet_address, run_wallet_init,
+        DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS, RelayExampleMode, build_close_settled_state_tx,
+        build_relay_example, build_swap_preview, inspect_origin_receipt_hex, plan_pool_action,
+        run_wallet_address, run_wallet_init,
     },
     output::{CliError, CliExitCode, CliResult, FundMoveGuards, ok_json_envelope},
 };
@@ -29,7 +30,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Optional wallet state directory locked with advisory flock(LOCK_EX|LOCK_NB).
+    /// Optional wallet state directory locked with advisory flock(LOCK_EX|LOCK_NB) and mode 0700.
     #[arg(long, global = true)]
     wallet_dir: Option<PathBuf>,
 
@@ -114,7 +115,7 @@ enum Commands {
         /// Normalized chain tag (e.g. ZPH, XMR, BTC). Never zephyr:ZPH.
         #[arg(long)]
         chain: String,
-        /// Derive canonical CryptoNote Ed25519 spend scalar (sc_reduce32) instead of generic 32-byte seed.
+        /// Force canonical CryptoNote Ed25519 spend scalar (sc_reduce); enabled automatically for ZPH and XMR.
         #[arg(long)]
         cryptonote_spend_key: bool,
     },
@@ -143,12 +144,12 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum WalletCmd {
-    /// Generate a fresh 24-word mnemonic, optionally saving exclusively with mode 0600.
+    /// Generate a fresh 24-word mnemonic, saving exclusively with mode 0600 or confirming backup on TTY.
     Init {
         #[arg(long)]
         out_secret_file: Option<PathBuf>,
     },
-    /// Print public Solana, swap auth, maker key, and shielded addresses.
+    /// Print public Solana, swap auth, maker key, and shielded addresses (checks burned_keys.json).
     Address {
         #[arg(long, default_value_t = 0)]
         key_index: u32,
@@ -197,10 +198,12 @@ enum PoolCmd {
 
 #[derive(Subcommand, Debug)]
 enum SwapCmd {
-    /// Preview/execute a SOL <-> ZPH swap with upfront DEPLOYER_FEE_BPS and ADR-005 memo status.
+    /// Preview a SOL <-> ZPH swap with upfront DEPLOYER_FEE_BPS, total outflow, and ADR-005 memo validation.
     Preview {
         #[arg(long)]
         direction: String,
+        #[arg(long, default_value = "zephyr:ZPH")]
+        asset: String,
         #[arg(long)]
         shielded: bool,
         #[arg(long)]
@@ -209,6 +212,8 @@ enum SwapCmd {
         deployer_fee_bps: u16,
         #[arg(long)]
         payout_lamports: u64,
+        #[arg(long, default_value_t = DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS)]
+        claim_stipend: u64,
         #[arg(long)]
         target_amount_atomic: u64,
         #[arg(long)]
@@ -220,7 +225,7 @@ enum SwapCmd {
         /// Opt out of ADR-005 bilateral SPL Memo v2 oracle reporting (default is ON).
         #[arg(long)]
         no_oracle_memo: bool,
-        /// Whether the counterparty maker opted in to ADR-005 oracle memo (default true).
+        /// Simulated local maker opt-in flag for preview (default true).
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         maker_oracle_memo: bool,
         #[command(flatten)]
@@ -244,6 +249,9 @@ enum SwapCmd {
         payer: String,
         #[arg(long)]
         cosigned: bool,
+        /// Real non-zero base58 recent blockhash from Solana RPC.
+        #[arg(long)]
+        recent_blockhash: String,
         #[command(flatten)]
         guards: SafetyGuardArgs,
     },
@@ -264,10 +272,24 @@ enum RelayModeArg {
     SponsoredBundle,
 }
 
+enum RunOutcome {
+    Output(&'static str, Value, bool),
+    PrintedExitOk,
+}
+
 fn main() -> ExitCode {
-    let want_json = std::env::args().any(|a| a == "--json");
-    match run() {
-        Ok((cmd_name, payload, json_mode)) => {
+    // C-03: Harden process as the VERY FIRST statement of main(), before reading argv!
+    let hardening = match harden_process() {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code.to_exit_code();
+        }
+    };
+    let want_json = std::env::args_os().any(|a| a == "--json");
+    match run(hardening) {
+        Ok(RunOutcome::PrintedExitOk) => CliExitCode::Ok.to_exit_code(),
+        Ok(RunOutcome::Output(cmd_name, payload, json_mode)) => {
             if json_mode {
                 println!(
                     "{}",
@@ -297,17 +319,37 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> CliResult<(&'static str, Value, bool)> {
-    // 1. Harden process BEFORE parsing args or reading any secret!
-    let hardening = harden_process()?;
+fn parse_blockhash_b58(raw: &str) -> CliResult<[u8; 32]> {
+    let bytes = bs58::decode(raw.trim()).into_vec().map_err(|e| {
+        CliError::usage(
+            "INVALID_RECENT_BLOCKHASH",
+            format!("bad base58 --recent-blockhash: {e}"),
+        )
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        CliError::usage(
+            "INVALID_RECENT_BLOCKHASH",
+            "--recent-blockhash must decode to exactly 32 bytes",
+        )
+    })?;
+    Ok(arr)
+}
 
-    // 2. Reject forbidden secret CLI flags and environment variables upfront!
+fn run(hardening: ProcessHardeningReport) -> CliResult<RunOutcome> {
+    // Reject forbidden secret CLI flags and environment variables upfront!
     reject_forbidden_cli_args(std::env::args_os())?;
     reject_forbidden_env_vars(std::env::vars_os())?;
 
-    let cli = Cli::try_parse().map_err(|e| CliError::usage("CLI_PARSE_ERROR", e.to_string()))?;
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
+            let _ = e.print();
+            return Ok(RunOutcome::PrintedExitOk);
+        }
+        Err(e) => return Err(CliError::usage("CLI_PARSE_ERROR", e.to_string())),
+    };
 
-    // 3. Acquire exclusive wallet dir flock if --wallet-dir was supplied.
+    // Acquire exclusive mode-0700 wallet dir flock if --wallet-dir was supplied.
     let _lock = match &cli.wallet_dir {
         Some(dir) => Some(WalletDirLock::acquire(dir)?),
         None => None,
@@ -318,7 +360,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
     let source = SecretSource::from_flags(cli.secret_file, cli.secret_fd, cli.secret_stdin)?;
 
     match cli.command {
-        Commands::HardeningStatus => Ok((
+        Commands::HardeningStatus => Ok(RunOutcome::Output(
             "hardening_status",
             json!({
                 "rlimit_core_cur": hardening.rlimit_core_cur,
@@ -331,7 +373,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
             WalletCmd::Init { out_secret_file } => {
                 let data =
                     run_wallet_init(out_secret_file.as_deref(), cli.reveal_secret, is_tty_out)?;
-                Ok(("wallet_init", data, cli.json))
+                Ok(RunOutcome::Output("wallet_init", data, cli.json))
             }
             WalletCmd::Address {
                 key_index,
@@ -339,8 +381,13 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
             } => {
                 let secret =
                     source.read_secret("Enter Parnote 24-word mnemonic or 64-byte root hex: ")?;
-                let data = run_wallet_address(&secret, key_index, view_account)?;
-                Ok(("wallet_address", data, cli.json))
+                let data = run_wallet_address(
+                    &secret,
+                    key_index,
+                    view_account,
+                    cli.wallet_dir.as_deref(),
+                )?;
+                Ok(RunOutcome::Output("wallet_address", data, cli.json))
             }
         },
         Commands::Pool { action } => match action {
@@ -359,7 +406,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                     &guards.to_guards(),
                     is_tty_in,
                 )?;
-                Ok(("pool_deposit", data, cli.json))
+                Ok(RunOutcome::Output("pool_deposit", data, cli.json))
             }
             PoolCmd::Transfer {
                 amount_lamports,
@@ -377,7 +424,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                     &guards.to_guards(),
                     is_tty_in,
                 )?;
-                Ok(("pool_transfer", data, cli.json))
+                Ok(RunOutcome::Output("pool_transfer", data, cli.json))
             }
             PoolCmd::Withdraw {
                 amount_lamports,
@@ -395,16 +442,18 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                     &guards.to_guards(),
                     is_tty_in,
                 )?;
-                Ok(("pool_withdraw", data, cli.json))
+                Ok(RunOutcome::Output("pool_withdraw", data, cli.json))
             }
         },
         Commands::Swap { action } => match action {
             SwapCmd::Preview {
                 direction,
+                asset,
                 shielded,
                 escrow_program,
                 deployer_fee_bps,
                 payout_lamports,
+                claim_stipend,
                 target_amount_atomic,
                 state_pda,
                 bid_e8,
@@ -415,10 +464,12 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
             } => {
                 let prev = build_swap_preview(
                     &direction,
+                    &asset,
                     shielded,
                     &escrow_program,
                     deployer_fee_bps,
                     payout_lamports,
+                    claim_stipend,
                     target_amount_atomic,
                     &state_pda,
                     bid_e8,
@@ -428,7 +479,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                     &guards.to_guards(),
                     is_tty_in,
                 )?;
-                Ok(("swap_preview", json!(prev), cli.json))
+                Ok(RunOutcome::Output("swap_preview", json!(prev), cli.json))
             }
             SwapCmd::CloseSettled {
                 escrow_program,
@@ -439,8 +490,10 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                 bob_auth,
                 payer,
                 cosigned,
+                recent_blockhash,
                 guards,
             } => {
+                let bh = parse_blockhash_b58(&recent_blockhash)?;
                 let data = build_close_settled_state_tx(
                     &escrow_program,
                     deployer_fee_bps,
@@ -450,23 +503,23 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                     &bob_auth,
                     &payer,
                     cosigned,
-                    [0u8; 32],
+                    bh,
                     &guards.to_guards(),
                     is_tty_in,
                 )?;
-                Ok(("swap_close_settled", data, cli.json))
+                Ok(RunOutcome::Output("swap_close_settled", data, cli.json))
             }
         },
         Commands::Receipt { action } => match action {
             ReceiptCmd::Inspect { receipt_hex } => {
                 let data = inspect_origin_receipt_hex(&receipt_hex)?;
-                Ok(("receipt_inspect", data, cli.json))
+                Ok(RunOutcome::Output("receipt_inspect", data, cli.json))
             }
         },
         Commands::DeriveFromExternal { chain } => {
             let ext_hex = source.read_secret("Enter 32-byte external wallet secret hex: ")?;
             let data = run_derive_from_external(&chain, &ext_hex, cli.reveal_secret, is_tty_out)?;
-            Ok(("derive_from_external", data, cli.json))
+            Ok(RunOutcome::Output("derive_from_external", data, cli.json))
         }
         Commands::DeriveTargetSeed {
             chain,
@@ -482,7 +535,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                 cli.reveal_secret,
                 is_tty_out,
             )?;
-            Ok(("derive_target_seed", data, cli.json))
+            Ok(RunOutcome::Output("derive_target_seed", data, cli.json))
         }
         Commands::RelayExample {
             mode,
@@ -508,7 +561,7 @@ fn run() -> CliResult<(&'static str, Value, bool)> {
                 payout_lamports,
                 relayer_fee_lamports,
             )?;
-            Ok(("relay_example", data, cli.json))
+            Ok(RunOutcome::Output("relay_example", data, cli.json))
         }
     }
 }

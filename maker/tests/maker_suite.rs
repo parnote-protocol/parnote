@@ -5,6 +5,9 @@
 
 use std::{
     collections::BTreeMap,
+    io::{Read, Write},
+    net::TcpStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
@@ -13,10 +16,16 @@ use std::{
     time::Duration,
 };
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ark_bn254::{Bn254, Fr};
+use ark_groth16::Groth16;
+use ark_relations::{
+    lc,
+    r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable},
+};
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use parnote_ffi_common::{
     callbacks::{
-        HostClockCallback, HostHttpTransportCallback, HostWalletCallback,
+        HostClockCallback, HostHttpTransportCallback, HostWalHeadStore, HostWalletCallback,
         HostWalletTwoPhaseCallback,
     },
     client::CommonClient,
@@ -26,38 +35,44 @@ use parnote_ffi_common::{
         CommonDevnetPinsConfig, CommonEndpointConfig, CommonHttpHeader, CommonHttpResponse,
         CommonLockCheckRequest, CommonLockReceipt, CommonLockVerdict, CommonOpeningKind,
         CommonOwnOutgoing, CommonRole, CommonSplitAddress, CommonSwapAction, CommonSweepReceipt,
-        CommonSweepRequest, CommonT0Profile,
+        CommonSweepRequest, CommonT0Profile, CommonUserConfirmation,
     },
 };
 use parnote_maker::{
     config::MakerConfig,
-    engine::{MakerDaemon, SwapConfirmRequest, SwapPoksWire},
+    engine::{MakerDaemon, SwapConfirmRequest, SwapPoksWire, cosign_auth_preimage},
     error::{MakerError, OperatorAlert},
-    http_api::{ApiClockAndTip, MakerHttpServer},
+    http_api::{ApiClockAndTip, MakerAdminServer, MakerHttpServer},
     jcs::to_jcs_string,
     lease::SingleWriterLease,
     pow::solve_pow,
     pricing::{INDICATIVE_QUOTE_DOMAIN, SwapDirection},
     retention::RetentionSchedule,
-    risk::{InventorySnapshot, RiskController, urgent_fee_cap},
+    risk::{
+        GLOBAL_SIGUSR1_KILL_SWITCH, InventorySnapshot, RiskController, reset_sigusr1_kill_switch,
+        urgent_fee_cap,
+    },
     sponsor::{
-        AtomicBundleSubmitter, AtomicSubmissionMode, SponsorChainContext, SponsorController,
-        SponsorRequest, SponsorSubmission, UnavailableSponsorSubmitter,
+        ArkGroth16Verifier, HttpJitoBundleSubmitter, SponsorChainContext, SponsorController,
+        SponsorRequest, UnavailableSponsorSubmitter,
     },
     wallet_pool::{WalletRpcPool, WalletWorker},
 };
 use parnote_sdk_core::{
     consts::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH, LAMPORTS_PER_SOL},
+    crypto::bn254::{fr_from_be, pack_amounts},
     escrow::{
         Status, SwapTerms,
         ix::{self as eix, EscrowDeployment, EscrowIxKind},
     },
     keys::{WalletRoot, address},
     mirror::registry::MakerAnnouncement,
-    pool::TransactArgs,
+    platform::native::OsRng,
+    pool::{ExtInputs, PoolAccounts, TransactArgs, ext_hash},
+    prover::encoding::proof_to_128,
     solana::{
         compute_budget::with_budget_explicit_price,
-        message::{Message, decode_transaction},
+        message::{AccountMeta, Instruction, Message, Transaction, decode_transaction},
         pubkey::{Pubkey, well_known},
     },
     swap::oracle_memo::OracleMemo,
@@ -507,10 +522,46 @@ impl HostHttpTransportCallback for SimRpc {
             }
             "getProgramAccounts" => {
                 let st = self.state.lock().unwrap();
+                let filters = params
+                    .get(1)
+                    .and_then(|o| o.get("filters"))
+                    .and_then(|f| f.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut size_f: Option<usize> = None;
+                let mut memcmp_f: Option<(usize, Vec<u8>)> = None;
+                for f in filters {
+                    if let Some(sz) = f.get("dataSize").and_then(|x| x.as_u64()) {
+                        size_f = Some(sz as usize);
+                    }
+                    if let Some(mc) = f.get("memcmp") {
+                        let off = mc["offset"].as_u64().unwrap() as usize;
+                        let bytes = bs58::decode(mc["bytes"].as_str().unwrap())
+                            .into_vec()
+                            .unwrap();
+                        memcmp_f = Some((off, bytes));
+                    }
+                }
                 let vals: Vec<Value> = st
                     .accounts
                     .iter()
-                    .filter(|(_, (o, _))| *o == st.escrow_program)
+                    .filter(|(_, (o, d))| {
+                        if *o != st.escrow_program {
+                            return false;
+                        }
+                        if let Some(sz) = size_f
+                            && d.len() != sz
+                        {
+                            return false;
+                        }
+                        if let Some((off, ref needle)) = memcmp_f
+                            && (d.len() < off + needle.len()
+                                || &d[off..off + needle.len()] != needle.as_slice())
+                        {
+                            return false;
+                        }
+                        true
+                    })
                     .map(|(pk, (o, d))| {
                         json!({
                             "pubkey": pk.to_base58(),
@@ -830,7 +881,9 @@ fn setup_env(deployer_fee_bps: u16, maker_memo_opt_in: bool) -> TestEnv {
         )
         .unwrap(),
     );
-    daemon.update_reference_feed(5_000_000_000, START_TS); // 50 ZPH/SOL
+    daemon
+        .update_reference_feed(5_000_000_000, START_TS)
+        .unwrap(); // 50 ZPH/SOL
     daemon.update_inventory(50 * LAMPORTS_PER_SOL, 10_000_000_000_000_000);
     let wallet = Arc::new(SimTargetWallet::new(Arc::clone(&clock)));
 
@@ -874,6 +927,7 @@ fn build_solved_init_body(
 
     let mut body = json!({
         "quote_id": q.quote_id,
+        "signed_quote": q.signed_quote,
         "direction": direction,
         "asset": "zephyr:ZPH",
         "payout_amount": q.payout_amount,
@@ -1169,6 +1223,110 @@ fn mk_05_and_mk_06_fee_escalation_reserve_invariant_and_secret_budget_bypass() {
     );
 }
 
+#[derive(Clone)]
+struct SevenPublicTestCircuit {
+    publics: [Fr; 7],
+}
+
+impl ConstraintSynthesizer<Fr> for SevenPublicTestCircuit {
+    fn generate_constraints(self, cs: ConstraintSystemRef<Fr>) -> Result<(), SynthesisError> {
+        for p in self.publics {
+            let v = cs.new_input_variable(|| Ok(p))?;
+            cs.enforce_constraint(lc!() + v, lc!() + Variable::One, lc!() + v)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sponsor_txs_with_real_groth16(
+    pk: &ark_groth16::ProvingKey<Bn254>,
+    dep: &EscrowDeployment,
+    pool_accounts: &PoolAccounts,
+    maker_payer: &Pubkey,
+    fee_recipient: &Pubkey,
+    terms: &SwapTerms,
+    mut args: TransactArgs,
+    corrupt_proof: bool,
+    attach_memo: bool,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let addrs = terms.addresses(&dep.program_id);
+    let eh = ext_hash(&ExtInputs {
+        program_id: &pool_accounts.program_id,
+        flags: args.flags,
+        depositor: maker_payer,
+        recipient: &addrs.vault,
+        fee_recipient,
+        adapter_data_hash: Some(&addrs.terms_hash),
+        public_in: 0,
+        public_out: args.public_out,
+        fee: args.fee,
+        ct_0: &args.ct_0,
+        ct_1: &args.ct_1,
+    })
+    .unwrap();
+    let packed = pack_amounts(args.public_in, args.public_out, args.fee);
+    let pubs_be = [
+        args.root, args.nf_0, args.nf_1, args.cm_0, args.cm_1, packed, eh,
+    ];
+    let pubs_fr: [Fr; 7] = pubs_be
+        .iter()
+        .map(|b| fr_from_be(b).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let proof = Groth16::<Bn254>::create_random_proof_with_reduction(
+        SevenPublicTestCircuit { publics: pubs_fr },
+        pk,
+        &mut OsRng,
+    )
+    .unwrap();
+    let mut proof_bytes = proof_to_128(&proof);
+    if corrupt_proof {
+        proof_bytes[127] ^= 0x01;
+    }
+    args.proof = proof_bytes;
+
+    let create_ix = eix::create_swap(dep, maker_payer, terms, &addrs);
+    let mut create_ixs = with_budget_explicit_price(&[create_ix], 50_000, 100);
+    if attach_memo {
+        let m = OracleMemo::new("ZPH", addrs.state, 100_000_000, 100_000_000).unwrap();
+        create_ixs.push(m.to_instruction());
+    }
+    let msg1 = Message::compile_v0(maker_payer, &create_ixs, &[], [0x44; 32]).unwrap();
+    let tx1 = Transaction::unsigned(msg1).serialize();
+
+    let fund_ix = eix::fund_swap_from_pool(
+        dep,
+        pool_accounts,
+        maker_payer,
+        &addrs,
+        &args,
+        fee_recipient,
+    )
+    .unwrap();
+    let fund_ixs = with_budget_explicit_price(&[fund_ix], 200_000, 100);
+    let msg2 = Message::compile_v0(maker_payer, &fund_ixs, &[], [0x44; 32]).unwrap();
+    let tx2 = Transaction::unsigned(msg2).serialize();
+
+    // Separate Jito tip tx (SystemProgram transfer = disc 2u32 LE + amount u64 LE)
+    let mut tip_data = Vec::with_capacity(12);
+    tip_data.extend_from_slice(&2u32.to_le_bytes());
+    tip_data.extend_from_slice(&10_000u64.to_le_bytes());
+    let tip_ix = Instruction {
+        program_id: well_known::SYSTEM_PROGRAM,
+        accounts: vec![
+            AccountMeta::writable(*maker_payer, true),
+            AccountMeta::writable(Pubkey([0x77; 32]), false),
+        ],
+        data: tip_data,
+    };
+    let msg_tip = Message::compile_v0(maker_payer, &[tip_ix], &[], [0x44; 32]).unwrap();
+    let tx_tip = Transaction::unsigned(msg_tip).serialize();
+
+    (tx1, tx2, tx_tip)
+}
+
 #[test]
 fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
     let env = setup_env(50, true);
@@ -1186,126 +1344,344 @@ fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
         .unwrap();
     let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
     let addrs = terms.addresses(&env.esc_id);
-    let maker_fee_rec =
-        Pubkey::from_base58(&env.maker_client.wallet_public_solana_address()).unwrap();
+    let maker_payer = address(&env.maker_root.solana_main_account());
+    let maker_fee_rec = maker_payer;
+    let pool_prog = Pubkey([0x11; 32]);
+    let root_history = Pubkey([0x12; 32]);
+    let pool_accounts = PoolAccounts::new(pool_prog, root_history);
     let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
     let vault_req = terms.payout_amount + df + terms.claim_stipend;
 
+    let pk = Groth16::<Bn254>::generate_random_parameters_with_reduction(
+        SevenPublicTestCircuit {
+            publics: [Fr::from(0u64); 7],
+        },
+        &mut OsRng,
+    )
+    .unwrap();
+    let vk = pk.vk.clone();
+    let verifier = Arc::new(ArkGroth16Verifier::from_verifying_key(&vk));
+
     let ctx = SponsorChainContext {
+        pool_program_id: pool_prog,
+        root_history,
+        frozen_alt_key: None,
         state_rent_lamports: 3_674_880,
         rent_min_0_lamports: 890_880,
         gas_and_tip_lamports: 1_000_000,
-        known_roots: vec![[0xAA; 32]],
-        spent_nullifiers: vec![[0x99; 32]],
+        known_roots: vec![[0x01; 32]],
+        spent_nullifiers: vec![[0x09; 32]],
     };
-    let min_fee = ctx.state_rent_lamports + 2 * ctx.rent_min_0_lamports + ctx.gas_and_tip_lamports;
-
-    let mk_req = || SponsorRequest {
-        requester_id: "req-1".into(),
-        terms: terms.clone(),
-        fund_args: TransactArgs {
-            proof: [1u8; 128],
-            root: [0xAA; 32],
-            nf_0: [0x01; 32],
-            nf_1: [0x02; 32],
-            cm_0: [0x03; 32],
-            cm_1: [0x04; 32],
-            public_in: 0,
-            public_out: vault_req,
-            fee: min_fee,
-            root_index: 0,
-            flags: FLAG_BIND_FEE_RECIPIENT | FLAG_HAS_ADAPTER_DATA_HASH,
-            ct_0: [0u8; 89],
-            ct_1: [0u8; 89],
-            adapter_data_hash: Some(addrs.terms_hash),
-        },
-        fee_recipient: maker_fee_rec,
-        recipient: addrs.vault,
-        groth16_proof_valid: true,
-    };
+    let min_fee =
+        ctx.state_rent_lamports + 2 * ctx.rent_min_0_lamports + ctx.gas_and_tip_lamports + 100;
 
     let dep = EscrowDeployment::new(env.esc_id, 50, Pubkey([0x33; 32])).unwrap();
-    let mut ctrl = SponsorController::new(maker_fee_rec, dep, 20_000_000, 10_000_000);
+    let mut ctrl = SponsorController::new(
+        maker_payer,
+        maker_fee_rec,
+        dep,
+        20_000_000,
+        10_000_000,
+        Some(verifier),
+    );
+    let lease_dir = tempfile::tempdir().unwrap();
+    ctrl.enable_persistence(lease_dir.path()).unwrap();
 
-    // Every negative check MUST fail closed!
-    let mut r = mk_req();
-    r.groth16_proof_valid = false;
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    let base_args = || TransactArgs {
+        proof: [0u8; 128],
+        root: [0x01; 32],
+        nf_0: [0x02; 32],
+        nf_1: [0x03; 32],
+        cm_0: [0x04; 32],
+        cm_1: [0x05; 32],
+        public_in: 0,
+        public_out: vault_req,
+        fee: min_fee,
+        root_index: 0,
+        flags: FLAG_BIND_FEE_RECIPIENT | FLAG_HAS_ADAPTER_DATA_HASH,
+        ct_0: [0u8; 89],
+        ct_1: [0u8; 89],
+        adapter_data_hash: Some(addrs.terms_hash),
+    };
 
-    let mut r = mk_req();
-    r.fund_args.root = [0xBB; 32];
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 1: Corrupted Groth16 proof MUST fail cryptographic pairing check!
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        base_args(),
+        true,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.fund_args.nf_0 = [0x99; 32];
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 2: SPL Memo v2 inside sponsored create_swap MUST fail!
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        base_args(),
+        false,
+        true,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.fund_args.flags &= !FLAG_BIND_FEE_RECIPIENT;
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 3: Unknown root
+    let mut bad = base_args();
+    bad.root = [0x0B; 32];
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        bad,
+        false,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.fee_recipient = Pubkey([0xFF; 32]);
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 4: Spent nullifier
+    let mut bad = base_args();
+    bad.nf_0 = [0x09; 32];
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        bad,
+        false,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.recipient = Pubkey([0xEE; 32]);
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 5: bind_fee_recipient == 0
+    let mut bad = base_args();
+    bad.flags &= !FLAG_BIND_FEE_RECIPIENT;
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        bad,
+        false,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.fund_args.adapter_data_hash = Some([0xDD; 32]);
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 6: Wrong fee_recipient
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &Pubkey([0xFF; 32]),
+        &terms,
+        base_args(),
+        false,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.fund_args.public_out = vault_req - 1;
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 7: public_out < vault_required
+    let mut bad = base_args();
+    bad.public_out = vault_req - 1;
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        bad,
+        false,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    let mut r = mk_req();
-    r.fund_args.fee = min_fee - 1;
-    assert!(ctrl.verify_request(&r, &ctx).is_err());
+    // Negative 8: fee below live-rent minimum
+    let mut bad = base_args();
+    bad.fee = ctx.state_rent_lamports;
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        bad,
+        false,
+        false,
+    );
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-1".into(),
+                create_swap_wire: tx1,
+                fund_swap_wire: tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx
+        )
+        .is_err()
+    );
 
-    // Fail-closed 503 SPONSOR_UNAVAILABLE when no atomic path exists (NEVER non-atomic fallback)
-    let valid_req = mk_req();
+    // Valid real Groth16 + valid Solana wire transactions!
+    let (tx1, tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        base_args(),
+        false,
+        false,
+    );
+    let valid_req = SponsorRequest {
+        requester_id: "req-1".into(),
+        create_swap_wire: tx1,
+        fund_swap_wire: tx2,
+        tip_tx_wire: Some(tip),
+    };
+
+    // Fail-closed 503 SPONSOR_UNAVAILABLE when no atomic path exists
     let unavail = UnavailableSponsorSubmitter;
     let err = ctrl
-        .verify_and_submit(&valid_req, &ctx, b"create", b"fund", None, &unavail)
+        .verify_and_submit(&valid_req, &ctx, &unavail, START_TS)
         .unwrap_err();
     assert_eq!(err.http_status_and_code().0, 503);
     assert_eq!(err.http_status_and_code().1, "SPONSOR_UNAVAILABLE");
+    assert_eq!(ctrl.outstanding_global_rent, 0);
 
-    // Simulated Jito atomic bundle with tip in separate tx succeeds
-    struct SimJitoBundle;
-    impl AtomicBundleSubmitter for SimJitoBundle {
-        fn submit_atomic(
-            &self,
-            _: &[u8],
-            _: &[u8],
-            tip: Option<&[u8]>,
-        ) -> parnote_maker::error::Result<SponsorSubmission> {
-            assert!(
-                tip.is_some(),
-                "Jito tip must live in its own separate bundle tx"
-            );
-            Ok(SponsorSubmission {
-                mode: AtomicSubmissionMode::JitoBundle {
-                    tip_lamports: 10_000,
-                },
-                bundle_or_tx_id: "bundle-atomic-1".into(),
-                rent_advanced_lamports: 3_674_880,
-            })
-        }
-    }
+    // Real HttpJitoBundleSubmitter against a local mock Jito JSON-RPC server
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let jito_addr = listener.local_addr().unwrap();
+    let jito_thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let resp_body = r#"{"jsonrpc":"2.0","id":1,"result":"bundle-jito-real-1"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+    let jito = HttpJitoBundleSubmitter::new(
+        format!("http://{jito_addr}"),
+        Duration::from_secs(5),
+        ctx.state_rent_lamports,
+        10_000,
+    );
     let sub = ctrl
-        .verify_and_submit(
-            &valid_req,
-            &ctx,
-            b"create",
-            b"fund",
-            Some(b"tip-tx"),
-            &SimJitoBundle,
-        )
+        .verify_and_submit(&valid_req, &ctx, &jito, START_TS)
         .unwrap();
-    assert_eq!(sub.bundle_or_tx_id, "bundle-atomic-1");
+    jito_thread.join().unwrap();
+    assert_eq!(sub.bundle_or_tx_id, "bundle-jito-real-1");
+    assert_eq!(ctrl.outstanding_global_rent, ctx.state_rent_lamports);
+
+    // Lease persists across restart and releases cleanly on swap settlement!
+    let mut ctrl2 = SponsorController::new(
+        maker_payer,
+        maker_fee_rec,
+        dep,
+        20_000_000,
+        10_000_000,
+        None,
+    );
+    ctrl2.enable_persistence(lease_dir.path()).unwrap();
+    assert_eq!(ctrl2.outstanding_global_rent, ctx.state_rent_lamports);
+    assert!(ctrl2.release_swap_lease(&init.swap_id_hex).unwrap());
+    assert_eq!(ctrl2.outstanding_global_rent, 0);
 }
 
 #[test]
@@ -1429,7 +1805,8 @@ fn mk_09_100_abandoned_negotiations_recycle_without_hitting_gap_limit() {
         assert_eq!(recycled, 10);
         assert_eq!(env.daemon.pending_count(), 0);
         env.daemon
-            .update_reference_feed(5_000_000_000, env.clock.now_utc());
+            .update_reference_feed(5_000_000_000, env.clock.now_utc())
+            .unwrap();
     }
 
     // After 100 abandoned negotiations, Bob's key index 0 is STILL cleanly reusable!
@@ -1615,10 +1992,12 @@ fn mk_11_kill_switch_dual_daemon_pause_and_retention_schedule() {
 
 #[test]
 fn mk_12_wallet_rpc_hang_recovery_and_failover() {
-    struct HungWallet;
+    struct HungWallet {
+        send_calls: Arc<AtomicUsize>,
+    }
     impl HostWalletCallback for HungWallet {
         fn get_chain_tip(&self) -> CommonResult<u64> {
-            thread::sleep(Duration::from_millis(400));
+            thread::sleep(Duration::from_millis(250));
             Ok(1)
         }
         fn is_chain_paused(&self) -> CommonResult<bool> {
@@ -1635,6 +2014,8 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
             _: CommonSplitAddress,
             _: u64,
         ) -> CommonResult<CommonLockReceipt> {
+            self.send_calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(250));
             Err(CommonError::Wallet {
                 message: "hung".into(),
             })
@@ -1648,27 +2029,77 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
             })
         }
     }
+    impl HostWalletTwoPhaseCallback for HungWallet {
+        fn build_split_lock(
+            &self,
+            _: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<Option<CommonBuiltLock>> {
+            self.send_calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(250));
+            Ok(None)
+        }
+        fn relay_lock(&self, _: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+            thread::sleep(Duration::from_millis(250));
+            Err(CommonError::Wallet {
+                message: "hung".into(),
+            })
+        }
+        fn own_outgoing_to_split(&self, _: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+            Ok(CommonOwnOutgoing::NotFound)
+        }
+        fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> CommonResult<Option<String>> {
+            Ok(None)
+        }
+        fn incoming_amounts_for_split(
+            &self,
+            _: CommonSplitAddress,
+            _: String,
+            _: u64,
+        ) -> CommonResult<Vec<u64>> {
+            Ok(Vec::new())
+        }
+    }
 
     let clk = Arc::new(SimClock::new(START_TS, 5_555));
     let healthy = Arc::new(SimTargetWallet::new(clk));
-    let pool = WalletRpcPool::new(
+    let hung = Arc::new(HungWallet {
+        send_calls: Arc::new(AtomicUsize::new(0)),
+    });
+
+    // Mixed pool where a worker lacks two_phase MUST be rejected!
+    assert!(
+        WalletRpcPool::try_new(
+            vec![Arc::new(WalletWorker {
+                id: 99,
+                wallet: hung.clone(),
+                two_phase: None,
+                healthy: AtomicBool::new(true),
+            })],
+            Duration::from_millis(80),
+        )
+        .is_err()
+    );
+
+    let pool = WalletRpcPool::try_new(
         vec![
             Arc::new(WalletWorker {
                 id: 0,
-                wallet: Arc::new(HungWallet),
-                two_phase: None,
+                wallet: hung.clone(),
+                two_phase: Some(hung.clone()),
                 healthy: AtomicBool::new(true),
             }),
             Arc::new(WalletWorker {
                 id: 1,
                 wallet: healthy.clone(),
-                two_phase: Some(healthy),
+                two_phase: Some(healthy.clone()),
                 healthy: AtomicBool::new(true),
             }),
         ],
         Duration::from_millis(80),
-    );
-    // Worker 0 hangs past 80ms timeout -> automatically fails over to worker 1 and emits WalletWorkerHung alert!
+    )
+    .unwrap();
+    // Read-only call: worker 0 hangs past 80ms timeout -> automatically fails over to worker 1 and emits WalletWorkerHung alert!
     let tip = pool.get_chain_tip().unwrap();
     assert_eq!(tip, 5_555);
     assert_eq!(pool.healthy_count(), 1);
@@ -1677,6 +2108,121 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
             .iter()
             .any(|a| matches!(a, OperatorAlert::WalletWorkerHung { worker_id: 0, .. }))
     );
+
+    // M2-P1-08: State-changing lock MUST NEVER fail over to another worker after timeout!
+    let w1_send_calls = Arc::new(AtomicUsize::new(0));
+    struct CountingWallet {
+        calls: Arc<AtomicUsize>,
+    }
+    impl HostWalletCallback for CountingWallet {
+        fn get_chain_tip(&self) -> CommonResult<u64> {
+            Ok(1)
+        }
+        fn is_chain_paused(&self) -> CommonResult<bool> {
+            Ok(false)
+        }
+        fn get_receive_address(&self) -> CommonResult<String> {
+            Ok("ADDR".into())
+        }
+        fn estimate_fee(&self, _: u64) -> CommonResult<u64> {
+            Ok(1)
+        }
+        fn send_to_split_address(
+            &self,
+            _: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<CommonLockReceipt> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CommonLockReceipt {
+                tx_hash: "tx".into(),
+                fee: 1,
+            })
+        }
+        fn check_lock_output(&self, _: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+            Ok(CommonLockVerdict::NotFound)
+        }
+        fn sweep_split_output(&self, _: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CommonSweepReceipt {
+                tx_hashes: vec!["s".into()],
+                amount: 1,
+                fee: 1,
+                remaining_balance: Some(0),
+            })
+        }
+    }
+    impl HostWalletTwoPhaseCallback for CountingWallet {
+        fn build_split_lock(
+            &self,
+            _: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<Option<CommonBuiltLock>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(CommonBuiltLock {
+                tx_hash: "b".into(),
+                tx_metadata: vec![1],
+                fee: 1,
+            }))
+        }
+        fn relay_lock(&self, _: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CommonLockReceipt {
+                tx_hash: "r".into(),
+                fee: 1,
+            })
+        }
+        fn own_outgoing_to_split(&self, _: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+            Ok(CommonOwnOutgoing::NotFound)
+        }
+        fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> CommonResult<Option<String>> {
+            Ok(None)
+        }
+        fn incoming_amounts_for_split(
+            &self,
+            _: CommonSplitAddress,
+            _: String,
+            _: u64,
+        ) -> CommonResult<Vec<u64>> {
+            Ok(Vec::new())
+        }
+    }
+    let counter = Arc::new(CountingWallet {
+        calls: Arc::clone(&w1_send_calls),
+    });
+    let hung2 = Arc::new(HungWallet {
+        send_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let lock_pool = WalletRpcPool::try_new(
+        vec![
+            Arc::new(WalletWorker {
+                id: 0,
+                wallet: hung2.clone(),
+                two_phase: Some(hung2),
+                healthy: AtomicBool::new(true),
+            }),
+            Arc::new(WalletWorker {
+                id: 1,
+                wallet: counter.clone(),
+                two_phase: Some(counter),
+                healthy: AtomicBool::new(true),
+            }),
+        ],
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    let split = CommonSplitAddress {
+        prefix: 18,
+        spend_hex: "11".repeat(32),
+        view_hex: "22".repeat(32),
+        address: "ZEPH_SPLIT_PIN_TEST".into(),
+    };
+    assert!(lock_pool.build_split_lock(split.clone(), 1_000).is_err());
+    assert_eq!(
+        w1_send_calls.load(Ordering::SeqCst),
+        0,
+        "state-changing build_split_lock MUST NEVER fail over to worker 1 on timeout!"
+    );
+    assert_eq!(lock_pool.pinned_worker_id(&split.address), Some(0));
 }
 
 #[test]
@@ -1911,9 +2457,10 @@ fn mk_14_stale_feed_503_quote_tolerance_drift_and_float_rejection() {
     assert_eq!(err.http_status_and_code().0, 503);
     assert_eq!(err.http_status_and_code().1, "PRICE_STALE");
 
-    // Fresh feed, issue quote, then move feed by 5% (> 75 bps tolerance) -> 503 PRICE_STALE on init
+    // Fresh feed, issue quote, then move feed by 5% (> 25 bps tolerance) -> 503 PRICE_STALE on init
     env.daemon
-        .update_reference_feed(5_000_000_000, env.clock.now_utc());
+        .update_reference_feed(5_000_000_000, env.clock.now_utc())
+        .unwrap();
     let (body, _) = build_solved_init_body(
         &env,
         "sol_to_zph",
@@ -1923,7 +2470,8 @@ fn mk_14_stale_feed_503_quote_tolerance_drift_and_float_rejection() {
         0,
     );
     env.daemon
-        .update_reference_feed(5_500_000_000, env.clock.now_utc());
+        .update_reference_feed(5_500_000_000, env.clock.now_utc())
+        .unwrap();
     let drift_err = env
         .daemon
         .handle_swap_init(&body, env.clock.now_utc(), env.clock.target_tip(), None)
@@ -2135,4 +2683,902 @@ fn mk_13b_shielded_opening_create_swap_fund_from_pool_and_settle() {
         }
     }
     assert!(saw_create && saw_fund && saw_set_ready && saw_claim);
+}
+
+// ---------------------------------------------------------------------------
+// R1-B Part B1 Dedicated Regression Suite (`M2-P0-02`, `M2-P1-01..10`, `M2-P2-01..12`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r1_m2_p1_01_02_boot_recovery_sigusr1_and_admin_uds_isolation() {
+    reset_sigusr1_kill_switch();
+    let env = setup_env(50, true);
+    let data_dir = env._tmp.path().join("maker-data");
+    let head_dir = env._tmp.path().join("maker-head");
+
+    // Create & confirm a swap -> sidecar + WAL + head written to disk
+    let (body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    let init = env
+        .daemon
+        .handle_swap_init(&body, env.clock.now_utc(), env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let taker_poks = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms)
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token.clone(),
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: taker_poks.spend_pok_hex,
+                    view_pok_hex: taker_poks.view_pok_hex,
+                },
+            },
+            env.clock.now_utc(),
+        )
+        .unwrap();
+    assert!(
+        data_dir
+            .join("swaps")
+            .join(format!("{}.json", init.swap_id_hex))
+            .exists()
+    );
+
+    // Simulate clean restart: drop daemon (releasing data_dir + head_dir leases)
+    // and construct a brand-new MakerDaemon -> boot recovery MUST automatically
+    // resume the persisted swap!
+    let mut cfg = MakerConfig::dev_default(
+        data_dir.clone(),
+        head_dir.clone(),
+        env.esc_id.to_base58(),
+        50,
+    );
+    cfg.pow_bits = 4;
+    let admin_sock = cfg.effective_admin_socket_path();
+
+    // Nested head_dir inside data_dir MUST be rejected!
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.head_dir = data_dir.join("nested-head");
+    assert!(bad_cfg.validate().is_err());
+
+    // Drop original daemon so single-writer leases release cleanly
+    let maker_client = Arc::clone(&env.maker_client);
+    let maker_root = env.maker_root.clone();
+    let clock = Arc::clone(&env.clock);
+    drop(env.daemon);
+
+    let rebooted = Arc::new(
+        MakerDaemon::new(
+            cfg,
+            &maker_root,
+            Arc::clone(&maker_client),
+            "MAKER_ZPH_ADDR".into(),
+            maker_client.wallet_public_solana_address(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    rebooted
+        .update_reference_feed(5_000_000_000, clock.now_utc())
+        .unwrap();
+    assert_eq!(
+        rebooted.active_swap_ids(),
+        vec![init.swap_id_hex.clone()],
+        "boot recovery must automatically load non-terminal swap sidecars"
+    );
+
+    // M2-P1-05: Public HTTP MUST NOT expose /admin/kill-switch (404), while
+    // dedicated 0600 UDS MakerAdminServer handles /admin/status and /admin/kill-switch!
+    let clock_api: Arc<dyn ApiClockAndTip> = clock.clone();
+    let mut pub_srv =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&rebooted), Arc::clone(&clock_api))
+            .unwrap();
+    let mut adm_srv =
+        MakerAdminServer::start(&admin_sock, Arc::clone(&rebooted), clock_api).unwrap();
+    let sock_mode = std::fs::metadata(&admin_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600, "admin UDS must have mode 0600");
+
+    let pub_admin_res =
+        ureq::post(&format!("{}/admin/kill-switch", pub_srv.base_url())).send_bytes(b"{}");
+    assert!(
+        matches!(pub_admin_res, Err(ureq::Error::Status(404, _))),
+        "public HTTP must return 404 for /admin/kill-switch"
+    );
+    assert!(!rebooted.is_paused());
+
+    // UDS rejects X-Forwarded-For header
+    let mut uds = UnixStream::connect(&admin_sock).unwrap();
+    uds.write_all(
+        b"POST /admin/kill-switch HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 1.2.3.4\r\nContent-Length: 0\r\n\r\n",
+    )
+    .unwrap();
+    let mut resp = String::new();
+    uds.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains("401"),
+        "admin UDS must reject proxied headers: {resp}"
+    );
+    assert!(!rebooted.is_paused());
+
+    // Legitimate UDS call engages kill switch
+    let mut uds2 = UnixStream::connect(&admin_sock).unwrap();
+    uds2.write_all(
+        b"POST /admin/kill-switch HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    )
+    .unwrap();
+    let mut resp2 = String::new();
+    uds2.read_to_string(&mut resp2).unwrap();
+    assert!(resp2.contains("200 OK") && resp2.contains("\"kill_switch\":true"));
+    assert!(rebooted.is_paused());
+
+    // Verify SIGUSR1 latch pauses fresh MakerDaemon immediately (`M2-P1-01`)
+    pub_srv.stop();
+    adm_srv.stop();
+    drop(rebooted);
+    GLOBAL_SIGUSR1_KILL_SWITCH.store(true, Ordering::SeqCst);
+    let env2 = setup_env(50, true);
+    assert!(env2.daemon.is_paused());
+    let q_err = env2
+        .daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        )
+        .unwrap_err();
+    assert_eq!(q_err.http_status_and_code().0, 503);
+    reset_sigusr1_kill_switch();
+}
+
+#[test]
+fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
+    // 1. WAL rollback -> recovered-party mode keeps swap active and steppable (`M2-P1-04`)
+    let env = setup_env(50, true);
+    let (body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    let init = env
+        .daemon
+        .handle_swap_init(&body, env.clock.now_utc(), env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let taker_poks = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms)
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token.clone(),
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: taker_poks.spend_pok_hex,
+                    view_pok_hex: taker_poks.view_pok_hex,
+                },
+            },
+            env.clock.now_utc(),
+        )
+        .unwrap();
+    let (wal_path, _) = env.daemon.swap_wal_paths(&init.swap_id_hex).unwrap();
+    let wal_backup = std::fs::read(&wal_path).unwrap();
+    let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
+    env.rpc.state.lock().unwrap().accounts.insert(
+        terms.addresses(&env.esc_id).state,
+        (
+            env.esc_id,
+            encode_escrow_full_raw(
+                &terms,
+                &env.esc_id,
+                df,
+                Status::Open,
+                0,
+                START_TS,
+                0,
+                [0u8; 32],
+            ),
+        ),
+    );
+    let _ = env
+        .daemon
+        .step_active_swap(
+            &init.swap_id_hex,
+            env.wallet.clone(),
+            Some(env.wallet.clone()),
+            env.clock.now_utc(),
+        )
+        .unwrap();
+    // Roll back WAL to older backup while .head has newer tip
+    std::fs::write(&wal_path, &wal_backup).unwrap();
+    let err = env
+        .daemon
+        .resume_swap_from_wal(
+            init.swap_id_hex.clone(),
+            SwapDirection::SolToZph,
+            LAMPORTS_PER_SOL,
+            "taker-1".into(),
+            CommonT0Profile::MakerBobForSolTaker,
+        )
+        .unwrap_err();
+    assert!(matches!(err, MakerError::WalRollback { .. }));
+    assert!(
+        env.daemon.is_swap_recovered(&init.swap_id_hex),
+        "WAL rollback must recover swap into recovered-party mode in active set"
+    );
+    // Recovered swap continues stepping cleanly!
+    let _step_rec = env
+        .daemon
+        .step_active_swap(
+            &init.swap_id_hex,
+            env.wallet.clone(),
+            Some(env.wallet.clone()),
+            env.clock.now_utc(),
+        )
+        .unwrap();
+
+    // 2. NEW-1 operator confirm_user resolves NeedsUser halt (`M2-P1-03`)
+    let env_u = setup_env(50, true);
+    let (body_u, _) = build_solved_init_body(
+        &env_u,
+        "zph_to_sol",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    let init_u = env_u
+        .daemon
+        .handle_swap_init(
+            &body_u,
+            env_u.clock.now_utc(),
+            env_u.clock.target_tip(),
+            None,
+        )
+        .unwrap();
+    let terms_u = SwapTerms::from_bytes(&hex::decode(&init_u.terms_hex).unwrap()).unwrap();
+    let ffi_u = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms_u);
+    let poks_u = env_u
+        .taker_client
+        .prove_swap_keys(CommonRole::Bob, ffi_u)
+        .unwrap();
+    env_u
+        .daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init_u.swap_id_hex.clone(),
+                session_token: init_u.session_token,
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: poks_u.spend_pok_hex,
+                    view_pok_hex: poks_u.view_pok_hex,
+                },
+            },
+            env_u.clock.now_utc(),
+        )
+        .unwrap();
+    let t_near_t2 = terms_u.t2 - 1_500;
+    env_u.clock.advance_utc_only(t_near_t2 - START_TS);
+    let df_u = parnote_sdk_core::escrow::deployer_fee(terms_u.payout_amount, 50).unwrap();
+    env_u.rpc.state.lock().unwrap().accounts.insert(
+        terms_u.addresses(&env_u.esc_id).state,
+        (
+            env_u.esc_id,
+            encode_escrow_full_raw(
+                &terms_u,
+                &env_u.esc_id,
+                df_u,
+                Status::Ready,
+                1,
+                START_TS,
+                t_near_t2 - 200,
+                [0u8; 32],
+            ),
+        ),
+    );
+    let step_u = env_u
+        .daemon
+        .step_active_swap(
+            &init_u.swap_id_hex,
+            env_u.wallet.clone(),
+            Some(env_u.wallet.clone()),
+            env_u.clock.now_utc(),
+        )
+        .unwrap();
+    assert!(matches!(step_u.action, CommonSwapAction::NeedsUser { .. }));
+    // Operator calls confirm_swap_user -> resolves NeedsUser!
+    env_u
+        .daemon
+        .confirm_swap_user(
+            &init_u.swap_id_hex,
+            CommonUserConfirmation::RefundFromReadyWithoutFullTimer,
+        )
+        .unwrap();
+
+    // 3. Fatal WAL/fsync failure during step() engages kill switch + emits FsyncFailure (`M2-P1-04`)
+    struct FailingHeadStore {
+        fail_writes: AtomicBool,
+        store: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+    impl HostWalHeadStore for FailingHeadStore {
+        fn read_head(&self, swap_id_hex: String) -> CommonResult<Option<Vec<u8>>> {
+            Ok(self.store.lock().unwrap().get(&swap_id_hex).cloned())
+        }
+        fn write_head(&self, swap_id_hex: String, bytes: Vec<u8>) -> CommonResult<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(CommonError::Wal {
+                    message: "simulated EIO fsync error".into(),
+                });
+            }
+            self.store.lock().unwrap().insert(swap_id_hex, bytes);
+            Ok(())
+        }
+        fn delete_head(&self, swap_id_hex: String) -> CommonResult<()> {
+            self.store.lock().unwrap().remove(&swap_id_hex);
+            Ok(())
+        }
+    }
+    let fhs = Arc::new(FailingHeadStore {
+        fail_writes: AtomicBool::new(false),
+        store: Mutex::new(BTreeMap::new()),
+    });
+    let tmp_f = tempfile::tempdir().unwrap();
+    let base_env = setup_env(50, true);
+    let mut cfg_f = MakerConfig::dev_default(
+        tmp_f.path().join("fd"),
+        tmp_f.path().join("fh"),
+        base_env.esc_id.to_base58(),
+        50,
+    );
+    cfg_f.pow_bits = 4;
+    let d_f = Arc::new(
+        MakerDaemon::new(
+            cfg_f,
+            &base_env.maker_root,
+            Arc::clone(&base_env.maker_client),
+            "MAKER_ZPH".into(),
+            base_env.maker_client.wallet_public_solana_address(),
+            Some(fhs.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    d_f.update_reference_feed(5_000_000_000, START_TS).unwrap();
+    d_f.update_inventory(50 * LAMPORTS_PER_SOL, 10_000_000_000_000_000);
+    let q = d_f
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        )
+        .unwrap();
+    let offer = base_env
+        .taker_client
+        .new_swap_offer(CommonRole::Alice)
+        .unwrap();
+    let mut b_f = json!({
+        "quote_id": q.quote_id,
+        "signed_quote": q.signed_quote,
+        "direction": "sol_to_zph",
+        "asset": "zephyr:ZPH",
+        "payout_amount": q.payout_amount,
+        "target_amount": q.target_amount,
+        "opening": "open_swap_public",
+        "taker_auth_pubkey": base_env.taker_client.wallet_swap_auth_address(CommonRole::Alice, 0),
+        "taker_offer": {
+            "spend_pub_hex": offer.spend_pub_hex,
+            "view_pub_hex": offer.view_pub_hex,
+            "salt_hex": offer.salt_hex,
+        },
+        "zeph_height_hint": base_env.clock.target_tip(),
+        "include_oracle_memo": true,
+        "pow": { "nonce_hex": q.pow_challenge.nonce_hex }
+    });
+    let rhash: [u8; 32] = Sha256::digest(to_jcs_string(&b_f).unwrap().as_bytes()).into();
+    let mk = base_env.maker_root.maker_key().verifying_key().to_bytes();
+    let nonce: [u8; 16] = hex::decode(&q.pow_challenge.nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    b_f["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+        &mk,
+        &nonce,
+        &rhash,
+        q.pow_challenge.pow_bits
+    )));
+    let init_f = d_f
+        .handle_swap_init(&b_f, START_TS, base_env.clock.target_tip(), None)
+        .unwrap();
+    let terms_f = SwapTerms::from_bytes(&hex::decode(&init_f.terms_hex).unwrap()).unwrap();
+    let poks_f = base_env
+        .taker_client
+        .prove_swap_keys(
+            CommonRole::Alice,
+            parnote_ffi_common::types::CommonSwapTerms::from_core(&terms_f),
+        )
+        .unwrap();
+    d_f.handle_swap_confirm(
+        SwapConfirmRequest {
+            swap_id_hex: init_f.swap_id_hex.clone(),
+            session_token: init_f.session_token,
+            taker_poks: SwapPoksWire {
+                spend_pok_hex: poks_f.spend_pok_hex,
+                view_pok_hex: poks_f.view_pok_hex,
+            },
+        },
+        START_TS,
+    )
+    .unwrap();
+    let df_f = parnote_sdk_core::escrow::deployer_fee(terms_f.payout_amount, 50).unwrap();
+    base_env.rpc.state.lock().unwrap().accounts.insert(
+        terms_f.addresses(&base_env.esc_id).state,
+        (
+            base_env.esc_id,
+            encode_escrow_full_raw(
+                &terms_f,
+                &base_env.esc_id,
+                df_f,
+                Status::Open,
+                0,
+                START_TS,
+                0,
+                [0u8; 32],
+            ),
+        ),
+    );
+    // Inject fsync/WAL write failure on step!
+    fhs.fail_writes.store(true, Ordering::SeqCst);
+    assert!(
+        d_f.step_active_swap(
+            &init_f.swap_id_hex,
+            base_env.wallet.clone(),
+            Some(base_env.wallet.clone()),
+            START_TS,
+        )
+        .is_err()
+    );
+    assert!(
+        d_f.is_paused(),
+        "fatal WAL/fsync failure during step() MUST engage kill switch immediately"
+    );
+    assert!(
+        d_f.alerts()
+            .iter()
+            .any(|a| matches!(a, OperatorAlert::FsyncFailure { .. })),
+        "expected CRITICAL FsyncFailure alert"
+    );
+}
+
+#[test]
+fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
+    // 1. Completing > max_open_swaps (12) swaps removes Done swaps cleanly so #13..#15 succeed!
+    let env = setup_env(50, true);
+    let mut last_alice_settled_swap = None;
+    for i in 0u32..14 {
+        let now = env.clock.now_utc();
+        env.daemon
+            .update_reference_feed(5_000_000_000, now)
+            .unwrap();
+        let (body, _) = build_solved_init_body(
+            &env,
+            "zph_to_sol",
+            200_000_000, // 0.2 SOL (20 confs < 60, small enough to stay under 15 SOL exposure)
+            Some("open_swap_public"),
+            true,
+            i,
+        );
+        let init = env
+            .daemon
+            .handle_swap_init(&body, now, env.clock.target_tip(), None)
+            .unwrap();
+        let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+        let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+        let poks = env
+            .taker_client
+            .prove_swap_keys(CommonRole::Bob, ffi_terms)
+            .unwrap();
+        env.daemon
+            .handle_swap_confirm(
+                SwapConfirmRequest {
+                    swap_id_hex: init.swap_id_hex.clone(),
+                    session_token: init.session_token,
+                    taker_poks: SwapPoksWire {
+                        spend_pok_hex: poks.spend_pok_hex,
+                        view_pok_hex: poks.view_pok_hex,
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        // Put state directly into Settled 216-byte layout (Cancelled + vault_settled=0x02) so step hits Done!
+        let addrs = terms.addresses(&env.esc_id);
+        let mut settled_raw = vec![0u8; 216];
+        settled_raw[0] = 2; // kind = Settled
+        settled_raw[1] = 3; // version = 3
+        settled_raw[2] = Status::Cancelled as u8;
+        settled_raw[3] = 0x02; // vault_settled
+        settled_raw[4] = addrs.state_bump;
+        settled_raw[5] = addrs.vault_bump;
+        settled_raw[8..16].copy_from_slice(&(now + 10).to_le_bytes());
+        settled_raw[16..24].copy_from_slice(&terms.zeph_height_hint.to_le_bytes());
+        settled_raw[24..56].copy_from_slice(terms.alice_refund_auth.as_bytes());
+        settled_raw[56..88].copy_from_slice(terms.bob_claim_auth.as_bytes());
+        settled_raw[168..184].copy_from_slice(&terms.asset_chain_tag.0);
+        env.rpc
+            .state
+            .lock()
+            .unwrap()
+            .accounts
+            .insert(addrs.state, (env.esc_id, settled_raw));
+        let step = env
+            .daemon
+            .step_active_swap(
+                &init.swap_id_hex,
+                env.wallet.clone(),
+                Some(env.wallet.clone()),
+                now,
+            )
+            .unwrap();
+        assert!(matches!(step.action, CommonSwapAction::Done { .. }));
+        assert_eq!(
+            env.daemon.active_count(),
+            0,
+            "Done swap {i} must be removed from active map immediately"
+        );
+        last_alice_settled_swap = Some(init.swap_id_hex);
+        env.clock.advance(5);
+    }
+    assert!(last_alice_settled_swap.is_some());
+
+    // 2. Due Alice 30-day retention close executes and calls mark_closed!
+    let t_after_30d = env.clock.now_utc() + 2_592_100;
+    let due_before = env.daemon.due_retention_closes(t_after_30d);
+    assert!(!due_before.is_empty());
+    let close_results = env
+        .daemon
+        .execute_due_retention_closes(t_after_30d, Some([0x55; 32]));
+    assert!(close_results.iter().all(|r| r.is_ok()));
+    assert!(
+        env.daemon.due_retention_closes(t_after_30d).is_empty(),
+        "due retention closes must be marked closed after execution"
+    );
+
+    // 3. Aggregate sub-60-conf reorg exposure cap across pending + active ZphToSol swaps (`M2-P1-06`)
+    let env2 = setup_env(50, true);
+    env2.daemon
+        .update_inventory(100 * LAMPORTS_PER_SOL, 10_000_000_000_000_000);
+    // Exposure cap = 15 SOL, max_locked_sol = 10 SOL. Submit two 4.5 SOL pending ZphToSol swaps (= 9 SOL < 10 SOL)
+    // and check a third 2 SOL swap hits capacity!
+    let mut cfg_cap = MakerConfig::dev_default(
+        env2._tmp.path().join("cap-d"),
+        env2._tmp.path().join("cap-h"),
+        env2.esc_id.to_base58(),
+        50,
+    );
+    cfg_cap.pow_bits = 4;
+    cfg_cap.exposure_cap_lamports = 6 * LAMPORTS_PER_SOL;
+    cfg_cap.max_locked_sol_lamports = 10 * LAMPORTS_PER_SOL;
+    let d_cap = MakerDaemon::new(
+        cfg_cap,
+        &env2.maker_root,
+        Arc::clone(&env2.maker_client),
+        "MAKER_ZPH".into(),
+        env2.maker_client.wallet_public_solana_address(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    d_cap
+        .update_reference_feed(5_000_000_000, START_TS)
+        .unwrap();
+    d_cap.update_inventory(100 * LAMPORTS_PER_SOL, 10_000_000_000_000_000);
+
+    let make_init = |payout: u64, kidx: u32| {
+        let q = d_cap
+            .handle_quote("zph_to_sol", "zephyr:ZPH", Some(payout), None, START_TS)
+            .unwrap();
+        let offer = env2.taker_client.new_swap_offer(CommonRole::Bob).unwrap();
+        let mut b = json!({
+            "quote_id": q.quote_id,
+            "signed_quote": q.signed_quote,
+            "direction": "zph_to_sol",
+            "asset": "zephyr:ZPH",
+            "payout_amount": q.payout_amount,
+            "target_amount": q.target_amount,
+            "opening": "open_swap_public",
+            "taker_auth_pubkey": env2.taker_client.wallet_swap_auth_address(CommonRole::Bob, kidx),
+            "taker_offer": {
+                "spend_pub_hex": offer.spend_pub_hex,
+                "view_pub_hex": offer.view_pub_hex,
+                "salt_hex": offer.salt_hex,
+            },
+            "zeph_height_hint": env2.clock.target_tip(),
+            "include_oracle_memo": true,
+            "pow": { "nonce_hex": q.pow_challenge.nonce_hex }
+        });
+        let rh: [u8; 32] = Sha256::digest(to_jcs_string(&b).unwrap().as_bytes()).into();
+        let mk = env2.maker_root.maker_key().verifying_key().to_bytes();
+        let nonce: [u8; 16] = hex::decode(&q.pow_challenge.nonce_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        b["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+            &mk,
+            &nonce,
+            &rh,
+            q.pow_challenge.pow_bits
+        )));
+        b
+    };
+    let b1 = make_init(4 * LAMPORTS_PER_SOL, 0); // 4 SOL at 30 confs (< 60)
+    d_cap
+        .handle_swap_init(&b1, START_TS, env2.clock.target_tip(), None)
+        .unwrap();
+    let b2 = make_init(3 * LAMPORTS_PER_SOL, 1); // +3 SOL = 7 SOL > 6 SOL sub-60-conf cap!
+    let cap_err = d_cap
+        .handle_swap_init(&b2, START_TS, env2.clock.target_tip(), None)
+        .unwrap_err();
+    assert_eq!(cap_err.http_status_and_code().0, 503);
+    assert_eq!(cap_err.http_status_and_code().1, "CAPACITY_EXHAUSTED");
+}
+
+#[test]
+fn r1_m2_p1_07_one_sided_quote_rejection_and_feed_sanity() {
+    let env = setup_env(50, true);
+    // Feed sanity: reject mid == 0 and > 10% single-sample jump (`M2-P2-09`)
+    assert!(env.daemon.update_reference_feed(0, START_TS + 1).is_err());
+    assert!(
+        env.daemon
+            .update_reference_feed(6_500_000_000, START_TS + 2)
+            .is_err(),
+        "30% single-sample jump must be rejected"
+    );
+
+    // One-sided quote protection (`M2-P1-07`):
+    // Without signed_quote, submitting an adverse price (10 bps worse for maker on sol_to_zph) MUST fail!
+    let (mut bad_body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    let orig_target: u64 = bad_body["target_amount"].as_str().unwrap().parse().unwrap();
+    let adverse_target = orig_target + (orig_target * 15) / 10_000; // +15 bps more ZPH from maker!
+    bad_body.as_object_mut().unwrap().remove("signed_quote");
+    bad_body["target_amount"] = json!(adverse_target.to_string());
+    // Re-solve PoW for modified body
+    bad_body["pow"]
+        .as_object_mut()
+        .unwrap()
+        .remove("solution_hex");
+    let rh: [u8; 32] = Sha256::digest(to_jcs_string(&bad_body).unwrap().as_bytes()).into();
+    let mk = env.maker_root.maker_key().verifying_key().to_bytes();
+    let nonce: [u8; 16] = hex::decode(bad_body["pow"]["nonce_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    bad_body["pow"]["solution_hex"] = json!(hex::encode(solve_pow(&mk, &nonce, &rh, 4)));
+
+    let err = env
+        .daemon
+        .handle_swap_init(&bad_body, START_TS, env.clock.target_tip(), None)
+        .unwrap_err();
+    assert_eq!(err.http_status_and_code().0, 503);
+    assert_eq!(err.http_status_and_code().1, "PRICE_STALE");
+
+    // Unknown opening string MUST be rejected 400 (`M2-P2-12`)
+    let (mut bad_op, _) = build_solved_init_body(
+        &env,
+        "zph_to_sol",
+        LAMPORTS_PER_SOL,
+        Some("bogus_opening"),
+        true,
+        1,
+    );
+    let _ = &mut bad_op;
+    let op_err = env
+        .daemon
+        .handle_swap_init(&bad_op, START_TS, env.clock.target_tip(), None)
+        .unwrap_err();
+    assert_eq!(op_err.http_status_and_code().0, 400);
+}
+
+#[test]
+fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announcement_seq() {
+    let env = setup_env(50, true);
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let base = server.base_url();
+
+    // 1. Persisted announcement_seq stays constant on repeated GET /announcement (`M2-P2-06`)
+    let a1: Value = ureq::get(&format!("{base}/announcement"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let a2: Value = ureq::get(&format!("{base}/announcement"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(a1["sequence"], a2["sequence"]);
+    assert_eq!(a1["announcement_hex"], a2["announcement_hex"]);
+
+    // 2. Oversized headers (> 8 KiB) MUST be rejected with 431 (`M2-P1-10`)
+    let mut raw_stream = TcpStream::connect(server.addr).unwrap();
+    let big_hdr = format!(
+        "GET /announcement HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n",
+        "A".repeat(9 * 1024)
+    );
+    let _ = raw_stream.write_all(big_hdr.as_bytes());
+    let mut raw_buf = [0u8; 512];
+    let n = raw_stream.read(&mut raw_buf).unwrap();
+    let raw_resp = String::from_utf8_lossy(&raw_buf[..n]);
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 431"),
+        "expected 431 for >8KiB headers, got: {raw_resp}"
+    );
+
+    // 3. Stateless HMAC PoW: honest quote survives 10,000 GET /quote floods (`M2-P2-04`)
+    let (honest_body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    for _ in 0..10_000 {
+        let _ = env.daemon.handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        );
+    }
+    let init: Value = ureq::post(&format!("{base}/swap/init"))
+        .send_json(honest_body)
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let swap_id_hex = init["swap_id_hex"].as_str().unwrap().to_string();
+    let session_token = init["session_token"].as_str().unwrap().to_string();
+
+    // Confirm swap over HTTP
+    let terms =
+        SwapTerms::from_bytes(&hex::decode(init["terms_hex"].as_str().unwrap()).unwrap()).unwrap();
+    let taker_poks = env
+        .taker_client
+        .prove_swap_keys(
+            CommonRole::Alice,
+            parnote_ffi_common::types::CommonSwapTerms::from_core(&terms),
+        )
+        .unwrap();
+    let conf_resp: Value = ureq::post(&format!("{base}/swap/confirm"))
+        .send_json(json!({
+            "swap_id_hex": swap_id_hex,
+            "session_token": session_token,
+            "taker_poks": {
+                "spend_pok_hex": taker_poks.spend_pok_hex,
+                "view_pok_hex": taker_poks.view_pok_hex,
+            }
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(conf_resp["status"], json!("active"));
+
+    // 4. POST /swap/cosign routed on HTTP: rejects forged auth sig (401), verifies real auth sig
+    let addrs = terms.addresses(&env.esc_id);
+    let cancel_ix = eix::cancel_mutual(
+        &EscrowDeployment::new(env.esc_id, 50, Pubkey([0x33; 32])).unwrap(),
+        &terms,
+        &addrs,
+    );
+    let msg = Message::compile_v0(
+        &address(&env.taker_root.solana_main_account()),
+        &with_budget_explicit_price(&[cancel_ix], 35_000, 100),
+        &[],
+        [0u8; 32],
+    )
+    .unwrap();
+    let msg_bytes = msg.serialize();
+    let bad_cosign = ureq::post(&format!("{base}/swap/cosign")).send_json(json!({
+        "swap_id_hex": swap_id_hex,
+        "session_token": session_token,
+        "kind": "cancel_mutual",
+        "message_hex": hex::encode(&msg_bytes),
+        "max_fee_lamports": 100_000u64,
+        "conflicting_self_spend_confirmations": 20u64,
+        "counterparty_auth_sig_hex": "00".repeat(64),
+    }));
+    assert!(matches!(bad_cosign, Err(ureq::Error::Status(401, _))));
+
+    // Real counterparty auth signature passes auth gate (and reaches SDK cancel rules)
+    let swap_id_arr: [u8; 32] = hex::decode(&swap_id_hex).unwrap().try_into().unwrap();
+    let auth_pre = cosign_auth_preimage(&swap_id_arr, &msg_bytes);
+    let alice_auth_sk = env.taker_root.alice_refund_auth(0);
+    let auth_sig = alice_auth_sk.sign(&auth_pre).to_bytes();
+    let cosign_res = ureq::post(&format!("{base}/swap/cosign")).send_json(json!({
+        "swap_id_hex": swap_id_hex,
+        "session_token": session_token,
+        "kind": "cancel_mutual",
+        "message_hex": hex::encode(&msg_bytes),
+        "max_fee_lamports": 100_000u64,
+        "conflicting_self_spend_confirmations": 20u64,
+        "counterparty_auth_sig_hex": hex::encode(auth_sig),
+    }));
+    // Auth passed (NOT 401/404; returns 200 or 400 from SDK state check because swap not Open on chain yet)
+    assert!(!matches!(
+        cosign_res,
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(404, _))
+    ));
+
+    // 5. POST /swap/sponsor routed on HTTP: valid PoW + session_token -> fails closed 503 SPONSOR_UNAVAILABLE
+    let q_sp = env
+        .daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        )
+        .unwrap();
+    let mut sp_body = json!({
+        "swap_id_hex": swap_id_hex,
+        "session_token": session_token,
+        "create_swap_wire_hex": "00",
+        "fund_swap_wire_hex": "00",
+        "pow": { "nonce_hex": q_sp.pow_challenge.nonce_hex }
+    });
+    let sp_rh: [u8; 32] = Sha256::digest(to_jcs_string(&sp_body).unwrap().as_bytes()).into();
+    let mk = env.maker_root.maker_key().verifying_key().to_bytes();
+    let sp_nonce: [u8; 16] = hex::decode(&q_sp.pow_challenge.nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    sp_body["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+        &mk,
+        &sp_nonce,
+        &sp_rh,
+        q_sp.pow_challenge.pow_bits
+    )));
+    let sp_res = ureq::post(&format!("{base}/swap/sponsor")).send_json(sp_body);
+    match sp_res {
+        Err(ureq::Error::Status(503, resp)) => {
+            let body: Value = resp.into_json().unwrap();
+            assert_eq!(body["error"]["code"], json!("SPONSOR_UNAVAILABLE"));
+            assert!(body["error"]["correlation_id"].is_string());
+        }
+        other => panic!("expected 503 SPONSOR_UNAVAILABLE from POST /swap/sponsor, got {other:?}"),
+    }
+
+    server.stop();
 }

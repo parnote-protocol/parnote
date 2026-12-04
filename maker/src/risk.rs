@@ -4,20 +4,32 @@
 //! `MK-10`, `MK-11`, `MK-14`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use parnote_sdk_core::consts::LAMPORTS_PER_SOL;
+use parnote_sdk_core::{consts::LAMPORTS_PER_SOL, escrow::deployer_fee};
 
 use crate::{
     config::{MEMPOOL_WATCHDOG_S, MakerConfig},
     error::{HttpErrorCode, MakerError, OperatorAlert, Result},
     pricing::SwapDirection,
 };
+
+/// Conservative default EscrowState rent buffer included in `sol_required` (`~0.004 SOL`).
+pub const DEFAULT_STATE_RENT_BUFFER_LAMPORTS: u64 = 4_000_000;
+
+/// Process-wide async-signal-safe `SIGUSR1` kill-switch latch polled directly
+/// by [`RiskController::is_kill_switched`] (`M2-P1-01`).
+pub static GLOBAL_SIGUSR1_KILL_SWITCH: AtomicBool = AtomicBool::new(false);
+
+/// Resets `GLOBAL_SIGUSR1_KILL_SWITCH` (primarily for isolated test harnesses).
+pub fn reset_sigusr1_kill_switch() {
+    GLOBAL_SIGUSR1_KILL_SWITCH.store(false, Ordering::SeqCst);
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct InventorySnapshot {
@@ -79,12 +91,26 @@ impl RiskController {
     }
 
     pub fn is_kill_switched(&self) -> bool {
-        self.kill_switch.load(Ordering::SeqCst)
+        self.kill_switch.load(Ordering::SeqCst) || GLOBAL_SIGUSR1_KILL_SWITCH.load(Ordering::SeqCst)
+    }
+
+    /// Deduplicates identical alerts before recording (`M2-P2-11`).
+    pub fn push_alert(&mut self, alert: OperatorAlert) {
+        if !self.alerts.contains(&alert) {
+            if self.alerts.len() >= 1_024 {
+                self.alerts.remove(0);
+            }
+            self.alerts.push(alert);
+        }
+    }
+
+    pub fn drain_alerts(&mut self) -> Vec<OperatorAlert> {
+        std::mem::take(&mut self.alerts)
     }
 
     pub fn engage_kill_switch(&mut self, reason: impl Into<String>) {
         self.kill_switch.store(true, Ordering::SeqCst);
-        self.alerts.push(OperatorAlert::KillSwitchEngaged {
+        self.push_alert(OperatorAlert::KillSwitchEngaged {
             reason: reason.into(),
         });
     }
@@ -95,7 +121,7 @@ impl RiskController {
 
     pub fn record_dual_daemon_divergence(&mut self, reason: impl Into<String>) {
         self.dual_daemon_diverged = true;
-        self.alerts.push(OperatorAlert::DualDaemonDivergence {
+        self.push_alert(OperatorAlert::DualDaemonDivergence {
             reason: reason.into(),
         });
     }
@@ -122,9 +148,16 @@ impl RiskController {
         (open_swaps as u64).saturating_mul(per_swap)
     }
 
-    /// Checks whether a new quote/init is allowed under kill-switch, pause,
-    /// inventory floors, reorg exposure cap, direction caps, fee-reserve
-    /// invariant, and per-identity cooldowns.
+    /// Checks whether the live SOL balance currently satisfies the fee-reserve
+    /// invariant for `open_swaps` (used continuously during background ticks).
+    pub fn live_fee_reserve_healthy(&self, cfg: &MakerConfig, inv: &InventorySnapshot) -> bool {
+        let needed = self.required_fee_reserve_lamports(cfg, inv.open_swaps);
+        inv.sol_available_lamports >= needed
+    }
+
+    /// Checks whether a new quote/init/confirm is allowed under kill-switch,
+    /// pause, inventory floors, reorg exposure cap, direction caps, fee-reserve
+    /// invariant (including `deployer_fee + state_rent`), and per-identity cooldowns.
     ///
     /// NOTE: Open-swap `claim`/`refund`/`settle`/`sweep` NEVER call this gate
     /// and continue operating even when kill-switched or paused.
@@ -178,9 +211,15 @@ impl RiskController {
         }
 
         // Aggregate sub-60-conf reorg exposure cap (<= 15 SOL default)
+        let conf_for_swap = cfg.confirmations_for(payout_lamports);
+        let added_reorg = if direction == SwapDirection::ZphToSol && conf_for_swap < 60 {
+            payout_lamports
+        } else {
+            0
+        };
         let new_reorg_exp = inv
             .sub_60_conf_exposure_lamports
-            .saturating_add(payout_lamports);
+            .saturating_add(added_reorg);
         if new_reorg_exp > cfg.exposure_cap_lamports {
             return Err(MakerError::http(
                 HttpErrorCode::CapacityExhausted,
@@ -191,11 +230,15 @@ impl RiskController {
             ));
         }
 
-        // SOL fee-reserve invariant for open_swaps + 1
+        // SOL fee-reserve invariant for open_swaps + 1 (including deployer_fee + state_rent!)
         let needed_reserve =
             self.required_fee_reserve_lamports(cfg, inv.open_swaps.saturating_add(1));
+        let df = deployer_fee(payout_lamports, cfg.deployer_fee_bps).unwrap_or(0);
         let sol_required = match direction {
-            SwapDirection::ZphToSol => payout_lamports.saturating_add(cfg.claim_stipend_lamports),
+            SwapDirection::ZphToSol => payout_lamports
+                .saturating_add(df)
+                .saturating_add(cfg.claim_stipend_lamports)
+                .saturating_add(DEFAULT_STATE_RENT_BUFFER_LAMPORTS),
             SwapDirection::SolToZph => 0,
         };
         let post_sol = inv.sol_available_lamports.saturating_sub(sol_required);
@@ -305,9 +348,9 @@ impl RiskController {
         }
     }
 
-    /// Charges `strikes_to_add` griefing strikes (1 for abandoned, 2 for item 9
-    /// 15-minute mempool stall) and applies escalating cooldown (`60s * 2^strikes`,
-    /// capped at `3600s`).
+    /// Charges `strikes_to_add` griefing strikes (1 for abandoned / `NeverOpened`,
+    /// 2 for item 9 15-minute mempool stall) and applies escalating cooldown
+    /// (`60s * 2^strikes`, capped at `3600s`).
     pub fn charge_griefing(&mut self, identity: &str, strikes_to_add: u32, now_utc: i64) {
         let g = self.griefing.entry(identity.to_string()).or_default();
         g.strikes = g.strikes.saturating_add(strikes_to_add);
@@ -375,7 +418,7 @@ impl RiskController {
         if elapsed >= MEMPOOL_WATCHDOG_S && !entry.alerted {
             entry.alerted = true;
             let id_owned = entry.identity.clone();
-            self.alerts.push(OperatorAlert::MempoolStall {
+            self.push_alert(OperatorAlert::MempoolStall {
                 swap_id_hex: swap_id_hex.to_string(),
                 elapsed_s: elapsed,
                 double_spend_seen,
@@ -386,8 +429,17 @@ impl RiskController {
         entry.alerted
     }
 
-    /// Total SOL currently held in mempool-stalled swaps (remains counted in
-    /// `max_locked_sol` until `t_ready_deadline + refund`).
+    /// Total SOL currently held in mempool-stalled swaps NOT already counted in
+    /// `counted_swap_ids` (prevents double-counting active swaps while keeping
+    /// unrefunded stalled locks counted).
+    pub fn mempool_watched_locked_sol_excluding(&self, counted_swap_ids: &BTreeSet<String>) -> u64 {
+        self.mempool_watch
+            .iter()
+            .filter(|(k, _)| !counted_swap_ids.contains(*k))
+            .fold(0u64, |acc, (_, t)| acc.saturating_add(t.payout_lamports))
+    }
+
+    /// Total SOL currently held in mempool-stalled swaps.
     pub fn mempool_watched_locked_sol(&self) -> u64 {
         self.mempool_watch
             .values()

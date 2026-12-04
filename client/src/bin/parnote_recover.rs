@@ -5,18 +5,41 @@
 //! Connects strictly to user-supplied Solana RPC (`>= 2` distinct operators)
 //! and target-chain daemon endpoints, read-only by default.
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{fs, path::PathBuf, process::ExitCode};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum, error::ErrorKind};
 use parnote_cli::{
     hygiene::{
         SecretSource, WalletDirLock, harden_process, reject_forbidden_cli_args,
         reject_forbidden_env_vars, stdin_is_tty,
     },
     output::{CliError, CliExitCode, CliResult, FundMoveGuards, ok_json_envelope},
-    recover::{RecoveryConfig, default_gap_limit, recovery_report_json, run_seed_only_recovery},
+    recover::{
+        RecoveryCluster, RecoveryConfig, default_gap_limit, recovery_report_json,
+        run_seed_only_recovery,
+    },
 };
+use parnote_ffi_common::types::CommonDevnetPinsConfig;
+use serde::Deserialize;
 use serde_json::Value;
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum ClusterArg {
+    Devnet,
+    Mainnet,
+}
+
+#[derive(Deserialize)]
+struct DevnetPinsFile {
+    pool_program_id: String,
+    pool_elf_len: u32,
+    pool_elf_sha256_hex: String,
+    escrow_program_id: String,
+    escrow_elf_len: u32,
+    escrow_elf_sha256_hex: String,
+    deployer_fee_bps: u16,
+    deployer_fee_recipient: String,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -29,7 +52,15 @@ struct RecoverCli {
     #[arg(long)]
     json: bool,
 
-    /// Optional wallet directory locked with advisory flock(LOCK_EX|LOCK_NB).
+    /// Target Solana cluster (`devnet` requires --devnet-pins; `mainnet` fails closed until Phase 5 pins).
+    #[arg(long, value_enum, default_value_t = ClusterArg::Devnet)]
+    cluster: ClusterArg,
+
+    /// Path to JSON file containing devnet program IDs, ELF lengths, SHA-256 digests, and fee pins.
+    #[arg(long)]
+    devnet_pins: Option<PathBuf>,
+
+    /// Optional wallet directory locked with advisory flock(LOCK_EX|LOCK_NB) and mode 0700.
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
 
@@ -45,13 +76,17 @@ struct RecoverCli {
     #[arg(long)]
     secret_stdin: bool,
 
-    /// User-supplied Solana RPC URLs (must specify at least 2 distinct-host operators).
+    /// User-supplied Solana RPC URLs (must specify at least 2 distinct registrable-host operators).
     #[arg(long = "rpc", required = true)]
     rpc_urls: Vec<String>,
 
-    /// User-supplied target-chain daemon / wallet-rpc URL.
+    /// User-supplied target-chain daemon URL.
     #[arg(long)]
     target_daemon: String,
+
+    /// Optional user-supplied target-chain wallet-rpc URL (defaults to --target-daemon).
+    #[arg(long)]
+    target_wallet_rpc: Option<String>,
 
     /// Target-chain sweep destination address.
     #[arg(long)]
@@ -65,7 +100,7 @@ struct RecoverCli {
     #[arg(long, default_value_t = default_gap_limit())]
     gap_limit: u32,
 
-    /// Allow private/loopback HTTP RPC URLs (devnet/local testing only).
+    /// Allow loopback/RFC 1918/.onion HTTP RPC URLs (devnet/local testing only).
     #[arg(long)]
     allow_private_urls: bool,
 
@@ -88,10 +123,21 @@ struct RecoverCli {
     expected_deployer_fee_bps: Option<u16>,
 }
 
+enum RecoverOutcome {
+    Output(Value, bool),
+    PrintedExitOk,
+}
+
 fn main() -> ExitCode {
-    let want_json = std::env::args().any(|a| a == "--json");
+    // C-03: Harden process as the VERY FIRST statement of main()!
+    if let Err(err) = harden_process() {
+        eprintln!("error: {err}");
+        return err.exit_code.to_exit_code();
+    }
+    let want_json = std::env::args_os().any(|a| a == "--json");
     match run() {
-        Ok((payload, json_mode)) => {
+        Ok(RecoverOutcome::PrintedExitOk) => CliExitCode::Ok.to_exit_code(),
+        Ok(RecoverOutcome::Output(payload, json_mode)) => {
             if json_mode {
                 println!(
                     "{}",
@@ -121,33 +167,74 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> CliResult<(Value, bool)> {
-    let _hardening = harden_process()?;
+fn load_devnet_pins_file(path: &PathBuf) -> CliResult<CommonDevnetPinsConfig> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliError::usage(
+            "DEVNET_PINS_READ_ERROR",
+            format!("failed reading --devnet-pins {}: {e}", path.display()),
+        )
+    })?;
+    let parsed: DevnetPinsFile = serde_json::from_str(&raw).map_err(|e| {
+        CliError::usage(
+            "DEVNET_PINS_PARSE_ERROR",
+            format!("failed parsing --devnet-pins {}: {e}", path.display()),
+        )
+    })?;
+    Ok(CommonDevnetPinsConfig {
+        pool_program_id: parsed.pool_program_id,
+        pool_elf_len: parsed.pool_elf_len,
+        pool_elf_sha256_hex: parsed.pool_elf_sha256_hex,
+        escrow_program_id: parsed.escrow_program_id,
+        escrow_elf_len: parsed.escrow_elf_len,
+        escrow_elf_sha256_hex: parsed.escrow_elf_sha256_hex,
+        deployer_fee_bps: parsed.deployer_fee_bps,
+        deployer_fee_recipient: parsed.deployer_fee_recipient,
+    })
+}
+
+fn run() -> CliResult<RecoverOutcome> {
     reject_forbidden_cli_args(std::env::args_os())?;
     reject_forbidden_env_vars(std::env::vars_os())?;
 
-    let cli =
-        RecoverCli::try_parse().map_err(|e| CliError::usage("CLI_PARSE_ERROR", e.to_string()))?;
+    let cli = match RecoverCli::try_parse() {
+        Ok(c) => c,
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
+            let _ = e.print();
+            return Ok(RecoverOutcome::PrintedExitOk);
+        }
+        Err(e) => return Err(CliError::usage("CLI_PARSE_ERROR", e.to_string())),
+    };
 
     let _lock = match &cli.wallet_dir {
         Some(dir) => Some(WalletDirLock::acquire(dir)?),
         None => None,
     };
 
+    let devnet_pins = cli
+        .devnet_pins
+        .as_ref()
+        .map(load_devnet_pins_file)
+        .transpose()?;
+
     let source = SecretSource::from_flags(cli.secret_file, cli.secret_fd, cli.secret_stdin)?;
     let wallet_secret =
         source.read_secret("Enter Parnote 24-word mnemonic or 64-byte root hex: ")?;
 
     let cfg = RecoveryConfig {
+        cluster: match cli.cluster {
+            ClusterArg::Devnet => RecoveryCluster::Devnet,
+            ClusterArg::Mainnet => RecoveryCluster::Mainnet,
+        },
         rpc_urls: cli.rpc_urls,
         target_daemon_url: cli.target_daemon,
+        target_wallet_rpc_url: cli.target_wallet_rpc,
         target_destination: cli.target_destination,
         settle_destination: cli.settle_destination,
         gap_limit: cli.gap_limit,
         execute_settle: cli.execute_settle,
         execute_sweep: cli.execute_sweep,
         allow_private_urls: cli.allow_private_urls,
-        devnet_pins: None,
+        devnet_pins,
         guards: FundMoveGuards {
             yes: cli.yes,
             max_amount: cli.max_amount,
@@ -157,5 +244,8 @@ fn run() -> CliResult<(Value, bool)> {
     };
 
     let report = run_seed_only_recovery(&cfg, &wallet_secret, None, None, stdin_is_tty())?;
-    Ok((recovery_report_json(&report), cli.json))
+    Ok(RecoverOutcome::Output(
+        recovery_report_json(&report),
+        cli.json,
+    ))
 }

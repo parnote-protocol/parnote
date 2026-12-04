@@ -2,7 +2,11 @@
 //! Stable `--json` output envelope, explicit exit codes, and safety-guard
 //! validation for `parnote-cli` and `parnote-recover`.
 
-use std::process::ExitCode;
+use std::{
+    fs::OpenOptions,
+    io::{self, BufRead, BufReader, Write},
+    process::ExitCode,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,17 +130,68 @@ pub struct FundMoveActual {
 }
 
 impl FundMoveGuards {
-    /// Enforces Prompt 3.3 non-interactive safety policy:
+    /// Enforces Prompt 3.3 safety policy (`C-06`):
     /// - If `!yes` and `!stdin_is_tty`: returns exit code `5` (confirmation required).
+    /// - If `!yes` and `stdin_is_tty`: prints full transaction parameters to `stderr`
+    ///   and requires explicit `"yes"` confirmation from `/dev/tty` (or `stdin`),
+    ///   NEVER silently returning `Ok(())`.
     /// - If `yes`: requires ALL THREE guards (`--max-amount`, `--expected-escrow-program`,
     ///   `--expected-deployer-fee-bps`), returning exit code `2` if any is missing.
-    /// - Any mismatch against actual values returns exit code `3` (safety veto).
+    /// - Any mismatch against verified actual values returns exit code `3` (safety veto).
     pub fn enforce(&self, actual: &FundMoveActual, stdin_is_tty: bool) -> CliResult<()> {
+        if !self.yes && stdin_is_tty {
+            if let Ok(tty) = OpenOptions::new().read(true).open("/dev/tty") {
+                let mut reader = BufReader::new(tty);
+                return self.enforce_with_reader(actual, true, Some(&mut reader));
+            }
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            return self.enforce_with_reader(actual, true, Some(&mut reader));
+        }
+        let mut empty: &[u8] = &[];
+        self.enforce_with_reader(actual, stdin_is_tty, Some(&mut empty))
+    }
+
+    /// Testable core of [`Self::enforce`] accepting an injected confirmation reader
+    /// when `stdin_is_tty == true` and `!yes`.
+    pub fn enforce_with_reader<R: BufRead>(
+        &self,
+        actual: &FundMoveActual,
+        stdin_is_tty: bool,
+        prompt_reader: Option<&mut R>,
+    ) -> CliResult<()> {
         if !self.yes {
             if !stdin_is_tty {
                 return Err(CliError::confirmation_required(
                     "CONFIRMATION_REQUIRED",
                     "fund-moving command requires interactive confirmation or --yes with --max-amount, --expected-escrow-program, and --expected-deployer-fee-bps",
+                ));
+            }
+            let mut stderr = io::stderr();
+            let _ = writeln!(
+                stderr,
+                "Confirm fund-moving transaction:\n  total_outflow_lamports: {}\n  escrow_program: {}\n  deployer_fee_bps: {}",
+                actual.amount_lamports, actual.escrow_program, actual.deployer_fee_bps
+            );
+            let _ = write!(stderr, "Type 'yes' to confirm and proceed: ");
+            let _ = stderr.flush();
+            let Some(reader) = prompt_reader else {
+                return Err(CliError::confirmation_required(
+                    "CONFIRMATION_REQUIRED",
+                    "interactive confirmation reader unavailable",
+                ));
+            };
+            let mut line = String::new();
+            reader.read_line(&mut line).map_err(|e| {
+                CliError::confirmation_required(
+                    "CONFIRMATION_READ_FAILED",
+                    format!("failed reading interactive confirmation: {e}"),
+                )
+            })?;
+            if line.trim() != "yes" {
+                return Err(CliError::confirmation_required(
+                    "CONFIRMATION_DECLINED",
+                    "user declined interactive confirmation (must type exact 'yes')",
                 ));
             }
             return Ok(());

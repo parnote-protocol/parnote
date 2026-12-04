@@ -4,8 +4,9 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -19,13 +20,19 @@ pub struct RetentionEntry {
     pub swap_id_hex: String,
     pub state_pda: String,
     pub maker_is_alice: bool,
+    #[serde(default)]
+    pub key_index: u32,
+    #[serde(default)]
+    pub alice_refund_auth: String,
+    #[serde(default)]
+    pub bob_claim_auth: String,
     pub settled_at_utc: i64,
     pub close_eligible_at_utc: i64,
     pub closed: bool,
 }
 
-/// Durable schedule persisted atomically (write temp + `fsync` + rename) in
-/// `<dir>/retention_schedule.json`.
+/// Durable schedule persisted atomically (write temp + `fsync` + rename +
+/// parent-dir `fsync`) in `<dir>/retention_schedule.json`.
 #[derive(Debug)]
 pub struct RetentionSchedule {
     path: PathBuf,
@@ -34,7 +41,9 @@ pub struct RetentionSchedule {
 
 impl RetentionSchedule {
     pub fn open(dir: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)
+        let mut db = fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(dir)
             .map_err(|e| MakerError::Io(format!("create retention dir {}: {e}", dir.display())))?;
         let path = dir.join("retention_schedule.json");
         let entries = if path.exists() {
@@ -57,6 +66,8 @@ impl RetentionSchedule {
                 .create(true)
                 .write(true)
                 .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)
                 .map_err(|e| MakerError::Io(format!("open temp retention file: {e}")))?;
             f.write_all(&bytes)
@@ -66,11 +77,51 @@ impl RetentionSchedule {
         }
         fs::rename(&tmp, &self.path)
             .map_err(|e| MakerError::Io(format!("rename retention file: {e}")))?;
+        if let Some(parent) = self.path.parent() {
+            let dir_f = File::open(parent)
+                .map_err(|e| MakerError::Io(format!("open retention parent dir: {e}")))?;
+            dir_f
+                .sync_all()
+                .map_err(|e| MakerError::Io(format!("fsync retention parent dir: {e}")))?;
+        }
         Ok(())
     }
 
     /// Schedules a settled swap for post-retention `close_settled_state`
-    /// (`settled_at + 2_592_000 s` = 30 days).
+    /// (`settled_at + 2_592_000 s` = 30 days) with full close coordinates.
+    /// Refuses overwriting an already recorded entry (`M2-P2-10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_settled_full(
+        &mut self,
+        swap_id_hex: String,
+        state_pda: String,
+        maker_is_alice: bool,
+        key_index: u32,
+        alice_refund_auth: String,
+        bob_claim_auth: String,
+        settled_at_utc: i64,
+    ) -> Result<bool> {
+        if self.entries.contains_key(&swap_id_hex) {
+            return Ok(false);
+        }
+        let entry = RetentionEntry {
+            swap_id_hex: swap_id_hex.clone(),
+            state_pda,
+            maker_is_alice,
+            key_index,
+            alice_refund_auth,
+            bob_claim_auth,
+            settled_at_utc,
+            close_eligible_at_utc: settled_at_utc.saturating_add(RETENTION),
+            closed: false,
+        };
+        self.entries.insert(swap_id_hex, entry);
+        self.persist_atomic()?;
+        Ok(true)
+    }
+
+    /// Schedules a settled swap for post-retention `close_settled_state`
+    /// (`settled_at + 2_592_000 s` = 30 days). Refuses overwriting existing entries.
     pub fn record_settled(
         &mut self,
         swap_id_hex: String,
@@ -78,16 +129,16 @@ impl RetentionSchedule {
         maker_is_alice: bool,
         settled_at_utc: i64,
     ) -> Result<()> {
-        let entry = RetentionEntry {
-            swap_id_hex: swap_id_hex.clone(),
+        let _ = self.record_settled_full(
+            swap_id_hex,
             state_pda,
             maker_is_alice,
+            0,
+            String::new(),
+            String::new(),
             settled_at_utc,
-            close_eligible_at_utc: settled_at_utc.saturating_add(RETENTION),
-            closed: false,
-        };
-        self.entries.insert(swap_id_hex, entry);
-        self.persist_atomic()
+        )?;
+        Ok(())
     }
 
     /// Returns all unclosed swaps where Alice can auto-close unilaterally at
@@ -110,6 +161,14 @@ impl RetentionSchedule {
 
     pub fn get(&self, swap_id_hex: &str) -> Option<&RetentionEntry> {
         self.entries.get(swap_id_hex)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn path(&self) -> &Path {

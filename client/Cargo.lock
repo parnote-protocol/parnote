@@ -1129,6 +1129,7 @@ version = "3.0.0"
 dependencies = [
  "bs58",
  "clap",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "libc",

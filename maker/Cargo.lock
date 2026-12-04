@@ -1033,10 +1033,17 @@ dependencies = [
 name = "parnote-maker"
 version = "3.0.0"
 dependencies = [
+ "ark-bn254",
+ "ark-ff",
+ "ark-groth16",
+ "ark-relations",
+ "ark-serialize",
+ "base64",
  "bs58",
  "curve25519-dalek",
  "ed25519-dalek",
  "hex",
+ "hmac",
  "libc",
  "parnote-ffi-common",
  "parnote-sdk-core",

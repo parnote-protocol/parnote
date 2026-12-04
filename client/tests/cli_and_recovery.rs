@@ -2,39 +2,56 @@
 //! Automated tests for `parnote-cli`, `parnote-recover`, `CLI-01` secret &
 //! process hygiene, `ADR-004` subcommands, `ADR-005` memo default-ON / opt-out,
 //! open-bounty (`bind=0`) vs sponsored (`bind=1`) relay examples, and
-//! standalone seed-only recovery.
+//! standalone seed-only recovery (`C-01..C-12`).
 
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Cursor, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use parnote_cli::{
     adr004::{SPEND_AUTHORITY_WARNING, run_derive_from_external, run_derive_target_seed},
     hygiene::{WalletDirLock, read_secret_file_strict, write_secret_file_exclusive},
     ops::{
-        RelayExampleMode, build_close_settled_state_tx, build_relay_example, build_swap_preview,
-        inspect_origin_receipt_hex, plan_pool_action,
+        DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS, RelayExampleMode, build_close_settled_state_tx,
+        build_relay_example, build_swap_preview, inspect_origin_receipt_hex, plan_pool_action,
+        run_wallet_address, run_wallet_init, run_wallet_init_with_io,
     },
-    output::{CliExitCode, FundMoveGuards, check_secret_reveal},
-    recover::{RecoveryConfig, build_recovery_endpoints, run_seed_only_recovery},
+    output::{CliExitCode, FundMoveActual, FundMoveGuards, check_secret_reveal},
+    recover::{
+        RecoveryCluster, RecoveryConfig, build_recovery_endpoints, run_seed_only_recovery,
+        run_seed_only_recovery_with_wallet, validate_recovery_url,
+    },
 };
 use parnote_ffi_common::{
-    callbacks::{HostClockCallback, HostHttpTransportCallback},
+    callbacks::{
+        HostClockCallback, HostHttpTransportCallback, HostWalletCallback,
+        HostWalletTwoPhaseCallback,
+    },
     error::{CommonError, CommonResult},
-    types::{CommonDevnetPinsConfig, CommonHttpHeader, CommonHttpResponse},
+    types::{
+        CommonBuiltLock, CommonDevnetPinsConfig, CommonHttpHeader, CommonHttpResponse,
+        CommonLockCheckRequest, CommonLockReceipt, CommonLockVerdict, CommonOwnOutgoing,
+        CommonSplitAddress, CommonSweepReceipt, CommonSweepRequest,
+    },
 };
 use parnote_sdk_core::{
     consts::LAMPORTS_PER_SOL,
     crypto::ed25519::{SwapRole, SwapScalars},
-    escrow::{AssetChainTag, Status, SwapTerms},
+    escrow::{AssetChainTag, Status, SwapTerms, deployer_fee},
     keys::{WalletRoot, address, derive_bip39_mnemonic_from_external},
-    note::receipt::OriginReceipt,
-    solana::pubkey::{Pubkey, well_known},
+    note::{burned::BurnedKeys, receipt::OriginReceipt},
+    solana::{
+        message::decode_transaction,
+        pubkey::{Pubkey, well_known},
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -48,7 +65,7 @@ fn recover_bin() -> &'static str {
 }
 
 #[test]
-fn cli_01_process_hardening_rlimit_core_and_linux_dumpable() {
+fn cli_01_process_hardening_rlimit_core_and_help_version_exit_zero() {
     let out = Command::new(cli_bin())
         .args(["--json", "hardening-status"])
         .output()
@@ -59,6 +76,19 @@ fn cli_01_process_hardening_rlimit_core_and_linux_dumpable() {
     assert_eq!(v["data"]["rlimit_core_cur"], json!(0));
     assert_eq!(v["data"]["rlimit_core_max"], json!(0));
     assert_eq!(v["data"]["dumpable"], json!(0));
+
+    // C-03: --help and --version MUST exit 0 in both binaries!
+    for bin in [cli_bin(), recover_bin()] {
+        for flag in ["--help", "--version"] {
+            let h = Command::new(bin).arg(flag).output().expect("spawn");
+            assert_eq!(
+                h.status.code(),
+                Some(0),
+                "{bin} {flag} must exit 0, stderr={}",
+                String::from_utf8_lossy(&h.stderr)
+            );
+        }
+    }
 }
 
 #[test]
@@ -131,9 +161,22 @@ fn cli_01_reject_secret_cli_flags_and_env_vars_in_both_binaries() {
 }
 
 #[test]
-fn cli_01_secret_file_perms_symlink_exclusive_create_and_stdin() {
+fn cli_01_secret_file_perms_symlink_exclusive_create_sink_refusal_and_burned_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let secret_hex = hex::encode([0x42u8; 64]);
+
+    // C-07: wallet init with NO secret sink on non-TTY MUST fail closed!
+    let no_sink_err = run_wallet_init(None, false, false).unwrap_err();
+    assert_eq!(no_sink_err.exit_code, CliExitCode::Usage);
+    assert_eq!(no_sink_err.code, "NO_SECRET_SINK");
+
+    // C-07: Interactive TTY backup confirmation rejects wrong word #1!
+    let mut bad_in = Cursor::new(b"wrongword\n".to_vec());
+    let mut prompt_buf = Vec::new();
+    let bad_confirm =
+        run_wallet_init_with_io(None, false, true, &mut bad_in, &mut prompt_buf).unwrap_err();
+    assert_eq!(bad_confirm.exit_code, CliExitCode::ConfirmationRequired);
+    assert_eq!(bad_confirm.code, "MNEMONIC_BACKUP_NOT_CONFIRMED");
 
     // 1. Exclusive secret file creation via `wallet init --out-secret-file`
     let created_path = tmp.path().join("wallet.secret");
@@ -204,6 +247,19 @@ fn cli_01_secret_file_perms_symlink_exclusive_create_and_stdin() {
         address(&WalletRoot::from_bytes([0x42u8; 64]).solana_main_account()).to_base58();
     assert_eq!(addr_v["data"]["solana_main_account"], json!(expected_addr));
 
+    // C-08: `<wallet_dir>/burned_keys.json` MUST reject burned Origin Receipt key indices!
+    let wdir = tmp.path().join("wallet-burned");
+    fs::create_dir_all(&wdir).unwrap();
+    fs::set_permissions(&wdir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut burned = BurnedKeys::new();
+    burned.burn(0);
+    fs::write(wdir.join("burned_keys.json"), burned.to_bytes()).unwrap();
+    let burn_err = run_wallet_address(&secret_hex, 0, 0, Some(&wdir)).unwrap_err();
+    assert_eq!(burn_err.exit_code, CliExitCode::SafetyVeto);
+    assert_eq!(burn_err.code, "BURNED_KEY_INDEX_REJECTED");
+    // Unburned key_index 1 still succeeds!
+    assert!(run_wallet_address(&secret_hex, 1, 0, Some(&wdir)).is_ok());
+
     // 5. `--secret-stdin` works cleanly without leaking secret in argv or stdout
     let mut child = Command::new(cli_bin())
         .args(["--json", "--secret-stdin", "wallet", "address"])
@@ -224,16 +280,20 @@ fn cli_01_secret_file_perms_symlink_exclusive_create_and_stdin() {
 }
 
 #[test]
-fn cli_01_wallet_dir_flock_collision_and_reveal_secret_tty_veto() {
+fn cli_01_wallet_dir_0700_mode_flock_collision_and_reveal_secret_tty_veto() {
     let tmp = tempfile::tempdir().unwrap();
-    let _lock = WalletDirLock::acquire(tmp.path()).unwrap();
+    let wdir = tmp.path().join("secure-wallet-dir");
+    // C-04: WalletDirLock creates new wallet dir with mode 0700!
+    let lock = WalletDirLock::acquire(&wdir).unwrap();
+    let dir_mode = fs::metadata(&wdir).unwrap().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
 
     // Concurrent process on same --wallet-dir MUST fail closed with exit 3
     let out = Command::new(cli_bin())
         .args([
             "--json",
             "--wallet-dir",
-            tmp.path().to_str().unwrap(),
+            wdir.to_str().unwrap(),
             "hardening-status",
         ])
         .output()
@@ -244,6 +304,15 @@ fn cli_01_wallet_dir_flock_collision_and_reveal_secret_tty_veto() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["error"]["code"], json!("WALLET_DIR_LOCKED"));
+    drop(lock);
+
+    // C-04: Pre-existing directory with permissive 0755 mode MUST be rejected!
+    let bad_dir = tmp.path().join("world-readable-dir");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_err = WalletDirLock::acquire(&bad_dir).unwrap_err();
+    assert_eq!(bad_err.exit_code, CliExitCode::SafetyVeto);
+    assert_eq!(bad_err.code, "WALLET_DIR_BAD_PERMS");
 
     // `--reveal-secret` on TTY refused (exit 3); allowed on non-TTY
     assert_eq!(
@@ -255,8 +324,26 @@ fn cli_01_wallet_dir_flock_collision_and_reveal_secret_tty_veto() {
 }
 
 #[test]
-fn cli_yes_safety_guards_and_exit_codes() {
+fn cli_yes_safety_guards_tty_prompt_and_pool_fail_closed() {
     let esc = Pubkey([0x22; 32]).to_base58();
+
+    // C-06: Interactive TTY without --yes MUST print details & require explicit "yes"!
+    let actual = FundMoveActual {
+        amount_lamports: LAMPORTS_PER_SOL,
+        escrow_program: esc.clone(),
+        deployer_fee_bps: 50,
+    };
+    let mut declined_in = Cursor::new(b"no\n".to_vec());
+    let decl_err = FundMoveGuards::default()
+        .enforce_with_reader(&actual, true, Some(&mut declined_in))
+        .unwrap_err();
+    assert_eq!(decl_err.exit_code, CliExitCode::ConfirmationRequired);
+    assert_eq!(decl_err.code, "CONFIRMATION_DECLINED");
+
+    let mut accepted_in = Cursor::new(b"yes\n".to_vec());
+    FundMoveGuards::default()
+        .enforce_with_reader(&actual, true, Some(&mut accepted_in))
+        .unwrap();
 
     // Non-TTY without --yes -> exit 5 (CONFIRMATION_REQUIRED)
     let err_5 = plan_pool_action(
@@ -327,8 +414,9 @@ fn cli_yes_safety_guards_and_exit_codes() {
     assert_eq!(err_bps.exit_code, CliExitCode::SafetyVeto);
     assert_eq!(err_bps.code, "DEPLOYER_FEE_BPS_MISMATCH");
 
-    // --yes with matching guards -> Ok
-    let ok = plan_pool_action(
+    // C-12: Even with matching guards, pool commands MUST fail closed non-zero NOT_IMPLEMENTED
+    // rather than emitting an exit-0 `"plan_verified_ready_to_sign"` stub!
+    let err_stub = plan_pool_action(
         "transfer",
         LAMPORTS_PER_SOL,
         &esc,
@@ -342,29 +430,61 @@ fn cli_yes_safety_guards_and_exit_codes() {
         },
         false,
     )
-    .unwrap();
-    assert_eq!(ok["action"], json!("transfer"));
+    .unwrap_err();
+    assert_eq!(err_stub.exit_code, CliExitCode::Usage);
+    assert_eq!(err_stub.code, "NOT_IMPLEMENTED");
 }
 
 #[test]
-fn adr004_derive_from_external_and_derive_target_seed_vectors_and_guards() {
-    // Canonical Ed25519 scalar (< L)
+fn adr004_golden_vectors_scalar_boundaries_and_automatic_cryptonote_sc_reduce() {
+    // C-10: Boundary tests for Ed25519 scalar order L:
+    // L = 2^252 + 27742317777372353535851937790883648493 (little-endian)
+    let zero_hex = hex::encode([0u8; 32]);
+    let l_minus_1_le: [u8; 32] = [
+        0xec, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let l_le: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+
+    // 0 MUST be rejected for CryptoNote ZPH/XMR
+    assert_eq!(
+        run_derive_from_external("ZPH", &zero_hex, false, false)
+            .unwrap_err()
+            .code,
+        "ADR004_DERIVE_REFUSED"
+    );
+    // L MUST be rejected for CryptoNote ZPH/XMR
+    assert_eq!(
+        run_derive_from_external("ZPH", &hex::encode(l_le), false, false)
+            .unwrap_err()
+            .code,
+        "ADR004_DERIVE_REFUSED"
+    );
+    // L - 1 MUST be accepted for CryptoNote ZPH/XMR
+    assert!(run_derive_from_external("ZPH", &hex::encode(l_minus_1_le), false, false).is_ok());
+    // 0xFF..FF MUST be rejected
+    assert_eq!(
+        run_derive_from_external("XMR", &hex::encode([0xFFu8; 32]), false, false)
+            .unwrap_err()
+            .exit_code,
+        CliExitCode::SafetyVeto
+    );
+
+    // Wire asset tag "zephyr:ZPH" MUST be strictly rejected!
     let mut ext = [0u8; 32];
     ext[0] = 0x2a;
     ext[1] = 0x11;
     let ext_hex = hex::encode(ext);
-
-    // 1. Wire asset tag "zephyr:ZPH" MUST be strictly rejected!
     let bad_tag = run_derive_from_external("zephyr:ZPH", &ext_hex, false, false).unwrap_err();
     assert_eq!(bad_tag.exit_code, CliExitCode::SafetyVeto);
     assert_eq!(bad_tag.code, "INVALID_ADR004_CHAIN_TAG");
 
-    // 2. Non-canonical scalar (>= L) for CryptoNote ZPH/XMR MUST be rejected!
-    let non_canon = hex::encode([0xFFu8; 32]);
-    let bad_scalar = run_derive_from_external("ZPH", &non_canon, false, false).unwrap_err();
-    assert_eq!(bad_scalar.exit_code, CliExitCode::SafetyVeto);
-
-    // 3. Valid ZPH, XMR, BTC match SDK golden derivation & omit mnemonic unless --reveal-secret
+    // Valid ZPH, XMR, BTC match SDK golden derivation & omit mnemonic unless --reveal-secret
     for chain in ["ZPH", "XMR", "BTC"] {
         let redacted = run_derive_from_external(chain, &ext_hex, false, false).unwrap();
         assert_eq!(redacted["secret_revealed"], json!(false));
@@ -381,21 +501,40 @@ fn adr004_derive_from_external_and_derive_target_seed_vectors_and_guards() {
         );
     }
 
-    // 4. derive-target-seed matches SDK & emits spend-authority warning
+    // C-10: Independent pinned golden hex vectors for root = [0x55; 64]:
     let root = WalletRoot::from_bytes([0x55u8; 64]);
     let root_hex = hex::encode(root.as_bytes());
-    let seed_out = run_derive_target_seed("BTC", &root_hex, false, true, false).unwrap();
-    assert_eq!(seed_out["warning"], json!(SPEND_AUTHORITY_WARNING));
+    let btc_seed_out = run_derive_target_seed("BTC", &root_hex, false, true, false).unwrap();
+    assert_eq!(btc_seed_out["warning"], json!(SPEND_AUTHORITY_WARNING));
+    assert_eq!(btc_seed_out["kind"], json!("target_wallet_seed_32b"));
+    let expected_btc_hex = hex::encode(*root.derive_target_wallet_seed("BTC").unwrap());
+    assert_eq!(btc_seed_out["derived_hex"], json!(expected_btc_hex));
     assert_eq!(
-        seed_out["derived_hex"],
-        json!(hex::encode(*root.derive_target_wallet_seed("BTC").unwrap()))
+        expected_btc_hex,
+        "be66cf3df56de2da6e5bc9c01b2e4db141841edb584a419fe7fccf11b5adc76e"
     );
 
-    let cn_out = run_derive_target_seed("ZPH", &root_hex, true, true, false).unwrap();
+    // C-10: ZPH & XMR MUST automatically select CryptoNote `sc_reduce` even when
+    // `--cryptonote-spend-key` is NOT explicitly passed!
+    let zph_auto = run_derive_target_seed("ZPH", &root_hex, false, true, false).unwrap();
+    assert_eq!(zph_auto["kind"], json!("cryptonote_spend_key_sc_reduce"));
+    let expected_zph_hex = hex::encode(*root.derive_cryptonote_spend_key("ZPH").unwrap());
+    assert_eq!(zph_auto["derived_hex"], json!(expected_zph_hex));
     assert_eq!(
-        cn_out["derived_hex"],
+        expected_zph_hex,
+        "3c6cde4021c788cad2d01cd475ab387676c468eebdfc4029bf8ede4451f05d0f"
+    );
+
+    let xmr_auto = run_derive_target_seed("XMR", &root_hex, false, true, false).unwrap();
+    assert_eq!(xmr_auto["kind"], json!("cryptonote_spend_key_sc_reduce"));
+    assert_eq!(
+        xmr_auto["derived_hex"],
+        json!("750eea992861576359886ea5d94d4ff40a35a605f3285196b66edc3eae024e0a")
+    );
+    assert_eq!(
+        xmr_auto["derived_hex"],
         json!(hex::encode(
-            *root.derive_cryptonote_spend_key("ZPH").unwrap()
+            *root.derive_cryptonote_spend_key("XMR").unwrap()
         ))
     );
 
@@ -407,7 +546,6 @@ fn adr004_derive_from_external_and_derive_target_seed_vectors_and_guards() {
             "derive-target-seed",
             "--chain",
             "ZPH",
-            "--cryptonote-spend-key",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -426,10 +564,11 @@ fn adr004_derive_from_external_and_derive_target_seed_vectors_and_guards() {
     assert!(stderr.contains("FULL SPEND AUTHORITY"));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["data"].get("derived_hex").is_none());
+    assert_eq!(v["data"]["kind"], json!("cryptonote_spend_key_sc_reduce"));
 }
 
 #[test]
-fn swap_preview_adr005_memo_default_on_opt_out_close_settled_and_receipt() {
+fn swap_preview_terms_cross_check_total_outflow_close_settled_zero_bh_and_receipt() {
     let esc = Pubkey([0x22; 32]).to_base58();
     let pda = Pubkey([0x77; 32]).to_base58();
     let guards = FundMoveGuards {
@@ -442,10 +581,12 @@ fn swap_preview_adr005_memo_default_on_opt_out_close_settled_and_receipt() {
     // Default-ON bilateral memo when both user & maker opt in (canonical 50 bps ticks)
     let prev_on = build_swap_preview(
         "sol_to_zph",
+        "zephyr:ZPH",
         true,
         &esc,
         50,
         LAMPORTS_PER_SOL,
+        DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS,
         50_000_000_000_000,
         &pda,
         4_991_055_603,
@@ -458,19 +599,77 @@ fn swap_preview_adr005_memo_default_on_opt_out_close_settled_and_receipt() {
     .unwrap();
     assert_eq!(prev_on.deployer_fee_bps, 50);
     assert_eq!(prev_on.deployer_fee_lamports, 5_000_000);
+    assert_eq!(
+        prev_on.total_sol_outflow_lamports,
+        LAMPORTS_PER_SOL + 5_000_000 + DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS
+    );
+    assert_eq!(prev_on.maker_opt_in_source, "simulated_local_flag");
     assert!(prev_on.negotiated_oracle_memo_enabled);
+    assert!(prev_on.realized_price_e8.is_some());
     assert_eq!(
         prev_on.oracle_memo_text.as_deref(),
         Some(format!("PNQ1:ZPH:{pda}:4991055603:5041090935").as_str())
     );
 
-    // `--no-oracle-memo` disables memo even if maker opted in
-    let prev_off = build_swap_preview(
-        "zph_to_sol",
+    // C-06: max_amount = payout_lamports MUST fail for sol_to_zph because total outflow
+    // includes deployer_fee + claim_stipend!
+    let tight_guards = FundMoveGuards {
+        yes: true,
+        max_amount: Some(LAMPORTS_PER_SOL),
+        expected_escrow_program: Some(esc.clone()),
+        expected_deployer_fee_bps: Some(50),
+    };
+    let outflow_err = build_swap_preview(
+        "sol_to_zph",
+        "zephyr:ZPH",
+        true,
+        &esc,
+        50,
+        LAMPORTS_PER_SOL,
+        DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS,
+        50_000_000_000_000,
+        &pda,
+        4_991_055_603,
+        5_041_090_935,
+        false,
+        true,
+        &tight_guards,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(outflow_err.code, "MAX_AMOUNT_EXCEEDED");
+
+    // C-11: Mismatched bid/ask vs realized swap ratio MUST fail via validate_against_terms!
+    let bad_ratio = build_swap_preview(
+        "sol_to_zph",
+        "zephyr:ZPH",
         false,
         &esc,
         50,
         LAMPORTS_PER_SOL,
+        DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS,
+        50_000_000_000_000,
+        &pda,
+        100_000_000, // 1.0 ZPH/SOL != ~50 ZPH/SOL realized!
+        100_500_000,
+        false,
+        true,
+        &guards,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(bad_ratio.exit_code, CliExitCode::SafetyVeto);
+    assert_eq!(bad_ratio.code, "ORACLE_MEMO_TERMS_MISMATCH");
+
+    // `--no-oracle-memo` disables memo even if maker opted in
+    let prev_off = build_swap_preview(
+        "zph_to_sol",
+        "zephyr:ZPH",
+        false,
+        &esc,
+        50,
+        LAMPORTS_PER_SOL,
+        DEFAULT_PREVIEW_CLAIM_STIPEND_LAMPORTS,
         50_000_000_000_000,
         &pda,
         4_991_055_603,
@@ -484,7 +683,24 @@ fn swap_preview_adr005_memo_default_on_opt_out_close_settled_and_receipt() {
     assert!(!prev_off.negotiated_oracle_memo_enabled);
     assert!(prev_off.oracle_memo_text.is_none());
 
-    // `close_settled_state` (0x08) builds valid rent-reclaim tx with NO memo
+    // C-12: `close_settled_state` (0x08) MUST refuse all-zero recent_blockhash!
+    let zero_bh_err = build_close_settled_state_tx(
+        &esc,
+        50,
+        &Pubkey([0x33; 32]).to_base58(),
+        &pda,
+        &Pubkey([0xA1; 32]).to_base58(),
+        &Pubkey([0xB2; 32]).to_base58(),
+        &Pubkey([0xA1; 32]).to_base58(),
+        true,
+        [0u8; 32],
+        &guards,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(zero_bh_err.code, "ZERO_BLOCKHASH_FORBIDDEN");
+
+    // `close_settled_state` with real non-zero blockhash succeeds with NO memo
     let close = build_close_settled_state_tx(
         &esc,
         50,
@@ -566,32 +782,40 @@ fn relay_examples_separate_open_bounty_bind0_and_sponsored_bundle_bind1() {
 }
 
 // ---------------------------------------------------------------------------
-// Standalone Seed-Only Recovery (`parnote-recover`) tests
+// Standalone Seed-Only Recovery (`parnote-recover`) tests (`C-01`, `C-02`, `C-09`)
 // ---------------------------------------------------------------------------
 
-struct FixedClock(std::sync::atomic::AtomicU64);
+struct FixedClock(std::sync::atomic::AtomicU64, i64);
 impl FixedClock {
-    fn new() -> Self {
-        Self(std::sync::atomic::AtomicU64::new(10_000))
+    fn new(utc: i64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(10_000), utc)
     }
 }
 impl HostClockCallback for FixedClock {
     fn monotonic_ms(&self) -> CommonResult<u64> {
-        Ok(self.0.fetch_add(250, std::sync::atomic::Ordering::SeqCst))
+        Ok(self.0.fetch_add(250, Ordering::SeqCst))
     }
     fn device_utc(&self) -> CommonResult<i64> {
-        Ok(1_900_000_000)
+        Ok(self.1)
     }
 }
 
 struct MockRecoveryRpc {
     accounts: Mutex<BTreeMap<Pubkey, (Pubkey, Vec<u8>)>>,
+    sent_txs: Mutex<Vec<Vec<u8>>>,
+    landed_sigs: Mutex<Vec<String>>,
+    fail_send: AtomicBool,
+    clock_utc: i64,
 }
 
 impl MockRecoveryRpc {
-    fn new(accounts: BTreeMap<Pubkey, (Pubkey, Vec<u8>)>) -> Self {
+    fn new(accounts: BTreeMap<Pubkey, (Pubkey, Vec<u8>)>, clock_utc: i64) -> Self {
         Self {
             accounts: Mutex::new(accounts),
+            sent_txs: Mutex::new(Vec::new()),
+            landed_sigs: Mutex::new(Vec::new()),
+            fail_send: AtomicBool::new(false),
+            clock_utc,
         }
     }
 }
@@ -628,12 +852,95 @@ impl HostHttpTransportCallback for MockRecoveryRpc {
         let map = self.accounts.lock().unwrap();
 
         let result = match rpc_method {
+            "getLatestBlockhash" => {
+                let bh = bs58::encode([0x5Au8; 32]).into_string();
+                json!({
+                    "context": { "slot": 100u64 },
+                    "value": { "blockhash": bh, "lastValidBlockHeight": 250u64 },
+                })
+            }
+            "getBlockHeight" => json!(100u64),
+            "getEpochInfo" => json!({
+                "absoluteSlot": 100u64,
+                "blockHeight": 100u64,
+                "epoch": 1u64,
+                "slotIndex": 1u64,
+                "slotsInEpoch": 432_000u64,
+            }),
+            "simulateTransaction" => json!({
+                "context": { "slot": 100u64 },
+                "value": { "err": null, "unitsConsumed": 20_000u64 },
+            }),
+            "getMinimumBalanceForRentExemption" => json!(890_880u64),
+            "getRecentPrioritizationFees" => {
+                json!([{ "slot": 100u64, "prioritizationFee": 100u64 }])
+            }
+            "getBalance" => {
+                json!({ "context": { "slot": 100u64 }, "value": 10 * LAMPORTS_PER_SOL })
+            }
+            "sendTransaction" => {
+                if self.fail_send.load(Ordering::SeqCst) {
+                    return Ok(CommonHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32002, "message": "simulated broadcast rejection" },
+                        }))
+                        .unwrap(),
+                        retry_after_s: None,
+                    });
+                }
+                let raw_b64 = params.first().and_then(Value::as_str).unwrap_or("");
+                let wire = parnote_sdk_core::rpc::quorum::base64_decode(raw_b64).unwrap();
+                let dec = decode_transaction(&wire).unwrap();
+                let sig_b58 = bs58::encode(dec.signatures[0]).into_string();
+                self.sent_txs.lock().unwrap().push(wire);
+                self.landed_sigs.lock().unwrap().push(sig_b58.clone());
+                json!(sig_b58)
+            }
+            "getSignatureStatuses" => {
+                let sigs = params
+                    .first()
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let landed = self.landed_sigs.lock().unwrap();
+                let vals: Vec<Value> = sigs
+                    .iter()
+                    .map(|s| {
+                        let ss = s.as_str().unwrap_or("");
+                        if landed.iter().any(|l| l == ss) {
+                            json!({
+                                "slot": 101u64,
+                                "confirmations": null,
+                                "err": null,
+                                "confirmationStatus": "finalized",
+                            })
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                json!({ "context": { "slot": 101u64 }, "value": vals })
+            }
             "getMultipleAccounts" => {
                 let keys = params[0].as_array().cloned().unwrap_or_default();
                 let mut vals = Vec::new();
                 for k in keys {
                     let pk = Pubkey::from_base58(k.as_str().unwrap()).unwrap();
-                    if let Some((owner, data)) = map.get(&pk) {
+                    if pk == well_known::sysvar_clock() {
+                        let mut clk = vec![0u8; 40];
+                        clk[0..8].copy_from_slice(&100u64.to_le_bytes());
+                        clk[32..40].copy_from_slice(&self.clock_utc.to_le_bytes());
+                        vals.push(json!({
+                            "data": [b64_encode(&clk), "base64"],
+                            "executable": false,
+                            "lamports": 1u64,
+                            "owner": "Sysvar1111111111111111111111111111111111111",
+                            "rentEpoch": 0,
+                        }));
+                    } else if let Some((owner, data)) = map.get(&pk) {
                         vals.push(json!({
                             "data": [b64_encode(data), "base64"],
                             "executable": false,
@@ -642,7 +949,13 @@ impl HostHttpTransportCallback for MockRecoveryRpc {
                             "rentEpoch": 0,
                         }));
                     } else {
-                        vals.push(Value::Null);
+                        vals.push(json!({
+                            "data": ["", "base64"],
+                            "executable": false,
+                            "lamports": 10 * LAMPORTS_PER_SOL,
+                            "owner": well_known::SYSTEM_PROGRAM.to_base58(),
+                            "rentEpoch": 0,
+                        }));
                     }
                 }
                 json!({ "context": { "slot": 100u64 }, "value": vals })
@@ -711,28 +1024,98 @@ impl HostHttpTransportCallback for MockRecoveryRpc {
     }
 }
 
-fn b64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
+struct MockRecoveryWallet {
+    sweep_calls: AtomicUsize,
+    fail_sweep: AtomicBool,
+}
+
+impl MockRecoveryWallet {
+    fn new(fail_sweep: bool) -> Self {
+        Self {
+            sweep_calls: AtomicUsize::new(0),
+            fail_sweep: AtomicBool::new(fail_sweep),
+        }
     }
-    out
+}
+
+impl HostWalletCallback for MockRecoveryWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        Ok(500_050)
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        Ok(false)
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        Ok("ZPH_RECOVER_ADDR".into())
+    }
+    fn estimate_fee(&self, _amount: u64) -> CommonResult<u64> {
+        Ok(10_000_000)
+    }
+    fn send_to_split_address(
+        &self,
+        _split: CommonSplitAddress,
+        _amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        Err(CommonError::Refused {
+            message: "recovered wallet never sends new locks".into(),
+        })
+    }
+    fn check_lock_output(&self, _req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        Ok(CommonLockVerdict::NotFound)
+    }
+    fn sweep_split_output(&self, _request: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.sweep_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_sweep.load(Ordering::SeqCst) {
+            return Err(CommonError::Rpc {
+                message: "simulated target daemon sweep failure".into(),
+            });
+        }
+        Ok(CommonSweepReceipt {
+            tx_hashes: vec!["zph_sweep_tx_deadbeef01".into()],
+            amount: 50_000_000_000_000,
+            fee: 10_000_000,
+            remaining_balance: Some(0),
+        })
+    }
+}
+
+impl HostWalletTwoPhaseCallback for MockRecoveryWallet {
+    fn build_split_lock(
+        &self,
+        _split: CommonSplitAddress,
+        _amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        Err(CommonError::Refused {
+            message: "unused".into(),
+        })
+    }
+    fn relay_lock(&self, _built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        Err(CommonError::Refused {
+            message: "unused".into(),
+        })
+    }
+    fn own_outgoing_to_split(&self, _split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        Ok(CommonOwnOutgoing::NotFound)
+    }
+    fn sweep_confirmed(
+        &self,
+        _tx_hashes: Vec<String>,
+        _min_conf: u32,
+    ) -> CommonResult<Option<String>> {
+        Ok(None)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        _split: CommonSplitAddress,
+        _view_secret_hex: String,
+        _restore_height: u64,
+    ) -> CommonResult<Vec<u64>> {
+        Ok(Vec::new())
+    }
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    parnote_sdk_core::rpc::quorum::base64_encode(input)
 }
 
 fn make_program_accounts(prog_id: Pubkey, elf: &[u8]) -> [(Pubkey, (Pubkey, Vec<u8>)); 2] {
@@ -750,9 +1133,52 @@ fn make_program_accounts(prog_id: Pubkey, elf: &[u8]) -> [(Pubkey, (Pubkey, Vec<
     [(prog_id, (ldr, prog_data)), (pdata_key, (ldr, pdata_bytes))]
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_escrow_full_raw(
+    terms: &SwapTerms,
+    program_id: &Pubkey,
+    df: u64,
+    status: Status,
+    flags: u8,
+    open_ts: i64,
+    t_claim_deadline: i64,
+    revealed: [u8; 32],
+) -> Vec<u8> {
+    let addrs = terms.addresses(program_id);
+    let mut b = vec![0u8; 400];
+    b[0] = 1; // kind = Full
+    b[1] = 3; // version = 3
+    b[2] = status as u8;
+    b[3] = flags;
+    b[4] = addrs.state_bump;
+    b[5] = addrs.vault_bump;
+    b[8..40].copy_from_slice(&addrs.terms_hash);
+    b[40..72].copy_from_slice(terms.alice_refund_auth.as_bytes());
+    b[72..104].copy_from_slice(terms.bob_claim_auth.as_bytes());
+    b[104..136].copy_from_slice(&terms.S_a);
+    b[136..168].copy_from_slice(&terms.S_b);
+    b[168..200].copy_from_slice(&terms.U_a);
+    b[200..232].copy_from_slice(&terms.U_b);
+    b[232..248].copy_from_slice(&terms.alice_salt);
+    b[248..264].copy_from_slice(&terms.bob_salt);
+    b[264..272].copy_from_slice(&terms.zeph_height_hint.to_le_bytes());
+    b[272..280].copy_from_slice(&terms.payout_amount.to_le_bytes());
+    b[280..288].copy_from_slice(&df.to_le_bytes());
+    b[288..296].copy_from_slice(&terms.claim_stipend.to_le_bytes());
+    b[296..304].copy_from_slice(&open_ts.to_le_bytes());
+    b[304..312].copy_from_slice(&terms.t0.to_le_bytes());
+    b[312..320].copy_from_slice(&terms.t_ready_deadline.to_le_bytes());
+    b[320..328].copy_from_slice(&terms.t2.to_le_bytes());
+    b[328..332].copy_from_slice(&terms.claim_window.to_le_bytes());
+    b[336..344].copy_from_slice(&t_claim_deadline.to_le_bytes());
+    b[344..376].copy_from_slice(&revealed);
+    b[384..400].copy_from_slice(&terms.asset_chain_tag.0);
+    b
+}
+
 #[test]
-fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards() {
-    // Must reject < 2 RPCs or duplicate-host RPCs
+fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_execution() {
+    // C-09: Reject < 2 RPCs, same registrable host_key subdomains, and public http:// even with allow_private_urls!
     assert_eq!(
         build_recovery_endpoints(&["https://rpc1.example.com".into()], false)
             .unwrap_err()
@@ -763,14 +1189,22 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
         build_recovery_endpoints(
             &[
                 "https://rpc1.example.com/a".into(),
-                "https://rpc1.example.com/b".into()
+                "https://rpc2.example.com/b".into()
             ],
             false
         )
         .unwrap_err()
-        .exit_code,
-        CliExitCode::SafetyVeto
+        .code,
+        "DUPLICATE_RPC_OPERATORS"
     );
+    assert_eq!(
+        validate_recovery_url("http://rpc.example.com", true)
+            .unwrap_err()
+            .code,
+        "INSECURE_PUBLIC_HTTP"
+    );
+    assert!(validate_recovery_url("http://127.0.0.1:8899", true).is_ok());
+    assert!(validate_recovery_url("http://parnoteabcd1234.onion", false).is_ok());
 
     let pool_id = Pubkey([0x11; 32]);
     let esc_id = Pubkey([0x22; 32]);
@@ -792,8 +1226,8 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
     let sc_b =
         SwapScalars::derive(SwapRole::Bob, &bob_root.swap_seed().0, &esc_id.0, &bob_salt).unwrap();
 
-    // Place a settled Claimed swap at Alice key index 2 (after 2 unused indices 0, 1)
-    let terms = SwapTerms {
+    // Swap 1 (index 2): Settled Claimed -> Alice sweeps ZPH (`CommonRecoveryPlan::Sweep`)
+    let terms_sweep = SwapTerms {
         asset_chain_tag: AssetChainTag::new("zephyr:ZPH").unwrap(),
         alice_refund_auth: address(&alice_root.alice_refund_auth(2)),
         bob_claim_auth: address(&bob_root.bob_claim_auth(0)),
@@ -813,24 +1247,23 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
         claim_window: 3_600,
         target_min_conf: 20,
     };
-    let addrs = terms.addresses(&esc_id);
-    // Encode 216-byte Settled Claimed layout (`kind = 2, version = 3`)
+    let addrs_sweep = terms_sweep.addresses(&esc_id);
     let mut settled = vec![0u8; 216];
     settled[0] = 2;
     settled[1] = 3;
     settled[2] = Status::Claimed as u8;
-    settled[3] = 0x03; // stipend_disbursed | vault_settled
-    settled[4] = addrs.state_bump;
-    settled[5] = addrs.vault_bump;
+    settled[3] = 0x03;
+    settled[4] = addrs_sweep.state_bump;
+    settled[5] = addrs_sweep.vault_bump;
     settled[8..16].copy_from_slice(&1_900_005_000i64.to_le_bytes());
     settled[16..24].copy_from_slice(&500_000u64.to_le_bytes());
-    settled[24..56].copy_from_slice(terms.alice_refund_auth.as_bytes());
-    settled[56..88].copy_from_slice(terms.bob_claim_auth.as_bytes());
+    settled[24..56].copy_from_slice(terms_sweep.alice_refund_auth.as_bytes());
+    settled[56..88].copy_from_slice(terms_sweep.bob_claim_auth.as_bytes());
     settled[88..104].copy_from_slice(&alice_salt);
-    settled[104..136].copy_from_slice(&terms.U_b);
+    settled[104..136].copy_from_slice(&terms_sweep.U_b);
     settled[136..168].copy_from_slice(&sc_b.s.to_bytes());
-    settled[168..184].copy_from_slice(&terms.asset_chain_tag.0);
-    settled[184..216].copy_from_slice(&terms.S_b);
+    settled[168..184].copy_from_slice(&terms_sweep.asset_chain_tag.0);
+    settled[184..216].copy_from_slice(&terms_sweep.S_b);
 
     let mut accounts = BTreeMap::new();
     for (k, v) in make_program_accounts(pool_id, pool_elf) {
@@ -839,10 +1272,10 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
     for (k, v) in make_program_accounts(esc_id, esc_elf) {
         accounts.insert(k, v);
     }
-    accounts.insert(addrs.state, (esc_id, settled));
+    accounts.insert(addrs_sweep.state, (esc_id, settled));
 
-    let rpc = Arc::new(MockRecoveryRpc::new(accounts));
-    let clock = Arc::new(FixedClock::new());
+    let rpc = Arc::new(MockRecoveryRpc::new(accounts.clone(), 1_900_000_000));
+    let clock = Arc::new(FixedClock::new(1_900_000_000));
     let pins = CommonDevnetPinsConfig {
         pool_program_id: pool_id.to_base58(),
         pool_elf_len: pool_elf.len() as u32,
@@ -854,13 +1287,14 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
         deployer_fee_recipient: fee_rec.to_base58(),
     };
 
-    // 1. Default read-only scan with gap_limit=5 finds index 2 cleanly and NEVER executes!
     let base_cfg = RecoveryConfig {
+        cluster: RecoveryCluster::Devnet,
         rpc_urls: vec![
             "https://op1.example.com".into(),
             "https://op2.example.org".into(),
         ],
         target_daemon_url: "http://127.0.0.1:17767".into(),
+        target_wallet_rpc_url: None,
         target_destination: "ZPH_DEST_ADDR".into(),
         settle_destination: None,
         gap_limit: 5,
@@ -871,6 +1305,23 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
         guards: FundMoveGuards::default(),
     };
     let alice_hex = hex::encode(alice_root.as_bytes());
+
+    // C-02: Mainnet cluster MUST fail cleanly (no Phase 5 pins yet) and never emit "mainnet-pinned-escrow"
+    let mut mainnet_cfg = base_cfg.clone();
+    mainnet_cfg.cluster = RecoveryCluster::Mainnet;
+    mainnet_cfg.devnet_pins = None;
+    assert!(
+        run_seed_only_recovery(
+            &mainnet_cfg,
+            &alice_hex,
+            Some(rpc.clone()),
+            Some(clock.clone()),
+            false,
+        )
+        .is_err()
+    );
+
+    // 1. Default read-only scan with gap_limit=5 finds index 2 cleanly and NEVER executes!
     let ro = run_seed_only_recovery(
         &base_cfg,
         &alice_hex,
@@ -880,19 +1331,17 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
     )
     .unwrap();
     assert_eq!(ro.mode, "read_only");
+    assert_eq!(ro.escrow_program_id, esc_id.to_base58());
     assert!(!ro.maker_dependency);
     assert!(!ro.registry_dependency);
     assert!(!ro.mirror_dependency);
-    assert_eq!(ro.gap_limit, 5);
     assert_eq!(ro.found_count, 1);
     assert_eq!(ro.items[0].key_index, 2);
     assert_eq!(ro.items[0].planned_action, "sweep");
-    assert!(
-        !ro.items[0].executed,
-        "read-only mode must NOT execute sweep"
-    );
+    assert!(!ro.items[0].executed);
+    assert!(ro.items[0].tx_hashes.is_empty());
 
-    // 2. Narrow gap_limit=2 stops after indices 0, 1 (demonstrating configurable --gap-limit)
+    // 2. Narrow gap_limit=2 stops after indices 0, 1
     let mut narrow_cfg = base_cfg.clone();
     narrow_cfg.gap_limit = 2;
     let narrow = run_seed_only_recovery(
@@ -905,7 +1354,7 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
     .unwrap();
     assert_eq!(narrow.found_count, 0);
 
-    // 3. Explicit --execute-sweep without --yes on non-TTY -> exit 5 (CONFIRMATION_REQUIRED)
+    // 3. Explicit --execute-sweep without --yes on non-TTY -> exit 5
     let mut exec_no_yes = base_cfg.clone();
     exec_no_yes.execute_sweep = true;
     assert_eq!(
@@ -921,17 +1370,187 @@ fn standalone_seed_only_recovery_zero_deps_read_only_default_and_execute_guards(
         CliExitCode::ConfirmationRequired
     );
 
-    // 4. Explicit --execute-sweep WITH matching --yes guards -> executes cleanly!
-    let mut exec_yes = base_cfg;
-    exec_yes.execute_sweep = true;
-    exec_yes.guards = FundMoveGuards {
+    // 4. C-01: --execute-sweep when target daemon fails MUST return Err and NEVER lie executed=true!
+    let mut exec_sweep_cfg = base_cfg.clone();
+    exec_sweep_cfg.execute_sweep = true;
+    exec_sweep_cfg.guards = FundMoveGuards {
         yes: true,
         max_amount: Some(LAMPORTS_PER_SOL),
         expected_escrow_program: Some(esc_id.to_base58()),
         expected_deployer_fee_bps: Some(50),
     };
-    let ex = run_seed_only_recovery(&exec_yes, &alice_hex, Some(rpc), Some(clock), false).unwrap();
-    assert_eq!(ex.mode, "execute");
-    assert_eq!(ex.found_count, 1);
-    assert!(ex.items[0].executed);
+    let failing_wallet = Arc::new(MockRecoveryWallet::new(true));
+    let sweep_fail = run_seed_only_recovery_with_wallet(
+        &exec_sweep_cfg,
+        &alice_hex,
+        Some(rpc.clone()),
+        Some(clock.clone()),
+        Some(failing_wallet.clone()),
+        Some(failing_wallet.clone()),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(sweep_fail.code, "TARGET_SWEEP_EXECUTION_FAILED");
+    assert_eq!(failing_wallet.sweep_calls.load(Ordering::SeqCst), 1);
+
+    // 5. C-01: --execute-sweep with working mock wallet ACTUALLY invokes sweep_split_output & records tx_hash!
+    let ok_wallet = Arc::new(MockRecoveryWallet::new(false));
+    let sweep_ok = run_seed_only_recovery_with_wallet(
+        &exec_sweep_cfg,
+        &alice_hex,
+        Some(rpc.clone()),
+        Some(clock.clone()),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ok_wallet.sweep_calls.load(Ordering::SeqCst), 1);
+    assert!(sweep_ok.items[0].executed);
+    assert_eq!(sweep_ok.items[0].tx_hashes, vec!["zph_sweep_tx_deadbeef01"]);
+
+    // 6. C-01: Real `--execute-settle` signs & broadcasts real `settle_public` tx over mock RPC!
+    let terms_settle = SwapTerms {
+        asset_chain_tag: AssetChainTag::new("zephyr:ZPH").unwrap(),
+        alice_refund_auth: address(&alice_root.alice_refund_auth(0)),
+        bob_claim_auth: address(&bob_root.bob_claim_auth(1)),
+        S_a: sc_a.spend_pub(),
+        S_b: sc_b.spend_pub(),
+        U_a: sc_a.view_pub(),
+        U_b: sc_b.view_pub(),
+        alice_salt,
+        bob_salt,
+        zeph_height_hint: 500_000,
+        payout_amount: LAMPORTS_PER_SOL,
+        claim_stipend: 20_000_000,
+        target_amount: 50_000_000_000_000,
+        t0: 1_900_001_000,
+        t_ready_deadline: 1_900_006_000,
+        t2: 1_900_030_000,
+        claim_window: 3_600,
+        target_min_conf: 20,
+    };
+    let addrs_settle = terms_settle.addresses(&esc_id);
+    let df = deployer_fee(terms_settle.payout_amount, 50).unwrap();
+    let full_refunded = encode_escrow_full_raw(
+        &terms_settle,
+        &esc_id,
+        df,
+        Status::Refunded,
+        0x00, // vault_settled == false -> CommonRecoveryPlan::Settle!
+        1_900_000_000,
+        0,
+        sc_a.s.to_bytes(),
+    );
+    let mut settle_accounts = BTreeMap::new();
+    for (k, v) in make_program_accounts(pool_id, pool_elf) {
+        settle_accounts.insert(k, v);
+    }
+    for (k, v) in make_program_accounts(esc_id, esc_elf) {
+        settle_accounts.insert(k, v);
+    }
+    settle_accounts.insert(addrs_settle.state, (esc_id, full_refunded));
+
+    let settle_rpc = Arc::new(MockRecoveryRpc::new(settle_accounts, 1_900_000_000));
+    let mut exec_settle_cfg = base_cfg.clone();
+    exec_settle_cfg.execute_settle = true;
+    exec_settle_cfg.gap_limit = 2;
+    exec_settle_cfg.guards = FundMoveGuards {
+        yes: true,
+        max_amount: Some(LAMPORTS_PER_SOL),
+        expected_escrow_program: Some(esc_id.to_base58()),
+        expected_deployer_fee_bps: Some(50),
+    };
+
+    // When broadcast fails, MUST return Err and NEVER lie executed=true!
+    settle_rpc.fail_send.store(true, Ordering::SeqCst);
+    let fail_settle = run_seed_only_recovery_with_wallet(
+        &exec_settle_cfg,
+        &alice_hex,
+        Some(settle_rpc.clone()),
+        Some(clock.clone()),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(fail_settle.code, "SETTLE_BROADCAST_REJECTED");
+    assert!(settle_rpc.sent_txs.lock().unwrap().is_empty());
+
+    // When broadcast succeeds, real `settle_public` (0x06) tx is signed, broadcast, and confirmed!
+    settle_rpc.fail_send.store(false, Ordering::SeqCst);
+    let ok_settle = run_seed_only_recovery_with_wallet(
+        &exec_settle_cfg,
+        &alice_hex,
+        Some(settle_rpc.clone()),
+        Some(clock.clone()),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ok_settle.found_count, 1);
+    assert_eq!(ok_settle.items[0].planned_action, "settle");
+    assert!(ok_settle.items[0].executed);
+    assert_eq!(ok_settle.items[0].tx_hashes.len(), 1);
+    let sent = settle_rpc.sent_txs.lock().unwrap();
+    assert!(
+        !sent.is_empty(),
+        "real sendTransaction must have been invoked for settle_public"
+    );
+    let decoded_tx = decode_transaction(&sent[0]).unwrap();
+    assert!(
+        decoded_tx
+            .instructions
+            .iter()
+            .any(
+                |ix| decoded_tx.static_keys[ix.program_id_index as usize] == esc_id
+                    && ix.data.first() == Some(&0x06)
+            ),
+        "broadcast tx must contain settle_public (0x06) instruction"
+    );
+
+    // 7. C-01: Live recovered-party swap (`Status::Open` past `t2`) steps via recover_swap_session & broadcasts refund (0x03)!
+    let full_open_expired = encode_escrow_full_raw(
+        &terms_settle,
+        &esc_id,
+        df,
+        Status::Open,
+        0x00,
+        1_900_000_000,
+        0,
+        [0u8; 32],
+    );
+    let mut live_accounts = BTreeMap::new();
+    for (k, v) in make_program_accounts(pool_id, pool_elf) {
+        live_accounts.insert(k, v);
+    }
+    for (k, v) in make_program_accounts(esc_id, esc_elf) {
+        live_accounts.insert(k, v);
+    }
+    live_accounts.insert(addrs_settle.state, (esc_id, full_open_expired));
+    let refund_ts = terms_settle.t_ready_deadline + 600;
+    let live_rpc = Arc::new(MockRecoveryRpc::new(live_accounts, refund_ts));
+    let live_clock = Arc::new(FixedClock::new(refund_ts));
+    let live_res = run_seed_only_recovery_with_wallet(
+        &exec_settle_cfg,
+        &alice_hex,
+        Some(live_rpc.clone()),
+        Some(live_clock),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(live_res.found_count, 1);
+    assert!(live_res.items[0].planned_action.starts_with("live("));
+    assert!(
+        live_res.items[0].executed,
+        "expired Live swap must execute recovered-party refund; note={}",
+        live_res.items[0].execution_note
+    );
+    assert!(
+        !live_rpc.sent_txs.lock().unwrap().is_empty(),
+        "Live recovery must broadcast real refund tx"
+    );
 }

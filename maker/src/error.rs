@@ -95,6 +95,30 @@ impl MakerError {
             _ => (500, "INTERNAL", None),
         }
     }
+
+    /// Returns a redacted, safe public message suitable for HTTP error responses
+    /// (`M2-P2-08`), never leaking internal filesystem paths, SDK errors, or
+    /// wallet internals.
+    pub fn public_http_message(&self) -> &'static str {
+        match self {
+            MakerError::Http { code, .. } => match code {
+                HttpErrorCode::InvalidRequest => "invalid request parameters",
+                HttpErrorCode::PowInvalid => "proof-of-work or authentication invalid",
+                HttpErrorCode::NotFound => "resource not found",
+                HttpErrorCode::Conflict => "request state conflict",
+                HttpErrorCode::RateLimited => "rate limit exceeded",
+                HttpErrorCode::PriceStale => "price quote stale or unavailable",
+                HttpErrorCode::SponsorUnavailable => "atomic sponsorship unavailable",
+                HttpErrorCode::Paused => "maker temporarily paused for new swaps",
+                HttpErrorCode::CapacityExhausted => "maker capacity temporarily exhausted",
+                HttpErrorCode::Internal => "internal server error",
+            },
+            MakerError::LeaseHeld(_) | MakerError::WalRollback { .. } => {
+                "maker temporarily paused for new swaps"
+            }
+            _ => "internal server error",
+        }
+    }
 }
 
 impl fmt::Display for MakerError {

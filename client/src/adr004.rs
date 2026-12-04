@@ -120,7 +120,15 @@ pub fn run_derive_from_external(
     Ok(payload)
 }
 
+/// Returns `true` for CryptoNote chains (`ZPH`, `XMR`) that automatically use
+/// canonical Ed25519 `sc_reduce` spend-key derivation (`C-10`).
+pub fn is_cryptonote_chain(chain: &str) -> bool {
+    matches!(chain, "ZPH" | "XMR")
+}
+
 /// Executes `parnote-cli derive-target-seed --chain <CHAIN>`.
+/// Automatically derives the canonical CryptoNote `sc_reduce` spend scalar for
+/// `ZPH` and `XMR` (`C-10`).
 pub fn run_derive_target_seed(
     chain: &str,
     wallet_secret: &str,
@@ -131,7 +139,8 @@ pub fn run_derive_target_seed(
     validate_adr004_chain_tag(chain)?;
     let reveal = check_secret_reveal(reveal_secret, stdout_is_tty)?;
     let root = parse_wallet_root_secret(wallet_secret)?;
-    let derived = if cryptonote_spend_key {
+    let use_cryptonote = cryptonote_spend_key || is_cryptonote_chain(chain);
+    let derived = if use_cryptonote {
         root.derive_cryptonote_spend_key(chain)
     } else {
         root.derive_target_wallet_seed(chain)
@@ -144,8 +153,8 @@ pub fn run_derive_target_seed(
     })?;
 
     let derived_hex = Zeroizing::new(hex::encode(*derived));
-    let kind = if cryptonote_spend_key {
-        "cryptonote_spend_key_sc_reduce32"
+    let kind = if use_cryptonote {
+        "cryptonote_spend_key_sc_reduce"
     } else {
         "target_wallet_seed_32b"
     };

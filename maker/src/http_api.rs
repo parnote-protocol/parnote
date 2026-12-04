@@ -1,33 +1,65 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Pure-Rust HTTP/1.1 API server implementing `spec/MAKER_API.md`:
+//! Pure-Rust HTTP/1.1 API server implementing `spec/MAKER_API.md` + isolated
+//! `0600` Unix domain socket operator admin server (`M2-P1-05`, `M2-P1-10`,
+//! `M2-P2-01`, `M2-P2-05`, `M2-P2-08`):
+//!
+//! Public HTTP (`MakerHttpServer`):
 //! - `GET /announcement`
 //! - `GET /quote`
 //! - `GET /quote/indicative` (`SOL/ZPH` only)
 //! - `POST /swap/init` and `POST /swap/init?probe=1`
 //! - `POST /swap/confirm`
-//! - `POST /admin/kill-switch` (loopback only)
+//! - `POST /swap/cosign` (session token + strict counterparty auth signature)
+//! - `POST /swap/sponsor` (PoW + session token, wire-decoded Groth16 + atomic)
+//!
+//! Operator Admin UDS (`MakerAdminServer`, mode `0600`, NEVER exposed on public HTTP):
+//! - `POST /admin/kill-switch`
+//! - `POST /admin/confirm-user`
+//! - `GET /admin/status`
 
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
+    fs,
+    io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use parnote_ffi_common::types::CommonUserConfirmation;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    engine::{MakerDaemon, SwapConfirmRequest},
+    engine::{HttpCosignRequest, MakerDaemon, SwapConfirmRequest},
     error::{HttpErrorCode, MakerError, Result},
 };
 
 const MAX_REQ_BODY_BYTES: usize = 256 * 1024;
+/// Hard cap on request-line + headers combined (`M2-P1-10`).
+pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADER_LINES: usize = 64;
+const WHOLE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Bounded worker thread pool size (`M2-P1-10`: never spawn unbounded threads per connection).
+const HTTP_WORKER_THREADS: usize = 32;
+const HTTP_QUEUE_CAPACITY: usize = 64;
+
+static CORRELATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_correlation_id() -> String {
+    let n = CORRELATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("mk-{n:016x}")
+}
 
 /// Clock & tip provider injected into the HTTP server (deterministic in tests).
 pub trait ApiClockAndTip: Send + Sync {
@@ -55,7 +87,8 @@ impl ApiClockAndTip for SystemApiClock {
 pub struct MakerHttpServer {
     pub addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    accept_handle: Option<JoinHandle<()>>,
+    worker_handles: Vec<JoinHandle<()>>,
 }
 
 impl MakerHttpServer {
@@ -75,15 +108,139 @@ impl MakerHttpServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&shutdown);
 
+        // Fixed bounded worker pool (`M2-P1-10`).
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(HTTP_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut worker_handles = Vec::with_capacity(HTTP_WORKER_THREADS);
+        for _ in 0..HTTP_WORKER_THREADS {
+            let rx_c = Arc::clone(&shared_rx);
+            let d = Arc::clone(&daemon);
+            let ct = Arc::clone(&clock_tip);
+            worker_handles.push(thread::spawn(move || {
+                loop {
+                    let stream = {
+                        let guard = rx_c.lock().unwrap_or_else(|p| p.into_inner());
+                        match guard.recv() {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        }
+                    };
+                    let _ = handle_public_connection(stream, &d, ct.as_ref());
+                }
+            }));
+        }
+
+        let accept_handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _peer)) => {
+                        if tx
+                            .try_send(stream.try_clone().unwrap_or_else(|_| {
+                                // unreachable on valid socket, fallback below
+                                panic!("socket clone failed")
+                            }))
+                            .is_err()
+                        {
+                            let _ = write_response(
+                                &mut stream,
+                                503,
+                                "application/json",
+                                br#"{"error":{"code":"CAPACITY_EXHAUSTED","message":"server busy"}}"#,
+                                Some(5),
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+            drop(tx);
+        });
+
+        Ok(MakerHttpServer {
+            addr,
+            shutdown,
+            accept_handle: Some(accept_handle),
+            worker_handles,
+        })
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+        for h in self.worker_handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MakerHttpServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Dedicated `0600` Unix domain socket operator admin server (`M2-P1-05`, `M2-P1-03`).
+/// Never bound to any public TCP/HTTP port.
+pub struct MakerAdminServer {
+    pub socket_path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Deserialize)]
+struct AdminConfirmUserPayload {
+    swap_id_hex: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    tx_hash: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+impl MakerAdminServer {
+    pub fn start(
+        socket_path: &Path,
+        daemon: Arc<MakerDaemon>,
+        clock_tip: Arc<dyn ApiClockAndTip>,
+    ) -> Result<Self> {
+        if let Some(parent) = socket_path.parent() {
+            let mut db = fs::DirBuilder::new();
+            db.recursive(true).mode(0o700);
+            db.create(parent)
+                .map_err(|e| MakerError::Io(format!("create admin socket dir: {e}")))?;
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(socket_path);
+        }
+        let listener = UnixListener::bind(socket_path).map_err(|e| {
+            MakerError::Io(format!("bind admin socket {}: {e}", socket_path.display()))
+        })?;
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| MakerError::Io(format!("chmod 0600 admin socket: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| MakerError::Io(format!("admin socket nonblocking: {e}")))?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&shutdown);
+        let path_owned = socket_path.to_path_buf();
         let handle = thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, peer)) => {
-                        let d = Arc::clone(&daemon);
-                        let ct = Arc::clone(&clock_tip);
-                        thread::spawn(move || {
-                            let _ = handle_connection(stream, peer, &d, ct.as_ref());
-                        });
+                    Ok((stream, _)) => {
+                        let _ = handle_admin_connection(stream, &daemon, clock_tip.as_ref());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -95,15 +252,11 @@ impl MakerHttpServer {
             }
         });
 
-        Ok(MakerHttpServer {
-            addr,
+        Ok(MakerAdminServer {
+            socket_path: path_owned,
             shutdown,
             handle: Some(handle),
         })
-    }
-
-    pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
     }
 
     pub fn stop(&mut self) {
@@ -111,13 +264,31 @@ impl MakerHttpServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        let _ = fs::remove_file(&self.socket_path);
     }
 }
 
-impl Drop for MakerHttpServer {
+impl Drop for MakerAdminServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+enum ReadRequestErr {
+    Empty,
+    HeadersTooLarge,
+    BodyTooLarge,
+    Malformed,
+    Timeout,
+    Io(std::io::Error),
 }
 
 fn parse_query(qs: &str) -> BTreeMap<String, String> {
@@ -135,8 +306,124 @@ fn parse_query(qs: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn write_response(
-    stream: &mut TcpStream,
+/// Reads an HTTP/1.1 request with hard 8 KiB cap on request-line + headers,
+/// hard 256 KiB cap on body, and a strict whole-request deadline (`M2-P1-10`).
+fn read_bounded_http_request<R: Read>(
+    stream: &mut R,
+    deadline: Instant,
+) -> std::result::Result<ParsedHttpRequest, ReadRequestErr> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if Instant::now() > deadline {
+            return Err(ReadRequestErr::Timeout);
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(ReadRequestErr::HeadersTooLarge);
+        }
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err(ReadRequestErr::Empty);
+                }
+                return Err(ReadRequestErr::Malformed);
+            }
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(ReadRequestErr::Timeout);
+            }
+            Err(e) => return Err(ReadRequestErr::Io(e)),
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos + 4 > MAX_HEADER_BYTES {
+                return Err(ReadRequestErr::HeadersTooLarge);
+            }
+            break pos + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(ReadRequestErr::HeadersTooLarge);
+        }
+    };
+
+    let head_str =
+        std::str::from_utf8(&buf[..header_end - 4]).map_err(|_| ReadRequestErr::Malformed)?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().ok_or(ReadRequestErr::Malformed)?;
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Err(ReadRequestErr::Malformed);
+    }
+    let method = parts[0].to_string();
+    let target = parts[1];
+    let (path_s, qs) = target.split_once('?').unwrap_or((target, ""));
+    let path = path_s.to_string();
+    let query = parse_query(qs);
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut header_count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            return Err(ReadRequestErr::HeadersTooLarge);
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = match headers.get("content-length") {
+        Some(s) => s.parse::<usize>().map_err(|_| ReadRequestErr::Malformed)?,
+        None => 0,
+    };
+    if content_len > MAX_REQ_BODY_BYTES {
+        return Err(ReadRequestErr::BodyTooLarge);
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    if body.len() > content_len {
+        body.truncate(content_len);
+    }
+    while body.len() < content_len {
+        if Instant::now() > deadline {
+            return Err(ReadRequestErr::Timeout);
+        }
+        let rem = content_len - body.len();
+        let to_read = rem.min(tmp.len());
+        let n = match stream.read(&mut tmp[..to_read]) {
+            Ok(0) => return Err(ReadRequestErr::Malformed),
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(ReadRequestErr::Timeout);
+            }
+            Err(e) => return Err(ReadRequestErr::Io(e)),
+        };
+        body.extend_from_slice(&tmp[..n]);
+    }
+
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn write_response<W: Write>(
+    stream: &mut W,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -148,13 +435,16 @@ fn write_response(
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         body.len()
     );
     if let Some(ra) = retry_after {
@@ -166,79 +456,89 @@ fn write_response(
     stream.flush()
 }
 
-fn write_error(stream: &mut TcpStream, err: &MakerError) -> std::io::Result<()> {
+/// Redacts internal error details from HTTP JSON responses (`M2-P2-08`) and
+/// emits a correlation ID while logging internal diagnostics to `stderr`.
+fn write_error<W: Write>(stream: &mut W, err: &MakerError) -> std::io::Result<()> {
     let (status, code, retry) = err.http_status_and_code();
+    let cid = next_correlation_id();
+    if status >= 500 {
+        eprintln!("[{cid}] maker HTTP {status} {code}: {err}");
+    }
     let body = serde_json::to_vec(&json!({
-        "error": { "code": code, "message": err.to_string() }
+        "error": {
+            "code": code,
+            "message": err.public_http_message(),
+            "correlation_id": cid,
+        }
     }))
     .unwrap_or_default();
     write_response(stream, status, "application/json", &body, retry)
 }
 
-fn handle_connection(
+fn handle_public_connection(
     mut stream: TcpStream,
-    peer: SocketAddr,
     daemon: &MakerDaemon,
     clock_tip: &dyn ApiClockAndTip,
 ) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + WHOLE_REQUEST_DEADLINE;
 
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return write_error(
-            &mut stream,
-            &MakerError::http(HttpErrorCode::InvalidRequest, "malformed request line"),
-        );
-    }
-    let method = parts[0];
-    let target = parts[1];
-    let (path, qs) = target.split_once('?').unwrap_or((target, ""));
-    let query = parse_query(qs);
-
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    for _ in 0..MAX_HEADER_LINES {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+    let req = match read_bounded_http_request(&mut stream, deadline) {
+        Ok(r) => r,
+        Err(ReadRequestErr::Empty) => return Ok(()),
+        Err(ReadRequestErr::HeadersTooLarge) => {
+            let r = write_response(
+                &mut stream,
+                431,
+                "application/json",
+                br#"{"error":{"code":"INVALID_REQUEST","message":"request headers exceed 8 KiB limit"}}"#,
+                None,
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            return r;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
+        Err(ReadRequestErr::BodyTooLarge) => {
+            return write_response(
+                &mut stream,
+                413,
+                "application/json",
+                br#"{"error":{"code":"INVALID_REQUEST","message":"request body exceeds 256 KiB limit"}}"#,
+                None,
+            );
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        Err(ReadRequestErr::Timeout) => {
+            return write_response(
+                &mut stream,
+                408,
+                "application/json",
+                br#"{"error":{"code":"INVALID_REQUEST","message":"request timeout"}}"#,
+                None,
+            );
         }
-    }
-
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if content_len > MAX_REQ_BODY_BYTES {
-        return write_error(
-            &mut stream,
-            &MakerError::http(HttpErrorCode::InvalidRequest, "body exceeds 256 KiB limit"),
-        );
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body)?;
-    }
+        Err(ReadRequestErr::Malformed) => {
+            return write_error(
+                &mut stream,
+                &MakerError::http(HttpErrorCode::InvalidRequest, "malformed HTTP request"),
+            );
+        }
+        Err(ReadRequestErr::Io(e)) => return Err(e),
+    };
 
     let now_utc = clock_tip.now_utc();
     let target_tip = clock_tip.target_tip();
-    let cf_ip = headers.get("cf-connecting-ip").map(String::as_str);
+    // M2-P2-05: honor CF-Connecting-IP ONLY when explicitly configured on clearnet listener!
+    let cf_ip = if daemon.trust_cloudflare_headers() {
+        req.headers.get("cf-connecting-ip").map(String::as_str)
+    } else {
+        None
+    };
 
-    match (method, path) {
+    match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/announcement") => match daemon.handle_announcement(now_utc) {
             Ok((json_body, raw_wire)) => {
-                if headers
+                if req
+                    .headers
                     .get("accept")
                     .is_some_and(|a| a.contains("application/octet-stream"))
                 {
@@ -257,7 +557,7 @@ fn handle_connection(
             Err(e) => write_error(&mut stream, &e),
         },
         ("GET", "/quote/indicative") => {
-            let asset = query.get("asset").map(String::as_str);
+            let asset = req.query.get("asset").map(String::as_str);
             match daemon.handle_indicative_quote(asset, now_utc) {
                 Ok(val) => {
                     let bytes = serde_json::to_vec(&val).unwrap_or_default();
@@ -267,15 +567,18 @@ fn handle_connection(
             }
         }
         ("GET", "/quote") => {
-            let dir = query.get("direction").map(String::as_str).unwrap_or("");
-            let asset = query
+            let dir = req.query.get("direction").map(String::as_str).unwrap_or("");
+            let asset = req
+                .query
                 .get("asset")
                 .map(String::as_str)
                 .unwrap_or("zephyr:ZPH");
-            let payout = query
+            let payout = req
+                .query
                 .get("payout_amount")
                 .and_then(|s| s.parse::<u64>().ok());
-            let target_amt = query
+            let target_amt = req
+                .query
                 .get("target_amount")
                 .and_then(|s| s.parse::<u64>().ok());
             match daemon.handle_quote(dir, asset, payout, target_amt, now_utc) {
@@ -287,7 +590,7 @@ fn handle_connection(
             }
         }
         ("POST", "/swap/init") => {
-            if query.get("probe").map(String::as_str) == Some("1") {
+            if req.query.get("probe").map(String::as_str) == Some("1") {
                 match daemon.handle_init_probe() {
                     Ok(resp) => {
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
@@ -296,15 +599,12 @@ fn handle_connection(
                     Err(e) => write_error(&mut stream, &e),
                 }
             } else {
-                let parsed: Value = match serde_json::from_slice(&body) {
+                let parsed: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
-                    Err(e) => {
+                    Err(_) => {
                         return write_error(
                             &mut stream,
-                            &MakerError::http(
-                                HttpErrorCode::InvalidRequest,
-                                format!("invalid JSON: {e}"),
-                            ),
+                            &MakerError::http(HttpErrorCode::InvalidRequest, "invalid JSON body"),
                         );
                     }
                 };
@@ -318,15 +618,12 @@ fn handle_connection(
             }
         }
         ("POST", "/swap/confirm") => {
-            let parsed: SwapConfirmRequest = match serde_json::from_slice(&body) {
+            let parsed: SwapConfirmRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
-                Err(e) => {
+                Err(_) => {
                     return write_error(
                         &mut stream,
-                        &MakerError::http(
-                            HttpErrorCode::InvalidRequest,
-                            format!("invalid confirm JSON: {e}"),
-                        ),
+                        &MakerError::http(HttpErrorCode::InvalidRequest, "invalid confirm JSON"),
                     );
                 }
             };
@@ -341,17 +638,90 @@ fn handle_connection(
                 Err(e) => write_error(&mut stream, &e),
             }
         }
-        ("POST", "/admin/kill-switch") => {
-            if !peer.ip().is_loopback() {
-                return write_error(
-                    &mut stream,
-                    &MakerError::http(
-                        HttpErrorCode::PowInvalid,
-                        "admin kill switch is loopback-only",
-                    ),
-                );
+        // M2-P2-01: Authenticated POST /swap/cosign
+        ("POST", "/swap/cosign") => {
+            let parsed: HttpCosignRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return write_error(
+                        &mut stream,
+                        &MakerError::http(HttpErrorCode::InvalidRequest, "invalid cosign JSON"),
+                    );
+                }
+            };
+            match daemon.handle_cosign_http(parsed, now_utc) {
+                Ok(res) => {
+                    let bytes = serde_json::to_vec(&json!({
+                        "signature_hex": hex::encode(res.signature_bytes),
+                        "signer_pubkey": res.signer_pubkey,
+                    }))
+                    .unwrap_or_default();
+                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                }
+                Err(e) => write_error(&mut stream, &e),
             }
-            daemon.engage_kill_switch("loopback admin HTTP trigger");
+        }
+        // M2-P2-01: PoW + session-token gated POST /swap/sponsor
+        ("POST", "/swap/sponsor") => {
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return write_error(
+                        &mut stream,
+                        &MakerError::http(HttpErrorCode::InvalidRequest, "invalid sponsor JSON"),
+                    );
+                }
+            };
+            match daemon.handle_sponsor_http(&parsed, now_utc, cf_ip) {
+                Ok(sub) => {
+                    let bytes = serde_json::to_vec(&sub).unwrap_or_default();
+                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                }
+                Err(e) => write_error(&mut stream, &e),
+            }
+        }
+        // M2-P1-05: `/admin/*` is STRICTLY REMOVED from public HTTP!
+        _ => write_error(
+            &mut stream,
+            &MakerError::http(HttpErrorCode::NotFound, "unknown endpoint"),
+        ),
+    }
+}
+
+fn handle_admin_connection(
+    mut stream: UnixStream,
+    daemon: &MakerDaemon,
+    clock_tip: &dyn ApiClockAndTip,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + WHOLE_REQUEST_DEADLINE;
+
+    let req = match read_bounded_http_request(&mut stream, deadline) {
+        Ok(r) => r,
+        Err(ReadRequestErr::Empty) => return Ok(()),
+        Err(_) => {
+            return write_error(
+                &mut stream,
+                &MakerError::http(HttpErrorCode::InvalidRequest, "malformed admin request"),
+            );
+        }
+    };
+    // Reject forwarded proxy headers even on UDS as defense-in-depth (`M2-P1-05`).
+    if req.headers.contains_key("x-forwarded-for") || req.headers.contains_key("cf-connecting-ip") {
+        return write_error(
+            &mut stream,
+            &MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "proxied headers forbidden on admin socket",
+            ),
+        );
+    }
+
+    let now_utc = clock_tip.now_utc();
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/admin/kill-switch") => {
+            daemon.engage_kill_switch("operator admin UDS kill switch");
             write_response(
                 &mut stream,
                 200,
@@ -360,9 +730,57 @@ fn handle_connection(
                 None,
             )
         }
+        ("POST", "/admin/confirm-user") => {
+            let payload: AdminConfirmUserPayload = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return write_error(
+                        &mut stream,
+                        &MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            "invalid confirm-user JSON",
+                        ),
+                    );
+                }
+            };
+            let confirmation = match payload
+                .action
+                .as_deref()
+                .unwrap_or("refund_from_ready_without_full_timer")
+            {
+                "refund_from_ready_without_full_timer" | "confirm_bob_never_claimed" => {
+                    CommonUserConfirmation::RefundFromReadyWithoutFullTimer
+                }
+                _ => {
+                    return write_error(
+                        &mut stream,
+                        &MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            "unknown confirm-user action",
+                        ),
+                    );
+                }
+            };
+            let _ = (&payload.reason, &payload.tx_hash);
+            match daemon.confirm_swap_user(&payload.swap_id_hex, confirmation) {
+                Ok(()) => write_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    b"{\"confirmed\":true}",
+                    None,
+                ),
+                Err(e) => write_error(&mut stream, &e),
+            }
+        }
+        ("GET", "/admin/status") => {
+            let status = daemon.status_snapshot(now_utc);
+            let bytes = serde_json::to_vec(&status).unwrap_or_default();
+            write_response(&mut stream, 200, "application/json", &bytes, None)
+        }
         _ => write_error(
             &mut stream,
-            &MakerError::http(HttpErrorCode::NotFound, "unknown endpoint"),
+            &MakerError::http(HttpErrorCode::NotFound, "unknown admin endpoint"),
         ),
     }
 }

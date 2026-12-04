@@ -9,20 +9,119 @@
 //! `503 SPONSOR_UNAVAILABLE` if no atomic path exists; NEVER falls back to
 //! non-atomic sequential submission.
 
-use std::collections::BTreeMap;
-
-use parnote_sdk_core::{
-    consts::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH},
-    escrow::{SwapTerms, deployer_fee, ix::EscrowDeployment},
-    pool::TransactArgs,
-    solana::pubkey::Pubkey,
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
+use ark_bn254::{Bn254, Fr};
+use ark_groth16::{Groth16, PreparedVerifyingKey, VerifyingKey, prepare_verifying_key};
+use parnote_sdk_core::{
+    consts::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH},
+    crypto::bn254::{fr_from_be, pack_amounts},
+    escrow::{
+        SwapTerms, deployer_fee,
+        ix::{EscrowDeployment, EscrowIxKind, frozen_alt_addresses},
+    },
+    pool::{
+        ExtInputs, PoolAccounts, TransactArgs, ext_hash, nullifier_pda, pool_state_pda,
+        pool_vault_pda,
+    },
+    prover::{N_PUBLIC, ProverKey, encoding::proof_from_128},
+    solana::{
+        message::{Message, Transaction},
+        pubkey::{
+            Pubkey,
+            well_known::{SYSTEM_PROGRAM, compute_budget, spl_memo_v2},
+        },
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
 use crate::error::{HttpErrorCode, MakerError, Result};
+
+/// Maximum compute units tolerated on a sponsored `create_swap` tx.
+pub const MAX_SPONSOR_CREATE_CU: u32 = 100_000;
+/// Maximum compute units tolerated on a sponsored `fund_swap_from_pool` tx.
+pub const MAX_SPONSOR_FUND_CU: u32 = 400_000;
+/// Maximum priority fee per sponsored tx (lamports) before rejecting drain attempts.
+pub const MAX_SPONSOR_TX_PRIO_FEE_LAMPORTS: u64 = 10_000_000;
+/// Default sponsor rent lease timeout (`3,600 s` = 1 hour) for release on unlanded bundles.
+pub const SPONSOR_LEASE_TTL_S: i64 = 3_600;
+
+/// Cryptographic Groth16 verifier bound to the pinned `parnote-pool` verifying key.
+pub trait Groth16ProofVerifier: Send + Sync {
+    fn verify_128(&self, proof: &[u8; 128], publics: &[[u8; 32]; N_PUBLIC]) -> Result<bool>;
+}
+
+/// Real BN254 Groth16 verifier backed by `ark-groth16` (`M2-P0-02`).
+pub struct ArkGroth16Verifier {
+    pvk: PreparedVerifyingKey<Bn254>,
+}
+
+impl core::fmt::Debug for ArkGroth16Verifier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ArkGroth16Verifier").finish()
+    }
+}
+
+impl ArkGroth16Verifier {
+    pub fn from_verifying_key(vk: &VerifyingKey<Bn254>) -> Self {
+        Self {
+            pvk: prepare_verifying_key(vk),
+        }
+    }
+
+    pub fn from_prover_key(pk: &ProverKey) -> Self {
+        Self::from_verifying_key(&pk.pk.vk)
+    }
+
+    pub fn from_pinned_pk_bytes(pk_bytes: &[u8], pin_sha256: &[u8; 32]) -> Result<Self> {
+        let pk = ProverKey::from_bytes_pinned(pk_bytes, pin_sha256)?;
+        Ok(Self::from_prover_key(&pk))
+    }
+}
+
+impl Groth16ProofVerifier for ArkGroth16Verifier {
+    fn verify_128(&self, proof: &[u8; 128], publics: &[[u8; 32]; N_PUBLIC]) -> Result<bool> {
+        let p = proof_from_128(proof).map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("malformed Groth16 proof encoding: {e}"),
+            )
+        })?;
+        let ins = publics
+            .iter()
+            .map(fr_from_be)
+            .collect::<parnote_sdk_core::Result<Vec<Fr>>>()
+            .map_err(|e| {
+                MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    format!("non-canonical Groth16 public input: {e}"),
+                )
+            })?;
+        Groth16::<Bn254>::verify_proof(&self.pvk, &p, &ins).map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("Groth16 pairing error: {e}"),
+            )
+        })
+    }
+}
 
 /// Live chain facts needed to verify a `NEW-3` sponsorship request off-chain.
 #[derive(Clone, Debug)]
 pub struct SponsorChainContext {
+    pub pool_program_id: Pubkey,
+    pub root_history: Pubkey,
+    /// Optional pinned frozen global ALT pubkey allowed in v0 `fund_swap_from_pool`.
+    pub frozen_alt_key: Option<Pubkey>,
     pub state_rent_lamports: u64,
     pub rent_min_0_lamports: u64,
     pub gas_and_tip_lamports: u64,
@@ -30,20 +129,29 @@ pub struct SponsorChainContext {
     pub spent_nullifiers: Vec<[u8; 32]>,
 }
 
-/// Parsed sponsorship request for a shielded `create_swap` + `fund_swap_from_pool`.
+/// Wire sponsorship request decoded strictly from signed/unsigned Solana tx bytes
+/// (`M2-P0-02`: ZERO caller-asserted `groth16_proof_valid` booleans or side fields!).
 #[derive(Clone, Debug)]
 pub struct SponsorRequest {
     pub requester_id: String,
+    pub create_swap_wire: Vec<u8>,
+    pub fund_swap_wire: Vec<u8>,
+    pub tip_tx_wire: Option<Vec<u8>>,
+}
+
+/// Parsed, cryptographically verified sponsorship facts extracted strictly from
+/// `create_swap_wire` and `fund_swap_wire`.
+#[derive(Clone, Debug)]
+pub struct VerifiedSponsorBundle {
+    pub swap_id_hex: String,
     pub terms: SwapTerms,
     pub fund_args: TransactArgs,
-    pub fee_recipient: Pubkey,
-    pub recipient: Pubkey,
-    /// Pre-verified Groth16 proof verdict (caller runs pinned verifying key).
-    pub groth16_proof_valid: bool,
+    pub rent_advance_lamports: u64,
+    pub tip_lamports: u64,
 }
 
 /// Atomic submission mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AtomicSubmissionMode {
     /// Single Solana Tx v1 containing both `create_swap` and `fund_swap_from_pool`.
     SingleTxV1,
@@ -53,7 +161,7 @@ pub enum AtomicSubmissionMode {
 }
 
 /// Result of an atomic sponsored submission.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SponsorSubmission {
     pub mode: AtomicSubmissionMode,
     pub bundle_or_tx_id: String,
@@ -86,135 +194,755 @@ impl AtomicBundleSubmitter for UnavailableSponsorSubmitter {
     }
 }
 
-/// Tracks global & per-requester outstanding sponsored rent and enforces all
-/// `NEW-3` off-chain verification gates.
-#[derive(Debug)]
+/// Real HTTP Jito Block Engine atomic bundle submitter (`sendBundle` JSON-RPC)
+/// submitting `[create_swap_tx, fund_swap_tx, tip_tx]` strictly atomically.
+#[derive(Clone, Debug)]
+pub struct HttpJitoBundleSubmitter {
+    pub endpoint_url: String,
+    pub timeout: Duration,
+    pub state_rent_lamports: u64,
+    pub tip_lamports: u64,
+}
+
+impl HttpJitoBundleSubmitter {
+    pub fn new(
+        endpoint_url: String,
+        timeout: Duration,
+        state_rent_lamports: u64,
+        tip_lamports: u64,
+    ) -> Self {
+        Self {
+            endpoint_url,
+            timeout,
+            state_rent_lamports,
+            tip_lamports,
+        }
+    }
+}
+
+impl AtomicBundleSubmitter for HttpJitoBundleSubmitter {
+    fn submit_atomic(
+        &self,
+        create_swap_wire: &[u8],
+        fund_swap_wire: &[u8],
+        tip_tx_wire: Option<&[u8]>,
+    ) -> Result<SponsorSubmission> {
+        let Some(tip_wire) = tip_tx_wire else {
+            return Err(MakerError::http(
+                HttpErrorCode::SponsorUnavailable,
+                "Jito bundle sponsorship requires a separate tip transaction",
+            ));
+        };
+        let txs = vec![
+            bs58::encode(create_swap_wire).into_string(),
+            bs58::encode(fund_swap_wire).into_string(),
+            bs58::encode(tip_wire).into_string(),
+        ];
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendBundle",
+            "params": [txs],
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(self.timeout)
+            .timeout_read(self.timeout)
+            .timeout_write(self.timeout)
+            .timeout(self.timeout)
+            .build();
+        let resp: serde_json::Value = agent
+            .post(&self.endpoint_url)
+            .send_json(body)
+            .map_err(|_| {
+                MakerError::http(
+                    HttpErrorCode::SponsorUnavailable,
+                    "atomic Jito bundle engine unavailable",
+                )
+            })?
+            .into_json()
+            .map_err(|_| {
+                MakerError::http(
+                    HttpErrorCode::SponsorUnavailable,
+                    "invalid Jito bundle response",
+                )
+            })?;
+        if resp.get("error").is_some() {
+            return Err(MakerError::http(
+                HttpErrorCode::SponsorUnavailable,
+                "Jito bundle engine rejected atomic bundle",
+            ));
+        }
+        let bundle_id = resp
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                MakerError::http(
+                    HttpErrorCode::SponsorUnavailable,
+                    "Jito bundle engine omitted bundle id",
+                )
+            })?
+            .to_string();
+        Ok(SponsorSubmission {
+            mode: AtomicSubmissionMode::JitoBundle {
+                tip_lamports: self.tip_lamports,
+            },
+            bundle_or_tx_id: bundle_id,
+            rent_advanced_lamports: self.state_rent_lamports,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SponsoredRentLease {
+    pub swap_id_hex: String,
+    pub requester_id: String,
+    pub rent_lamports: u64,
+    pub created_at_utc: i64,
+    pub expires_at_utc: i64,
+}
+
+/// Tracks global & per-requester outstanding sponsored rent (persisted
+/// atomically on disk) and enforces ALL `NEW-3` wire-decoded + cryptographic
+/// Groth16 verification gates (`M2-P0-02`).
 pub struct SponsorController {
+    pub maker_fee_payer: Pubkey,
     pub self_fee_recipient: Pubkey,
     pub deployment: EscrowDeployment,
     pub max_global_rent_lamports: u64,
     pub max_per_requester_rent_lamports: u64,
     pub outstanding_global_rent: u64,
     pub outstanding_per_requester: BTreeMap<String, u64>,
+    leases: BTreeMap<String, SponsoredRentLease>,
+    leases_path: Option<PathBuf>,
+    verifier: Option<Arc<dyn Groth16ProofVerifier>>,
+}
+
+impl core::fmt::Debug for SponsorController {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SponsorController")
+            .field("maker_fee_payer", &self.maker_fee_payer)
+            .field("self_fee_recipient", &self.self_fee_recipient)
+            .field("outstanding_global_rent", &self.outstanding_global_rent)
+            .field("leases_count", &self.leases.len())
+            .finish()
+    }
 }
 
 impl SponsorController {
     pub fn new(
+        maker_fee_payer: Pubkey,
         self_fee_recipient: Pubkey,
         deployment: EscrowDeployment,
         max_global_rent_lamports: u64,
         max_per_requester_rent_lamports: u64,
+        verifier: Option<Arc<dyn Groth16ProofVerifier>>,
     ) -> Self {
         SponsorController {
+            maker_fee_payer,
             self_fee_recipient,
             deployment,
             max_global_rent_lamports,
             max_per_requester_rent_lamports,
             outstanding_global_rent: 0,
             outstanding_per_requester: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            leases_path: None,
+            verifier,
         }
     }
 
-    /// Strictly verifies EVERY `NEW-3` off-chain check before any submission:
-    /// 1. Groth16 proof valid,
-    /// 2. Root in `RootHistory`,
-    /// 3. Both nullifiers unspent,
-    /// 4. `bind_fee_recipient == 1` and `fee_recipient == self`,
-    /// 5. `recipient == escrow_vault_pda`,
-    /// 6. `has_adapter_data_hash == 1` and `adapter_data_hash == Some(terms_hash)`,
-    /// 7. `public_out >= vault_required` (`payout + deployer_fee + claim_stipend`),
-    /// 8. Live-rent check `fee >= state_rent + 2 * rent_min_0 + gas_and_tip`,
-    /// 9. Global & per-requester outstanding rent caps.
-    pub fn verify_request(&self, req: &SponsorRequest, ctx: &SponsorChainContext) -> Result<u64> {
-        if !req.groth16_proof_valid {
+    pub fn set_verifier(&mut self, verifier: Arc<dyn Groth16ProofVerifier>) {
+        self.verifier = Some(verifier);
+    }
+
+    /// Attaches an atomic on-disk lease persistence file (`<dir>/sponsor_leases.json`)
+    /// and restores any live leases across daemon restarts.
+    pub fn enable_persistence(&mut self, dir: &Path) -> Result<()> {
+        let mut db = fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(dir)
+            .map_err(|e| MakerError::Io(format!("create sponsor dir {}: {e}", dir.display())))?;
+        let path = dir.join("sponsor_leases.json");
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| MakerError::Io(format!("read {}: {e}", path.display())))?;
+            let loaded: BTreeMap<String, SponsoredRentLease> = serde_json::from_str(&raw)
+                .map_err(|e| MakerError::Io(format!("parse sponsor leases: {e}")))?;
+            self.leases = loaded;
+            self.recompute_outstanding();
+        }
+        self.leases_path = Some(path);
+        Ok(())
+    }
+
+    fn recompute_outstanding(&mut self) {
+        self.outstanding_global_rent = 0;
+        self.outstanding_per_requester.clear();
+        for lease in self.leases.values() {
+            self.outstanding_global_rent = self
+                .outstanding_global_rent
+                .saturating_add(lease.rent_lamports);
+            *self
+                .outstanding_per_requester
+                .entry(lease.requester_id.clone())
+                .or_insert(0) += lease.rent_lamports;
+        }
+    }
+
+    fn persist_leases(&self) -> Result<()> {
+        let Some(path) = &self.leases_path else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(&self.leases)
+            .map_err(|e| MakerError::Io(format!("serialize sponsor leases: {e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)
+                .map_err(|e| MakerError::Io(format!("open temp sponsor leases: {e}")))?;
+            f.write_all(&bytes)
+                .map_err(|e| MakerError::Io(format!("write sponsor leases: {e}")))?;
+            f.sync_all()
+                .map_err(|e| MakerError::Io(format!("fsync sponsor leases: {e}")))?;
+        }
+        fs::rename(&tmp, path)
+            .map_err(|e| MakerError::Io(format!("rename sponsor leases: {e}")))?;
+        if let Some(parent) = path.parent() {
+            let dir_f = File::open(parent)
+                .map_err(|e| MakerError::Io(format!("open sponsor parent dir: {e}")))?;
+            dir_f
+                .sync_all()
+                .map_err(|e| MakerError::Io(format!("fsync sponsor parent dir: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Resolves all static + optional frozen-ALT loaded account keys for a decoded
+    /// Solana message, rejecting any unrecognized lookup table.
+    fn resolve_message_keys(
+        &self,
+        msg: &Message,
+        pool_accounts: &PoolAccounts,
+        frozen_alt_key: Option<Pubkey>,
+    ) -> Result<Vec<Pubkey>> {
+        let mut keys = msg.static_keys.clone();
+        if let Some(lookups) = &msg.lookups
+            && !lookups.is_empty()
+        {
+            let Some(expected_alt) = frozen_alt_key else {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "unexpected address lookup table in sponsored transaction",
+                ));
+            };
+            let alt_addrs = frozen_alt_addresses(pool_accounts, &self.deployment);
+            let mut loaded_w = Vec::new();
+            let mut loaded_r = Vec::new();
+            for l in lookups {
+                if l.table != expected_alt {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "non-frozen address lookup table forbidden in sponsored transaction",
+                    ));
+                }
+                for &idx in &l.writable {
+                    let k = *alt_addrs.get(idx as usize).ok_or_else(|| {
+                        MakerError::http(HttpErrorCode::InvalidRequest, "ALT writable index OOB")
+                    })?;
+                    loaded_w.push(k);
+                }
+                for &idx in &l.readonly {
+                    let k = *alt_addrs.get(idx as usize).ok_or_else(|| {
+                        MakerError::http(HttpErrorCode::InvalidRequest, "ALT readonly index OOB")
+                    })?;
+                    loaded_r.push(k);
+                }
+            }
+            keys.extend(loaded_w);
+            keys.extend(loaded_r);
+        }
+        Ok(keys)
+    }
+
+    /// Parses and bounds ComputeBudget instructions; returns `(cu_limit, unit_price, max_prio_fee)`.
+    fn parse_compute_budget_ix(
+        data: &[u8],
+        cu_limit: &mut Option<u32>,
+        unit_price: &mut Option<u64>,
+        max_cu: u32,
+    ) -> Result<()> {
+        if data.is_empty() {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
-                "off-chain Groth16 proof verification failed",
+                "empty ComputeBudget instruction",
             ));
         }
-        if !ctx.known_roots.contains(&req.fund_args.root) {
+        match data[0] {
+            // SetComputeUnitLimit(u32)
+            2 if data.len() == 5 => {
+                if cu_limit.is_some() {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "duplicate SetComputeUnitLimit",
+                    ));
+                }
+                let lim = u32::from_le_bytes(data[1..5].try_into().expect("4"));
+                if lim == 0 || lim > max_cu {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        format!("sponsored CU limit {lim} exceeds bound {max_cu}"),
+                    ));
+                }
+                *cu_limit = Some(lim);
+                Ok(())
+            }
+            // SetComputeUnitPrice(u64)
+            3 if data.len() == 9 => {
+                if unit_price.is_some() {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "duplicate SetComputeUnitPrice",
+                    ));
+                }
+                let price = u64::from_le_bytes(data[1..9].try_into().expect("8"));
+                *unit_price = Some(price);
+                Ok(())
+            }
+            _ => Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "unsupported ComputeBudget instruction in sponsored tx",
+            )),
+        }
+    }
+
+    fn prio_fee_lamports(cu_limit: u32, unit_price_micro: u64) -> Result<u64> {
+        let total = ((cu_limit as u128) * (unit_price_micro as u128)).div_ceil(1_000_000);
+        let lamports = u64::try_from(total).map_err(|_| {
+            MakerError::http(HttpErrorCode::InvalidRequest, "priority fee overflow")
+        })?;
+        if lamports > MAX_SPONSOR_TX_PRIO_FEE_LAMPORTS {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "sponsored tx priority fee exceeds safety ceiling",
+            ));
+        }
+        Ok(lamports)
+    }
+
+    /// Decodes `create_swap_wire`, `fund_swap_wire`, and optional `tip_tx_wire`
+    /// directly from raw Solana transaction bytes, enforces strict instruction
+    /// allowlists (zero `spl_memo_v2`), verifies the Groth16 proof
+    /// cryptographically against the pinned pool verifying key, verifies
+    /// `RootHistory`, unspent nullifiers, fee binding, vault recipient,
+    /// `adapter_data_hash`, `public_out >= vault_required`, live rent, and rent
+    /// caps (`M2-P0-02`).
+    pub fn verify_request(
+        &self,
+        req: &SponsorRequest,
+        ctx: &SponsorChainContext,
+    ) -> Result<VerifiedSponsorBundle> {
+        let verifier = self.verifier.as_ref().ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::SponsorUnavailable,
+                "pinned pool Groth16 verifying key not loaded",
+            )
+        })?;
+
+        let pool_accounts = PoolAccounts::new(ctx.pool_program_id, ctx.root_history);
+
+        // --- 1. Decode & validate tx 1 (`create_swap_wire`) ---
+        let tx1 = Transaction::decode(&req.create_swap_wire).map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("malformed create_swap_wire: {e}"),
+            )
+        })?;
+        tx1.message.validate_header().map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("invalid create_swap header: {e}"),
+            )
+        })?;
+        if tx1.message.signers() != [self.maker_fee_payer] {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "create_swap_wire must have maker_fee_payer as sole required signer",
+            ));
+        }
+        let keys1 = self.resolve_message_keys(&tx1.message, &pool_accounts, ctx.frozen_alt_key)?;
+        if keys1.contains(&spl_memo_v2()) {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "spl_memo_v2 strictly forbidden in sponsored create_swap_wire",
+            ));
+        }
+        let mut cu1 = None;
+        let mut up1 = None;
+        let mut decoded_terms: Option<SwapTerms> = None;
+        for ix in &tx1.message.instructions {
+            let pid = *keys1.get(ix.program_id_index as usize).ok_or_else(|| {
+                MakerError::http(HttpErrorCode::InvalidRequest, "create_swap program OOB")
+            })?;
+            if pid == compute_budget() {
+                Self::parse_compute_budget_ix(&ix.data, &mut cu1, &mut up1, MAX_SPONSOR_CREATE_CU)?;
+            } else if pid == self.deployment.program_id {
+                if decoded_terms.is_some() {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "multiple escrow instructions in create_swap_wire",
+                    ));
+                }
+                if ix.data.len() != 305
+                    || EscrowIxKind::from_disc(ix.data[0]) != Some(EscrowIxKind::CreateSwap)
+                {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "tx 1 escrow instruction must be create_swap (0x09, 305 bytes)",
+                    ));
+                }
+                let terms = SwapTerms::from_bytes(&ix.data[1..]).map_err(|e| {
+                    MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        format!("invalid SwapTerms in create_swap_wire: {e}"),
+                    )
+                })?;
+                let addrs = terms.addresses(&self.deployment.program_id);
+                let expected_accts = [self.maker_fee_payer, addrs.state, SYSTEM_PROGRAM];
+                if ix.accounts.len() != expected_accts.len() {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "create_swap account count mismatch",
+                    ));
+                }
+                for (pos, expected) in expected_accts.iter().enumerate() {
+                    let actual = keys1.get(ix.accounts[pos] as usize).ok_or_else(|| {
+                        MakerError::http(HttpErrorCode::InvalidRequest, "create_swap account OOB")
+                    })?;
+                    if actual != expected {
+                        return Err(MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            format!("create_swap account[{pos}] mismatch"),
+                        ));
+                    }
+                }
+                decoded_terms = Some(terms);
+            } else {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "disallowed program instruction in create_swap_wire",
+                ));
+            }
+        }
+        let terms = decoded_terms.ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "create_swap_wire missing create_swap instruction",
+            )
+        })?;
+        let addrs = terms.addresses(&self.deployment.program_id);
+        let prio1 =
+            Self::prio_fee_lamports(cu1.unwrap_or(MAX_SPONSOR_CREATE_CU), up1.unwrap_or(0))?;
+
+        // --- 2. Decode & validate tx 2 (`fund_swap_wire`) ---
+        let tx2 = Transaction::decode(&req.fund_swap_wire).map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("malformed fund_swap_wire: {e}"),
+            )
+        })?;
+        tx2.message.validate_header().map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("invalid fund_swap header: {e}"),
+            )
+        })?;
+        if tx2.message.signers() != [self.maker_fee_payer] {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "fund_swap_wire must have maker_fee_payer as sole required signer",
+            ));
+        }
+        let keys2 = self.resolve_message_keys(&tx2.message, &pool_accounts, ctx.frozen_alt_key)?;
+        if keys2.contains(&spl_memo_v2()) {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "spl_memo_v2 strictly forbidden in sponsored fund_swap_wire",
+            ));
+        }
+        let mut cu2 = None;
+        let mut up2 = None;
+        let mut decoded_fund: Option<TransactArgs> = None;
+        for ix in &tx2.message.instructions {
+            let pid = *keys2.get(ix.program_id_index as usize).ok_or_else(|| {
+                MakerError::http(HttpErrorCode::InvalidRequest, "fund_swap program OOB")
+            })?;
+            if pid == compute_budget() {
+                Self::parse_compute_budget_ix(&ix.data, &mut cu2, &mut up2, MAX_SPONSOR_FUND_CU)?;
+            } else if pid == self.deployment.program_id {
+                if decoded_fund.is_some() {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "multiple escrow instructions in fund_swap_wire",
+                    ));
+                }
+                if ix.data.len() != 494
+                    || EscrowIxKind::from_disc(ix.data[0]) != Some(EscrowIxKind::FundSwapFromPool)
+                {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "tx 2 escrow instruction must be fund_swap_from_pool (0x0a, 494 bytes)",
+                    ));
+                }
+                let mut args = TransactArgs::decode_fields(&ix.data[1..]).map_err(|e| {
+                    MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        format!("invalid TransactArgs in fund_swap_wire: {e}"),
+                    )
+                })?;
+                if (args.flags & FLAG_HAS_ADAPTER_DATA_HASH) != 0 {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "fund_swap_from_pool wire flags must clear bit 1 (escrow appends terms_hash)",
+                    ));
+                }
+                if (args.flags & FLAG_BIND_FEE_RECIPIENT) == 0 {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "bind_fee_recipient flag must be 1",
+                    ));
+                }
+                if args.public_in != 0 || args.public_out == 0 {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "fund_swap_from_pool must have public_in == 0 and public_out > 0",
+                    ));
+                }
+                args.flags |= FLAG_HAS_ADAPTER_DATA_HASH;
+                args.adapter_data_hash = Some(addrs.terms_hash);
+                args.validate_static().map_err(|e| {
+                    MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        format!("TransactArgs static check failed: {e}"),
+                    )
+                })?;
+
+                let (nf0_pda, _) = nullifier_pda(&ctx.pool_program_id, &args.nf_0);
+                let (nf1_pda, _) = nullifier_pda(&ctx.pool_program_id, &args.nf_1);
+                let expected_accts = [
+                    self.maker_fee_payer,
+                    addrs.state,
+                    addrs.vault,
+                    SYSTEM_PROGRAM,
+                    ctx.pool_program_id,
+                    pool_state_pda(&ctx.pool_program_id).0,
+                    ctx.root_history,
+                    pool_vault_pda(&ctx.pool_program_id).0,
+                    nf0_pda,
+                    nf1_pda,
+                    self.self_fee_recipient,
+                ];
+                if ix.accounts.len() != expected_accts.len() {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "fund_swap_from_pool account count mismatch",
+                    ));
+                }
+                for (pos, expected) in expected_accts.iter().enumerate() {
+                    let actual = keys2.get(ix.accounts[pos] as usize).ok_or_else(|| {
+                        MakerError::http(HttpErrorCode::InvalidRequest, "fund_swap account OOB")
+                    })?;
+                    if actual != expected {
+                        return Err(MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            format!("fund_swap_from_pool account[{pos}] mismatch"),
+                        ));
+                    }
+                }
+                decoded_fund = Some(args);
+            } else {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "disallowed program instruction in fund_swap_wire",
+                ));
+            }
+        }
+        let fund_args = decoded_fund.ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "fund_swap_wire missing fund_swap_from_pool instruction",
+            )
+        })?;
+        let prio2 = Self::prio_fee_lamports(cu2.unwrap_or(MAX_SPONSOR_FUND_CU), up2.unwrap_or(0))?;
+
+        // --- 3. Optional separate Jito tip tx allowlist ---
+        let mut tip_lamports = 0u64;
+        if let Some(tip_wire) = &req.tip_tx_wire {
+            let tx_tip = Transaction::decode(tip_wire).map_err(|e| {
+                MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    format!("malformed tip_tx_wire: {e}"),
+                )
+            })?;
+            tx_tip.message.validate_header().map_err(|e| {
+                MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    format!("invalid tip_tx header: {e}"),
+                )
+            })?;
+            if tx_tip
+                .message
+                .lookups
+                .as_ref()
+                .is_some_and(|l| !l.is_empty())
+            {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "tip_tx_wire must not use lookup tables",
+                ));
+            }
+            if tx_tip.message.static_keys.contains(&spl_memo_v2()) {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "spl_memo_v2 strictly forbidden in tip_tx_wire",
+                ));
+            }
+            let mut saw_transfer = false;
+            for ix in &tx_tip.message.instructions {
+                let pid = *tx_tip
+                    .message
+                    .static_keys
+                    .get(ix.program_id_index as usize)
+                    .ok_or_else(|| {
+                        MakerError::http(HttpErrorCode::InvalidRequest, "tip_tx program OOB")
+                    })?;
+                if pid == compute_budget() {
+                    let mut c = None;
+                    let mut u = None;
+                    Self::parse_compute_budget_ix(&ix.data, &mut c, &mut u, 50_000)?;
+                } else if pid == SYSTEM_PROGRAM {
+                    if saw_transfer || ix.data.len() != 12 || ix.data[0..4] != 2u32.to_le_bytes() {
+                        return Err(MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            "tip_tx_wire must contain a single SystemProgram transfer",
+                        ));
+                    }
+                    let amt = u64::from_le_bytes(ix.data[4..12].try_into().expect("8"));
+                    if amt == 0 || amt > ctx.gas_and_tip_lamports {
+                        return Err(MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            "tip_tx_wire amount exceeds gas_and_tip_lamports bound",
+                        ));
+                    }
+                    tip_lamports = amt;
+                    saw_transfer = true;
+                } else {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "disallowed program instruction in tip_tx_wire",
+                    ));
+                }
+            }
+            if !saw_transfer {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "tip_tx_wire missing SystemProgram transfer",
+                ));
+            }
+        }
+
+        // --- 4. RootHistory & nullifier checks ---
+        if !ctx.known_roots.contains(&fund_args.root) {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 "pool root is not present in RootHistory",
             ));
         }
-        if ctx.spent_nullifiers.contains(&req.fund_args.nf_0)
-            || ctx.spent_nullifiers.contains(&req.fund_args.nf_1)
+        if ctx.spent_nullifiers.contains(&fund_args.nf_0)
+            || ctx.spent_nullifiers.contains(&fund_args.nf_1)
         {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 "input nullifier already spent",
             ));
         }
-        if req.fund_args.nf_0 == req.fund_args.nf_1 {
+
+        // --- 5. Cryptographic Groth16 proof verification against pinned pool VK ---
+        let eh = ext_hash(&ExtInputs {
+            program_id: &ctx.pool_program_id,
+            flags: fund_args.flags,
+            depositor: &self.maker_fee_payer,
+            recipient: &addrs.vault,
+            fee_recipient: &self.self_fee_recipient,
+            adapter_data_hash: Some(&addrs.terms_hash),
+            public_in: 0,
+            public_out: fund_args.public_out,
+            fee: fund_args.fee,
+            ct_0: &fund_args.ct_0,
+            ct_1: &fund_args.ct_1,
+        })
+        .map_err(|e| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("ext_hash computation failed: {e}"),
+            )
+        })?;
+        let packed = pack_amounts(fund_args.public_in, fund_args.public_out, fund_args.fee);
+        let publics: [[u8; 32]; N_PUBLIC] = [
+            fund_args.root,
+            fund_args.nf_0,
+            fund_args.nf_1,
+            fund_args.cm_0,
+            fund_args.cm_1,
+            packed,
+            eh,
+        ];
+        if !verifier.verify_128(&fund_args.proof, &publics)? {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
-                "duplicate nullifiers",
-            ));
-        }
-        if (req.fund_args.flags & FLAG_BIND_FEE_RECIPIENT) == 0 {
-            return Err(MakerError::http(
-                HttpErrorCode::InvalidRequest,
-                "bind_fee_recipient flag must be 1",
-            ));
-        }
-        if req.fee_recipient != self.self_fee_recipient {
-            return Err(MakerError::http(
-                HttpErrorCode::InvalidRequest,
-                "fee_recipient does not match maker",
-            ));
-        }
-        let addrs = req.terms.addresses(&self.deployment.program_id);
-        if req.recipient != addrs.vault {
-            return Err(MakerError::http(
-                HttpErrorCode::InvalidRequest,
-                "recipient does not match escrow_vault_pda",
-            ));
-        }
-        if (req.fund_args.flags & FLAG_HAS_ADAPTER_DATA_HASH) == 0
-            || req.fund_args.adapter_data_hash != Some(addrs.terms_hash)
-        {
-            return Err(MakerError::http(
-                HttpErrorCode::InvalidRequest,
-                "adapter_data_hash does not match swap terms_hash",
+                "off-chain cryptographic Groth16 proof verification failed",
             ));
         }
 
-        let df = deployer_fee(req.terms.payout_amount, self.deployment.deployer_fee_bps)?;
-        let vault_required = req
-            .terms
+        // --- 6. Vault funding & live-rent fee sufficiency ---
+        let df = deployer_fee(terms.payout_amount, self.deployment.deployer_fee_bps)?;
+        let vault_required = terms
             .payout_amount
             .checked_add(df)
-            .and_then(|v| v.checked_add(req.terms.claim_stipend))
+            .and_then(|v| v.checked_add(terms.claim_stipend))
             .ok_or_else(|| {
                 MakerError::http(HttpErrorCode::InvalidRequest, "vault_required overflow")
             })?;
-        if req.fund_args.public_out < vault_required {
+        if fund_args.public_out < vault_required {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 format!(
                     "public_out {} < vault_required {vault_required}",
-                    req.fund_args.public_out
+                    fund_args.public_out
                 ),
             ));
         }
-
-        // Live-rent fee check: fee >= state_rent + 2 * rent_min_0 + gas_and_tip
         let min_fee = ctx
             .state_rent_lamports
             .saturating_add(ctx.rent_min_0_lamports.saturating_mul(2))
-            .saturating_add(ctx.gas_and_tip_lamports);
-        if req.fund_args.fee < min_fee {
+            .saturating_add(ctx.gas_and_tip_lamports)
+            .saturating_add(prio1)
+            .saturating_add(prio2);
+        if fund_args.fee < min_fee {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 format!(
                     "sponsored fee {} below live-rent minimum {min_fee}",
-                    req.fund_args.fee
+                    fund_args.fee
                 ),
             ));
         }
 
-        // Outstanding rent caps (global + per-requester)
+        // --- 7. Global & per-requester outstanding rent caps ---
         let rent_advance = ctx.state_rent_lamports;
         if self.outstanding_global_rent.saturating_add(rent_advance) > self.max_global_rent_lamports
         {
@@ -235,27 +963,65 @@ impl SponsorController {
             ));
         }
 
-        Ok(rent_advance)
+        Ok(VerifiedSponsorBundle {
+            swap_id_hex: hex::encode(addrs.terms_hash),
+            terms,
+            fund_args,
+            rent_advance_lamports: rent_advance,
+            tip_lamports,
+        })
     }
 
-    /// Verifies and submits strictly atomically. Releases rent accounting on failure.
+    /// Verifies and submits strictly atomically, persisting rent leases across restarts.
     pub fn verify_and_submit(
         &mut self,
         req: &SponsorRequest,
         ctx: &SponsorChainContext,
-        create_swap_wire: &[u8],
-        fund_swap_wire: &[u8],
-        tip_tx_wire: Option<&[u8]>,
         submitter: &dyn AtomicBundleSubmitter,
+        now_utc: i64,
     ) -> Result<SponsorSubmission> {
-        let rent_advance = self.verify_request(req, ctx)?;
-        let res = submitter.submit_atomic(create_swap_wire, fund_swap_wire, tip_tx_wire)?;
-        self.outstanding_global_rent = self.outstanding_global_rent.saturating_add(rent_advance);
-        *self
-            .outstanding_per_requester
-            .entry(req.requester_id.clone())
-            .or_insert(0) += rent_advance;
+        self.prune_expired_leases(now_utc);
+        let verified = self.verify_request(req, ctx)?;
+        let res = submitter.submit_atomic(
+            &req.create_swap_wire,
+            &req.fund_swap_wire,
+            req.tip_tx_wire.as_deref(),
+        )?;
+        self.leases.insert(
+            verified.swap_id_hex.clone(),
+            SponsoredRentLease {
+                swap_id_hex: verified.swap_id_hex,
+                requester_id: req.requester_id.clone(),
+                rent_lamports: verified.rent_advance_lamports,
+                created_at_utc: now_utc,
+                expires_at_utc: now_utc.saturating_add(SPONSOR_LEASE_TTL_S),
+            },
+        );
+        self.recompute_outstanding();
+        self.persist_leases()?;
         Ok(res)
+    }
+
+    /// Releases a persisted sponsored rent lease upon swap settlement or cancellation.
+    pub fn release_swap_lease(&mut self, swap_id_hex: &str) -> Result<bool> {
+        if self.leases.remove(swap_id_hex).is_some() {
+            self.recompute_outstanding();
+            self.persist_leases()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Releases any expired sponsor leases (`now_utc > expires_at_utc`).
+    pub fn prune_expired_leases(&mut self, now_utc: i64) -> usize {
+        let before = self.leases.len();
+        self.leases.retain(|_, l| now_utc <= l.expires_at_utc);
+        let removed = before.saturating_sub(self.leases.len());
+        if removed > 0 {
+            self.recompute_outstanding();
+            let _ = self.persist_leases();
+        }
+        removed
     }
 
     pub fn release_rent(&mut self, requester_id: &str, rent_lamports: u64) {
