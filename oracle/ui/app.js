@@ -88,6 +88,17 @@ function fmtE8(val) {
   return `${whole}.${frac}`;
 }
 
+// Unix epoch seconds as "YYYY-MM-DD HH:MM:SS UTC (<epoch>)" for humans and auditors. Anything that
+// is not a plain non-negative integer (or is outside the Date range) is shown raw, never reinterpreted.
+function fmtUtc(epoch) {
+  const s = String(epoch);
+  if (!/^[0-9]{1,15}$/.test(s)) return s;
+  const d = new Date(Number(s) * 1000);
+  if (Number.isNaN(d.getTime())) return s;
+  const iso = d.toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC (${s})`;
+}
+
 function fmtSol(lamportsStr) {
   if (!lamportsStr) return "0";
   const s = String(lamportsStr).padStart(10, "0");
@@ -118,8 +129,8 @@ function renderSnapshot(envelope, apiBase) {
     ["Pinned UI Env", UI_CONFIG.ENV],
     ["Reported Payload Env", p.env],
     ["Sequence", p.sequence],
-    ["Timestamp (UTC)", p.timestamp],
-    ["Expires At (UTC)", p.expires_at],
+    ["Timestamp (UTC)", fmtUtc(p.timestamp)],
+    ["Expires At (UTC)", fmtUtc(p.expires_at)],
     ["Window Slots", `${p.window_start_slot} .. ${p.finalized_slot}`],
     ["Claims Root SHA-256", p.claims_root_sha256],
     ["Adapters Registry SHA-256", p.registry_sha256],
@@ -235,5 +246,6 @@ if (typeof module !== "undefined" && module.exports) {
     shellQuote,
     validateSafeOrigin,
     buildVerifyCliCommand,
+    fmtUtc,
   };
 }

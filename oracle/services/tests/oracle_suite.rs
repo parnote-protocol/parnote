@@ -1986,6 +1986,7 @@ fn o07_o13_ui_csp_static_dev_banner_and_cli_injection_hardening() {
     assert!(!js_code.contains("devBanner.hidden"));
     assert!(!js_code.contains("robotsMeta"));
     assert!(js_code.contains("--now-utc \"$(date +%s)\""));
+    assert!(js_code.contains("fmtUtc(p.timestamp)") && js_code.contains("fmtUtc(p.expires_at)"));
 
     // 3. Dynamic execution test via node if installed on PATH
     if let Ok(status) = Command::new("node").arg("--version").output()
@@ -2021,6 +2022,15 @@ assert(!cmd.includes("EVIL_ROOT"));
 assert(!cmd.includes("EVIL_GENESIS"));
 assert(!cmd.includes("EVIL_TS"));
 assert(!cmd.includes("/evil/path"));
+
+// Human-readable UTC alongside the raw epoch; malformed values are shown raw.
+assert.strictEqual(ui.fmtUtc(1796421571), "2026-12-04 21:59:31 UTC (1796421571)");
+assert.strictEqual(ui.fmtUtc("0"), "1970-01-01 00:00:00 UTC (0)");
+assert.strictEqual(ui.fmtUtc(undefined), "undefined");
+assert.strictEqual(ui.fmtUtc("1796421571; EVIL"), "1796421571; EVIL");
+assert.strictEqual(ui.fmtUtc(-5), "-5");
+assert.strictEqual(ui.fmtUtc(1.5), "1.5");
+assert.strictEqual(ui.fmtUtc("999999999999999"), "999999999999999");
 "#,
             ui_dir.join("app.js").to_str().unwrap()
         );
