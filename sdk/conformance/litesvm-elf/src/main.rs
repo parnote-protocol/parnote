@@ -524,6 +524,193 @@ fn v0_identity(report: &mut Vec<String>) -> Vec<Value> {
     rows
 }
 
+/// `M1-P2-01`: Measures real `set_ready` and `claim` CU consumption on the
+/// frozen `parnote-escrow-ed25519` ELF with and without a max-90-byte `PNQ1`
+/// SPL Memo v2 instruction (including worst-case low PDA bump + non-zero
+/// `claim_stipend` transfer CPI to a 0-lamport fresh `bob_claim_auth`), and
+/// asserts that the SDK constants `SET_READY_CU_LIMIT`,
+/// `SET_READY_WITH_MEMO_CU_LIMIT`, `DEADLINE_IX_CU_LIMIT`, and
+/// `DEADLINE_IX_WITH_MEMO_CU_LIMIT` execute cleanly with safe headroom.
+fn measure_memo_cu(report: &mut Vec<String>) {
+    use sdk::solana::{
+        build::{TxParams, unsigned, unsigned_memo_with_fallback},
+        compute_budget::{
+            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, SET_READY_CU_LIMIT,
+            SET_READY_WITH_MEMO_CU_LIMIT,
+        },
+        pubkey::well_known,
+    };
+    use sdk::swap::oracle_memo::{OracleMemo, build_tick_grid};
+
+    let build = FeeBuild::Bps5;
+    let d = dep(build);
+    let mut env = Env::prefixed(build, Opts::default());
+    env.cu_limit = None;
+    let payer_kp = kp(seed::PAYER);
+    let payer = sp(&payer_kp.pubkey());
+    let sdk_key = |s: u8| ed25519_dalek::SigningKey::from_bytes(&[s; 32]);
+
+    // Use fresh 0-lamport bob_claim_auth accounts so set_ready executes the
+    // full worst-case SystemProgram transfer + account creation CPI.
+    let bob_seed_0: u8 = 0x91;
+    let bob_seed_1: u8 = 0x92;
+    let bob_addr_0 = kp(bob_seed_0).pubkey();
+    let bob_addr_1 = kp(bob_seed_1).pubkey();
+    assert_eq!(env.lamports(&bob_addr_0), 0);
+    assert_eq!(env.lamports(&bob_addr_1), 0);
+
+    // Find two swaps with non-zero claim_stipend, 44-char base58 state PDA
+    // (for max 90-byte PNQ1 payload), and low PDA bumps.
+    let mut swaps = Vec::new();
+    let bob_addrs = [bob_addr_0, bob_addr_1];
+    for salt_idx in 0u32..5_000 {
+        let mut t = fixture_swap(1);
+        t.alice_salt[0..4].copy_from_slice(&salt_idx.to_le_bytes());
+        t.alice_salt[4] = 0xEE;
+        t.bob = bob_addrs[swaps.len()];
+        t.payout = 1_000_000_000;
+        t.stipend = 5_000_000;
+        t.t0 = env.now() + 3_600;
+        t.t_ready_deadline = t.t0 + 7_200;
+        t.t2 = t.t_ready_deadline + 1_800 + 7_200 + 600;
+        let st = sdk_terms(&t);
+        let a = st.addresses(&d.program_id);
+        if a.state.to_base58().len() == 44 && a.vault_bump <= 250 && a.state_bump <= 250 {
+            swaps.push((t, st, a));
+            if swaps.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(swaps.len(), 2, "must find 2 low-bump 44-char-PDA stipend swaps");
+
+    let max_tick = *build_tick_grid().last().unwrap();
+
+    let open_swap = |env: &mut Env, st: &SwapTerms, a: &sdk::escrow::SwapAddresses| {
+        let bh = env.svm.latest_blockhash().to_bytes();
+        let mut tx = unsigned(
+            &[eix::open_swap_public(&d, &payer, st, a)],
+            &TxParams { fee_payer: payer, recent_blockhash: bh, cu_limit: 50_000, unit_price: 0, tables: vec![] },
+        )
+        .unwrap();
+        tx.sign(&[&sdk_key(seed::PAYER)]).unwrap();
+        let vt: VersionedTransaction = bincode::deserialize(&tx.serialize()).unwrap();
+        env.send_tx(vt).unwrap();
+    };
+
+    // Swap 0: set_ready WITHOUT memo, claim WITHOUT memo
+    let (t0, st0, a0) = &swaps[0];
+    open_swap(&mut env, st0, a0);
+    // Swap 1: set_ready WITH max-90-byte PNQ1 memo, claim WITH max-90-byte PNQ1 memo
+    let (t1, st1, a1) = &swaps[1];
+    open_swap(&mut env, st1, a1);
+
+    env.warp(t0.t0);
+
+    // 1. set_ready WITHOUT memo using SET_READY_CU_LIMIT (stipend transfer CPI to 0-lamport Bob)
+    let bh = env.svm.latest_blockhash().to_bytes();
+    let mut sr_plain = unsigned(
+        &[eix::set_ready(&d, st0, a0)],
+        &TxParams {
+            fee_payer: payer,
+            recent_blockhash: bh,
+            cu_limit: SET_READY_CU_LIMIT,
+            unit_price: 1_000,
+            tables: vec![],
+        },
+    )
+    .unwrap();
+    sr_plain.sign(&[&sdk_key(seed::PAYER), &sdk_key(seed::ALICE)]).unwrap();
+    let vt: VersionedTransaction = bincode::deserialize(&sr_plain.serialize()).unwrap();
+    let cu_sr_plain = env.send_tx(vt).expect("set_ready plain under SET_READY_CU_LIMIT").cu;
+    assert!(full(&env, &t0.state()).stipend_disbursed(), "stipend disbursed on plain set_ready");
+    assert_eq!(env.lamports(&bob_addr_0), 5_000_000);
+    assert!(cu_sr_plain <= SET_READY_CU_LIMIT as u64);
+
+    // 2. set_ready WITH max-90-byte PNQ1 memo using SET_READY_WITH_MEMO_CU_LIMIT
+    let max_memo_1 = OracleMemo::new("ABCDEFGH", a1.state, max_tick, max_tick).unwrap();
+    assert_eq!(max_memo_1.encode().len(), 90, "max 90-byte PNQ1 payload");
+    let memo_ix_1 = max_memo_1.to_instruction();
+    assert_eq!(memo_ix_1.program_id, well_known::spl_memo_v2());
+    let bh = env.svm.latest_blockhash().to_bytes();
+    let (mut sr_memo, attached) = unsigned_memo_with_fallback(
+        &eix::set_ready(&d, st1, a1),
+        Some(&memo_ix_1),
+        &TxParams {
+            fee_payer: payer,
+            recent_blockhash: bh,
+            cu_limit: SET_READY_WITH_MEMO_CU_LIMIT,
+            unit_price: 1_000,
+            tables: vec![],
+        },
+    )
+    .unwrap();
+    assert!(attached);
+    sr_memo.sign(&[&sdk_key(seed::PAYER), &sdk_key(seed::ALICE)]).unwrap();
+    let vt: VersionedTransaction = bincode::deserialize(&sr_memo.serialize()).unwrap();
+    let cu_sr_memo = env.send_tx(vt).expect("set_ready with 90B PNQ1 memo under SET_READY_WITH_MEMO_CU_LIMIT").cu;
+    assert!(full(&env, &t1.state()).stipend_disbursed(), "stipend disbursed on memo set_ready");
+    assert_eq!(env.lamports(&bob_addr_1), 5_000_000);
+    assert!(cu_sr_memo <= SET_READY_WITH_MEMO_CU_LIMIT as u64);
+
+    // 3. claim WITHOUT memo using DEADLINE_IX_CU_LIMIT
+    let bh = env.svm.latest_blockhash().to_bytes();
+    let mut cl_plain = unsigned(
+        &[eix::claim(&d, st0, a0, &hex32(S_B_SECRET))],
+        &TxParams {
+            fee_payer: payer,
+            recent_blockhash: bh,
+            cu_limit: DEADLINE_IX_CU_LIMIT,
+            unit_price: 1_000,
+            tables: vec![],
+        },
+    )
+    .unwrap();
+    cl_plain.sign(&[&sdk_key(seed::PAYER), &sdk_key(bob_seed_0)]).unwrap();
+    let vt: VersionedTransaction = bincode::deserialize(&cl_plain.serialize()).unwrap();
+    let cu_cl_plain = env.send_tx(vt).expect("claim plain under DEADLINE_IX_CU_LIMIT").cu;
+    assert!(cu_cl_plain <= DEADLINE_IX_CU_LIMIT as u64);
+
+    // 4. claim WITH max-90-byte PNQ1 memo using DEADLINE_IX_WITH_MEMO_CU_LIMIT
+    let bh = env.svm.latest_blockhash().to_bytes();
+    let (mut cl_memo, attached) = unsigned_memo_with_fallback(
+        &eix::claim(&d, st1, a1, &hex32(S_B_SECRET)),
+        Some(&memo_ix_1),
+        &TxParams {
+            fee_payer: payer,
+            recent_blockhash: bh,
+            cu_limit: DEADLINE_IX_WITH_MEMO_CU_LIMIT,
+            unit_price: 1_000,
+            tables: vec![],
+        },
+    )
+    .unwrap();
+    assert!(attached);
+    cl_memo.sign(&[&sdk_key(seed::PAYER), &sdk_key(bob_seed_1)]).unwrap();
+    let vt: VersionedTransaction = bincode::deserialize(&cl_memo.serialize()).unwrap();
+    let cu_cl_memo = env.send_tx(vt).expect("claim with 90B PNQ1 memo under DEADLINE_IX_WITH_MEMO_CU_LIMIT").cu;
+    assert!(cu_cl_memo <= DEADLINE_IX_WITH_MEMO_CU_LIMIT as u64);
+
+    assert!(cu_sr_plain * 2 <= SET_READY_CU_LIMIT as u64, "SET_READY_CU_LIMIT headroom");
+    assert!(cu_sr_memo * 2 <= SET_READY_WITH_MEMO_CU_LIMIT as u64, "SET_READY_WITH_MEMO_CU_LIMIT headroom");
+    assert!(cu_cl_plain * 2 <= DEADLINE_IX_CU_LIMIT as u64, "DEADLINE_IX_CU_LIMIT headroom");
+    assert!(cu_cl_memo * 2 <= DEADLINE_IX_WITH_MEMO_CU_LIMIT as u64, "DEADLINE_IX_WITH_MEMO_CU_LIMIT headroom");
+
+    report.push(format!(
+        "M1-P2-01 measured CU (bump={}/{}, 0-lamport bob stipend=5_000_000, 90B PNQ1): set_ready plain={}/{} memo={}/{}, claim plain={}/{} memo={}/{}",
+        a1.state_bump,
+        a1.vault_bump,
+        cu_sr_plain,
+        SET_READY_CU_LIMIT,
+        cu_sr_memo,
+        SET_READY_WITH_MEMO_CU_LIMIT,
+        cu_cl_plain,
+        DEADLINE_IX_CU_LIMIT,
+        cu_cl_memo,
+        DEADLINE_IX_WITH_MEMO_CU_LIMIT
+    ));
+}
+
 
 /// SDK-proved deposit and withdrawal on the pool ELF (`--features prove`).
 #[cfg(feature = "prove")]
@@ -638,6 +825,7 @@ fn main() {
     let mut report = Vec::new();
     lifecycles(&mut report);
     let v0 = v0_identity(&mut report);
+    measure_memo_cu(&mut report);
     #[cfg(feature = "prove")]
     proved_flow(&mut report);
     for r in &report {

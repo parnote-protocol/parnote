@@ -41,10 +41,12 @@ Parsers MUST validate `<ASSET>` matches `^[A-Z0-9]{1,8}$` and equals the exact m
   ```
   The escrow instruction (`set_ready` or `claim`) is at top-level index `i` and the SPL Memo v2 instruction is at top-level index `i + 1`.
 - **Transaction exclusivity:** A memo-bearing transaction MUST contain at most one escrow instruction, at most one SPL Memo v2 instruction, and zero non-ComputeBudget auxiliary instructions (any Jito bundle tip MUST live in a separate bundle transaction).
-- **Compute unit constants:**
-  - `DEADLINE_IX_CU_LIMIT = 20_000` (existing non-memo ceiling for `claim`, `refund`, `punish`).
-  - `ORACLE_MEMO_EXTRA_CU = 15_000` (conservative headroom over measured `~5,000-8,000 CU` for a `<= 90 B` 0-account SPL Memo v2 instruction).
-  - `DEADLINE_IX_WITH_MEMO_CU_LIMIT = 35_000` (used for memo-bearing `claim` and `set_ready`).
+- **Compute unit constants (measured on frozen `d01e224` ELF in mainnet-parity LiteSVM, worst-case low PDA bump `249`/`249`, 0-lamport `bob_claim_auth` `claim_stipend = 5_000_000` transfer CPI, and max-90-byte `PNQ1` memo):**
+  - `DEADLINE_IX_CU_LIMIT = 20_000` (non-memo ceiling for `claim`, `refund`, `punish`; LiteSVM measured `3,543 CU` for `claim` with `SetComputeUnitLimit` + `SetComputeUnitPrice`).
+  - `SET_READY_CU_LIMIT = 20_000` (non-memo ceiling for `set_ready`; LiteSVM measured `2,832 CU` with `claim_stipend` transfer CPI to a 0-lamport `bob_claim_auth` and `SetComputeUnitLimit` + `SetComputeUnitPrice`).
+  - `ORACLE_MEMO_EXTRA_CU = 15_000` (conservative headroom over LiteSVM-measured `+287 CU` for a max-90-byte 0-account SPL Memo v2 instruction and `~5,000-8,000 CU` on legacy SPL Memo v2 builds).
+  - `DEADLINE_IX_WITH_MEMO_CU_LIMIT = 35_000` (`DEADLINE_IX_CU_LIMIT + ORACLE_MEMO_EXTRA_CU`; LiteSVM measured `3,830 CU` for `claim` + 90-byte `PNQ1` memo).
+  - `SET_READY_WITH_MEMO_CU_LIMIT = 35_000` (`SET_READY_CU_LIMIT + ORACLE_MEMO_EXTRA_CU`; LiteSVM measured `3,119 CU` for `set_ready` + `claim_stipend` transfer CPI + 90-byte `PNQ1` memo).
 
 ### 3.2 Payload Encoding
 
@@ -150,11 +152,11 @@ The global canonical tick grid `G` is a strictly increasing sequence of integers
 
 Properties:
 - Strictly increasing (`T(k) < T(k + 1)` for all `k`).
-- Every value in `1..=99` is a tick; for all `t >= 100`, consecutive ticks step by `~50 bps` (`1.005x`).
-- Total grid size is `6,077` ticks (small enough to materialize in memory in `< 1 ms` and search in `O(log N)` with zero floats).
+- Every value in `1..=99` is a tick; integer rounding widens relative steps on small ticks (`100..99_999`) and converges to `49.96-50.05 bps` for all ticks `>= 100_000` (`1e5`).
+- Total grid size is `6,077` ticks with `G[0] = 1` and `G[len(G) - 1] = 996_656_552_585_840` (small enough to materialize in memory in `< 1 ms` and search in `O(log N)` with zero floats).
 - **Snapping helpers:**
   - `snap_bid(raw)`: largest tick `t in G` with `t <= raw` (rejects `raw < 1` or `raw > MAX_PRICE_E8`).
-  - `snap_ask(raw)`: smallest tick `t in G` with `t >= raw` (rejects `raw < 1` or `raw > MAX_PRICE_E8`).
+  - `snap_ask(raw)`: smallest tick `t in G` with `t >= raw` (rejects `raw < 1` or `raw > G[len(G) - 1]` = `996_656_552_585_840`, since no tick exists in `(996_656_552_585_840, 999_999_999_999_999]`).
   - `prev_tick(t)`: if `t = G[i]` and `i > 0`, `G[i - 1]`; if `i == 0`, `G[0]` (`1`).
   - `next_tick(t)`: if `t = G[i]` and `i + 1 < len(G)`, `G[i + 1]`; else `G[len(G) - 1]`.
 
@@ -177,8 +179,9 @@ Any failure MUST refuse signing (in the SDK) or reject the swap from oracle aggr
 ## 7. Normative SDK Memo Rules
 
 1. **Default-ON, Bilaterally Negotiated:** SDKs default `include_oracle_memo = true`. Both parties exchange their opt-in boolean during `POST /swap/init`. Effective inclusion is `alice_opt_in && bob_opt_in`. If either party opts out, NEITHER party attaches a memo. An SDK MUST reject a session configuration that supplies a memo string when `include_oracle_memo == false`, or omits a memo string when `include_oracle_memo == true`.
-2. **WAL Persistence Before Signing:** `include_oracle_memo` and the exact canonical `PNQ1:...` string MUST be persisted in `SwapWal` (`Negotiated` record) before any escrow transaction is signed, and re-validated upon resume and before signing `set_ready` or `claim`. Recovered sessions without WAL history default to `include_oracle_memo = false`.
-3. **Claim Liveness Priority (Strict Omission Rules):**
+2. **WAL Persistence Before Signing & Liveness-Safe Revalidation:** `include_oracle_memo` and the exact canonical `PNQ1:...` string MUST be persisted in `SwapWal` (`Negotiated` record) before any escrow transaction is signed. Hard validation failures apply ONLY at negotiation time (before `Negotiated` is persisted). On `resume`, `set_ready`, or `claim`, if a persisted memo fails revalidation, the SDK MUST log a warning and degrade cleanly to memo-off so swap liveness never depends on oracle memo parsing. Recovered sessions without WAL history default to `include_oracle_memo = false`.
+3. **Claim Liveness Priority & Constant Per-CU Priority Price (Strict Omission Rules):**
+   - The per-CU `SetComputeUnitPrice` on a memo-bearing `claim(s_b)` MUST be computed against the non-memo ceiling (`DEADLINE_IX_CU_LIMIT`) so a memo-bearing `claim` NEVER bids less per CU than the memo-less variant. If scaling the total priority-fee budget by `DEADLINE_IX_WITH_MEMO_CU_LIMIT / DEADLINE_IX_CU_LIMIT` would exceed the payout-relative total fee cap (`min(2 % of payout, 0.05 SOL)` or the fee payer's available fee headroom), the SDK MUST omit `spl_memo_v2_ix` on that attempt instead of lowering per-CU priority price.
    - On the initial `claim(s_b)` (`attempt == 0`, before `SECRET_BROADCAST(claim)` is durable), the SDK MUST omit `spl_memo_v2_ix` if:
      - `quorum_clocks` or `t_claim_deadline` is unavailable, OR
      - `now_hi > t_claim_deadline - 900` (`< 15 min` remaining before refund timeout), OR
@@ -212,9 +215,9 @@ At every snapshot cycle, the oracle reads `Program` and `ProgramData` for every 
 - Verifies `ProgramData` upgrade authority equals `upgrade_authority` (`None` if `null`, or exact pinned pubkey).
 - Verifies `SHA256(ProgramData[45 .. 45 + elf_len]) == elf_sha256` and all trailing slack bytes are `0x00`.
 - Verifies `ProgramData.slot == pinned_deploy_slot`.
-- If ANY check fails (including an unpinned `ProgramData.slot` change after a flip-flop upgrade+restore within one cycle):
+- If ANY check fails (including an unpinned `ProgramData.slot` change after an intra-cycle flip-flop upgrade+restore):
   - The adapter is immediately marked `status = "QUARANTINED"` with `weight_applied_bps = 0`.
-  - All swap datapoints for that adapter with `slot >= observed_program_data_slot` are retroactively excluded.
+  - All swap datapoints for that adapter with `slot >= min(observed_program_data_slot, last_verified_clean_slot + 1)` are retroactively excluded (catching intra-cycle flip-flop upgrades where a malicious ELF was deployed at slot `X > last_verified_clean_slot` and restored at slot `Y > X` before the next poll, so swaps executed in `[X, Y)` are excluded alongside swaps `>= Y`).
   - Quarantine persists across subsequent cycles until `oracle-adapters.json` is explicitly updated with a newly audited pin.
 
 ## 9. Signed Oracle Snapshot Schema (`parnote-oracle-v1`)

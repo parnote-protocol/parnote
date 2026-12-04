@@ -161,6 +161,43 @@ fn le_hex(s: &curve25519_dalek::scalar::Scalar) -> Zeroizing<String> {
     Zeroizing::new(hex::encode(s.as_bytes()))
 }
 
+/// Parses stock `zephyr-wallet-rpc` `get_balance({"account_index": 0, "all_assets": true})`
+/// results (`M1-P2-04`).
+///
+/// - When `"balances"` is present, it MUST be a JSON array, and every matching
+///   `asset_type` entry MUST carry a `u64` `"balance"` (otherwise returns `None`).
+/// - When `"balance"` is present, it MUST be a `u64` (otherwise returns `None`).
+/// - When `"per_subaddress"` is present without valid `"balances"`/`"balance"`,
+///   returns `None`.
+/// - Returns `Some(0)` ONLY when the result object is strictly empty (`{}`),
+///   matching stock Zephyr v2.3 `wallet2` behavior after a full sweep (`C5`).
+pub fn parse_get_balance_result(bal: &Value, asset_type: &str) -> Option<u64> {
+    if let Some(balances_val) = bal.get("balances") {
+        let arr = balances_val.as_array()?;
+        let mut total = 0u64;
+        for entry in arr {
+            if !entry.is_object() {
+                return None;
+            }
+            if entry.get("asset_type").and_then(Value::as_str) == Some(asset_type) {
+                let amt = entry.get("balance").and_then(Value::as_u64)?;
+                total = total.saturating_add(amt);
+            }
+        }
+        return Some(total);
+    }
+    if let Some(balance_val) = bal.get("balance") {
+        return balance_val.as_u64();
+    }
+    if bal.get("per_subaddress").is_some() {
+        return None;
+    }
+    if bal.as_object().is_some_and(|m| m.is_empty()) {
+        return Some(0);
+    }
+    None
+}
+
 impl<T: HttpTransport> Wallet2<T> {
     /// Validates `cfg` (requiring a loopback `ephemeral_wallet_rpc_url` unless
     /// `allow_non_loopback_ephemeral_rpc` is set) and seeds ephemeral wallet
@@ -485,27 +522,7 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
             let remaining_balance = async {
                 self.rpc(eph, "refresh", json!({})).await.ok()?;
                 let bal = self.rpc(eph, "get_balance", json!({"account_index": 0, "all_assets": true})).await.ok()?;
-                if let Some(arr) = bal.get("balances").and_then(Value::as_array) {
-                    Some(
-                        arr.iter()
-                            .filter(|b| b.get("asset_type").and_then(Value::as_str) == Some(req.asset_type.as_str()))
-                            .filter_map(|b| b.get("balance").and_then(Value::as_u64))
-                            .fold(0u64, |s, x| s.saturating_add(x)),
-                    )
-                } else if let Some(b) = bal.get("balance").and_then(Value::as_u64) {
-                    Some(b)
-                } else if bal.as_object().is_some_and(|m| {
-                    m.is_empty()
-                        || m.contains_key("multisig_import_needed")
-                        || m.contains_key("blocks_to_unlock")
-                        || m.contains_key("per_subaddress")
-                }) {
-                    // Stock Zephyr v2.3 `wallet2` `get_balance(all_assets: true)` returns
-                    // `{}` (omitting `balances`) when all outputs have been swept to 0 (live C5 finding).
-                    Some(0)
-                } else {
-                    None
-                }
+                parse_get_balance_result(&bal, &req.asset_type)
             }
             .await;
             // Broadcast only: the caller records the hashes (SweepSent) and

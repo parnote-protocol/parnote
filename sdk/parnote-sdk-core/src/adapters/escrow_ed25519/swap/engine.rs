@@ -47,10 +47,11 @@ use crate::{
     rpc::quorum::{base64_decode, base64_encode},
     solana::{
         compute_budget::{
-            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, PriorityFeePolicy, SET_READY_WITH_MEMO_CU_LIMIT,
+            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, PriorityFeePolicy, SET_READY_CU_LIMIT,
+            SET_READY_WITH_MEMO_CU_LIMIT, claim_memo_fee_policy,
         },
-        message::{Instruction, Message, decode_transaction},
-        pubkey::Pubkey,
+        message::{DecodedTransaction, Instruction, Message, decode_transaction},
+        pubkey::{Pubkey, well_known},
     },
     swap::{
         oracle_memo::{OracleMemo, OracleMemoConfig},
@@ -701,13 +702,22 @@ impl<W: WalStorage> SwapSession<W> {
         let validated_memo = if partial {
             OracleMemoConfig::disabled()
         } else {
-            OracleMemoConfig::from_negotiated(
+            match OracleMemoConfig::from_negotiated(
                 include_oracle_memo,
                 oracle_memo.as_deref(),
                 &terms,
                 &addrs.state,
                 p.deployment.deployer_fee_bps,
-            )?
+            ) {
+                Ok(cfg) => cfg,
+                Err(_e) => {
+                    #[cfg(feature = "native")]
+                    std::eprintln!(
+                        "parnote-sdk-core: warning: stored oracle memo failed revalidation on resume ({_e}); degrading to memo-off"
+                    );
+                    OracleMemoConfig::disabled()
+                }
+            }
         };
         let scalars = Self::derive_scalars(role, seed, &terms, &p.deployment.program_id)?;
         let mut st = WalState::default();
@@ -954,17 +964,66 @@ impl<W: WalStorage> SwapSession<W> {
         self.oracle_memo.as_deref()
     }
 
-    fn validated_memo_instruction(&self) -> Result<Option<Instruction>> {
+    /// Re-validates the persisted `PNQ1` memo before attaching it to `set_ready`
+    /// or `claim`. Per `M1-P2-03`, any post-negotiation revalidation error
+    /// degrades cleanly to memo-off so swap liveness never depends on oracle
+    /// memo parsing.
+    fn validated_memo_instruction_or_degrade(&self) -> Option<Instruction> {
         if !self.include_oracle_memo {
-            return Ok(None);
+            return None;
         }
-        let raw = self
-            .oracle_memo
-            .as_deref()
-            .ok_or_else(|| err!(Refused, "include_oracle_memo is true but WAL lacks oracle_memo"))?;
-        let parsed = OracleMemo::parse(raw.as_bytes())?;
-        parsed.validate_against_terms(&self.terms, &self.addrs.state, self.deployment.deployer_fee_bps)?;
-        Ok(Some(parsed.to_instruction()))
+        let Some(raw) = self.oracle_memo.as_deref() else {
+            #[cfg(feature = "native")]
+            std::eprintln!(
+                "parnote-sdk-core: warning: include_oracle_memo is true without stored memo; degrading to memo-off"
+            );
+            return None;
+        };
+        let parsed = match OracleMemo::parse(raw.as_bytes()) {
+            Ok(p) => p,
+            Err(_e) => {
+                #[cfg(feature = "native")]
+                std::eprintln!(
+                    "parnote-sdk-core: warning: stored oracle memo failed parse ({_e}); degrading to memo-off"
+                );
+                return None;
+            }
+        };
+        if let Err(_e) = parsed.validate_against_terms(&self.terms, &self.addrs.state, self.deployment.deployer_fee_bps)
+        {
+            #[cfg(feature = "native")]
+            std::eprintln!(
+                "parnote-sdk-core: warning: stored oracle memo failed terms revalidation ({_e}); degrading to memo-off"
+            );
+            return None;
+        }
+        Some(parsed.to_instruction())
+    }
+
+    fn validate_signed_wire_programs(&self, kind: EscrowIxKind, tx: &DecodedTransaction) -> Result<()> {
+        let cb = well_known::compute_budget();
+        let memo_prog = well_known::spl_memo_v2();
+        let escrow_prog = self.deployment.program_id;
+        let memo_allowed = matches!(kind, EscrowIxKind::SetReady | EscrowIxKind::Claim);
+        if !memo_allowed && tx.static_keys.contains(&memo_prog) {
+            return Err(err!(Refused, "SPL Memo v2 is strictly forbidden on {kind:?}"));
+        }
+        for ix in &tx.instructions {
+            let prog = tx
+                .static_keys
+                .get(ix.program_id_index as usize)
+                .ok_or_else(|| err!(Refused, "invalid program_id_index in signed transaction"))?;
+            if *prog == memo_prog {
+                if !memo_allowed {
+                    return Err(err!(Refused, "SPL Memo v2 is strictly forbidden on {kind:?}"));
+                }
+                continue;
+            }
+            if *prog != cb && *prog != escrow_prog {
+                return Err(err!(Refused, "unexpected auxiliary instruction for program {prog} on {kind:?}"));
+            }
+        }
+        Ok(())
     }
 
     /// The recovered-party rules apply (durable).
@@ -1644,17 +1703,19 @@ impl<W: WalStorage> SwapSession<W> {
                             attempt,
                         );
                         let sr_ix = eix::set_ready(&d, &t, &a);
-                        if self.include_oracle_memo && want_memo {
-                            let memo_ix = self.validated_memo_instruction()?.ok_or_else(|| {
-                                err!(Refused, "include_oracle_memo is true but memo instruction unavailable")
-                            })?;
-                            (alloc::vec![sr_ix, memo_ix], Some(SET_READY_WITH_MEMO_CU_LIMIT), default, false)
+                        let memo_ix = if self.include_oracle_memo && want_memo {
+                            self.validated_memo_instruction_or_degrade()
+                        } else {
+                            None
+                        };
+                        if let Some(m) = memo_ix {
+                            (alloc::vec![sr_ix, m], Some(SET_READY_WITH_MEMO_CU_LIMIT), default, false)
                         } else if escalate_set_ready {
                             let secs_left = self.last_clocks.map(|c| t.t_ready_deadline.saturating_sub(c.now_hi));
                             let sr_urgent = PriorityFeePolicy::deadline_aware(t.payout_amount, secs_left, attempt);
-                            (alloc::vec![sr_ix], Some(DEADLINE_IX_CU_LIMIT), sr_urgent, true)
+                            (alloc::vec![sr_ix], Some(SET_READY_CU_LIMIT), sr_urgent, true)
                         } else {
-                            (alloc::vec![sr_ix], None, default, false)
+                            (alloc::vec![sr_ix], Some(SET_READY_CU_LIMIT), default, false)
                         }
                     }
                     EscrowIxKind::Claim => {
@@ -1669,14 +1730,26 @@ impl<W: WalStorage> SwapSession<W> {
                                 attempt,
                                 secret_already_broadcast,
                             );
-                        let memo_ix = if attach_memo { self.validated_memo_instruction()? } else { None };
+                        let memo_ix = if attach_memo { self.validated_memo_instruction_or_degrade() } else { None };
+                        // M1-P2-02: scale the total priority fee cap so memo-bearing
+                        // claim NEVER bids less per CU than the memo-less variant;
+                        // omit the memo if scaling exceeds the payout-relative cap.
+                        let scaled_memo_policy = memo_ix.as_ref().and_then(|_| {
+                            claim_memo_fee_policy(
+                                &urgent,
+                                t.payout_amount,
+                                DEADLINE_IX_CU_LIMIT,
+                                DEADLINE_IX_WITH_MEMO_CU_LIMIT,
+                                None,
+                            )
+                        });
                         if !secret_already_broadcast {
                             self.record(WalRecord::SecretBroadcast { kind: SecretKind::Claim }, rng)?;
                         }
                         self.last_secret_prepare_ms = Some(mono);
                         let claim_ix = eix::claim(&d, &t, &a, &self.scalars.s.to_bytes());
-                        if let Some(m) = memo_ix {
-                            (alloc::vec![claim_ix, m], Some(DEADLINE_IX_WITH_MEMO_CU_LIMIT), urgent, true)
+                        if let (Some(m), Some(memo_policy)) = (memo_ix, scaled_memo_policy) {
+                            (alloc::vec![claim_ix, m], Some(DEADLINE_IX_WITH_MEMO_CU_LIMIT), memo_policy, true)
                         } else {
                             (alloc::vec![claim_ix], Some(DEADLINE_IX_CU_LIMIT), urgent, true)
                         }
@@ -1801,6 +1874,7 @@ impl<W: WalStorage> SwapSession<W> {
             if tx.signatures.first() != Some(sig) {
                 return Err(err!(Refused, "signed wire bytes do not carry this signature"));
             }
+            self.validate_signed_wire_programs(kind, &tx)?;
         }
         // Secret-carrying transactions (post-SECRET_BROADCAST retries) are never
         // vetoed by quorum-height staleness or outages (ESCROW_ED25519.md Section 6.4 item 5).

@@ -1124,3 +1124,40 @@ fn dual_daemon_pure_cross_check_and_absent_ecdh_rejection() {
     assert_eq!(facts_no_ecdh[0].wire_amount_ok, Some(false), "absent ecdhInfo on unlock_time == 0 must fail closed");
     assert!(matches!(verdict(&facts_no_ecdh, "ZPH", 5_000, 30, None), LockVerdict::Rejected { .. }));
 }
+
+#[test]
+fn m1_p2_04_wallet2_get_balance_parser_strict_empty_object_only() {
+    use parnote_sdk_core::wallet::wallet2::parse_get_balance_result;
+
+    // Strictly empty object `{}` -> Some(0) (live C5 stock Zephyr v2.3 post-sweep quirk).
+    assert_eq!(parse_get_balance_result(&json!({}), "ZPH"), Some(0));
+
+    // Well-formed `balances` array -> sums matching asset_type.
+    assert_eq!(
+        parse_get_balance_result(
+            &json!({"balances": [{"asset_type": "ZPH", "balance": 42}, {"asset_type": "ZSD", "balance": 99}]}),
+            "ZPH"
+        ),
+        Some(42)
+    );
+    assert_eq!(parse_get_balance_result(&json!({"balances": [{"asset_type": "ZSD", "balance": 99}]}), "ZPH"), Some(0));
+    assert_eq!(parse_get_balance_result(&json!({"balances": []}), "ZPH"), Some(0));
+
+    // Well-formed `balance` scalar.
+    assert_eq!(parse_get_balance_result(&json!({"balance": 12345}), "ZPH"), Some(12345));
+
+    // Present-but-unparseable `balances`, `balance`, `per_subaddress`, or non-empty metadata -> None!
+    assert_eq!(parse_get_balance_result(&json!({"balances": "corrupt"}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!({"balances": [123]}), "ZPH"), None);
+    assert_eq!(
+        parse_get_balance_result(&json!({"balances": [{"asset_type": "ZPH", "balance": "not-u64"}]}), "ZPH"),
+        None
+    );
+    assert_eq!(parse_get_balance_result(&json!({"balances": [{"asset_type": "ZPH"}]}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!({"balance": "not-u64"}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!({"balance": null}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!({"per_subaddress": []}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!({"multisig_import_needed": false}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!({"blocks_to_unlock": 0}), "ZPH"), None);
+    assert_eq!(parse_get_balance_result(&json!(null), "ZPH"), None);
+}

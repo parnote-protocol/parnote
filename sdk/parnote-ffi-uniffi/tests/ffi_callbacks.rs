@@ -4190,6 +4190,69 @@ mod devnet_e2e {
         assert!(a_sess.include_oracle_memo().unwrap());
         assert_eq!(a_sess.oracle_memo().unwrap().as_deref(), Some(built.canonical_memo.as_str()));
 
+        // Carbon M1-P2-01: mark_signed_external rejects SPL Memo v2 and
+        // unexpected auxiliary instructions on forbidden instruction kinds.
+        let built_close = a_sess.build_close_settled_state(false).unwrap();
+        let decoded_close = parnote_sdk_core::solana::message::Transaction::decode(&built_close.wire_bytes).unwrap();
+        let alice_root = parnote_sdk_core::keys::WalletRoot::from_bytes([0x71; 64]);
+        let alice_sk = if parnote_sdk_core::keys::address(&alice_root.alice_refund_auth(0))
+            == decoded_close.message.static_keys[0]
+        {
+            alice_root.alice_refund_auth(0)
+        } else {
+            alice_root.solana_main_account()
+        };
+        let close_ix = parnote_sdk_core::escrow::ix::close_settled_state(
+            &parnote_sdk_core::escrow::ix::EscrowDeployment::new(esc_id, 50, Pubkey([0x55; 32])).unwrap(),
+            &Pubkey::from_base58(&a_sess.state_address().unwrap()).unwrap(),
+            &Pubkey::from_base58(&terms.alice_refund_auth).unwrap(),
+            &Pubkey::from_base58(&terms.bob_claim_auth).unwrap(),
+            false,
+        );
+        let memo_ix = parnote_sdk_core::solana::message::Instruction {
+            program_id: parnote_sdk_core::solana::pubkey::well_known::spl_memo_v2(),
+            accounts: vec![],
+            data: built.canonical_memo.as_bytes().to_vec(),
+        };
+        let tx_p = parnote_sdk_core::solana::build::TxParams {
+            fee_payer: decoded_close.message.static_keys[0],
+            recent_blockhash: decoded_close.message.recent_blockhash,
+            cu_limit: 35_000,
+            unit_price: 0,
+            tables: vec![],
+        };
+        let mut bad_memo_tx = parnote_sdk_core::solana::build::unsigned(&[close_ix.clone(), memo_ix], &tx_p).unwrap();
+        bad_memo_tx.sign(&[&alice_sk]).unwrap();
+        let err_memo = a_sess
+            .mark_signed_external(
+                FfiEscrowIxKind::CloseSettledState,
+                parnote_sdk_core::hex::encode(&bad_memo_tx.signature()),
+                200,
+                bad_memo_tx.serialize(),
+            )
+            .unwrap_err();
+        assert!(err_memo.to_string().contains("SPL Memo v2"), "expected SPL Memo v2 refusal, got: {err_memo}");
+
+        let foreign_ix = parnote_sdk_core::solana::message::Instruction {
+            program_id: Pubkey([0x66; 32]),
+            accounts: vec![],
+            data: vec![0xaa],
+        };
+        let mut bad_aux_tx = parnote_sdk_core::solana::build::unsigned(&[close_ix, foreign_ix], &tx_p).unwrap();
+        bad_aux_tx.sign(&[&alice_sk]).unwrap();
+        let err_aux = a_sess
+            .mark_signed_external(
+                FfiEscrowIxKind::CloseSettledState,
+                parnote_sdk_core::hex::encode(&bad_aux_tx.signature()),
+                200,
+                bad_aux_tx.serialize(),
+            )
+            .unwrap_err();
+        assert!(
+            err_aux.to_string().contains("unexpected auxiliary instruction"),
+            "expected auxiliary refusal, got: {err_aux}"
+        );
+
         // Opening with include_oracle_memo=false but Some(memo) MUST fail closed
         let err = bob.open_swap_session(
             FfiCreateSwapParams {

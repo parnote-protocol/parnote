@@ -11,7 +11,7 @@ use crate::{
     solana::{
         compute_budget::{with_budget, with_budget_explicit_price},
         message::{Instruction, LookupTable, Message, PACKET_LIMIT, Transaction},
-        pubkey::Pubkey,
+        pubkey::{Pubkey, well_known},
     },
 };
 
@@ -30,8 +30,18 @@ pub struct TxParams {
 /// Builds an unsigned Tx v0 (`deposit`, `open_swap_public` and every other
 /// builder go through here): sign locally with `Transaction::sign`, or hand
 /// `message.serialize()` to an external wallet and `attach_signature`.
+///
+/// Whenever `ixs` includes an SPL Memo v2 instruction (`spl_memo_v2`),
+/// prepends `[SetComputeUnitLimit, SetComputeUnitPrice]` unconditionally via
+/// [`with_budget_explicit_price`] so the canonical 4-instruction layout
+/// (`ORACLE_AND_MEMO.md` Section 3.1) is preserved even at `unit_price == 0`.
 pub fn unsigned(ixs: &[Instruction], p: &TxParams) -> Result<Transaction> {
-    let all = with_budget(ixs, p.cu_limit, p.unit_price);
+    let has_memo = ixs.iter().any(|ix| ix.program_id == well_known::spl_memo_v2());
+    let all = if has_memo {
+        with_budget_explicit_price(ixs, p.cu_limit, p.unit_price)
+    } else {
+        with_budget(ixs, p.cu_limit, p.unit_price)
+    };
     let msg = Message::compile_v0(&p.fee_payer, &all, &p.tables, p.recent_blockhash)?;
     let tx = Transaction::unsigned(msg);
     if tx.serialize().len() > PACKET_LIMIT {

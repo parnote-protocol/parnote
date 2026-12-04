@@ -39,7 +39,10 @@ use parnote_sdk_core::{
     pool::{PoolAccounts, TransactArgs},
     solana::{
         build::{TxParams, unsigned, unsigned_memo_with_fallback},
-        compute_budget::{PriorityFeePolicy, default_limit},
+        compute_budget::{
+            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, PriorityFeePolicy, claim_memo_fee_policy,
+            default_limit,
+        },
         message::{Message, decode_transaction},
         pubkey::{Pubkey, well_known},
         rent::check_credit,
@@ -532,6 +535,7 @@ impl CommonSwapSession {
         ixs: Vec<parnote_sdk_core::solana::message::Instruction>,
         cu_limit: Option<u32>,
         fee_policy: PriorityFeePolicy,
+        claim_base_policy: Option<PriorityFeePolicy>,
         escalated: bool,
         payer: &SelectedFeePayer,
         fallback_cu: u32,
@@ -546,9 +550,12 @@ impl CommonSwapSession {
         let urgent = escalated || kind.carries_secret() || kind == EscrowIxKind::Punish;
         let state_addr = inner.session.addresses().state;
         let prefer_private = kind == EscrowIxKind::OpenSwapPublic;
+        let is_memo_claim =
+            kind == EscrowIxKind::Claim && ixs.len() == 2 && ixs[1].program_id == well_known::spl_memo_v2();
+        let payout_amount = inner.session.terms().payout_amount;
 
         let ixs_for_rpc = ixs.clone();
-        let (bh, resolved_cu, unit_price) = inner.router.exec_high(move |router, _, _| {
+        let (bh, resolved_cu, unit_price, keep_memo_claim) = inner.router.exec_high(move |router, _, _| {
             let bh = block_on(router.finalized_blockhash()).map_err(CommonError::from)?;
             let cu = match cu_limit {
                 Some(fixed) => fixed,
@@ -571,15 +578,33 @@ impl CommonSwapSession {
                     }
                 }
             };
-            // P32-F-I-09: apply `cap_price` on the first escalated attempt as
-            // well as retries, never falling back to 0 on an urgent fee query.
-            let price = if urgent {
-                block_on(router.bounded_unit_price_urgent(&[state_addr], cu, &fee_policy, true))
-                    .unwrap_or_else(|_| fee_policy.cap_price(cu))
+            if is_memo_claim {
+                // M1-P2-02: compute per-CU unit price against the non-memo ceiling
+                // (`DEADLINE_IX_CU_LIMIT`) so a memo-bearing claim NEVER bids less
+                // per CU than the memo-less variant. If scaling the total budget
+                // exceeds the payout-relative cap or payer balance cap, omit memo.
+                let base_cu = DEADLINE_IX_CU_LIMIT;
+                let base_pol = claim_base_policy.unwrap_or(fee_policy);
+                let price = block_on(router.bounded_unit_price_urgent(&[state_addr], base_cu, &base_pol, true))
+                    .unwrap_or_else(|_| base_pol.cap_price(base_cu));
+                let scaled_ok =
+                    claim_memo_fee_policy(&base_pol, payout_amount, base_cu, cu, Some(fee_policy.max_total_lamports))
+                        .is_some_and(|scaled| {
+                            let memo_total = (price as u128 * cu as u128).div_ceil(1_000_000);
+                            memo_total <= scaled.max_total_lamports as u128
+                        });
+                if scaled_ok { Ok((bh, cu, price, true)) } else { Ok((bh, base_cu, price, false)) }
             } else {
-                block_on(router.bounded_unit_price(&[state_addr], cu, &fee_policy)).unwrap_or(0)
-            };
-            Ok((bh, cu, price))
+                // P32-F-I-09: apply `cap_price` on the first escalated attempt as
+                // well as retries, never falling back to 0 on an urgent fee query.
+                let price = if urgent {
+                    block_on(router.bounded_unit_price_urgent(&[state_addr], cu, &fee_policy, true))
+                        .unwrap_or_else(|_| fee_policy.cap_price(cu))
+                } else {
+                    block_on(router.bounded_unit_price(&[state_addr], cu, &fee_policy)).unwrap_or(0)
+                };
+                Ok((bh, cu, price, true))
+            }
         })?;
 
         let tx_params = TxParams {
@@ -590,8 +615,18 @@ impl CommonSwapSession {
             tables: Vec::new(),
         };
         let mut tx = if ixs.len() == 2 && ixs[1].program_id == well_known::spl_memo_v2() {
-            let (t, _) = unsigned_memo_with_fallback(&ixs[0], Some(&ixs[1]), &tx_params).map_err(CommonError::from)?;
-            t
+            if is_memo_claim && !keep_memo_claim {
+                unsigned(std::slice::from_ref(&ixs[0]), &tx_params).map_err(CommonError::from)?
+            } else {
+                let (t, attached) =
+                    unsigned_memo_with_fallback(&ixs[0], Some(&ixs[1]), &tx_params).map_err(CommonError::from)?;
+                if is_memo_claim && !attached {
+                    let fallback_params = TxParams { cu_limit: DEADLINE_IX_CU_LIMIT, ..tx_params };
+                    unsigned(std::slice::from_ref(&ixs[0]), &fallback_params).map_err(CommonError::from)?
+                } else {
+                    t
+                }
+            }
         } else {
             unsigned(&ixs, &tx_params).map_err(CommonError::from)?
         };
@@ -736,17 +771,40 @@ impl CommonSwapSession {
             Action::Escrow(kind) => {
                 let is_initial_secret = kind.carries_secret() && inner.session.wal_state().secret.is_none();
                 let attempt = inner.session.wal_state().ever_signed.iter().filter(|k| *k == kind).count() as u32;
-                let preview_policy = if kind.carries_secret() || *kind == EscrowIxKind::Punish {
+                let base_policy = if kind.carries_secret() || *kind == EscrowIxKind::Punish {
                     let secs_left = Self::estimate_secs_left(&inner, *kind, &obs);
                     PriorityFeePolicy::deadline_aware(inner.session.terms().payout_amount, secs_left, attempt)
                 } else {
                     PriorityFeePolicy::default()
                 };
+                // M1-P2-02: if initial memo-bearing `claim` scales total fee budget,
+                // prefer selecting a fee payer that can cover the scaled budget,
+                // falling back to `base_policy` (omitting memo) rather than refusing.
+                let scaled_claim_preview = if *kind == EscrowIxKind::Claim
+                    && is_initial_secret
+                    && attempt == 0
+                    && inner.session.include_oracle_memo()
+                {
+                    claim_memo_fee_policy(
+                        &base_policy,
+                        inner.session.terms().payout_amount,
+                        DEADLINE_IX_CU_LIMIT,
+                        DEADLINE_IX_WITH_MEMO_CU_LIMIT,
+                        None,
+                    )
+                } else {
+                    None
+                };
                 // P32-C-P0-2: select and verify fee payer BEFORE `prepare()` so
                 // an underfunded initial Claim/Refund fails closed before writing
                 // `SECRET_BROADCAST`.
-                let (payer, effective_policy) =
-                    Self::select_fee_payer(&inner, *kind, &preview_policy, is_initial_secret)?;
+                let (payer, effective_policy) = match scaled_claim_preview {
+                    Some(scaled_pol) => match Self::select_fee_payer(&inner, *kind, &scaled_pol, is_initial_secret) {
+                        Ok(res) => res,
+                        Err(_) => Self::select_fee_payer(&inner, *kind, &base_policy, is_initial_secret)?,
+                    },
+                    None => Self::select_fee_payer(&inner, *kind, &base_policy, is_initial_secret)?,
+                };
                 let payer_pk = payer.pubkey();
                 let prepared = inner.session.prepare(&action, &payer_pk, &mut OsRng).map_err(CommonError::from)?;
                 if let Prepared::Escrow { kind: pk, ixs, cu_limit, fee_policy, escalated } = prepared {
@@ -754,12 +812,20 @@ impl CommonSwapSession {
                     let mut final_policy = fee_policy;
                     final_policy.max_total_lamports =
                         final_policy.max_total_lamports.min(effective_policy.max_total_lamports);
+                    let claim_base = if pk == EscrowIxKind::Claim {
+                        let mut bp = base_policy;
+                        bp.max_total_lamports = bp.max_total_lamports.min(effective_policy.max_total_lamports);
+                        Some(bp)
+                    } else {
+                        None
+                    };
                     let sig = Self::build_sign_and_send_escrow(
                         &mut inner,
                         pk,
                         ixs,
                         cu_limit,
                         final_policy,
+                        claim_base,
                         escalated,
                         &payer,
                         100_000,
@@ -872,6 +938,7 @@ impl CommonSwapSession {
             vec![ix],
             cu_limit,
             policy,
+            None,
             false,
             &payer,
             CU_TRANSACT_PATH_LIMIT,
@@ -934,6 +1001,7 @@ impl CommonSwapSession {
             vec![ix],
             cu_limit,
             policy,
+            None,
             false,
             &payer,
             CU_TRANSACT_PATH_LIMIT,
@@ -1148,6 +1216,38 @@ impl CommonSwapSession {
         }
         let escrow_prog = inner.session.deployment().program_id;
         let state_addr = inner.session.addresses().state;
+        let cb_prog = well_known::compute_budget();
+        let memo_prog = well_known::spl_memo_v2();
+        let memo_allowed = matches!(core_kind, EscrowIxKind::SetReady | EscrowIxKind::Claim);
+        // Carbon M1-P2-01: reject SPL Memo v2 or any unexpected auxiliary
+        // instruction on externally signed transactions for forbidden kinds.
+        if !memo_allowed && decoded.static_keys.contains(&memo_prog) {
+            return Err(CommonError::Refused {
+                message: format!("mark_signed_external refuses SPL Memo v2 on forbidden kind {core_kind:?}"),
+            });
+        }
+        for ix in &decoded.instructions {
+            let Some(prog) = decoded.static_keys.get(ix.program_id_index as usize) else {
+                return Err(CommonError::Refused {
+                    message: "mark_signed_external wire bytes contain out-of-range program_id_index".into(),
+                });
+            };
+            if *prog == memo_prog {
+                if !memo_allowed {
+                    return Err(CommonError::Refused {
+                        message: format!("mark_signed_external refuses SPL Memo v2 on forbidden kind {core_kind:?}"),
+                    });
+                }
+                continue;
+            }
+            if *prog != cb_prog && *prog != escrow_prog {
+                return Err(CommonError::Refused {
+                    message: format!(
+                        "mark_signed_external refuses unexpected auxiliary instruction for program {prog} on {core_kind:?}"
+                    ),
+                });
+            }
+        }
         let has_expected_ix = decoded.instructions.iter().any(|ix| {
             let prog_ok = decoded.static_keys.get(ix.program_id_index as usize) == Some(&escrow_prog);
             let disc_ok = ix.data.first().and_then(|&d| EscrowIxKind::from_disc(d)) == Some(core_kind);

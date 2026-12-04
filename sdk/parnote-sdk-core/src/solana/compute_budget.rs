@@ -70,20 +70,29 @@ impl Default for PriorityFeePolicy {
 
 /// Fixed compute limit of the small escrow instructions whose landing is
 /// deadline-critical (`claim`, `refund`, `punish`: two accounts, no CPI;
-/// Gate 2 measured about 3,400 CU). A fixed, generous limit replaces a
+/// Gate 2 measured ~3,393-3,543 CU). A fixed, generous limit replaces a
 /// single-endpoint simulation, which a lying endpoint could under-report so
 /// that every attempt lands and fails.
 pub const DEADLINE_IX_CU_LIMIT: u32 = 20_000;
 
+/// Fixed compute limit for `set_ready` without a memo (worst-case low PDA bump
+/// plus non-zero `claim_stipend` SystemProgram transfer CPI; LiteSVM ELF gate
+/// measured 2,832 CU with `SetComputeUnitLimit` + `SetComputeUnitPrice`).
+pub const SET_READY_CU_LIMIT: u32 = 20_000;
+
 /// Conservative extra compute budget for a `<= 90 B`, 0-account top-level SPL
-/// Memo v2 instruction (`ORACLE_AND_MEMO.md` Section 3.1; measured ~5-8k CU).
+/// Memo v2 instruction (`ORACLE_AND_MEMO.md` Section 3.1; LiteSVM measured
+/// +287 CU; conservative headroom covers up to ~8,000 CU legacy Memo v2 builds).
 pub const ORACLE_MEMO_EXTRA_CU: u32 = 15_000;
 
-/// Fixed compute limit for a memo-bearing `claim` or `set_ready` transaction.
+/// Fixed compute limit for a memo-bearing `claim` transaction
+/// (`DEADLINE_IX_CU_LIMIT + ORACLE_MEMO_EXTRA_CU`).
 pub const DEADLINE_IX_WITH_MEMO_CU_LIMIT: u32 = DEADLINE_IX_CU_LIMIT + ORACLE_MEMO_EXTRA_CU;
 
-/// Fixed compute limit for a memo-bearing `set_ready` transaction.
-pub const SET_READY_WITH_MEMO_CU_LIMIT: u32 = DEADLINE_IX_WITH_MEMO_CU_LIMIT;
+/// Fixed compute limit for a memo-bearing `set_ready` transaction
+/// (`SET_READY_CU_LIMIT + ORACLE_MEMO_EXTRA_CU`; LiteSVM ELF gate measured
+/// 3,119 CU with max-90-byte `PNQ1` memo and `claim_stipend` transfer CPI).
+pub const SET_READY_WITH_MEMO_CU_LIMIT: u32 = SET_READY_CU_LIMIT + ORACLE_MEMO_EXTRA_CU;
 
 /// Hard ceiling of a deadline-aware priority fee as a share of the payout
 /// (basis points): an urgent reveal never spends more than `2 %` of the swap.
@@ -121,6 +130,11 @@ impl PriorityFeePolicy {
         }
     }
 
+    /// Payout-relative hard total priority-fee ceiling (`min(2 % of payout, 0.05 SOL)`).
+    pub fn payout_relative_total_cap(payout_amount: u64) -> u64 {
+        (payout_amount as u128 * URGENT_FEE_MAX_BPS as u128 / 10_000).min(URGENT_FEE_MAX_LAMPORTS as u128) as u64
+    }
+
     /// The unit price that spends exactly the total cap at `cu_limit` (the
     /// floor of an escalated retry when recent fee samples are unavailable).
     pub fn cap_price(&self, cu_limit: u32) -> u64 {
@@ -130,6 +144,72 @@ impl PriorityFeePolicy {
         let p = (self.max_total_lamports as u128 * 1_000_000) / cu_limit as u128;
         p.min(self.max_micro_lamports_per_cu as u128) as u64
     }
+}
+
+/// Resolves the scaled [`PriorityFeePolicy`] for a memo-bearing `claim` so it
+/// NEVER bids less per CU than the memo-less variant (`M1-P2-02`).
+///
+/// Scales `base_policy.max_total_lamports` by `ceil(with_memo_cu / base_cu)`.
+/// If the scaled total budget would exceed the payout-relative total fee cap
+/// (`min(2 % of payout, 0.05 SOL)`) or `max_available_total_lamports`, returns
+/// `None` so the caller omits the memo on this attempt instead of lowering the
+/// per-CU priority price.
+pub fn claim_memo_fee_policy(
+    base_policy: &PriorityFeePolicy,
+    payout_amount: u64,
+    base_cu: u32,
+    with_memo_cu: u32,
+    max_available_total_lamports: Option<u64>,
+) -> Option<PriorityFeePolicy> {
+    if base_cu == 0 || with_memo_cu < base_cu {
+        return None;
+    }
+    let payout_cap = PriorityFeePolicy::payout_relative_total_cap(payout_amount) as u128;
+    let effective_cap = match max_available_total_lamports {
+        Some(avail) => payout_cap.min(avail as u128),
+        None => payout_cap,
+    };
+    let scaled_total =
+        (base_policy.max_total_lamports as u128).checked_mul(with_memo_cu as u128)?.div_ceil(base_cu as u128);
+    if scaled_total > effective_cap {
+        return None;
+    }
+    Some(PriorityFeePolicy {
+        percentile: base_policy.percentile,
+        max_micro_lamports_per_cu: base_policy.max_micro_lamports_per_cu,
+        max_total_lamports: u64::try_from(scaled_total).ok()?,
+    })
+}
+
+/// Computes the per-CU priority unit price for a candidate memo-bearing `claim`
+/// against `base_cu` (`DEADLINE_IX_CU_LIMIT`) so a memo-bearing `claim` NEVER
+/// bids less per CU than the memo-less variant (`M1-P2-02`).
+///
+/// Returns `(unit_price, keep_memo)`. If scaling the total fee budget to
+/// `with_memo_cu` (or the actual total fee at `unit_price * with_memo_cu`)
+/// would exceed the payout-relative total fee cap or `max_available_total_lamports`,
+/// returns `(unit_price, false)` so the caller drops the memo and keeps
+/// `unit_price` at `base_cu`.
+pub fn choose_unit_price_claim_with_memo(
+    samples: &[u64],
+    base_cu: u32,
+    with_memo_cu: u32,
+    base_policy: &PriorityFeePolicy,
+    payout_amount: u64,
+    escalated: bool,
+    max_available_total_lamports: Option<u64>,
+) -> (u64, bool) {
+    let unit_price = choose_unit_price_urgent(samples, base_cu, base_policy, escalated);
+    let Some(scaled) =
+        claim_memo_fee_policy(base_policy, payout_amount, base_cu, with_memo_cu, max_available_total_lamports)
+    else {
+        return (unit_price, false);
+    };
+    let memo_total = (unit_price as u128 * with_memo_cu as u128).div_ceil(1_000_000);
+    if memo_total > scaled.max_total_lamports as u128 {
+        return (unit_price, false);
+    }
+    (unit_price, true)
 }
 
 /// Picks a bounded unit price from `getRecentPrioritizationFees` samples

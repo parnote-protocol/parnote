@@ -18,8 +18,9 @@ use parnote_sdk_core::{
         Message, Pubkey,
         build::{TxParams, unsigned_memo_with_fallback},
         compute_budget::{
-            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, SET_READY_WITH_MEMO_CU_LIMIT,
-            with_budget_explicit_price,
+            DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, PriorityFeePolicy, SET_READY_CU_LIMIT,
+            SET_READY_WITH_MEMO_CU_LIMIT, choose_unit_price_claim_with_memo, choose_unit_price_urgent,
+            claim_memo_fee_policy, with_budget_explicit_price,
         },
         message::{Instruction, PACKET_LIMIT, decode_transaction},
         pubkey::well_known,
@@ -821,5 +822,335 @@ fn or_01_forbidden_instructions_never_carry_memo() {
     assert_eq!(b2, Action::Escrow(EscrowIxKind::SettlePublic));
     if let Prepared::Escrow { ixs, .. } = bob.prepare(&b2, &terms.bob_claim_auth, &mut rng).unwrap() {
         assert_eq!(ixs.len(), 1, "settle_public must never carry memo");
+    }
+}
+
+#[test]
+fn m1_p2_02_claim_constant_per_cu_priority_price_and_payout_cap_omission() {
+    // 1. Standard 1 SOL swap: scaling total cap by 35_000 / 20_000 keeps per-CU price identical.
+    let payout_1_sol = 1_000_000_000u64;
+    let base_policy =
+        PriorityFeePolicy { percentile: 95, max_micro_lamports_per_cu: 5_000_000, max_total_lamports: 50_000 };
+    let samples = [5_000_000u64, 4_000_000u64];
+    let no_memo_price = choose_unit_price_urgent(&samples, DEADLINE_IX_CU_LIMIT, &base_policy, true);
+    let (memo_price, keep_memo) = choose_unit_price_claim_with_memo(
+        &samples,
+        DEADLINE_IX_CU_LIMIT,
+        DEADLINE_IX_WITH_MEMO_CU_LIMIT,
+        &base_policy,
+        payout_1_sol,
+        true,
+        None,
+    );
+    assert!(keep_memo, "1 SOL swap must fit scaled total fee within 2% payout cap");
+    assert_eq!(memo_price, no_memo_price, "memo-bearing claim must NEVER bid less per CU than memo-less claim");
+    let scaled =
+        claim_memo_fee_policy(&base_policy, payout_1_sol, DEADLINE_IX_CU_LIMIT, DEADLINE_IX_WITH_MEMO_CU_LIMIT, None)
+            .unwrap();
+    assert!(
+        scaled.cap_price(DEADLINE_IX_WITH_MEMO_CU_LIMIT) >= base_policy.cap_price(DEADLINE_IX_CU_LIMIT),
+        "scaled cap_price must never be below non-memo cap_price"
+    );
+
+    // 2. Small 0.002 SOL swap (2% payout cap = 40_000 lamports): scaling 50_000 * 35/20 = 87_500 > 40_000
+    //    must omit the memo instead of lowering per-CU priority price.
+    let small_payout = 2_000_000u64;
+    let (small_price, small_keep) = choose_unit_price_claim_with_memo(
+        &samples,
+        DEADLINE_IX_CU_LIMIT,
+        DEADLINE_IX_WITH_MEMO_CU_LIMIT,
+        &base_policy,
+        small_payout,
+        true,
+        None,
+    );
+    assert!(!small_keep, "must omit memo when scaled total exceeds payout-relative cap");
+    assert_eq!(small_price, no_memo_price, "per-CU priority price stays unchanged when memo omitted");
+
+    // 3. End-to-end SwapSession::prepare on small-payout Claim omits memo cleanly.
+    let (_, bob_root, deployment, mut terms, _) = setup_pair(50);
+    terms.payout_amount = 2_000_000; // 2% cap = 40_000 < scaled 87_500
+    terms.target_amount = 100_000_000_000; // 0.1 ZPH -> 50 ZPH/SOL
+    let state_pda = terms.addresses(&deployment.program_id).state;
+    let realized = realized_price_e8(terms.target_amount, terms.payout_amount, 12, 50).unwrap();
+    let bid = snap_bid(realized).unwrap();
+    let ask = next_tick(bid).unwrap();
+    let memo_str = OracleMemo::new("ZPH", state_pda, bid, ask).unwrap().encode();
+    let memo_cfg = OracleMemoConfig::negotiate(true, true, Some(&memo_str), &terms, &state_pda, 50).unwrap();
+    let mut rng = TestRng::new("m1-p2-02-session");
+    let bob_params = SessionParams {
+        deployment,
+        destination: "BOB_ZPH".into(),
+        settle_destination: address(&bob_root.solana_main_account()),
+        t0_profile: T0Profile::Standard,
+    };
+    let mut bob = SwapSession::create_with_memo(
+        MemWal::default(),
+        *bob_root.wal_key(),
+        Role::Bob,
+        terms.clone(),
+        0,
+        None,
+        &bob_root.swap_seed(),
+        &bob_params,
+        &memo_cfg,
+        &mut rng,
+    )
+    .unwrap();
+    let obs_open = Observation {
+        quorum: Some(QuorumObs {
+            state: Some(make_full_state(&terms, &deployment.program_id, Status::Open, 0)),
+            clocks: Clocks { now_lo: T_START + 100, now_hi: T_START + 100 },
+            min_slot: 150,
+        }),
+        quorum_height: Some(QuorumHeight { min_block_height: 150, max_block_height: 150, max_slot: 150 }),
+        landed: vec![],
+        device_utc: T_START + 100,
+        monotonic_ms: 1_000,
+        target: Some(TargetObs { tip: 1005, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+    };
+    let l = bob.decide(&obs_open, &mut rng).unwrap();
+    let _ = bob.prepare(&l, &terms.bob_claim_auth, &mut rng).unwrap();
+    bob.mark_lock_sent(&"aa".repeat(32), &mut rng).unwrap();
+
+    let tcd = T_START + 10_000;
+    let obs_ready = Observation {
+        quorum: Some(QuorumObs {
+            state: Some(make_full_state(&terms, &deployment.program_id, Status::Ready, tcd)),
+            clocks: Clocks { now_lo: tcd - 3_600, now_hi: tcd - 3_600 },
+            min_slot: 200,
+        }),
+        quorum_height: Some(QuorumHeight { min_block_height: 200, max_block_height: 200, max_slot: 200 }),
+        landed: vec![],
+        device_utc: tcd - 3_600,
+        monotonic_ms: 5_000,
+        target: Some(TargetObs { tip: 1010, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+    };
+    let act = bob.decide(&obs_ready, &mut rng).unwrap();
+    assert_eq!(act, Action::Escrow(EscrowIxKind::Claim));
+    if let Prepared::Escrow { ixs, cu_limit, .. } = bob.prepare(&act, &terms.bob_claim_auth, &mut rng).unwrap() {
+        assert_eq!(ixs.len(), 1, "small-payout claim must omit memo rather than lowering per-CU price");
+        assert_eq!(cu_limit, Some(DEADLINE_IX_CU_LIMIT));
+    } else {
+        panic!("expected Prepared::Escrow");
+    }
+}
+
+#[test]
+fn m1_p2_03_post_negotiation_revalidation_degrades_to_memo_off() {
+    use parnote_sdk_core::swap::wal::{SwapWal, WalRecord};
+
+    let (alice_root, _, deployment, terms, state_pda) = setup_pair(50);
+    let mut rng = TestRng::new("m1-p2-03");
+    let alice_params = SessionParams {
+        deployment,
+        destination: "ALICE_ZPH".into(),
+        settle_destination: address(&alice_root.solana_main_account()),
+        t0_profile: T0Profile::Standard,
+    };
+
+    // Negotiation-time validation STILL hard-fails on invalid memo.
+    let bad_cfg = OracleMemoConfig {
+        include_oracle_memo: true,
+        memo: Some(format!("PNQ1:ZPH:{}:100000001:100500000", state_pda.to_base58())),
+    };
+    assert!(
+        SwapSession::create_with_memo(
+            MemWal::default(),
+            *alice_root.wal_key(),
+            Role::Alice,
+            terms.clone(),
+            0,
+            Some(EscrowIxKind::OpenSwapPublic),
+            &alice_root.swap_seed(),
+            &alice_params,
+            &bad_cfg,
+            &mut rng,
+        )
+        .is_err(),
+        "negotiation time must still hard-fail invalid memos"
+    );
+
+    // Post-negotiation WAL with invalid stored memo must NOT block resume or set_ready:
+    // it degrades cleanly to memo-off so swap liveness is never harmed.
+    let swap_id = terms.addresses(&deployment.program_id).terms_hash;
+    let mut raw_wal = SwapWal::create(MemWal::default(), *alice_root.wal_key(), swap_id, &mut rng).unwrap();
+    raw_wal
+        .append(
+            &WalRecord::Negotiated {
+                role: Role::Alice,
+                terms_hex: hex::encode(&terms.to_bytes()),
+                key_index: 0,
+                opening: Some(EscrowIxKind::OpenSwapPublic),
+                t0_profile: T0Profile::Standard,
+                recovered: false,
+                terms_hash_hex: None,
+                include_oracle_memo: true,
+                oracle_memo: Some("PNQ1:ZPH:INVALID_CORRUPT_MEMO:1:1".into()),
+            },
+            &mut rng,
+        )
+        .unwrap();
+    let wal_store = raw_wal.storage().clone();
+
+    let mut resumed = SwapSession::resume(
+        wal_store,
+        *alice_root.wal_key(),
+        swap_id,
+        &alice_root.swap_seed(),
+        &alice_params,
+        &mut rng,
+    )
+    .expect("resume must degrade to memo-off instead of failing");
+    assert!(!resumed.include_oracle_memo());
+    assert!(resumed.oracle_memo().is_none());
+
+    // Advance Alice to SetReady and confirm it succeeds without memo and uses SET_READY_CU_LIMIT.
+    let obs_open = Observation {
+        quorum: Some(QuorumObs { state: None, clocks: Clocks { now_lo: T_START, now_hi: T_START }, min_slot: 100 }),
+        quorum_height: Some(QuorumHeight { min_block_height: 100, max_block_height: 100, max_slot: 100 }),
+        landed: vec![],
+        device_utc: T_START,
+        monotonic_ms: 1_000,
+        target: None,
+    };
+    let a0 = resumed.decide(&obs_open, &mut rng).unwrap();
+    let _ = resumed.prepare(&a0, &address(&alice_root.solana_main_account()), &mut rng).unwrap();
+    resumed.mark_signed(EscrowIxKind::OpenSwapPublic, &[7u8; 64], 150, &[], &mut rng).unwrap();
+
+    let mut obs_sr = Observation {
+        quorum: Some(QuorumObs {
+            state: Some(make_full_state(&terms, &deployment.program_id, Status::Open, 0)),
+            clocks: Clocks { now_lo: T_START + 600, now_hi: T_START + 600 },
+            min_slot: 200,
+        }),
+        quorum_height: Some(QuorumHeight { min_block_height: 200, max_block_height: 200, max_slot: 200 }),
+        landed: vec![[7u8; 64]],
+        device_utc: T_START + 600,
+        monotonic_ms: 2_000,
+        target: Some(TargetObs {
+            tip: 1010,
+            paused: false,
+            lock: LockVerdict::Confirmed {
+                tx_hash: "aa".repeat(32),
+                output_key: "bb".repeat(32),
+                amount: terms.target_amount,
+            },
+            sweep_confirmed: None,
+        }),
+    };
+    let _ = resumed.decide(&obs_sr, &mut rng).unwrap();
+    obs_sr.target.as_mut().unwrap().tip = 1020;
+    let act_sr = resumed.decide(&obs_sr, &mut rng).unwrap();
+    assert_eq!(act_sr, Action::Escrow(EscrowIxKind::SetReady));
+    if let Prepared::Escrow { ixs, cu_limit, .. } =
+        resumed.prepare(&act_sr, &terms.alice_refund_auth, &mut rng).unwrap()
+    {
+        assert_eq!(ixs.len(), 1, "degraded set_ready must omit memo");
+        assert_eq!(cu_limit, Some(SET_READY_CU_LIMIT));
+    } else {
+        panic!("expected Prepared::Escrow");
+    }
+}
+
+#[test]
+fn carbon_m1_p2_01_unsigned_memo_explicit_price_and_mark_signed_forbids_memo_and_aux() {
+    let (alice_root, _, deployment, terms, state_pda) = setup_pair(50);
+    let realized = realized_price_e8(terms.target_amount, terms.payout_amount, 12, 50).unwrap();
+    let bid = snap_bid(realized).unwrap();
+    let ask = next_tick(bid).unwrap();
+    let memo_ix = OracleMemo::new("ZPH", state_pda, bid, ask).unwrap().to_instruction();
+
+    // 1. solana::build::unsigned uses with_budget_explicit_price whenever spl_memo_v2 is present,
+    //    even at unit_price == 0, while keeping non-memo txs unchanged (omitting CU price at 0).
+    let addrs = terms.addresses(&deployment.program_id);
+    let sr_ix = eix::set_ready(&deployment, &terms, &addrs);
+    let p_zero = TxParams {
+        fee_payer: terms.alice_refund_auth,
+        recent_blockhash: [0x11; 32],
+        cu_limit: SET_READY_WITH_MEMO_CU_LIMIT,
+        unit_price: 0,
+        tables: vec![],
+    };
+    let tx_plain = parnote_sdk_core::solana::build::unsigned(std::slice::from_ref(&sr_ix), &p_zero).unwrap();
+    assert_eq!(tx_plain.message.instructions.len(), 2, "non-memo tx at price 0 keeps [CU_limit, ix]");
+    let tx_memo = parnote_sdk_core::solana::build::unsigned(&[sr_ix, memo_ix.clone()], &p_zero).unwrap();
+    assert_eq!(tx_memo.message.instructions.len(), 4, "memo tx at price 0 must keep [CU_limit, CU_price, ix, memo]");
+    assert_eq!(
+        tx_memo.message.static_keys[tx_memo.message.instructions[1].program_id_index as usize],
+        well_known::compute_budget()
+    );
+    assert_eq!(
+        tx_memo.message.static_keys[tx_memo.message.instructions[3].program_id_index as usize],
+        well_known::spl_memo_v2()
+    );
+
+    // 2. SwapSession::mark_signed rejects spl_memo_v2 AND unexpected auxiliary programs on forbidden kinds.
+    let mut rng = TestRng::new("carbon-m1-p2-01");
+    let alice_params = SessionParams {
+        deployment,
+        destination: "ALICE_ZPH".into(),
+        settle_destination: address(&alice_root.solana_main_account()),
+        t0_profile: T0Profile::Standard,
+    };
+    let mut alice = SwapSession::create(
+        MemWal::default(),
+        *alice_root.wal_key(),
+        Role::Alice,
+        terms.clone(),
+        0,
+        Some(EscrowIxKind::OpenSwapPublic),
+        &alice_root.swap_seed(),
+        &alice_params,
+        &mut rng,
+    )
+    .unwrap();
+    // Feed an observation so last_height is populated (and record Refund secret for Refund test).
+    let obs_open = Observation {
+        quorum: Some(QuorumObs {
+            state: Some(make_full_state(&terms, &deployment.program_id, Status::Open, 0)),
+            clocks: Clocks { now_lo: terms.t0, now_hi: terms.t0 },
+            min_slot: 100,
+        }),
+        quorum_height: Some(QuorumHeight { min_block_height: 100, max_block_height: 100, max_slot: 100 }),
+        landed: vec![],
+        device_utc: terms.t0,
+        monotonic_ms: 1_000,
+        target: Some(TargetObs { tip: 1010, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+    };
+    let act_ref = alice.decide(&obs_open, &mut rng).unwrap();
+    assert_eq!(act_ref, Action::Escrow(EscrowIxKind::Refund));
+    let _ = alice.prepare(&act_ref, &terms.alice_refund_auth, &mut rng).unwrap();
+
+    let foreign_ix = Instruction { program_id: Pubkey([0x55; 32]), accounts: vec![], data: vec![1, 2, 3] };
+    let forbidden_kinds = [
+        EscrowIxKind::FundSwapFromPool,
+        EscrowIxKind::SettleToPool,
+        EscrowIxKind::CancelMutual,
+        EscrowIxKind::CloseSettledState,
+        EscrowIxKind::Refund,
+        EscrowIxKind::Punish,
+        EscrowIxKind::CreateSwap,
+        EscrowIxKind::OpenSwapPublic,
+        EscrowIxKind::SettlePublic,
+        EscrowIxKind::CloseUnfunded,
+    ];
+    let dummy_escrow_ix = eix::close_unfunded(&deployment, &terms, &addrs);
+    for kind in forbidden_kinds {
+        // With spl_memo_v2
+        let mut bad_memo_tx =
+            parnote_sdk_core::solana::build::unsigned(&[dummy_escrow_ix.clone(), memo_ix.clone()], &p_zero).unwrap();
+        bad_memo_tx.sign(&[&alice_root.alice_refund_auth(0)]).unwrap();
+        let err_m =
+            alice.mark_signed(kind, &bad_memo_tx.signature(), 150, &bad_memo_tx.serialize(), &mut rng).unwrap_err();
+        assert!(err_m.to_string().contains("SPL Memo v2 is strictly forbidden"), "kind {kind:?}: {err_m}");
+
+        // With unexpected auxiliary program
+        let mut bad_aux_tx =
+            parnote_sdk_core::solana::build::unsigned(&[dummy_escrow_ix.clone(), foreign_ix.clone()], &p_zero).unwrap();
+        bad_aux_tx.sign(&[&alice_root.alice_refund_auth(0)]).unwrap();
+        let err_a =
+            alice.mark_signed(kind, &bad_aux_tx.signature(), 150, &bad_aux_tx.serialize(), &mut rng).unwrap_err();
+        assert!(err_a.to_string().contains("unexpected auxiliary instruction"), "kind {kind:?}: {err_a}");
     }
 }

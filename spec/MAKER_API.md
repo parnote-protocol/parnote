@@ -73,9 +73,9 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
 
 ```json
 {
-  "ask_e8": "5025000000",
+  "ask_e8": "5041090935",
   "asset": "zephyr:ZPH",
-  "bid_e8": "4975124378",
+  "bid_e8": "4966224481",
   "claim_stipend_lamports": "5000000",
   "claim_window_s": 1800,
   "deployer_fee_bps": 50,
@@ -92,11 +92,11 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
     "nonce_hex": "<32-char hex (16 bytes)>",
     "pow_bits": 16
   },
-  "price_e8": "4975124378",
+  "price_e8": "4966224481",
   "quote_id": "<32-char hex>",
   "t0_offset_s": 3600,
   "t2_offset_s": 14400,
-  "target_amount": "49875000000000",
+  "target_amount": "49786400422025",
   "target_min_conf": 10
 }
 ```
@@ -112,9 +112,9 @@ Signed indicative two-sided quote for `parnote-directory` and quote aggregators.
 ```json
 {
   "payload": {
-    "ask_e8": "5025000000",
+    "ask_e8": "5041090935",
     "asset": "zephyr:ZPH",
-    "bid_e8": "4975124378",
+    "bid_e8": "4966224481",
     "cluster_genesis_hash": "<base58>",
     "deployer_fee_bps": 50,
     "domain": "parnote-indicative-quote-v1",
@@ -144,7 +144,7 @@ Signed indicative two-sided quote for `parnote-directory` and quote aggregators.
 
 Before reserving a swap key index on `POST /swap/init` (when `probe != 1`), the taker MUST solve the single-use PoW challenge returned by `GET /quote`:
 
-1. `request_hash = SHA256(JCS(request_body_without_pow_solution))` (32 bytes).
+1. `request_hash = SHA256(JCS(request_body_with_pow_solution_hex_removed))` (32 bytes). Specifically, clone the parsed JSON request object, remove ONLY the `"solution_hex"` key from the nested `"pow"` object while keeping the `"pow"` object and all other fields inside `"pow"` (such as `"nonce_hex"`), serialize using integer-only RFC 8785 JCS, and take SHA-256 over the UTF-8 bytes.
 2. Find `pow_solution` (`8..=32` bytes, hex-encoded) such that:
    ```text
    digest = SHA256(b"parnote-pow-v1" || maker_key[32] || nonce[16] || request_hash[32] || pow_solution)
@@ -155,6 +155,38 @@ Before reserving a swap key index on `POST /swap/init` (when `probe != 1`), the 
    - `nonce` has NEVER been used before (single-use consumption BEFORE allocating a key index),
    - `pow_bits >= current_pow_bits`,
    - `digest` satisfies the leading-zero-bit check.
+
+#### Deterministic `request_hash` and PoW Test Vector
+
+Verified by `spec/vectors/gen/xcheck_oracle_memo.py`:
+
+```json
+{
+  "maker_key_b58": "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4",
+  "pow_bits": 16,
+  "request_body": {
+    "asset": "zephyr:ZPH",
+    "direction": "sol_to_zph",
+    "include_oracle_memo": true,
+    "opening": "open_swap_public",
+    "payout_amount": "1000000000",
+    "pow": {
+      "nonce_hex": "0123456789abcdef0123456789abcdef",
+      "solution_hex": "90f2010000000000"
+    },
+    "quote_id": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+    "taker_auth_pubkey": "5bV6jUfhDHCQVA1WfKBUnXUsboJgoKgkzkKcxr3joew5",
+    "taker_offer": {
+      "salt_hex": "11111111111111111111111111111111",
+      "spend_pub_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "view_pub_hex": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "target_amount": "49786400422025"
+  },
+  "expected_request_hash_hex": "09ba86036e501ace271e04c429a4dd951251466ce3196d2b58e965eb6ce49d34",
+  "expected_pow_digest_hex": "000023bbb95e61d0a898c124873d81e1457f8ffabc783fb556441f53fd432943"
+}
+```
 
 ### 5.2 Request Body
 
@@ -176,7 +208,7 @@ Before reserving a swap key index on `POST /swap/init` (when `probe != 1`), the 
     "spend_pub_hex": "<64-char hex>",
     "view_pub_hex": "<64-char hex>"
   },
-  "target_amount": "49875000000000"
+  "target_amount": "49786400422025"
 }
 ```
 
@@ -187,15 +219,15 @@ Before reserving a swap key index on `POST /swap/init` (when `probe != 1`), the 
 
 ```json
 {
-  "bid_e8": "4975124378",
-  "ask_e8": "5025000000",
+  "bid_e8": "4966224481",
+  "ask_e8": "5041090935",
   "expires_at": 1796350060,
   "include_oracle_memo": true,
   "maker_poks": {
     "spend_pok_hex": "<192-char hex>",
     "view_pok_hex": "<192-char hex>"
   },
-  "oracle_memo": "PNQ1:ZPH:<STATE_PDA_B58>:4975124378:5025000000",
+  "oracle_memo": "PNQ1:ZPH:<STATE_PDA_B58>:4966224481:5041090935",
   "session_token": "<opaque base64url token>",
   "state_pda": "<base58>",
   "swap_id_hex": "<64-char hex>",

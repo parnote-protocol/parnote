@@ -16,9 +16,11 @@ Usage:
 """
 
 import bisect
+import copy
 import hashlib
 import json
 import os
+import re
 import sys
 
 B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -608,6 +610,92 @@ def verify_vectors(vec: dict) -> None:
     assert got_pre == cr["expected_preimage_sha256"]
 
 
+def verify_maker_api_examples(maker_api_path: str) -> int:
+    """Verifies every JSON example in spec/MAKER_API.md:
+    - All bid_e8 / ask_e8 values are strictly on the 50 bps tick grid with spread <= 500 bps.
+    - All PNQ1 memo examples carry matching on-tick bid_e8 / ask_e8 values.
+    - Any quote example with payout_amount, target_amount, and deployer_fee_bps passes
+      the SwapTermsV3 realized-ratio band check.
+    - The Section 5.1 request_hash + PoW digest test vector matches byte-for-byte.
+    """
+    with open(maker_api_path, "r", encoding="utf-8") as f:
+        md = f.read()
+
+    blocks = re.findall(r"```json\s*\n(.*?)\n[ \t]*```", md, flags=re.DOTALL)
+    checked_quotes = 0
+    checked_pow_vec = False
+
+    def check_obj(obj: dict) -> None:
+        nonlocal checked_quotes, checked_pow_vec
+        if "bid_e8" in obj and "ask_e8" in obj:
+            bid = parse_canonical_uint(str(obj["bid_e8"]))
+            ask = parse_canonical_uint(str(obj["ask_e8"]))
+            assert bid <= ask, f"MAKER_API.md example bid {bid} > ask {ask}"
+            assert is_on_tick(bid), f"MAKER_API.md example bid_e8 {bid} not on 50 bps tick grid"
+            assert is_on_tick(ask), f"MAKER_API.md example ask_e8 {ask} not on 50 bps tick grid"
+            assert (ask - bid) * 10_000 <= bid * MAX_SPREAD_BPS, "MAKER_API.md example spread > 500 bps"
+            if "price_e8" in obj:
+                p = parse_canonical_uint(str(obj["price_e8"]))
+                assert is_on_tick(p), f"MAKER_API.md example price_e8 {p} not on tick grid"
+            if "oracle_memo" in obj and isinstance(obj["oracle_memo"], str):
+                parts = obj["oracle_memo"].split(":")
+                assert len(parts) == 5 and parts[0] == "PNQ1", f"bad memo example {obj['oracle_memo']}"
+                assert int(parts[3]) == bid and int(parts[4]) == ask, "memo example bid/ask mismatch"
+            if all(k in obj for k in ("asset", "payout_amount", "target_amount", "deployer_fee_bps")):
+                _, dec = ASSET_MAP[obj["asset"]]
+                realized = realized_price_e8(
+                    int(obj["target_amount"]),
+                    int(obj["payout_amount"]),
+                    dec,
+                    int(obj["deployer_fee_bps"]),
+                )
+                assert prev_tick(bid) <= realized <= next_tick(ask), (
+                    f"MAKER_API.md quote realized {realized} outside [{prev_tick(bid)}, {next_tick(ask)}]"
+                )
+            checked_quotes += 1
+
+        if "expected_request_hash_hex" in obj and "request_body" in obj:
+            req_copy = copy.deepcopy(obj["request_body"])
+            assert "pow" in req_copy and "solution_hex" in req_copy["pow"]
+            sol_hex = req_copy["pow"].pop("solution_hex")
+            assert "nonce_hex" in req_copy["pow"], "pow.nonce_hex must remain intact when hashing"
+            jcs = jcs_canonical(req_copy)
+            req_hash = hashlib.sha256(jcs.encode("utf-8")).digest()
+            assert req_hash.hex() == obj["expected_request_hash_hex"], (
+                f"request_hash mismatch: {req_hash.hex()} != {obj['expected_request_hash_hex']}"
+            )
+            mk = b58_decode_32(obj["maker_key_b58"])
+            nonce = bytes.fromhex(req_copy["pow"]["nonce_hex"])
+            sol = bytes.fromhex(sol_hex)
+            digest = hashlib.sha256(b"parnote-pow-v1" + mk + nonce + req_hash + sol).digest()
+            assert digest.hex() == obj["expected_pow_digest_hex"], (
+                f"pow digest mismatch: {digest.hex()} != {obj['expected_pow_digest_hex']}"
+            )
+            # Check leading zero bits >= pow_bits
+            lz = 0
+            for b in digest:
+                if b == 0:
+                    lz += 8
+                else:
+                    lz += 8 - b.bit_length()
+                    break
+            assert lz >= int(obj["pow_bits"]), f"pow digest leading zero bits {lz} < {obj['pow_bits']}"
+            checked_pow_vec = True
+
+        for v in obj.values():
+            if isinstance(v, dict):
+                check_obj(v)
+
+    for raw in blocks:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            check_obj(parsed)
+
+    assert checked_quotes >= 3, f"expected >= 3 quote examples in MAKER_API.md, found {checked_quotes}"
+    assert checked_pow_vec, "missing request_hash PoW test vector in MAKER_API.md"
+    return checked_quotes
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     vec_path = os.path.normpath(os.path.join(here, "..", "oracle_memo_v1.json"))
@@ -624,13 +712,16 @@ def main() -> int:
     with open(vec_path, "r", encoding="utf-8") as f:
         vec = json.load(f)
     verify_vectors(vec)
+    maker_api_path = os.path.normpath(os.path.join(here, "..", "..", "MAKER_API.md"))
+    maker_quotes = verify_maker_api_examples(maker_api_path)
     print(
         f"OK: oracle_memo_v1.json verified ("
         f"grid_len={vec['tick_grid']['grid_len']}, "
         f"price_vectors={len(vec['price_e8_vectors'])}, "
         f"valid_memos={len(vec['valid_memos'])}, "
         f"ratio_rejects={len(vec['ratio_rejects'])}, "
-        f"invalid_memos={len(vec['invalid_memos'])})"
+        f"invalid_memos={len(vec['invalid_memos'])}, "
+        f"maker_api_examples={maker_quotes}, pow_vector=OK)"
     )
     return 0
 
