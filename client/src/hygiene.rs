@@ -580,6 +580,16 @@ impl WalletDirLock {
     }
 }
 
+impl Drop for WalletDirLock {
+    fn drop(&mut self) {
+        // Explicitly release the flock on the underlying open file description
+        // before closing so any concurrent fork()-before-exec() cannot keep the
+        // advisory lock held past WalletDirLock drop.
+        // SAFETY: `self._file.as_raw_fd()` is a live open file descriptor.
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Returns true iff stdout is currently attached to an interactive TTY.
 pub fn stdout_is_tty() -> bool {
     // SAFETY: `STDOUT_FILENO` is a standard POSIX file descriptor.

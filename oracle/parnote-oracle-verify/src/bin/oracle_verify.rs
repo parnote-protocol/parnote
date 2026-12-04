@@ -84,6 +84,9 @@ enum Cmd {
         /// Override compiled-in cluster genesis hash (TESTING ONLY).
         #[arg(long)]
         override_genesis: Option<String>,
+        /// Optional preceding signed snapshot file for chain linkage and sticky multi-cycle quarantine state (`N-O1`).
+        #[arg(long)]
+        prev_snapshot_file: Option<PathBuf>,
         /// At least 2 independent finalized standard Solana JSON-RPC endpoints with distinct host keys.
         #[arg(long = "rpc", required = true)]
         rpcs: Vec<String>,
@@ -324,6 +327,7 @@ fn run(cli: Cli) -> Result<Value, String> {
             now_utc,
             override_root,
             override_genesis,
+            prev_snapshot_file,
             rpcs,
         } => {
             let raw = fs::read_to_string(&snapshot_file)
@@ -333,7 +337,28 @@ fn run(cli: Cli) -> Result<Value, String> {
             let adapters: CuratedAdaptersFile = serde_json::from_str(&adapters_raw)
                 .map_err(|e| format!("parse {}: {e}", adapters_file.display()))?;
             let policy = build_policy(env.into(), override_root, override_genesis);
-            let verified = verify_snapshot_raw(&raw, &policy, None, now_utc)?;
+            let (prev_state, replay_ctx) = if let Some(prev_path) = prev_snapshot_file {
+                let prev_raw = fs::read_to_string(&prev_path)
+                    .map_err(|e| format!("read {}: {e}", prev_path.display()))?;
+                let prev_doc = parnote_oracle_verify::jcs::parse_integer_json(&prev_raw)?;
+                let prev_ts = prev_doc
+                    .get("payload")
+                    .and_then(|p| p.get("timestamp"))
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "prev snapshot missing payload.timestamp".to_string())?;
+                let prev_verified = verify_snapshot_raw(&prev_raw, &policy, None, prev_ts)?;
+                let ctx = ReplayContext::from_prev_snapshot(&prev_verified, &adapters);
+                (
+                    Some(PrevSnapshotState {
+                        sequence: prev_verified.sequence,
+                        payload_sha256_hex: prev_verified.payload_sha256_hex,
+                    }),
+                    ctx,
+                )
+            } else {
+                (None, ReplayContext::default())
+            };
+            let verified = verify_snapshot_raw(&raw, &policy, prev_state.as_ref(), now_utc)?;
             let clients: Vec<HttpSolanaReplayRpc> =
                 rpcs.into_iter().map(HttpSolanaReplayRpc::new).collect();
             let refs: Vec<&dyn StandardSolanaRpc> = clients
@@ -345,7 +370,7 @@ fn run(cli: Cli) -> Result<Value, String> {
                 &adapters,
                 &refs,
                 &policy.expected_cluster_genesis_hash,
-                &ReplayContext::default(),
+                &replay_ctx,
             )?;
             Ok(json!(report))
         }

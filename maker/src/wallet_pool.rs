@@ -98,6 +98,10 @@ pub struct WalletRpcPool {
     recovery_probe_backoff: Duration,
     /// Split address -> pinned slot index.
     pinned_by_split: Mutex<BTreeMap<String, usize>>,
+    /// Built lock `tx_hash` -> exact worker slot index that built it (`R2-M2-P1-01`).
+    pinned_by_tx_hash: Mutex<BTreeMap<String, usize>>,
+    /// Split address -> tx_hashes associated with that split for clean `unpin_split`.
+    tx_hashes_by_split: Mutex<BTreeMap<String, Vec<String>>>,
     alerts: Arc<Mutex<Vec<OperatorAlert>>>,
 }
 
@@ -125,6 +129,8 @@ impl WalletRpcPool {
             call_timeout,
             recovery_probe_backoff: Duration::from_secs(15),
             pinned_by_split: Mutex::new(BTreeMap::new()),
+            pinned_by_tx_hash: Mutex::new(BTreeMap::new()),
+            tx_hashes_by_split: Mutex::new(BTreeMap::new()),
             alerts: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -164,6 +170,44 @@ impl WalletRpcPool {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         g.get(split_address).map(|&idx| self.slots[idx].worker.id)
+    }
+
+    /// Returns the worker ID pinned to a built lock `tx_hash`, if any (`R2-M2-P1-01`).
+    pub fn pinned_worker_id_for_tx(&self, tx_hash: &str) -> Option<usize> {
+        let g = self
+            .pinned_by_tx_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.get(tx_hash).map(|&idx| self.slots[idx].worker.id)
+    }
+
+    /// Explicitly removes split and associated tx_hash pins when a swap leaves `active`
+    /// (`R2-M2-P1-01`).
+    pub fn unpin_split(&self, split_address: &str) {
+        {
+            let mut g = self
+                .pinned_by_split
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.remove(split_address);
+            g.remove(&format!("sweep:{split_address}"));
+        }
+        let hashes = {
+            let mut m = self
+                .tx_hashes_by_split
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            m.remove(split_address).unwrap_or_default()
+        };
+        if !hashes.is_empty() {
+            let mut txm = self
+                .pinned_by_tx_hash
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for h in hashes {
+                txm.remove(&h);
+            }
+        }
     }
 
     /// Probes unhealthy workers whose backoff elapsed using read-only
@@ -238,17 +282,15 @@ impl WalletRpcPool {
         })
     }
 
-    /// Executes a state-changing or lock-reconciliation call strictly on ONE
-    /// pinned worker. NEVER fails over to another worker on timeout or error!
-    fn run_pinned_no_failover<T: Send + 'static>(
+    /// Executes an operation strictly on a specific `slot_idx` without failover.
+    fn run_on_slot_no_failover<T: Send + 'static>(
         &self,
-        pin_key: &str,
+        slot_idx: usize,
         method: &'static str,
         allow_unhealthy_reconcile: bool,
         op: impl FnOnce(&WalletWorker) -> CommonResult<T> + Send + 'static,
     ) -> CommonResult<T> {
-        let idx = self.pin_slot_for(pin_key)?;
-        let slot = &self.slots[idx];
+        let slot = &self.slots[slot_idx];
         if !allow_unhealthy_reconcile && !slot.worker.healthy.load(Ordering::SeqCst) {
             return Err(CommonError::Wallet {
                 message: format!(
@@ -275,6 +317,19 @@ impl WalletRpcPool {
                 })
             }
         }
+    }
+
+    /// Executes a state-changing or lock-reconciliation call strictly on ONE
+    /// pinned worker. NEVER fails over to another worker on timeout or error!
+    fn run_pinned_no_failover<T: Send + 'static>(
+        &self,
+        pin_key: &str,
+        method: &'static str,
+        allow_unhealthy_reconcile: bool,
+        op: impl FnOnce(&WalletWorker) -> CommonResult<T> + Send + 'static,
+    ) -> CommonResult<T> {
+        let idx = self.pin_slot_for(pin_key)?;
+        self.run_on_slot_no_failover(idx, method, allow_unhealthy_reconcile, op)
     }
 
     /// Executes a purely idempotent read-only query with automatic failover
@@ -366,20 +421,56 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        let key = split.address.clone();
-        self.run_pinned_no_failover(&key, "build_split_lock", false, move |w| {
+        let split_addr = split.address.clone();
+        let slot_idx = self.pin_slot_for(&split_addr)?;
+        let res = self.run_on_slot_no_failover(slot_idx, "build_split_lock", false, move |w| {
             let tp = w.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
                 message: "two_phase required".into(),
             })?;
             tp.build_split_lock(split, amount)
-        })
+        })?;
+        // R2-M2-P1-01: Pin `built.tx_hash -> slot_idx` so `relay_lock(&built)` ALWAYS
+        // executes on the exact worker slot that constructed the transaction!
+        if let Some(ref built) = res {
+            {
+                let mut txm = self
+                    .pinned_by_tx_hash
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if txm.len() >= 4_096
+                    && let Some(first) = txm.keys().next().cloned()
+                {
+                    txm.remove(&first);
+                }
+                txm.insert(built.tx_hash.clone(), slot_idx);
+            }
+            let mut by_split = self
+                .tx_hashes_by_split
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            by_split
+                .entry(split_addr)
+                .or_default()
+                .push(built.tx_hash.clone());
+        }
+        Ok(res)
     }
 
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
-        // Pin by tx_hash (or same worker if split was pinned earlier; use tx_hash as
-        // fallback pin so relay_lock NEVER fails over to another worker!).
-        let key = built.tx_hash.clone();
-        self.run_pinned_no_failover(&key, "relay_lock", false, move |w| {
+        // R2-M2-P1-01: Execute strictly on the exact worker slot pinned during
+        // `build_split_lock`; never fail over to another worker!
+        let existing_slot = {
+            let txm = self
+                .pinned_by_tx_hash
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            txm.get(&built.tx_hash).copied()
+        };
+        let slot_idx = match existing_slot {
+            Some(idx) => idx,
+            None => self.pin_slot_for(&built.tx_hash)?,
+        };
+        self.run_on_slot_no_failover(slot_idx, "relay_lock", false, move |w| {
             let tp = w.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
                 message: "two_phase required".into(),
             })?;

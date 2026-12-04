@@ -52,6 +52,9 @@ fn default_max_reference_price_e8() -> u64 {
 fn default_tick_interval_ms() -> u64 {
     500
 }
+fn default_jito_tip_lamports() -> u64 {
+    10_000
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfTierConfig {
@@ -167,6 +170,10 @@ pub struct MakerConfig {
     /// `zephyr-wallet-rpc` worker URLs (`two_phase` required).
     #[serde(default)]
     pub wallet_rpc_urls: Vec<String>,
+    /// Strictly disjoint ephemeral `zephyr-wallet-rpc` URLs paired 1:1 with
+    /// `wallet_rpc_urls` for `check_lock_output`/`sweep_split_output` (`R2-M2-P1-01`).
+    #[serde(default)]
+    pub ephemeral_wallet_rpc_urls: Vec<String>,
     /// Target-chain `zephyrd` daemon URLs (for dual-daemon verification).
     #[serde(default)]
     pub target_daemon_urls: Vec<String>,
@@ -182,6 +189,18 @@ pub struct MakerConfig {
     /// Optional Jito atomic bundle engine URL (`None` fails closed `503 SPONSOR_UNAVAILABLE`).
     #[serde(default)]
     pub jito_bundle_url: Option<String>,
+    /// Optional pinned Jito tip account pubkey for internally constructed bundle tip tx (`R2-M2-P1-02`).
+    #[serde(default)]
+    pub jito_tip_pubkey: Option<String>,
+    /// Jito bundle tip lamports paid to `jito_tip_pubkey` (default `10_000`).
+    #[serde(default = "default_jito_tip_lamports")]
+    pub jito_tip_lamports: u64,
+    /// Optional path to pinned pool Groth16 verifying/prover key file (`R2-M2-P1-02`).
+    #[serde(default)]
+    pub sponsor_vk_path: Option<PathBuf>,
+    /// Optional SHA-256 hex pin for `sponsor_vk_path` when loading a `ProverKey`.
+    #[serde(default)]
+    pub sponsor_vk_sha256_hex: Option<String>,
     /// Optional devnet pin configuration (strictly forbidden when `env == "prod"`).
     #[serde(default)]
     pub devnet_pins: Option<MakerDevnetPins>,
@@ -255,11 +274,16 @@ impl MakerConfig {
             allow_private_urls: true,
             solana_rpc_urls: Vec::new(),
             wallet_rpc_urls: Vec::new(),
+            ephemeral_wallet_rpc_urls: Vec::new(),
             target_daemon_urls: Vec::new(),
             reference_feed_url: None,
             target_destination: None,
             settle_destination: None,
             jito_bundle_url: None,
+            jito_tip_pubkey: None,
+            jito_tip_lamports: default_jito_tip_lamports(),
+            sponsor_vk_path: None,
+            sponsor_vk_sha256_hex: None,
             devnet_pins: None,
             tick_interval_ms: default_tick_interval_ms(),
         }
@@ -464,6 +488,37 @@ impl MakerConfig {
         if let Some(url) = &self.jito_bundle_url {
             validate_endpoint_url(url, self.allow_private_urls)
                 .map_err(|e| MakerError::Config(format!("invalid jito_bundle_url {url:?}: {e}")))?;
+        }
+        if let Some(pk) = &self.jito_tip_pubkey {
+            Pubkey::from_base58(pk)
+                .map_err(|e| MakerError::Config(format!("invalid jito_tip_pubkey {pk:?}: {e}")))?;
+        }
+        if !self.wallet_rpc_urls.is_empty() {
+            if self.ephemeral_wallet_rpc_urls.is_empty()
+                || self.ephemeral_wallet_rpc_urls.len() != self.wallet_rpc_urls.len()
+            {
+                return Err(MakerError::Config(
+                    "ephemeral_wallet_rpc_urls must be non-empty and match wallet_rpc_urls 1:1 to isolate ephemeral view/sweep wallets from the main sending wallet".into(),
+                ));
+            }
+            let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+            let mut main_set = std::collections::BTreeSet::new();
+            for u in &self.wallet_rpc_urls {
+                validate_endpoint_url(u, true).map_err(|e| {
+                    MakerError::Config(format!("invalid wallet_rpc_url {u:?}: {e}"))
+                })?;
+                main_set.insert(norm(u));
+            }
+            for u in &self.ephemeral_wallet_rpc_urls {
+                validate_endpoint_url(u, true).map_err(|e| {
+                    MakerError::Config(format!("invalid ephemeral_wallet_rpc_url {u:?}: {e}"))
+                })?;
+                if main_set.contains(&norm(u)) {
+                    return Err(MakerError::Config(format!(
+                        "ephemeral_wallet_rpc_url {u:?} must be strictly disjoint from wallet_rpc_urls"
+                    )));
+                }
+            }
         }
         if dirs_equal_or_nested(&self.data_dir, &self.head_dir)? {
             return Err(MakerError::Config(

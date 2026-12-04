@@ -8,6 +8,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use parnote_sdk_core::consts::RETENTION;
@@ -37,6 +38,7 @@ pub struct RetentionEntry {
 pub struct RetentionSchedule {
     path: PathBuf,
     entries: BTreeMap<String, RetentionEntry>,
+    corrupt_recovery_notice: Option<(String, String)>,
 }
 
 impl RetentionSchedule {
@@ -46,15 +48,42 @@ impl RetentionSchedule {
         db.create(dir)
             .map_err(|e| MakerError::Io(format!("create retention dir {}: {e}", dir.display())))?;
         let path = dir.join("retention_schedule.json");
+        let mut corrupt_recovery_notice = None;
         let entries = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| MakerError::Io(format!("read {}: {e}", path.display())))?;
-            serde_json::from_str(&raw)
-                .map_err(|e| MakerError::Io(format!("parse retention schedule: {e}")))?
+            match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    // R2-M2-P2-06: Corrupt housekeeping file MUST NEVER block boot
+                    // or active swap recovery; quarantine corrupt file aside and alert CRITICAL!
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = path.with_extension(format!("json.corrupt.{ts}"));
+                    let _ = fs::rename(&path, &backup);
+                    eprintln!(
+                        "CRITICAL: corrupt retention schedule {} moved to {}: {e}",
+                        path.display(),
+                        backup.display()
+                    );
+                    corrupt_recovery_notice = Some((backup.display().to_string(), e.to_string()));
+                    BTreeMap::new()
+                }
+            }
         } else {
             BTreeMap::new()
         };
-        Ok(RetentionSchedule { path, entries })
+        Ok(RetentionSchedule {
+            path,
+            entries,
+            corrupt_recovery_notice,
+        })
+    }
+
+    pub fn take_corrupt_recovery_notice(&mut self) -> Option<(String, String)> {
+        self.corrupt_recovery_notice.take()
     }
 
     fn persist_atomic(&self) -> Result<()> {

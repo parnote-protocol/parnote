@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -65,9 +65,14 @@ fn next_correlation_id() -> String {
 pub trait ApiClockAndTip: Send + Sync {
     fn now_utc(&self) -> i64;
     fn target_tip(&self) -> u64;
+    /// Returns `Some(tip)` only when a fresh non-zero target-chain tip is available (`R2-M2-P2-01`).
+    fn target_tip_checked(&self) -> Option<u64> {
+        let t = self.target_tip();
+        if t > 0 { Some(t) } else { None }
+    }
 }
 
-/// Default production wall-clock provider.
+/// Default production wall-clock provider backed by a custom tip function.
 pub struct SystemApiClock {
     pub tip_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -81,6 +86,57 @@ impl ApiClockAndTip for SystemApiClock {
     }
     fn target_tip(&self) -> u64 {
         (self.tip_fn)()
+    }
+}
+
+/// Lock-free cached target-chain tip updated strictly by the background tick loop
+/// so HTTP handlers NEVER call `wallet_pool` (`R2-M2-P2-01`).
+pub struct CachedApiClockTip {
+    tip: AtomicU64,
+    updated_at_utc: AtomicI64,
+    max_age_s: i64,
+}
+
+impl CachedApiClockTip {
+    pub fn new(max_age_s: i64) -> Self {
+        Self {
+            tip: AtomicU64::new(0),
+            updated_at_utc: AtomicI64::new(0),
+            max_age_s: max_age_s.max(1),
+        }
+    }
+
+    pub fn update_tip(&self, tip: u64, now_utc: i64) {
+        if tip > 0 {
+            self.tip.store(tip, Ordering::SeqCst);
+            self.updated_at_utc.store(now_utc, Ordering::SeqCst);
+        }
+    }
+}
+
+impl ApiClockAndTip for CachedApiClockTip {
+    fn now_utc(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn target_tip(&self) -> u64 {
+        self.target_tip_checked().unwrap_or(0)
+    }
+
+    fn target_tip_checked(&self) -> Option<u64> {
+        let tip = self.tip.load(Ordering::SeqCst);
+        let updated = self.updated_at_utc.load(Ordering::SeqCst);
+        if tip == 0 || updated == 0 {
+            return None;
+        }
+        let now = self.now_utc();
+        if now.saturating_sub(updated) > self.max_age_s {
+            return None;
+        }
+        Some(tip)
     }
 }
 
@@ -133,16 +189,11 @@ impl MakerHttpServer {
         let accept_handle = thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _peer)) => {
-                        if tx
-                            .try_send(stream.try_clone().unwrap_or_else(|_| {
-                                // unreachable on valid socket, fallback below
-                                panic!("socket clone failed")
-                            }))
-                            .is_err()
-                        {
+                    Ok((stream, _peer)) => {
+                        if let Err(mpsc::TrySendError::Full(mut rejected)) = tx.try_send(stream) {
+                            let _ = rejected.set_write_timeout(Some(Duration::from_secs(1)));
                             let _ = write_response(
-                                &mut stream,
+                                &mut rejected,
                                 503,
                                 "application/json",
                                 br#"{"error":{"code":"CAPACITY_EXHAUSTED","message":"server busy"}}"#,
@@ -526,7 +577,6 @@ fn handle_public_connection(
     };
 
     let now_utc = clock_tip.now_utc();
-    let target_tip = clock_tip.target_tip();
     // M2-P2-05: honor CF-Connecting-IP ONLY when explicitly configured on clearnet listener!
     let cf_ip = if daemon.trust_cloudflare_headers() {
         req.headers.get("cf-connecting-ip").map(String::as_str)
@@ -607,6 +657,15 @@ fn handle_public_connection(
                             &MakerError::http(HttpErrorCode::InvalidRequest, "invalid JSON body"),
                         );
                     }
+                };
+                let Some(target_tip) = clock_tip.target_tip_checked() else {
+                    return write_error(
+                        &mut stream,
+                        &MakerError::http(
+                            HttpErrorCode::Paused,
+                            "target chain tip unavailable or stale",
+                        ),
+                    );
                 };
                 match daemon.handle_swap_init(&parsed, now_utc, target_tip, cf_ip) {
                     Ok(resp) => {
@@ -727,6 +786,16 @@ fn handle_admin_connection(
                 200,
                 "application/json",
                 b"{\"kill_switch\":true}",
+                None,
+            )
+        }
+        ("POST", "/admin/resume") => {
+            daemon.resume_from_admin();
+            write_response(
+                &mut stream,
+                200,
+                "application/json",
+                b"{\"kill_switch\":false,\"paused\":false}",
                 None,
             )
         }

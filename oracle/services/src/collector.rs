@@ -29,7 +29,7 @@ use crate::{
     adapters::{AdapterHealth, AdapterMonitor, CuratedAdaptersFile, atomic_write_0600_fsync},
     aggregator::{SnapshotBuildInput, SolUsdInput, build_snapshot_payload},
     indexer::{FinalizedTx, index_window_with_assets},
-    signer::IsolatedOracleSigner,
+    signer::{IsolatedOracleSigner, current_utc_seconds},
 };
 
 const MAX_RPC_BODY_BYTES: u64 = 16 * 1024 * 1024;
@@ -200,6 +200,10 @@ pub struct CollectorCycleConfig<'a> {
     pub window_start_slot: u64,
     pub finalized_slot: u64,
     pub timestamp: i64,
+    /// Optional wall-clock override for `sign_snapshot_at` (testing only).
+    /// When `None`, `run_collector_cycle` queries fresh `current_utc_seconds()`
+    /// right before signing (`N-O1`).
+    pub sign_now_utc: Option<i64>,
     pub ttl_s: i64,
     pub min_payout_lamports: u64,
     pub adapters_file: &'a CuratedAdaptersFile,
@@ -344,8 +348,12 @@ pub fn run_collector_cycle(
         sol_usd: cfg.sol_usd,
     })?;
 
-    // 5. Sign via isolated stateful signer
-    let (payload_sha256, signed_envelope) = signer.sign_snapshot_at(&payload, cfg.timestamp)?;
+    // 5. Sign via isolated stateful signer using fresh wall-clock time unless test override set
+    let sign_now = match cfg.sign_now_utc {
+        Some(ts) => ts,
+        None => current_utc_seconds()?,
+    };
+    let (payload_sha256, signed_envelope) = signer.sign_snapshot_at(&payload, sign_now)?;
     let signed_json = serde_json::to_string_pretty(&signed_envelope)
         .map_err(|e| format!("serialize signed snapshot: {e}"))?;
 

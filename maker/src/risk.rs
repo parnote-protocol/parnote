@@ -35,6 +35,10 @@ pub fn reset_sigusr1_kill_switch() {
 pub struct InventorySnapshot {
     pub sol_available_lamports: u64,
     pub zph_available_atomic: u64,
+    /// True once real SOL balance has been observed (prevents false-latch reserve pause at boot, `R2-M2-P2-05`).
+    pub sol_balance_observed: bool,
+    /// True once real unlocked ZPH balance has been observed (fails closed on `SolToZph` until observed, `R2-M2-P1-01`).
+    pub zph_balance_observed: bool,
     pub sub_60_conf_exposure_lamports: u64,
     pub locked_sol_zph_to_sol_lamports: u64,
     pub open_swaps: u32,
@@ -59,6 +63,10 @@ struct GriefingAccount {
 #[derive(Debug)]
 pub struct RiskController {
     kill_switch: Arc<AtomicBool>,
+    /// Self-clearing automatic intake pause (e.g., low fee reserve), strictly separate
+    /// from the manual operator kill switch (`R2-M2-P2-05`).
+    pub auto_paused: bool,
+    pub auto_pause_reason: Option<String>,
     pub chain_paused: bool,
     pub dual_daemon_diverged: bool,
     pub daily_window_start_utc: i64,
@@ -74,6 +82,8 @@ impl RiskController {
     pub fn new(kill_switch: Arc<AtomicBool>) -> Self {
         RiskController {
             kill_switch,
+            auto_paused: false,
+            auto_pause_reason: None,
             chain_paused: false,
             dual_daemon_diverged: false,
             daily_window_start_utc: 0,
@@ -113,6 +123,43 @@ impl RiskController {
         self.push_alert(OperatorAlert::KillSwitchEngaged {
             reason: reason.into(),
         });
+    }
+
+    /// Clears both the operator kill switch (including `SIGUSR1`) and any
+    /// automatic intake pause (`R2-M2-P2-05`, authenticated `/admin/resume`).
+    pub fn clear_kill_switch(&mut self) {
+        self.kill_switch.store(false, Ordering::SeqCst);
+        GLOBAL_SIGUSR1_KILL_SWITCH.store(false, Ordering::SeqCst);
+        self.auto_paused = false;
+        self.auto_pause_reason = None;
+    }
+
+    /// Engages a self-clearing automatic intake pause without permanently
+    /// latching the operator kill switch (`R2-M2-P2-05`).
+    pub fn engage_auto_pause(&mut self, reason: impl Into<String>) {
+        let msg = reason.into();
+        if !self.auto_paused {
+            self.push_alert(OperatorAlert::AutoPauseEngaged {
+                reason: msg.clone(),
+            });
+        }
+        self.auto_paused = true;
+        self.auto_pause_reason = Some(msg);
+    }
+
+    /// Clears automatic intake pause once the triggering condition (e.g., live SOL reserve) recovers.
+    pub fn clear_auto_pause(&mut self) {
+        self.auto_paused = false;
+        self.auto_pause_reason = None;
+    }
+
+    /// True if new swap intake is halted for ANY reason (operator kill switch,
+    /// self-clearing auto pause, chain pause, or dual-daemon divergence).
+    pub fn is_intake_paused(&self) -> bool {
+        self.is_kill_switched()
+            || self.auto_paused
+            || self.chain_paused
+            || self.dual_daemon_diverged
     }
 
     pub fn set_chain_paused(&mut self, paused: bool) {
@@ -178,6 +225,12 @@ impl RiskController {
             return Err(MakerError::http(
                 HttpErrorCode::Paused,
                 "maker kill switch active; open swaps continue",
+            ));
+        }
+        if self.auto_paused {
+            return Err(MakerError::http(
+                HttpErrorCode::Paused,
+                "maker intake auto-paused pending reserve recovery; open swaps continue",
             ));
         }
         if self.chain_paused {
@@ -276,6 +329,13 @@ impl RiskController {
                 }
             }
             SwapDirection::SolToZph => {
+                // Fail closed until real unlocked ZPH balance is observed (`R2-M2-P1-01`).
+                if !inv.zph_balance_observed {
+                    return Err(MakerError::http(
+                        HttpErrorCode::CapacityExhausted,
+                        "unlocked ZPH balance not yet observed; failing closed on SolToZph",
+                    ));
+                }
                 // Hot-wallet ZPH floor + per-identity aggregate tier cap
                 if inv
                     .zph_available_atomic

@@ -744,8 +744,15 @@ pub fn combine_sol_usd(
             continue;
         }
         let key = s.source.trim().to_ascii_lowercase();
-        if key == "pyth" && !pyth_slot_fresh {
-            continue;
+        if key == "pyth" {
+            if !pyth_slot_fresh {
+                continue;
+            }
+            if let Some(explicit) = input.pyth_price_e8
+                && explicit != s.price_e8
+            {
+                continue;
+            }
         }
         match by_source.get(&key) {
             Some(prev) if prev.timestamp >= s.timestamp => {}
@@ -755,8 +762,12 @@ pub fn combine_sol_usd(
         }
     }
 
+    let validated_pyth_price_e8 = by_source
+        .get("pyth")
+        .filter(|_| pyth_slot_fresh)
+        .map(|s| s.price_e8);
     let fresh: Vec<&SolUsdSample> = by_source.values().collect();
-    let has_fresh_pyth = by_source.contains_key("pyth") && pyth_slot_fresh;
+    let has_fresh_pyth = validated_pyth_price_e8.is_some();
     let prices: Vec<u64> = fresh.iter().map(|s| s.price_e8).collect();
     let median = unweighted_median(&prices);
 
@@ -791,8 +802,8 @@ pub fn combine_sol_usd(
         "feeds_used": feeds_used,
         "price_e8": median.map(|p| p.to_string()),
         "pyth_cluster": input.pyth_cluster,
-        "pyth_price_e8": input.pyth_price_e8.map(|p| p.to_string()),
-        "pyth_slot": input.pyth_slot,
+        "pyth_price_e8": validated_pyth_price_e8.map(|p| p.to_string()),
+        "pyth_slot": if has_fresh_pyth { input.pyth_slot } else { None },
         "status": status,
     });
     (median, status, obj)

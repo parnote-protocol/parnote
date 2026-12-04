@@ -166,7 +166,17 @@ struct PersistedKeyChain {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SignerStateFile {
+    /// Global monotonic chain state per `"{env}:{cluster_genesis_hash}"` across
+    /// delegated `key_id` rotations (`N-O2`).
+    #[serde(default)]
+    by_cluster: BTreeMap<String, PersistedKeyChain>,
+    /// Per-`key_id` audit trail (backward compatible with existing state files).
+    #[serde(default)]
     by_key_id: BTreeMap<String, PersistedKeyChain>,
+}
+
+fn cluster_state_key(env: OracleEnv, cluster_genesis_hash: &str) -> String {
+    format!("{}:{cluster_genesis_hash}", env.as_str())
 }
 
 /// Isolated signer holding ONLY the delegated online key and disk-persisted
@@ -310,7 +320,23 @@ impl IsolatedOracleSigner {
             ));
         };
 
-        let (last_sequence, last_payload_sha256) = match all_keys_state.by_key_id.get(&key_id) {
+        let ckey = cluster_state_key(env, &cluster_genesis_hash);
+        let best_entry = match (
+            all_keys_state.by_cluster.get(&ckey),
+            all_keys_state.by_key_id.get(&key_id),
+        ) {
+            (Some(c), Some(k)) => {
+                if c.last_sequence >= k.last_sequence {
+                    Some(c)
+                } else {
+                    Some(k)
+                }
+            }
+            (Some(c), None) => Some(c),
+            (None, Some(k)) => Some(k),
+            (None, None) => None,
+        };
+        let (last_sequence, last_payload_sha256) = match best_entry {
             Some(entry) => (entry.last_sequence, entry.last_payload_sha256.clone()),
             None => (0, GENESIS_PREV_SNAPSHOT_SHA256.to_string()),
         };
@@ -434,16 +460,19 @@ impl IsolatedOracleSigner {
         let sig = self.delegated_sk.sign(&preimage);
         let payload_sha256 = hex::encode(Sha256::digest(jcs.as_bytes()));
 
-        // O-03: Persist updated monotonic chain state atomically BEFORE emitting signature!
+        // O-03 & N-O2: Persist global monotonic chain state per (env, genesis) AND per key_id
+        // atomically BEFORE emitting signature so key rotations continue sequence monotonically!
         if let Some(ref state_path) = self.state_path {
             let mut next_state = self.all_keys_state.clone();
-            next_state.by_key_id.insert(
-                self.key_id.clone(),
-                PersistedKeyChain {
-                    last_sequence: seq,
-                    last_payload_sha256: payload_sha256.clone(),
-                },
+            let entry = PersistedKeyChain {
+                last_sequence: seq,
+                last_payload_sha256: payload_sha256.clone(),
+            };
+            next_state.by_cluster.insert(
+                cluster_state_key(self.env, &self.cluster_genesis_hash),
+                entry.clone(),
             );
+            next_state.by_key_id.insert(self.key_id.clone(), entry);
             let bytes = serde_json::to_vec_pretty(&next_state)
                 .map_err(|e| format!("serialize signer state: {e}"))?;
             atomic_write_0600_fsync(state_path, &bytes)?;

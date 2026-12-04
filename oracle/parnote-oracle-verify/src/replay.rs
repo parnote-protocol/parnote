@@ -71,9 +71,47 @@ pub struct ReplayContext {
     pub enabled_assets: Option<BTreeSet<String>>,
     pub ever_observed_assets: Option<BTreeSet<String>>,
     pub last_verified_clean_slots: BTreeMap<String, u64>,
+    /// Adapters already marked `QUARANTINED` in the immediately preceding snapshot
+    /// under the same `registry_sha256` (`program_id -> quarantine_since_slot`),
+    /// so multi-cycle replay sets `newly_quarantined = false` (`N-O1`).
+    pub previously_quarantined_adapters: BTreeMap<String, u64>,
     pub trade_time_sol_usd_by_slot: BTreeMap<u64, u64>,
     pub sol_usd_at_last_swap_e8: Option<u64>,
     pub max_feed_age_s: Option<i64>,
+}
+
+impl ReplayContext {
+    /// Extracts sticky already-quarantined adapters from a verified preceding
+    /// snapshot so multi-cycle replay preserves `newly_quarantined = false`
+    /// and the original `quarantine_since_slot` whenever `registry_sha256` matches.
+    pub fn from_prev_snapshot(
+        prev: &VerifiedSnapshot,
+        adapters_file: &CuratedAdaptersFile,
+    ) -> Self {
+        let mut ctx = Self::default();
+        if adapters_file.registry_sha256().ok().as_deref() != Some(prev.registry_sha256.as_str()) {
+            return ctx;
+        }
+        if let Some(assets) = prev.payload.get("assets").and_then(Value::as_array) {
+            for a in assets {
+                if let Some(srcs) = a.get("sources").and_then(Value::as_array) {
+                    for src in srcs {
+                        if src.get("status").and_then(Value::as_str) == Some("QUARANTINED")
+                            && let (Some(pid), Some(since)) = (
+                                src.get("program_id").and_then(Value::as_str),
+                                src.get("quarantine_since_slot").and_then(Value::as_u64),
+                            )
+                        {
+                            ctx.previously_quarantined_adapters
+                                .entry(pid.to_string())
+                                .or_insert(since);
+                        }
+                    }
+                }
+            }
+        }
+        ctx
+    }
 }
 
 /// Summary produced by [`replay_verify_snapshot`].
@@ -256,7 +294,13 @@ pub fn replay_verify_snapshot(
             legs.push(obs);
         }
         let clean_slot = ctx.last_verified_clean_slots.get(&ad.program_id).copied();
-        let health = evaluate_adapter_legs(ad, &legs, clean_slot, snapshot.finalized_slot);
+        let mut health = evaluate_adapter_legs(ad, &legs, clean_slot, snapshot.finalized_slot);
+        if let Some(&prev_cutoff) = ctx.previously_quarantined_adapters.get(&ad.program_id)
+            && health.status == crate::engine::AdapterRuntimeStatus::Quarantined
+        {
+            health.newly_quarantined = false;
+            health.quarantine_since_slot = Some(prev_cutoff);
+        }
         if let Some(cutoff) = health.quarantine_since_slot {
             quarantine_cutoffs.insert(ad.program_id.clone(), cutoff);
         }

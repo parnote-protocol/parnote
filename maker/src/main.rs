@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Headless `parnote-maker` daemon entry point (`M2-P1-01`).
+//! Headless `parnote-maker` daemon entry point (`M2-P1-01`, `R2-M2-P1-01`, `R2-M2-P1-02`).
 //!
 //! - Hardens process (`RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`) before reading any secret.
 //! - Installs `SIGUSR1` wired directly to `GLOBAL_SIGUSR1_KILL_SWITCH` (immediately
@@ -7,10 +7,15 @@
 //!   for clean shutdown.
 //! - Loads wallet secret strictly via `--secret-file` (`0600` + `O_NOFOLLOW`),
 //!   `--secret-fd`, or `--secret-stdin` (never via CLI argument or env var).
-//! - Acquires `SingleWriterLease` on BOTH `data_dir` and `head_dir`, runs boot-time
-//!   swap sidecar & WAL recovery BEFORE binding HTTP, starts `MakerAdminServer`
-//!   (`0600` UDS) and `MakerHttpServer`, and drives the supervised background tick
-//!   loop (active swaps, negotiation recycling, retention closes, alerts).
+//! - Wires strictly disjoint `(wallet_rpc_url, ephemeral_wallet_rpc_url)` pairs with a
+//!   persistent `Wallet2` client inside each `LiveWallet2Worker` and real unlocked ZPH
+//!   balance queries (`R2-M2-P1-01`).
+//! - Wires `ArkGroth16Verifier`, live `RootHistory`/nullifier/rent `sponsor_ctx_provider`,
+//!   and `HttpJitoBundleSubmitter` when `jito_bundle_url` + `sponsor_vk_path` are configured (`R2-M2-P1-02`).
+//! - Serves HTTP handlers from a lock-free `CachedApiClockTip` updated strictly by the
+//!   background tick loop (zero `wallet_pool` calls on HTTP threads, `R2-M2-P2-01`).
+//! - Exits non-zero on unhealable runtime `MakerError::FatalFsync` so a supervisor
+//!   restarts the daemon cleanly (`R2-M2-P2-02`).
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,13 +27,14 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::Engine as _;
 use curve25519_dalek::Scalar;
 use parnote_ffi_common::{
     callbacks::{HostWalletCallback, HostWalletTwoPhaseCallback},
@@ -43,9 +49,10 @@ use parnote_ffi_common::{
 use parnote_maker::{
     config::MakerConfig,
     engine::MakerDaemon,
-    http_api::{ApiClockAndTip, MakerAdminServer, MakerHttpServer, SystemApiClock},
+    error::{HttpErrorCode, MakerError},
+    http_api::{ApiClockAndTip, CachedApiClockTip, MakerAdminServer, MakerHttpServer},
     risk::GLOBAL_SIGUSR1_KILL_SWITCH,
-    sponsor::HttpJitoBundleSubmitter,
+    sponsor::{ArkGroth16Verifier, HttpJitoBundleSubmitter, SponsorChainContext},
     wallet_pool::{WalletRpcPool, WalletWorker},
 };
 use parnote_sdk_core::{
@@ -53,13 +60,17 @@ use parnote_sdk_core::{
         BuiltLock, CryptoNoteChainWallet, LockCheckRequest, OwnOutgoing, SweepRequest,
         wallet2::{Wallet2, Wallet2Config},
     },
+    consts::{ESCROW_STATE_FULL_LEN, ROOT_HISTORY_BYTES, ROOT_HISTORY_LEN},
     keys::WalletRoot,
     platform::{
         block_on,
         native::{OsRng, UreqTransport},
     },
+    pool::{PoolState, nullifier_pda, pool_state_pda},
     rpc::host_key,
+    solana::pubkey::Pubkey,
 };
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -180,15 +191,49 @@ fn parse_wallet_root(raw: &Zeroizing<Vec<u8>>) -> Result<ParsedWalletSecret, Str
     }
 }
 
-/// Live `Wallet2<UreqTransport>` adapter implementing both `HostWalletCallback`
-/// and `HostWalletTwoPhaseCallback` for `WalletRpcPool`.
+/// Parses unlocked ZPH balance from `zephyr-wallet-rpc` `get_balance` JSON (`R2-M2-P1-01`).
+fn parse_unlocked_zph_balance(result: &Value) -> Option<u64> {
+    if let Some(balances) = result.get("balances").and_then(Value::as_array) {
+        let mut total = 0u64;
+        for entry in balances {
+            if entry.get("asset_type").and_then(Value::as_str) == Some("ZPH") {
+                let unlocked = entry.get("unlocked_balance").and_then(Value::as_u64)?;
+                total = total.saturating_add(unlocked);
+            }
+        }
+        return Some(total);
+    }
+    if let Some(unlocked) = result.get("unlocked_balance").and_then(Value::as_u64) {
+        return Some(unlocked);
+    }
+    if result.as_object().is_some_and(|m| m.is_empty()) {
+        return Some(0);
+    }
+    None
+}
+
+/// Live persistent `Wallet2<UreqTransport>` worker using strictly disjoint
+/// `wallet_rpc_url` (main sending wallet) and `ephemeral_wallet_rpc_url`
+/// (`check_lock_output` / `sweep_split_output`) so ephemeral `close_wallet`
+/// calls NEVER disturb the maker's hot wallet (`R2-M2-P1-01`).
 struct LiveWallet2Worker {
-    cfg: Wallet2Config,
-    timeout: Duration,
+    wallet_rpc_url: String,
+    wallet: Mutex<Wallet2<UreqTransport>>,
+    http: ureq::Agent,
 }
 
 impl LiveWallet2Worker {
-    fn new(wallet_rpc_url: String, daemon_urls: Vec<String>) -> Result<Self, String> {
+    fn new(
+        wallet_rpc_url: String,
+        ephemeral_wallet_rpc_url: String,
+        daemon_urls: Vec<String>,
+    ) -> Result<Self, String> {
+        let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+        if norm(&wallet_rpc_url) == norm(&ephemeral_wallet_rpc_url) {
+            return Err(format!(
+                "ephemeral_wallet_rpc_url '{ephemeral_wallet_rpc_url}' must be strictly disjoint from wallet_rpc_url"
+            ));
+        }
         let primary = daemon_urls
             .first()
             .cloned()
@@ -198,22 +243,51 @@ impl LiveWallet2Worker {
             daemon_url: primary,
             second_daemon_url: second,
             wallet_rpc_url: wallet_rpc_url.clone(),
-            ephemeral_wallet_rpc_url: wallet_rpc_url,
+            ephemeral_wallet_rpc_url,
             allow_non_loopback_ephemeral_rpc: false,
             asset_type: "ZPH".into(),
         };
-        let http = UreqTransport::new(Duration::from_secs(15));
-        let _ = Wallet2::new(http, cfg.clone(), &mut OsRng)
+        let timeout = Duration::from_secs(15);
+        let wallet = Wallet2::new(UreqTransport::new(timeout), cfg, &mut OsRng)
             .map_err(|e| format!("Wallet2 config validation: {e}"))?;
+        let http = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(timeout)
+            .timeout(timeout)
+            .build();
         Ok(Self {
-            cfg,
-            timeout: Duration::from_secs(15),
+            wallet_rpc_url,
+            wallet: Mutex::new(wallet),
+            http,
         })
     }
 
-    fn wallet(&self) -> CommonResult<Wallet2<UreqTransport>> {
-        let http = UreqTransport::new(self.timeout);
-        Wallet2::new(http, self.cfg.clone(), &mut OsRng).map_err(CommonError::from)
+    /// Queries real unlocked ZPH balance directly from the main `wallet_rpc_url`
+    /// (`R2-M2-P1-01`, `R2-M2-P2-08`).
+    fn query_unlocked_zph_balance(&self) -> Result<u64, String> {
+        let url = format!("{}/json_rpc", self.wallet_rpc_url.trim_end_matches('/'));
+        let resp: Value = self
+            .http
+            .post(&url)
+            .send_json(json!({
+                "jsonrpc": "2.0",
+                "id": "0",
+                "method": "get_balance",
+                "params": { "account_index": 0, "all_assets": true }
+            }))
+            .map_err(|e| format!("wallet-rpc get_balance {url}: {e}"))?
+            .into_json()
+            .map_err(|e| format!("wallet-rpc get_balance JSON: {e}"))?;
+        if let Some(err) = resp.get("error")
+            && !err.is_null()
+        {
+            return Err(format!("wallet-rpc get_balance error: {err}"));
+        }
+        let res = resp
+            .get("result")
+            .ok_or_else(|| "wallet-rpc get_balance missing result".to_string())?;
+        parse_unlocked_zph_balance(res)
+            .ok_or_else(|| "wallet-rpc get_balance missing unlocked ZPH balance".to_string())
     }
 }
 
@@ -229,22 +303,22 @@ fn parse_scalar_hex(h: &str) -> CommonResult<Scalar> {
 
 impl HostWalletCallback for LiveWallet2Worker {
     fn get_chain_tip(&self) -> CommonResult<u64> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         block_on(w.get_chain_tip()).map_err(CommonError::from)
     }
 
     fn is_chain_paused(&self) -> CommonResult<bool> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         block_on(w.is_chain_paused()).map_err(CommonError::from)
     }
 
     fn get_receive_address(&self) -> CommonResult<String> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         block_on(w.get_receive_address()).map_err(CommonError::from)
     }
 
     fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         block_on(w.estimate_fee(amount)).map_err(CommonError::from)
     }
 
@@ -253,7 +327,7 @@ impl HostWalletCallback for LiveWallet2Worker {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         let core_split = split.to_core()?;
         let r =
             block_on(w.send_to_split_address(&core_split, amount)).map_err(CommonError::from)?;
@@ -264,7 +338,7 @@ impl HostWalletCallback for LiveWallet2Worker {
     }
 
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         let core_req = LockCheckRequest {
             split: req.split.to_core()?,
             view_key: parse_scalar_hex(&req.view_key_hex)?,
@@ -279,7 +353,7 @@ impl HostWalletCallback for LiveWallet2Worker {
     }
 
     fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         let core_req = SweepRequest {
             split: req.split.to_core()?,
             spend_key: parse_scalar_hex(&req.spend_key_hex)?,
@@ -304,14 +378,14 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         let core_split = split.to_core()?;
         let built = block_on(w.build_split_lock(&core_split, amount)).map_err(CommonError::from)?;
         Ok(built.as_ref().map(CommonBuiltLock::from))
     }
 
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         let core_built: BuiltLock = built.into();
         let r = block_on(w.relay_lock(&core_built)).map_err(CommonError::from)?;
         Ok(CommonLockReceipt {
@@ -321,7 +395,7 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
     }
 
     fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         let core_split = split.to_core()?;
         let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
         Ok(match o {
@@ -337,7 +411,7 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
         tx_hashes: Vec<String>,
         min_conf: u32,
     ) -> CommonResult<Option<String>> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
         block_on(w.sweep_confirmed(&tx_hashes, min_conf)).map_err(CommonError::from)
     }
 
@@ -363,43 +437,176 @@ fn fetch_reference_mid_e8(url: &str) -> Option<u64> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .build();
-    let v: serde_json::Value = agent.get(url).call().ok()?.into_json().ok()?;
-    if let Some(u) = v.get("mid_price_e8").and_then(serde_json::Value::as_u64) {
+    let v: Value = agent.get(url).call().ok()?.into_json().ok()?;
+    if let Some(u) = v.get("mid_price_e8").and_then(Value::as_u64) {
         return Some(u);
     }
-    if let Some(s) = v.get("mid_price_e8").and_then(serde_json::Value::as_str) {
+    if let Some(s) = v.get("mid_price_e8").and_then(Value::as_str) {
         return s.parse::<u64>().ok();
     }
     None
 }
 
-fn fetch_latest_blockhash(rpc_urls: &[String]) -> Option<[u8; 32]> {
+fn rpc_post(rpc_urls: &[String], method: &str, params: Value) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12))
         .build();
-    let body = serde_json::json!({
+    let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "getLatestBlockhash",
-        "params": [{"commitment": "finalized"}]
+        "method": method,
+        "params": params,
     });
+    let mut last_err = "no Solana RPC URLs configured".to_string();
     for url in rpc_urls {
-        if let Ok(resp) = agent.post(url).send_json(body.clone())
-            && let Ok(v) = resp.into_json::<serde_json::Value>()
-            && let Some(bh_s) = v
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(|val| val.get("blockhash"))
-                .and_then(serde_json::Value::as_str)
-            && let Ok(bytes) = bs58::decode(bh_s).into_vec()
-            && bytes.len() == 32
-        {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            return Some(arr);
+        match agent.post(url).send_json(body.clone()) {
+            Ok(resp) => match resp.into_json::<Value>() {
+                Ok(v) => {
+                    if let Some(err) = v.get("error")
+                        && !err.is_null()
+                    {
+                        last_err = format!("{url} {method}: {err}");
+                        continue;
+                    }
+                    return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                }
+                Err(e) => last_err = format!("{url} {method} JSON: {e}"),
+            },
+            Err(e) => last_err = format!("{url} {method}: {e}"),
         }
     }
-    None
+    Err(last_err)
+}
+
+fn fetch_account_data(rpc_urls: &[String], pubkey_b58: &str) -> Result<Option<Vec<u8>>, String> {
+    let res = rpc_post(
+        rpc_urls,
+        "getAccountInfo",
+        json!([pubkey_b58, { "commitment": "finalized", "encoding": "base64" }]),
+    )?;
+    let Some(val) = res.get("value").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let data_b64 = val
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .ok_or_else(|| "getAccountInfo missing base64 data".to_string())?;
+    base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map(Some)
+        .map_err(|e| format!("getAccountInfo base64: {e}"))
+}
+
+fn fetch_rent_exemption(rpc_urls: &[String], data_len: usize) -> Result<u64, String> {
+    rpc_post(
+        rpc_urls,
+        "getMinimumBalanceForRentExemption",
+        json!([data_len]),
+    )?
+    .as_u64()
+    .ok_or_else(|| "getMinimumBalanceForRentExemption missing u64".to_string())
+}
+
+fn fetch_latest_blockhash(rpc_urls: &[String]) -> Option<[u8; 32]> {
+    let res = rpc_post(
+        rpc_urls,
+        "getLatestBlockhash",
+        json!([{ "commitment": "finalized" }]),
+    )
+    .ok()?;
+    let bh_s = res
+        .get("value")
+        .and_then(|val| val.get("blockhash"))
+        .and_then(Value::as_str)?;
+    let bytes = bs58::decode(bh_s).into_vec().ok()?;
+    bytes.try_into().ok()
+}
+
+/// Loads `ArkGroth16Verifier` from a compressed `VerifyingKey` file or a SHA-256
+/// pinned `ProverKey` file (`R2-M2-P1-02`).
+fn load_sponsor_verifier(
+    vk_path: &Path,
+    pin_sha256_hex: Option<&str>,
+) -> Result<ArkGroth16Verifier, String> {
+    let bytes = fs::read(vk_path)
+        .map_err(|e| format!("read sponsor_vk_path {}: {e}", vk_path.display()))?;
+    if let Some(pin_hex) = pin_sha256_hex {
+        let pin_vec =
+            hex::decode(pin_hex).map_err(|e| format!("invalid sponsor_vk_sha256_hex: {e}"))?;
+        let pin: [u8; 32] = pin_vec
+            .try_into()
+            .map_err(|_| "sponsor_vk_sha256_hex must be 32 bytes".to_string())?;
+        ArkGroth16Verifier::from_pinned_pk_bytes(&bytes, &pin).map_err(|e| e.to_string())
+    } else {
+        ArkGroth16Verifier::from_vk_bytes(&bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// Builds a live `SponsorChainContext` from on-chain `PoolState`, `RootHistory`,
+/// and live rent exemption floors (`R2-M2-P1-02`).
+fn fetch_live_sponsor_context(
+    rpc_urls: &[String],
+    pool_program_id: Pubkey,
+    jito_tip_lamports: u64,
+) -> parnote_maker::error::Result<SponsorChainContext> {
+    let pool_pda = pool_state_pda(&pool_program_id).0.to_base58();
+    let state_raw = fetch_account_data(rpc_urls, &pool_pda)
+        .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?
+        .ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::SponsorUnavailable,
+                "on-chain PoolState account missing",
+            )
+        })?;
+    let pool_state = PoolState::decode(&state_raw).map_err(|e| {
+        MakerError::http(
+            HttpErrorCode::SponsorUnavailable,
+            format!("PoolState decode failed: {e}"),
+        )
+    })?;
+    let rh_b58 = pool_state.root_history.to_base58();
+    let rh_raw = fetch_account_data(rpc_urls, &rh_b58)
+        .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?
+        .ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::SponsorUnavailable,
+                "on-chain RootHistory account missing",
+            )
+        })?;
+    if rh_raw.len() != ROOT_HISTORY_BYTES {
+        return Err(MakerError::http(
+            HttpErrorCode::SponsorUnavailable,
+            format!("unexpected RootHistory length {}", rh_raw.len()),
+        ));
+    }
+    let mut known_roots = Vec::with_capacity(ROOT_HISTORY_LEN + 1);
+    if pool_state.current_root != [0u8; 32] {
+        known_roots.push(pool_state.current_root);
+    }
+    for i in 0..ROOT_HISTORY_LEN {
+        let r: [u8; 32] = rh_raw[32 * i..32 * i + 32].try_into().expect("32");
+        if r != [0u8; 32] {
+            known_roots.push(r);
+        }
+    }
+    let state_rent = fetch_rent_exemption(rpc_urls, ESCROW_STATE_FULL_LEN)
+        .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?;
+    let rent_min_0 = fetch_rent_exemption(rpc_urls, 0)
+        .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?;
+    Ok(SponsorChainContext {
+        pool_program_id,
+        root_history: pool_state.root_history,
+        frozen_alt_key: None,
+        state_rent_lamports: state_rent,
+        rent_min_0_lamports: rent_min_0,
+        gas_and_tip_lamports: jito_tip_lamports.saturating_add(15_000),
+        known_roots,
+        spent_nullifiers: Vec::new(),
+    })
 }
 
 fn main() -> ExitCode {
@@ -526,9 +733,12 @@ fn main() -> ExitCode {
         eprintln!("error: daemon mode requires at least 2 distinct solana_rpc_urls in config");
         return ExitCode::from(2);
     }
-    if cfg.wallet_rpc_urls.is_empty() || cfg.target_daemon_urls.is_empty() {
+    if cfg.wallet_rpc_urls.is_empty()
+        || cfg.ephemeral_wallet_rpc_urls.len() != cfg.wallet_rpc_urls.len()
+        || cfg.target_daemon_urls.is_empty()
+    {
         eprintln!(
-            "error: daemon mode requires non-empty wallet_rpc_urls and target_daemon_urls in config"
+            "error: daemon mode requires non-empty wallet_rpc_urls, matching disjoint ephemeral_wallet_rpc_urls, and target_daemon_urls in config"
         );
         return ExitCode::from(2);
     }
@@ -618,12 +828,23 @@ fn main() -> ExitCode {
         }
     };
 
-    // Build bounded WalletRpcPool (every worker strictly supports two_phase).
+    // Build bounded WalletRpcPool with strictly disjoint main + ephemeral RPCs (`R2-M2-P1-01`).
     let mut workers = Vec::with_capacity(cfg.wallet_rpc_urls.len());
-    for (idx, wurl) in cfg.wallet_rpc_urls.iter().enumerate() {
-        match LiveWallet2Worker::new(wurl.clone(), cfg.target_daemon_urls.clone()) {
+    let mut live_workers = Vec::with_capacity(cfg.wallet_rpc_urls.len());
+    for (idx, (wurl, eph_url)) in cfg
+        .wallet_rpc_urls
+        .iter()
+        .zip(cfg.ephemeral_wallet_rpc_urls.iter())
+        .enumerate()
+    {
+        match LiveWallet2Worker::new(
+            wurl.clone(),
+            eph_url.clone(),
+            cfg.target_daemon_urls.clone(),
+        ) {
             Ok(w) => {
                 let w_arc = Arc::new(w);
+                live_workers.push(Arc::clone(&w_arc));
                 workers.push(Arc::new(WalletWorker {
                     id: idx,
                     wallet: w_arc.clone(),
@@ -667,6 +888,14 @@ fn main() -> ExitCode {
     let ref_feed_url = cfg.reference_feed_url.clone();
     let sol_rpcs = cfg.solana_rpc_urls.clone();
     let jito_url = cfg.jito_bundle_url.clone();
+    let jito_tip_lamports = cfg.jito_tip_lamports;
+    let sponsor_vk_path = cfg.sponsor_vk_path.clone();
+    let sponsor_vk_sha = cfg.sponsor_vk_sha256_hex.clone();
+    let pool_program_id_opt = cfg
+        .pool_program_id
+        .as_deref()
+        .or_else(|| cfg.devnet_pins.as_ref().map(|d| d.pool_program_id.as_str()))
+        .and_then(|s| Pubkey::from_base58(s).ok());
 
     // Acquire leases on data_dir + head_dir AND run boot-time swap sidecar/WAL recovery BEFORE binding HTTP!
     let kill_switch = Arc::new(AtomicBool::new(
@@ -689,19 +918,55 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(url) = jito_url {
-        daemon.set_sponsor_submitter(Arc::new(HttpJitoBundleSubmitter::new(
-            url,
-            Duration::from_secs(10),
-            3_674_880,
-            10_000,
-        )));
+    // Unpin split slots in WalletRpcPool whenever a swap leaves `active` (`R2-M2-P1-01`).
+    {
+        let unpin_pool = Arc::clone(&wallet_pool);
+        daemon.set_on_split_unpin(Arc::new(move |split_addr| {
+            unpin_pool.unpin_split(split_addr);
+        }));
     }
 
-    let tip_pool = Arc::clone(&wallet_pool);
-    let clock_tip: Arc<dyn ApiClockAndTip> = Arc::new(SystemApiClock {
-        tip_fn: Arc::new(move || tip_pool.get_chain_tip().unwrap_or(0)),
-    });
+    // Wire NEW-3 sponsorship (`ArkGroth16Verifier` + live RootHistory/nullifier/rent provider + Jito, `R2-M2-P1-02`).
+    if let (Some(url), Some(vk_path), Some(pool_pid)) =
+        (jito_url, sponsor_vk_path, pool_program_id_opt)
+    {
+        match load_sponsor_verifier(&vk_path, sponsor_vk_sha.as_deref()) {
+            Ok(verifier) => {
+                daemon.set_sponsor_verifier(Arc::new(verifier));
+                let rpcs_for_ctx = sol_rpcs.clone();
+                daemon.set_sponsor_context_provider(Arc::new(move || {
+                    fetch_live_sponsor_context(&rpcs_for_ctx, pool_pid, jito_tip_lamports)
+                }));
+                let rpcs_for_nf = sol_rpcs.clone();
+                daemon.set_sponsor_nullifier_checker(Arc::new(move |nf: &[u8; 32]| {
+                    let nf_pda = nullifier_pda(&pool_pid, nf).0.to_base58();
+                    match fetch_account_data(&rpcs_for_nf, &nf_pda) {
+                        Ok(Some(_)) => Ok(true),
+                        Ok(None) => Ok(false),
+                        Err(e) => Err(MakerError::http(HttpErrorCode::SponsorUnavailable, e)),
+                    }
+                }));
+                let state_rent =
+                    fetch_rent_exemption(&sol_rpcs, ESCROW_STATE_FULL_LEN).unwrap_or(3_674_880);
+                daemon.set_sponsor_submitter(Arc::new(HttpJitoBundleSubmitter::new(
+                    url,
+                    Duration::from_secs(10),
+                    state_rent,
+                    jito_tip_lamports,
+                )));
+            }
+            Err(e) => {
+                eprintln!("warning: sponsorship disabled (failed to load sponsor_vk_path): {e}");
+            }
+        }
+    }
+
+    // R2-M2-P2-01: HTTP reads cached target tip only (NEVER calls wallet_pool on HTTP threads!).
+    let cached_tip = Arc::new(CachedApiClockTip::new(120));
+    if let Ok(initial_tip) = wallet_pool.get_chain_tip() {
+        cached_tip.update_tip(initial_tip, now_unix_s());
+    }
+    let clock_tip: Arc<dyn ApiClockAndTip> = cached_tip.clone();
 
     let mut admin_server =
         match MakerAdminServer::start(&admin_sock, Arc::clone(&daemon), Arc::clone(&clock_tip)) {
@@ -722,23 +987,29 @@ fn main() -> ExitCode {
         };
 
     eprintln!(
-        "parnote-maker listening on {} (admin UDS {}, recovered_swaps={})",
+        "parnote-maker listening on {} (admin UDS {}, recovered_swaps={}, pending_recoveries={})",
         http_server.base_url(),
         admin_server.socket_path.display(),
-        daemon.active_count()
+        daemon.active_count(),
+        daemon.pending_recovery_count()
     );
 
-    // Supervised background tick loop (`M2-P1-01`).
+    // Supervised background tick loop (`M2-P1-01`, `R2-M2-P1-01`, `R2-M2-P2-01/02/05`).
     let mut tick_count: u64 = 0;
+    let mut fatal_exit = false;
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
         let now = now_unix_s();
 
-        // 1. Recycle expired pending negotiations
+        // 1. Recycle expired pending negotiations, sponsor leases, and retry failed recoveries
         daemon.recycle_expired_negotiations(now);
         daemon.prune_expired_sponsor_leases(now);
+        daemon.retry_pending_recoveries(now);
 
-        // 2. Refresh reference price feed & chain pause state periodically
+        // 2. Refresh cached target tip, reference price feed, chain pause, and real SOL + unlocked ZPH balances
         if tick_count.is_multiple_of(10) {
+            if let Ok(tip) = wallet_pool.get_chain_tip() {
+                cached_tip.update_tip(tip, now);
+            }
             if let Some(ref url) = ref_feed_url
                 && let Some(mid) = fetch_reference_mid_e8(url)
                 && let Err(e) = daemon.update_reference_feed(mid, now)
@@ -749,7 +1020,14 @@ fn main() -> ExitCode {
                 daemon.set_chain_paused(paused);
             }
             if let Ok(sol_bal) = client.public_sol_balance(None) {
-                daemon.update_inventory(sol_bal, u64::MAX / 2);
+                daemon.update_sol_inventory(sol_bal);
+            }
+            // R2-M2-P1-01: Query real unlocked ZPH balance (never hardcoded u64::MAX / 2!)
+            for lw in &live_workers {
+                if let Ok(zph_unlocked) = lw.query_unlocked_zph_balance() {
+                    daemon.update_zph_inventory(zph_unlocked);
+                    break;
+                }
             }
             wallet_pool.probe_unhealthy_workers();
         }
@@ -764,7 +1042,18 @@ fn main() -> ExitCode {
                 now,
             ) {
                 eprintln!("swap {swap_id} step error: {e}");
+                // R2-M2-P2-02: Unhealable runtime WAL/fsync error -> exit non-zero for supervisor restart!
+                if matches!(e, MakerError::FatalFsync { .. }) {
+                    eprintln!(
+                        "CRITICAL: exiting non-zero for supervisor restart after unhealable fsync error"
+                    );
+                    fatal_exit = true;
+                    break;
+                }
             }
+        }
+        if fatal_exit {
+            break;
         }
 
         // 4. Execute due 30-day Alice retention closes
@@ -789,8 +1078,12 @@ fn main() -> ExitCode {
         thread::sleep(Duration::from_millis(tick_ms));
     }
 
-    eprintln!("parnote-maker shutting down cleanly...");
+    eprintln!("parnote-maker shutting down...");
     http_server.stop();
     admin_server.stop();
-    ExitCode::SUCCESS
+    if fatal_exit {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

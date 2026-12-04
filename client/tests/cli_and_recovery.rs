@@ -26,8 +26,9 @@ use parnote_cli::{
     },
     output::{CliExitCode, FundMoveActual, FundMoveGuards, check_secret_reveal},
     recover::{
-        RecoveryCluster, RecoveryConfig, build_recovery_endpoints, run_seed_only_recovery,
-        run_seed_only_recovery_with_wallet, validate_recovery_url,
+        LiveRecoveryWallet2, RecoveryCluster, RecoveryConfig, build_recovery_endpoints,
+        confirm_signature_on_rpcs, run_seed_only_recovery, run_seed_only_recovery_with_wallet,
+        validate_recovery_url,
     },
 };
 use parnote_ffi_common::{
@@ -1287,6 +1288,8 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
         deployer_fee_recipient: fee_rec.to_base58(),
     };
 
+    let wallet_dir_tmp = tempfile::tempdir().unwrap();
+    let wallet_dir_path = wallet_dir_tmp.path().join("recover_wallet");
     let base_cfg = RecoveryConfig {
         cluster: RecoveryCluster::Devnet,
         rpc_urls: vec![
@@ -1294,12 +1297,19 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
             "https://op2.example.org".into(),
         ],
         target_daemon_url: "http://127.0.0.1:17767".into(),
-        target_wallet_rpc_url: None,
+        target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
+        ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
+        wallet_dir: Some(wallet_dir_path),
         target_destination: "ZPH_DEST_ADDR".into(),
         settle_destination: None,
         gap_limit: 5,
         execute_settle: false,
         execute_sweep: false,
+        follow: false,
+        max_wait_secs: 0,
+        follow_poll_ms: 10,
+        confirm_timeout_secs: 2,
+        confirm_poll_ms: 10,
         allow_private_urls: true,
         devnet_pins: Some(pins.clone()),
         guards: FundMoveGuards::default(),
@@ -1357,17 +1367,18 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
     // 3. Explicit --execute-sweep without --yes on non-TTY -> exit 5
     let mut exec_no_yes = base_cfg.clone();
     exec_no_yes.execute_sweep = true;
+    let err_no_yes = run_seed_only_recovery(
+        &exec_no_yes,
+        &alice_hex,
+        Some(rpc.clone()),
+        Some(clock.clone()),
+        false,
+    )
+    .unwrap_err();
     assert_eq!(
-        run_seed_only_recovery(
-            &exec_no_yes,
-            &alice_hex,
-            Some(rpc.clone()),
-            Some(clock.clone()),
-            false,
-        )
-        .unwrap_err()
-        .exit_code,
-        CliExitCode::ConfirmationRequired
+        err_no_yes.exit_code,
+        CliExitCode::ConfirmationRequired,
+        "unexpected error: {err_no_yes:?}"
     );
 
     // 4. C-01: --execute-sweep when target daemon fails MUST return Err and NEVER lie executed=true!
@@ -1553,4 +1564,737 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
         !live_rpc.sent_txs.lock().unwrap().is_empty(),
         "Live recovery must broadcast real refund tx"
     );
+}
+
+#[test]
+fn r2_m2_p2_02_interactive_tty_still_enforces_provided_safety_veto_guards() {
+    let actual = FundMoveActual {
+        amount_lamports: 2 * LAMPORTS_PER_SOL,
+        escrow_program: "EscrowProg111111111111111111111111111111111".into(),
+        deployer_fee_bps: 50,
+    };
+
+    // 1. User types exact "yes" on TTY, but --max-amount is exceeded -> SafetyVeto (exit 3)!
+    let mut yes_in = Cursor::new(b"yes\n".to_vec());
+    let err_amt = FundMoveGuards {
+        yes: false,
+        max_amount: Some(LAMPORTS_PER_SOL),
+        expected_escrow_program: None,
+        expected_deployer_fee_bps: None,
+    }
+    .enforce_with_reader(&actual, true, Some(&mut yes_in))
+    .unwrap_err();
+    assert_eq!(err_amt.exit_code, CliExitCode::SafetyVeto);
+    assert_eq!(err_amt.code, "MAX_AMOUNT_EXCEEDED");
+
+    // 2. User types exact "yes" on TTY, but --expected-escrow-program mismatches -> SafetyVeto!
+    let mut yes_in2 = Cursor::new(b"yes\n".to_vec());
+    let err_prog = FundMoveGuards {
+        yes: false,
+        max_amount: None,
+        expected_escrow_program: Some("WrongEscrow11111111111111111111111111111111".into()),
+        expected_deployer_fee_bps: None,
+    }
+    .enforce_with_reader(&actual, true, Some(&mut yes_in2))
+    .unwrap_err();
+    assert_eq!(err_prog.exit_code, CliExitCode::SafetyVeto);
+    assert_eq!(err_prog.code, "ESCROW_PROGRAM_MISMATCH");
+
+    // 3. User types exact "yes" on TTY, but --expected-deployer-fee-bps mismatches -> SafetyVeto!
+    let mut yes_in3 = Cursor::new(b"yes\n".to_vec());
+    let err_bps = FundMoveGuards {
+        yes: false,
+        max_amount: None,
+        expected_escrow_program: None,
+        expected_deployer_fee_bps: Some(5),
+    }
+    .enforce_with_reader(&actual, true, Some(&mut yes_in3))
+    .unwrap_err();
+    assert_eq!(err_bps.exit_code, CliExitCode::SafetyVeto);
+    assert_eq!(err_bps.code, "DEPLOYER_FEE_BPS_MISMATCH");
+
+    // 4. User types exact "yes" on TTY and all provided guards match -> Ok(())!
+    let mut yes_in4 = Cursor::new(b"yes\n".to_vec());
+    FundMoveGuards {
+        yes: false,
+        max_amount: Some(2 * LAMPORTS_PER_SOL),
+        expected_escrow_program: Some(actual.escrow_program.clone()),
+        expected_deployer_fee_bps: Some(50),
+    }
+    .enforce_with_reader(&actual, true, Some(&mut yes_in4))
+    .unwrap();
+}
+
+#[test]
+fn r2_m2_p1_01_ephemeral_wallet_rpc_required_disjoint_and_incoming_amounts_for_split() {
+    let pool_id = Pubkey([0x11; 32]);
+    let esc_id = Pubkey([0x22; 32]);
+    let pool_elf = b"parnote-pool-r2-eph";
+    let esc_elf = b"parnote-escrow-r2-eph";
+    let fee_rec = Pubkey([0x33; 32]);
+    let pins = CommonDevnetPinsConfig {
+        pool_program_id: pool_id.to_base58(),
+        pool_elf_len: pool_elf.len() as u32,
+        pool_elf_sha256_hex: hex::encode(Sha256::digest(pool_elf)),
+        escrow_program_id: esc_id.to_base58(),
+        escrow_elf_len: esc_elf.len() as u32,
+        escrow_elf_sha256_hex: hex::encode(Sha256::digest(esc_elf)),
+        deployer_fee_bps: 50,
+        deployer_fee_recipient: fee_rec.to_base58(),
+    };
+    let alice_hex = hex::encode(WalletRoot::from_bytes([0x62; 64]).as_bytes());
+    let mut cfg = RecoveryConfig {
+        cluster: RecoveryCluster::Devnet,
+        rpc_urls: vec![
+            "https://op1.example.com".into(),
+            "https://op2.example.org".into(),
+        ],
+        target_daemon_url: "http://127.0.0.1:17767".into(),
+        target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
+        ephemeral_wallet_rpc_url: None,
+        wallet_dir: None,
+        target_destination: "ZPH_DEST_ADDR".into(),
+        settle_destination: None,
+        gap_limit: 2,
+        execute_settle: false,
+        execute_sweep: true,
+        follow: false,
+        max_wait_secs: 0,
+        follow_poll_ms: 10,
+        confirm_timeout_secs: 2,
+        confirm_poll_ms: 10,
+        allow_private_urls: true,
+        devnet_pins: Some(pins),
+        guards: FundMoveGuards::default(),
+    };
+
+    // 1. --execute-sweep without --ephemeral-wallet-rpc -> MISSING_EPHEMERAL_WALLET_RPC!
+    let err_missing = run_seed_only_recovery(&cfg, &alice_hex, None, None, false).unwrap_err();
+    assert_eq!(err_missing.code, "MISSING_EPHEMERAL_WALLET_RPC");
+
+    // 2. --ephemeral-wallet-rpc equal to --target-wallet-rpc -> EPHEMERAL_WALLET_RPC_NOT_DISJOINT!
+    cfg.ephemeral_wallet_rpc_url = Some("http://127.0.0.1:17768/".into());
+    let err_dup_wallet = run_seed_only_recovery(&cfg, &alice_hex, None, None, false).unwrap_err();
+    assert_eq!(err_dup_wallet.code, "EPHEMERAL_WALLET_RPC_NOT_DISJOINT");
+
+    // 3. --ephemeral-wallet-rpc equal to --target-daemon -> EPHEMERAL_WALLET_RPC_NOT_DISJOINT!
+    cfg.ephemeral_wallet_rpc_url = Some("http://127.0.0.1:17767".into());
+    let err_dup_daemon = run_seed_only_recovery(&cfg, &alice_hex, None, None, false).unwrap_err();
+    assert_eq!(err_dup_daemon.code, "EPHEMERAL_WALLET_RPC_NOT_DISJOINT");
+
+    // 4. N-C3: LiveRecoveryWallet2::incoming_amounts_for_split queries ephemeral view wallet!
+    let alice_root = WalletRoot::from_bytes([0x63; 64]);
+    let bob_root = WalletRoot::from_bytes([0x73; 64]);
+    let sc_a = SwapScalars::derive(
+        SwapRole::Alice,
+        &alice_root.swap_seed().0,
+        &esc_id.0,
+        &[0x11; 16],
+    )
+    .unwrap();
+    let sc_b = SwapScalars::derive(
+        SwapRole::Bob,
+        &bob_root.swap_seed().0,
+        &esc_id.0,
+        &[0x22; 16],
+    )
+    .unwrap();
+    let v = parnote_sdk_core::crypto::ed25519::view_key(
+        &sc_b.u,
+        &sc_a.view_pub(),
+        &sc_a.view_pub(),
+        &sc_b.view_pub(),
+    )
+    .unwrap();
+    let s_sum =
+        parnote_sdk_core::crypto::ed25519::split_sum(&sc_a.spend_pub(), &sc_b.spend_pub()).unwrap();
+    let core_split = parnote_sdk_core::wallet::SplitAddress::for_prefix(0x12, s_sum, &v).unwrap();
+    let split_addr = core_split.address.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let eph_addr = listener.local_addr().unwrap();
+    let methods_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let methods_srv = Arc::clone(&methods_seen);
+    let expected_addr = split_addr.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        for _ in 0..7 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut content_len: usize = 0;
+            loop {
+                let mut line = String::new();
+                let n = std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            std::io::Read::read_exact(&mut reader, &mut body_buf).unwrap();
+            let req_json: Value = serde_json::from_slice(&body_buf).unwrap();
+            let method = req_json["method"].as_str().unwrap_or("").to_string();
+            let id = req_json.get("id").cloned().unwrap_or(json!(1));
+            methods_srv.lock().unwrap().push(method.clone());
+
+            let result = match method.as_str() {
+                "generate_from_keys" => json!({ "address": expected_addr }),
+                "get_address" => json!({ "address": expected_addr }),
+                "refresh" => json!({ "blocks_fetched": 10 }),
+                "incoming_transfers" => json!({
+                    "transfers": [
+                        { "amount": 50_000_000_000_000u64, "asset_type": "ZPH" },
+                        { "amount": 99_000_000_000_000u64, "asset_type": "ZSD" }
+                    ]
+                }),
+                "get_transfers" => json!({
+                    "in": [{ "amount": 50_000_000_000_000u64, "asset_type": "ZPH" }],
+                    "pool": [{ "amount": 12_500_000_000_000u64, "asset_type": "ZPH" }]
+                }),
+                "close_wallet" => json!({}),
+                other => panic!("unexpected ephemeral RPC method: {other}"),
+            };
+            let resp_body =
+                serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                    .unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        }
+    });
+
+    let live_w = LiveRecoveryWallet2::new(
+        "http://127.0.0.1:17767",
+        Some("http://127.0.0.1:17768"),
+        &format!("http://{eph_addr}"),
+    )
+    .unwrap();
+    let amounts = live_w
+        .incoming_amounts_for_split(
+            CommonSplitAddress::from_core(&core_split),
+            hex::encode(v.as_bytes()),
+            500_000,
+        )
+        .unwrap();
+    srv_handle.join().unwrap();
+    assert_eq!(amounts, vec![12_500_000_000_000, 50_000_000_000_000]);
+    assert_eq!(
+        *methods_seen.lock().unwrap(),
+        vec![
+            "generate_from_keys",
+            "get_address",
+            "refresh",
+            "incoming_transfers",
+            "get_transfers",
+            "get_address",
+            "close_wallet",
+        ]
+    );
+}
+
+#[test]
+fn r2_m2_p1_03_finalized_quorum_polling_and_per_item_error_preservation() {
+    use std::time::Duration;
+
+    // 1. confirm_signature_on_rpcs MUST reject "confirmed"-only & single-"finalized",
+    //    and MUST poll until >= 2 distinct operators report "finalized"!
+    struct PhasedStatusTransport {
+        calls: AtomicUsize,
+        mode: &'static str,
+    }
+    impl HostHttpTransportCallback for PhasedStatusTransport {
+        fn get(
+            &self,
+            _url: String,
+            _headers: Vec<CommonHttpHeader>,
+        ) -> CommonResult<CommonHttpResponse> {
+            Err(CommonError::Rpc {
+                message: "unexpected GET".into(),
+            })
+        }
+        fn post(
+            &self,
+            url: String,
+            _headers: Vec<CommonHttpHeader>,
+            _body: Vec<u8>,
+        ) -> CommonResult<CommonHttpResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let status_val = match self.mode {
+                "confirmed_only" => json!({
+                    "slot": 100u64,
+                    "err": null,
+                    "confirmationStatus": "confirmed",
+                }),
+                "one_finalized_one_confirmed" => {
+                    if url.contains("op1.") {
+                        json!({ "slot": 100u64, "err": null, "confirmationStatus": "finalized" })
+                    } else {
+                        json!({ "slot": 100u64, "err": null, "confirmationStatus": "confirmed" })
+                    }
+                }
+                "delayed_quorum" => {
+                    // Calls 0..2 (poll 1): both "confirmed"
+                    // Calls 2..4 (poll 2): op1 "finalized", op2 "confirmed"
+                    // Calls 4..6 (poll 3): both "finalized" -> succeeds!
+                    if n < 2 {
+                        json!({ "slot": 100u64, "err": null, "confirmationStatus": "confirmed" })
+                    } else if n < 4 {
+                        if url.contains("op1.") {
+                            json!({ "slot": 101u64, "err": null, "confirmationStatus": "finalized" })
+                        } else {
+                            json!({ "slot": 101u64, "err": null, "confirmationStatus": "confirmed" })
+                        }
+                    } else {
+                        json!({ "slot": 102u64, "err": null, "confirmationStatus": "finalized" })
+                    }
+                }
+                "on_chain_err" => json!({
+                    "slot": 100u64,
+                    "err": { "InstructionError": [0, "Custom(1)"] },
+                    "confirmationStatus": "confirmed",
+                }),
+                _ => Value::Null,
+            };
+            Ok(CommonHttpResponse {
+                status: 200,
+                body: serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "context": { "slot": 102u64 }, "value": [status_val] },
+                }))
+                .unwrap(),
+                retry_after_s: None,
+            })
+        }
+    }
+
+    let rpcs = vec![
+        "https://op1.example.com".to_string(),
+        "https://op2.example.org".to_string(),
+    ];
+
+    // Confirmed-only on both RPCs -> MUST FAIL (SETTLE_TX_UNFINALIZED)!
+    let t_conf: Arc<dyn HostHttpTransportCallback> = Arc::new(PhasedStatusTransport {
+        calls: AtomicUsize::new(0),
+        mode: "confirmed_only",
+    });
+    let err_conf = confirm_signature_on_rpcs(
+        &rpcs,
+        Some(&t_conf),
+        "SigTest111",
+        Duration::from_millis(40),
+        Duration::from_millis(10),
+    )
+    .unwrap_err();
+    assert_eq!(err_conf.code, "SETTLE_TX_UNFINALIZED");
+
+    // 1 finalized + 1 confirmed -> MUST FAIL (quorum requires >= 2 distinct finalized operators)!
+    let t_one: Arc<dyn HostHttpTransportCallback> = Arc::new(PhasedStatusTransport {
+        calls: AtomicUsize::new(0),
+        mode: "one_finalized_one_confirmed",
+    });
+    let err_one = confirm_signature_on_rpcs(
+        &rpcs,
+        Some(&t_one),
+        "SigTest222",
+        Duration::from_millis(40),
+        Duration::from_millis(10),
+    )
+    .unwrap_err();
+    assert_eq!(err_one.code, "SETTLE_TX_UNFINALIZED");
+
+    // On-chain err -> immediate SETTLE_TX_FAILED_ON_CHAIN!
+    let t_err: Arc<dyn HostHttpTransportCallback> = Arc::new(PhasedStatusTransport {
+        calls: AtomicUsize::new(0),
+        mode: "on_chain_err",
+    });
+    let err_chain = confirm_signature_on_rpcs(
+        &rpcs,
+        Some(&t_err),
+        "SigTest333",
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .unwrap_err();
+    assert_eq!(err_chain.code, "SETTLE_TX_FAILED_ON_CHAIN");
+
+    // Delayed finalized quorum -> polls across 3 rounds and succeeds!
+    let delayed = Arc::new(PhasedStatusTransport {
+        calls: AtomicUsize::new(0),
+        mode: "delayed_quorum",
+    });
+    let t_delayed: Arc<dyn HostHttpTransportCallback> = delayed.clone();
+    confirm_signature_on_rpcs(
+        &rpcs,
+        Some(&t_delayed),
+        "SigTest444",
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+    )
+    .unwrap();
+    assert!(
+        delayed.calls.load(Ordering::SeqCst) >= 6,
+        "must have polled across backoff rounds until 2 distinct finalized operators agreed"
+    );
+
+    // 2. Per-item error preservation: item 1 sweeps OK, item 2 fails -> report preserves item 1 tx_hash!
+    struct FailSecondSweepWallet {
+        calls: AtomicUsize,
+    }
+    impl HostWalletCallback for FailSecondSweepWallet {
+        fn get_chain_tip(&self) -> CommonResult<u64> {
+            Ok(500_050)
+        }
+        fn is_chain_paused(&self) -> CommonResult<bool> {
+            Ok(false)
+        }
+        fn get_receive_address(&self) -> CommonResult<String> {
+            Ok("ZPH_DEST".into())
+        }
+        fn estimate_fee(&self, _: u64) -> CommonResult<u64> {
+            Ok(10_000)
+        }
+        fn send_to_split_address(
+            &self,
+            _: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<CommonLockReceipt> {
+            Err(CommonError::Refused {
+                message: "unused".into(),
+            })
+        }
+        fn check_lock_output(&self, _: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+            Ok(CommonLockVerdict::NotFound)
+        }
+        fn sweep_split_output(&self, _: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(CommonSweepReceipt {
+                    tx_hashes: vec!["zph_preserved_sweep_tx_01".into()],
+                    amount: 50_000_000_000_000,
+                    fee: 10_000,
+                    remaining_balance: Some(0),
+                })
+            } else {
+                Err(CommonError::Rpc {
+                    message: "simulated failure on item 2".into(),
+                })
+            }
+        }
+    }
+
+    let pool_id = Pubkey([0x11; 32]);
+    let esc_id = Pubkey([0x22; 32]);
+    let pool_elf = b"parnote-pool-r2-preserve";
+    let esc_elf = b"parnote-escrow-r2-preserve";
+    let fee_rec = Pubkey([0x33; 32]);
+    let alice_root = WalletRoot::from_bytes([0x64; 64]);
+    let bob_root = WalletRoot::from_bytes([0x74; 64]);
+
+    let mut accounts = BTreeMap::new();
+    for (k, v) in make_program_accounts(pool_id, pool_elf) {
+        accounts.insert(k, v);
+    }
+    for (k, v) in make_program_accounts(esc_id, esc_elf) {
+        accounts.insert(k, v);
+    }
+    for idx in 0..2u32 {
+        let a_salt = [0xA0 + idx as u8; 16];
+        let b_salt = [0xB0 + idx as u8; 16];
+        let sc_a = SwapScalars::derive(
+            SwapRole::Alice,
+            &alice_root.swap_seed().0,
+            &esc_id.0,
+            &a_salt,
+        )
+        .unwrap();
+        let sc_b = SwapScalars::derive(SwapRole::Bob, &bob_root.swap_seed().0, &esc_id.0, &b_salt)
+            .unwrap();
+        let terms = SwapTerms {
+            asset_chain_tag: AssetChainTag::new("zephyr:ZPH").unwrap(),
+            alice_refund_auth: address(&alice_root.alice_refund_auth(idx)),
+            bob_claim_auth: address(&bob_root.bob_claim_auth(idx)),
+            S_a: sc_a.spend_pub(),
+            S_b: sc_b.spend_pub(),
+            U_a: sc_a.view_pub(),
+            U_b: sc_b.view_pub(),
+            alice_salt: a_salt,
+            bob_salt: b_salt,
+            zeph_height_hint: 500_000,
+            payout_amount: LAMPORTS_PER_SOL,
+            claim_stipend: 20_000_000,
+            target_amount: 50_000_000_000_000,
+            t0: 1_900_001_000,
+            t_ready_deadline: 1_900_006_000,
+            t2: 1_900_030_000,
+            claim_window: 3_600,
+            target_min_conf: 20,
+        };
+        let addrs = terms.addresses(&esc_id);
+        let mut settled = vec![0u8; 216];
+        settled[0] = 2;
+        settled[1] = 3;
+        settled[2] = Status::Claimed as u8;
+        settled[3] = 0x03;
+        settled[4] = addrs.state_bump;
+        settled[5] = addrs.vault_bump;
+        settled[8..16].copy_from_slice(&1_900_005_000i64.to_le_bytes());
+        settled[16..24].copy_from_slice(&500_000u64.to_le_bytes());
+        settled[24..56].copy_from_slice(terms.alice_refund_auth.as_bytes());
+        settled[56..88].copy_from_slice(terms.bob_claim_auth.as_bytes());
+        settled[88..104].copy_from_slice(&a_salt);
+        settled[104..136].copy_from_slice(&terms.U_b);
+        settled[136..168].copy_from_slice(&sc_b.s.to_bytes());
+        settled[168..184].copy_from_slice(&terms.asset_chain_tag.0);
+        settled[184..216].copy_from_slice(&terms.S_b);
+        accounts.insert(addrs.state, (esc_id, settled));
+    }
+
+    let rpc = Arc::new(MockRecoveryRpc::new(accounts, 1_900_000_000));
+    let clock = Arc::new(FixedClock::new(1_900_000_000));
+    let pins = CommonDevnetPinsConfig {
+        pool_program_id: pool_id.to_base58(),
+        pool_elf_len: pool_elf.len() as u32,
+        pool_elf_sha256_hex: hex::encode(Sha256::digest(pool_elf)),
+        escrow_program_id: esc_id.to_base58(),
+        escrow_elf_len: esc_elf.len() as u32,
+        escrow_elf_sha256_hex: hex::encode(Sha256::digest(esc_elf)),
+        deployer_fee_bps: 50,
+        deployer_fee_recipient: fee_rec.to_base58(),
+    };
+    let cfg = RecoveryConfig {
+        cluster: RecoveryCluster::Devnet,
+        rpc_urls: rpcs,
+        target_daemon_url: "http://127.0.0.1:17767".into(),
+        target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
+        ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
+        wallet_dir: None,
+        target_destination: "ZPH_DEST_ADDR".into(),
+        settle_destination: None,
+        gap_limit: 3,
+        execute_settle: false,
+        execute_sweep: true,
+        follow: false,
+        max_wait_secs: 0,
+        follow_poll_ms: 10,
+        confirm_timeout_secs: 2,
+        confirm_poll_ms: 10,
+        allow_private_urls: true,
+        devnet_pins: Some(pins),
+        guards: FundMoveGuards {
+            yes: true,
+            max_amount: Some(LAMPORTS_PER_SOL),
+            expected_escrow_program: Some(esc_id.to_base58()),
+            expected_deployer_fee_bps: Some(50),
+        },
+    };
+    let w = Arc::new(FailSecondSweepWallet {
+        calls: AtomicUsize::new(0),
+    });
+    let report = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &hex::encode(alice_root.as_bytes()),
+        Some(rpc),
+        Some(clock),
+        Some(w),
+        None,
+        false,
+    )
+    .expect("partial success MUST return report preserving earlier confirmed tx_hashes");
+    assert_eq!(report.found_count, 2);
+    assert_eq!(report.failed_count, 1);
+    assert!(report.items[0].executed);
+    assert_eq!(report.items[0].tx_hashes, vec!["zph_preserved_sweep_tx_01"]);
+    assert!(report.items[0].error_code.is_none());
+    assert!(!report.items[1].executed);
+    assert_eq!(
+        report.items[1].error_code.as_deref(),
+        Some("TARGET_SWEEP_EXECUTION_FAILED")
+    );
+}
+
+#[test]
+fn r2_m2_p1_03_n_c1_n_c2_durable_wallet_dir_live_recovery_and_ready_alice_follow() {
+    let pool_id = Pubkey([0x11; 32]);
+    let esc_id = Pubkey([0x22; 32]);
+    let pool_elf = b"parnote-pool-r2-nc1";
+    let esc_elf = b"parnote-escrow-r2-nc1";
+    let fee_rec = Pubkey([0x33; 32]);
+
+    let alice_root = WalletRoot::from_bytes([0x65; 64]);
+    let bob_root = WalletRoot::from_bytes([0x75; 64]);
+    let a_salt = [0xC1; 16];
+    let b_salt = [0xD1; 16];
+    let sc_a = SwapScalars::derive(
+        SwapRole::Alice,
+        &alice_root.swap_seed().0,
+        &esc_id.0,
+        &a_salt,
+    )
+    .unwrap();
+    let sc_b =
+        SwapScalars::derive(SwapRole::Bob, &bob_root.swap_seed().0, &esc_id.0, &b_salt).unwrap();
+
+    // Recovered Alice in Status::Ready (claim window still active -> Wait / NeedsUser, non-terminal!)
+    let terms = SwapTerms {
+        asset_chain_tag: AssetChainTag::new("zephyr:ZPH").unwrap(),
+        alice_refund_auth: address(&alice_root.alice_refund_auth(0)),
+        bob_claim_auth: address(&bob_root.bob_claim_auth(0)),
+        S_a: sc_a.spend_pub(),
+        S_b: sc_b.spend_pub(),
+        U_a: sc_a.view_pub(),
+        U_b: sc_b.view_pub(),
+        alice_salt: a_salt,
+        bob_salt: b_salt,
+        zeph_height_hint: 500_000,
+        payout_amount: LAMPORTS_PER_SOL,
+        claim_stipend: 20_000_000,
+        target_amount: 50_000_000_000_000,
+        t0: 1_900_001_000,
+        t_ready_deadline: 1_900_006_000,
+        t2: 1_900_030_000,
+        claim_window: 3_600,
+        target_min_conf: 20,
+    };
+    let addrs = terms.addresses(&esc_id);
+    let df = deployer_fee(terms.payout_amount, 50).unwrap();
+    let full_ready = encode_escrow_full_raw(
+        &terms,
+        &esc_id,
+        df,
+        Status::Ready,
+        0x01, // stipend disbursed
+        1_900_000_000,
+        1_900_005_000, // t_claim_deadline still in future at now = 1_900_002_000!
+        [0u8; 32],
+    );
+
+    let mut accounts = BTreeMap::new();
+    for (k, v) in make_program_accounts(pool_id, pool_elf) {
+        accounts.insert(k, v);
+    }
+    for (k, v) in make_program_accounts(esc_id, esc_elf) {
+        accounts.insert(k, v);
+    }
+    accounts.insert(addrs.state, (esc_id, full_ready));
+
+    let now_ts = 1_900_002_000;
+    let rpc = Arc::new(MockRecoveryRpc::new(accounts, now_ts));
+    let clock = Arc::new(FixedClock::new(now_ts));
+    let pins = CommonDevnetPinsConfig {
+        pool_program_id: pool_id.to_base58(),
+        pool_elf_len: pool_elf.len() as u32,
+        pool_elf_sha256_hex: hex::encode(Sha256::digest(pool_elf)),
+        escrow_program_id: esc_id.to_base58(),
+        escrow_elf_len: esc_elf.len() as u32,
+        escrow_elf_sha256_hex: hex::encode(Sha256::digest(esc_elf)),
+        deployer_fee_bps: 50,
+        deployer_fee_recipient: fee_rec.to_base58(),
+    };
+    let ok_wallet = Arc::new(MockRecoveryWallet::new(false));
+
+    // 1. Live recovery WITHOUT --wallet-dir MUST FAIL (MISSING_WALLET_DIR; never use /tmp)!
+    let mut cfg = RecoveryConfig {
+        cluster: RecoveryCluster::Devnet,
+        rpc_urls: vec![
+            "https://op1.example.com".into(),
+            "https://op2.example.org".into(),
+        ],
+        target_daemon_url: "http://127.0.0.1:17767".into(),
+        target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
+        ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
+        wallet_dir: None,
+        target_destination: "ZPH_DEST_ADDR".into(),
+        settle_destination: None,
+        gap_limit: 2,
+        execute_settle: true,
+        execute_sweep: false,
+        follow: true,
+        max_wait_secs: 1,
+        follow_poll_ms: 25,
+        confirm_timeout_secs: 2,
+        confirm_poll_ms: 10,
+        allow_private_urls: true,
+        devnet_pins: Some(pins),
+        guards: FundMoveGuards {
+            yes: true,
+            max_amount: Some(LAMPORTS_PER_SOL),
+            expected_escrow_program: Some(esc_id.to_base58()),
+            expected_deployer_fee_bps: Some(50),
+        },
+    };
+    let err_no_dir = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &hex::encode(alice_root.as_bytes()),
+        Some(rpc.clone()),
+        Some(clock.clone()),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_no_dir.code, "MISSING_WALLET_DIR");
+
+    // 2. With durable 0700 --wallet-dir & --follow, recovered Alice in Ready persists WAL
+    //    under <wallet_dir>/recovery_wals/, exits honestly on NeedsUser/Wait, and KEEPS WAL intact!
+    let tmp = tempfile::tempdir().unwrap();
+    let wdir = tmp.path().join("durable_recover_wallet");
+    cfg.wallet_dir = Some(wdir.clone());
+
+    let rep1 = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &hex::encode(alice_root.as_bytes()),
+        Some(rpc.clone()),
+        Some(clock.clone()),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep1.found_count, 1);
+    assert_eq!(rep1.failed_count, 0);
+    assert!(!rep1.items[0].executed);
+    let expected_wal = wdir
+        .join("recovery_wals")
+        .join(format!("{}.wal", addrs.state.to_base58()));
+    assert_eq!(
+        rep1.items[0].wal_path.as_deref(),
+        Some(expected_wal.to_string_lossy().as_ref())
+    );
+    assert!(
+        expected_wal.exists(),
+        "non-terminal recovery WAL MUST be preserved inside <wallet_dir>/recovery_wals/"
+    );
+    let rec_dir_mode = fs::symlink_metadata(wdir.join("recovery_wals"))
+        .unwrap()
+        .mode()
+        & 0o777;
+    assert_eq!(rec_dir_mode, 0o700, "recovery_wals dir must be mode 0700");
+    assert!(
+        rep1.items[0].execution_note.contains("needs_user:")
+            || rep1.items[0].execution_note.contains("wait"),
+        "unexpected note: {}",
+        rep1.items[0].execution_note
+    );
+
+    // 3. Second invocation seamlessly resumes the persisted WAL without deleting/clobbering it!
+    let rep2 = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &hex::encode(alice_root.as_bytes()),
+        Some(rpc),
+        Some(clock),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet),
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep2.found_count, 1);
+    assert!(expected_wal.exists(), "WAL must remain intact after resume");
 }

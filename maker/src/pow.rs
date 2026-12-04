@@ -3,7 +3,7 @@
 //! nonce, and `request_hash`) and PoW-bound session-token rate limiting
 //! (`spec/MAKER_API.md` Section 5.1, `MK-08`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hmac::{Hmac, Mac};
 use parnote_sdk_core::platform::native::OsRng;
@@ -103,6 +103,8 @@ pub struct PowGate {
     consumed: BTreeMap<[u8; 16], i64>,
     /// PoW-bound session token -> bucket (refills 1 token every 5s, burst 8).
     session_buckets: BTreeMap<String, TokenBucket>,
+    /// Active-swap session tokens exempt from 4,096-entry eviction (`R2-M2-P2-04`).
+    pinned_tokens: BTreeSet<String>,
     /// Optional soft HTTPS signal (`CF-Connecting-IP` only on clearnet when explicitly trusted).
     soft_ip_buckets: BTreeMap<String, TokenBucket>,
     /// Global request cap per minute.
@@ -123,6 +125,7 @@ impl PowGate {
             challenge_ttl_s: challenge_ttl_s.clamp(1, 120),
             consumed: BTreeMap::new(),
             session_buckets: BTreeMap::new(),
+            pinned_tokens: BTreeSet::new(),
             soft_ip_buckets: BTreeMap::new(),
             global_window_start: 0,
             global_count: 0,
@@ -165,13 +168,35 @@ impl PowGate {
         // Strictly expire only past-TTL consumed nonces; never clear live nonces.
         self.consumed.retain(|_, exp| *exp >= now_utc);
         if self.session_buckets.len() > MAX_SESSION_BUCKETS {
-            self.session_buckets
-                .retain(|_, b| now_utc.saturating_sub(b.last_refill_utc) <= 3_600);
+            let pinned = &self.pinned_tokens;
+            self.session_buckets.retain(|tok, b| {
+                pinned.contains(tok) || now_utc.saturating_sub(b.last_refill_utc) <= 3_600
+            });
         }
         if self.soft_ip_buckets.len() > MAX_SESSION_BUCKETS {
             self.soft_ip_buckets
                 .retain(|_, b| now_utc.saturating_sub(b.last_refill_utc) <= 600);
         }
+    }
+
+    /// Registers and pins an active swap's `session_token` so it survives daemon
+    /// restarts and is exempt from the 4,096-entry eviction map (`R2-M2-P2-04`).
+    pub fn register_active_session_token(&mut self, token: &str, now_utc: i64) {
+        if token.is_empty() {
+            return;
+        }
+        self.pinned_tokens.insert(token.to_string());
+        self.session_buckets
+            .entry(token.to_string())
+            .or_insert(TokenBucket {
+                tokens: 8,
+                last_refill_utc: now_utc,
+            });
+    }
+
+    /// Unpins an active swap's `session_token` once the swap reaches a terminal state.
+    pub fn unpin_session_token(&mut self, token: &str) {
+        self.pinned_tokens.remove(token);
     }
 
     /// Issues a stateless HMAC single-use PoW challenge bound to `maker_key`

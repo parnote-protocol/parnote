@@ -15,7 +15,16 @@
 //! - **Honest execution (`C-01` / `M2-P0-01`)**: NEVER reports `executed: true`
 //!   unless a transaction was actually signed, broadcast, and verified!
 
-use std::{collections::BTreeSet, io::Read, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    fs::DirBuilder,
+    io::Read,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use curve25519_dalek::scalar::Scalar;
 use parnote_ffi_common::{
@@ -29,11 +38,13 @@ use parnote_ffi_common::{
         CommonBuiltLock, CommonClientConfig, CommonDevnetPinsConfig, CommonEndpointConfig,
         CommonFoundSwap, CommonHttpHeader, CommonLockCheckRequest, CommonLockReceipt,
         CommonLockVerdict, CommonOwnOutgoing, CommonRecoverSwapParams, CommonRecoveryPlan,
-        CommonRole, CommonSplitAddress, CommonSweepReceipt, CommonSweepRequest, CommonT0Profile,
+        CommonResumeSwapParams, CommonRole, CommonSplitAddress, CommonSwapAction,
+        CommonSweepReceipt, CommonSweepRequest, CommonT0Profile,
     },
 };
 use parnote_sdk_core::{
     adapters::escrow_ed25519::wallet::wallet2::{Wallet2, Wallet2Config},
+    consts::{SDK_HINT_RESCAN_MARGIN, SDK_QUORUM_MIN},
     escrow::{
         ix::{self as eix, EscrowDeployment},
         state::EscrowState,
@@ -50,12 +61,15 @@ use parnote_sdk_core::{
     },
     wallet::{BuiltLock, CryptoNoteChainWallet, LockCheckRequest, OwnOutgoing, SweepRequest},
 };
+use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::{Host, Url};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     adr004::parse_wallet_root_secret,
+    hygiene::WalletDirLock,
     output::{CliError, CliResult, FundMoveActual, FundMoveGuards},
 };
 
@@ -77,11 +91,29 @@ pub struct RecoveryConfig {
     pub rpc_urls: Vec<String>,
     pub target_daemon_url: String,
     pub target_wallet_rpc_url: Option<String>,
+    /// Dedicated ephemeral `zephyr-wallet-rpc` URL strictly disjoint from
+    /// `target_wallet_rpc_url` and `target_daemon_url` (`R2-M2-P1-01`).
+    /// Required whenever `--execute-sweep` or live recovery is executed.
+    pub ephemeral_wallet_rpc_url: Option<String>,
+    /// Durable `0700` `flock`-locked wallet directory (`N-C1 / N-C2`).
+    /// Required when executing `CommonRecoveryPlan::Live` so recovery WALs and
+    /// `.head` files persist inside `<wallet_dir>/recovery_wals/`.
+    pub wallet_dir: Option<PathBuf>,
     pub target_destination: String,
     pub settle_destination: Option<String>,
     pub gap_limit: u32,
     pub execute_settle: bool,
     pub execute_sweep: bool,
+    /// Drive `CommonRecoveryPlan::Live` in a bounded wait/step loop (`N-C2`).
+    pub follow: bool,
+    /// Maximum seconds `--follow` waits on SDK wait hints (`0` = single step).
+    pub max_wait_secs: u64,
+    /// Poll interval in milliseconds between `--follow` steps.
+    pub follow_poll_ms: u64,
+    /// Finalized quorum polling timeout in seconds (`R2-M2-P1-03`).
+    pub confirm_timeout_secs: u64,
+    /// Initial poll interval in milliseconds for finalized quorum polling.
+    pub confirm_poll_ms: u64,
     pub allow_private_urls: bool,
     pub devnet_pins: Option<CommonDevnetPinsConfig>,
     pub guards: FundMoveGuards,
@@ -99,6 +131,10 @@ pub struct RecoveryItemReport {
     pub executed: bool,
     pub tx_hashes: Vec<String>,
     pub execution_note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wal_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 /// Full structured report returned by `parnote-recover`.
@@ -115,6 +151,7 @@ pub struct RecoveryReport {
     pub rpc_operators: Vec<String>,
     pub target_daemon_url: String,
     pub found_count: usize,
+    pub failed_count: usize,
     pub items: Vec<RecoveryItemReport>,
 }
 
@@ -294,10 +331,23 @@ fn fetch_recent_blockhash(
     }))
 }
 
-fn confirm_signature_on_rpcs(
+fn normalize_rpc_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Polls `getSignatureStatuses` across all configured distinct-operator Solana
+/// RPCs with bounded backoff until at least `SDK_QUORUM_MIN` (`2`) distinct
+/// operators (by `host_key`) report `confirmationStatus == "finalized"` and
+/// `err == null` (`R2-M2-P1-03`).
+///
+/// NEVER accepts a single `"confirmed"` RPC. Returns immediately on poll 1 when
+/// already finalized across `>= 2` distinct operators.
+pub fn confirm_signature_on_rpcs(
     rpc_urls: &[String],
     transport: Option<&Arc<dyn HostHttpTransportCallback>>,
     sig_b58: &str,
+    timeout: Duration,
+    initial_poll_interval: Duration,
 ) -> CliResult<()> {
     let req = json!({
         "jsonrpc": "2.0",
@@ -305,111 +355,228 @@ fn confirm_signature_on_rpcs(
         "method": "getSignatureStatuses",
         "params": [[sig_b58], { "searchTransactionHistory": true }],
     });
-    let mut confirmed_ops = 0usize;
-    let mut last_err = None;
-    for url in rpc_urls {
-        match post_json_rpc(url, transport, &req) {
-            Ok(res) => {
-                let status_opt = res
-                    .get("value")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .filter(|v| !v.is_null());
-                if let Some(st) = status_opt {
-                    if let Some(tx_err) = st.get("err")
-                        && !tx_err.is_null()
-                    {
-                        return Err(CliError::rpc_quorum(
-                            "SETTLE_TX_FAILED_ON_CHAIN",
-                            format!("transaction {sig_b58} failed on chain: {tx_err}"),
-                        ));
-                    }
-                    let cs = st
-                        .get("confirmationStatus")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if matches!(cs, "confirmed" | "finalized") {
-                        confirmed_ops += 1;
+    let deadline = Instant::now() + timeout;
+    let mut backoff = initial_poll_interval.max(Duration::from_millis(1));
+    let max_backoff = Duration::from_secs(2).max(backoff);
+    let mut last_err: Option<CliError> = None;
+
+    loop {
+        let mut finalized_ops: BTreeSet<String> = BTreeSet::new();
+        for url in rpc_urls {
+            let op_key = host_key(url).unwrap_or_else(|_| url.clone());
+            match post_json_rpc(url, transport, &req) {
+                Ok(res) => {
+                    let status_opt = res
+                        .get("value")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .filter(|v| !v.is_null());
+                    if let Some(st) = status_opt {
+                        if let Some(tx_err) = st.get("err")
+                            && !tx_err.is_null()
+                        {
+                            return Err(CliError::rpc_quorum(
+                                "SETTLE_TX_FAILED_ON_CHAIN",
+                                format!("transaction {sig_b58} failed on chain: {tx_err}"),
+                            ));
+                        }
+                        let cs = st
+                            .get("confirmationStatus")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if cs == "finalized" {
+                            finalized_ops.insert(op_key);
+                        }
                     }
                 }
+                Err(e) => last_err = Some(e),
             }
-            Err(e) => last_err = Some(e),
         }
+        if finalized_ops.len() >= SDK_QUORUM_MIN {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err.unwrap_or_else(|| {
+                CliError::rpc_quorum(
+                    "SETTLE_TX_UNFINALIZED",
+                    format!(
+                        "transaction {sig_b58} did not reach finalized quorum ({}/{}) within {}s",
+                        finalized_ops.len(),
+                        SDK_QUORUM_MIN,
+                        timeout.as_secs()
+                    ),
+                )
+            }));
+        }
+        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
-    if confirmed_ops >= 1 {
-        return Ok(());
+}
+
+fn post_ephemeral_wallet_rpc_raw(
+    ephemeral_base_url: &str,
+    timeout: Duration,
+    method: &str,
+    payload: Zeroizing<Vec<u8>>,
+) -> CommonResult<Value> {
+    let url = format!("{}/json_rpc", ephemeral_base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout.min(Duration::from_secs(10)))
+        .timeout_read(timeout)
+        .timeout(timeout)
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("content-type", "application/json")
+        .send_bytes(&payload)
+        .map_err(|e| CommonError::Wallet {
+            message: format!("ephemeral wallet RPC {method} HTTP error: {e}"),
+        })?;
+    let mut out = Vec::new();
+    std::io::Read::take(resp.into_reader(), 4 * 1024 * 1024)
+        .read_to_end(&mut out)
+        .map_err(|e| CommonError::Wallet {
+            message: format!("ephemeral wallet RPC {method} read error: {e}"),
+        })?;
+    let v: Value = serde_json::from_slice(&out).map_err(|e| CommonError::Wallet {
+        message: format!("ephemeral wallet RPC {method} JSON error: {e}"),
+    })?;
+    if let Some(err) = v.get("error")
+        && !err.is_null()
+    {
+        return Err(CommonError::Wallet {
+            message: format!("ephemeral wallet RPC {method} error: {err}"),
+        });
     }
-    Err(last_err.unwrap_or_else(|| {
-        CliError::rpc_quorum(
-            "SETTLE_TX_UNCONFIRMED",
-            format!("transaction {sig_b58} was not confirmed by any configured RPC"),
-        )
-    }))
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn post_ephemeral_wallet_rpc(
+    ephemeral_base_url: &str,
+    timeout: Duration,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> CommonResult<Value> {
+    let body = Zeroizing::new(
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|e| CommonError::Encoding {
+            message: e.to_string(),
+        })?,
+    );
+    post_ephemeral_wallet_rpc_raw(ephemeral_base_url, timeout, method, body)
 }
 
 /// Live `Wallet2` bridge implementing `HostWalletCallback` +
-/// `HostWalletTwoPhaseCallback` against user-supplied `--target-daemon` /
-/// `--target-wallet-rpc` (`C-01`).
-struct LiveRecoveryWallet2 {
-    cfg: Wallet2Config,
+/// `HostWalletTwoPhaseCallback` against user-supplied `--target-daemon`,
+/// optional `--target-wallet-rpc`, and a strictly disjoint
+/// `--ephemeral-wallet-rpc` (`R2-M2-P1-01`, `N-C3`).
+pub struct LiveRecoveryWallet2 {
+    wallet: Mutex<Wallet2<UreqTransport>>,
+    ephemeral_wallet_rpc_url: String,
     timeout: Duration,
 }
 
 impl LiveRecoveryWallet2 {
-    fn new(daemon_url: &str, wallet_rpc_url: Option<&str>) -> Self {
-        let wrpc = wallet_rpc_url.unwrap_or(daemon_url).to_string();
+    /// Creates a persistent `Wallet2` bridge enforcing strict disjointness
+    /// between `ephemeral_wallet_rpc_url`, `target_wallet_rpc_url`, and
+    /// `daemon_url` (`R2-M2-P1-01`).
+    pub fn new(
+        daemon_url: &str,
+        target_wallet_rpc_url: Option<&str>,
+        ephemeral_wallet_rpc_url: &str,
+    ) -> CliResult<Self> {
+        let eph_norm = normalize_rpc_url(ephemeral_wallet_rpc_url);
+        if eph_norm == normalize_rpc_url(daemon_url) {
+            return Err(CliError::safety_veto(
+                "EPHEMERAL_WALLET_RPC_NOT_DISJOINT",
+                "--ephemeral-wallet-rpc must be strictly disjoint from --target-daemon",
+            ));
+        }
+        if let Some(tw) = target_wallet_rpc_url
+            && eph_norm == normalize_rpc_url(tw)
+        {
+            return Err(CliError::safety_veto(
+                "EPHEMERAL_WALLET_RPC_NOT_DISJOINT",
+                "--ephemeral-wallet-rpc must be strictly disjoint from --target-wallet-rpc",
+            ));
+        }
+        let timeout = Duration::from_secs(30);
+        // Never fall back to daemon_url or ephemeral_wallet_rpc_url for sending!
+        let send_rpc = target_wallet_rpc_url
+            .unwrap_or("http://127.0.0.1:0")
+            .to_string();
         let cfg = Wallet2Config {
             daemon_url: daemon_url.to_string(),
             second_daemon_url: None,
-            wallet_rpc_url: wrpc.clone(),
-            ephemeral_wallet_rpc_url: wrpc,
+            wallet_rpc_url: send_rpc,
+            ephemeral_wallet_rpc_url: ephemeral_wallet_rpc_url.to_string(),
             allow_non_loopback_ephemeral_rpc: false,
             asset_type: "ZPH".into(),
         };
-        Self {
-            cfg,
-            timeout: Duration::from_secs(30),
-        }
-    }
-
-    fn wallet(&self) -> CommonResult<Wallet2<UreqTransport>> {
-        Wallet2::new(
-            UreqTransport::new(self.timeout),
-            self.cfg.clone(),
-            &mut OsRng,
-        )
-        .map_err(CommonError::from)
+        let wallet = Wallet2::new(UreqTransport::new(timeout), cfg, &mut OsRng).map_err(|e| {
+            CliError::safety_veto(
+                "WALLET2_INIT_FAILED",
+                format!("failed initializing Wallet2 recovery bridge: {e}"),
+            )
+        })?;
+        Ok(Self {
+            wallet: Mutex::new(wallet),
+            ephemeral_wallet_rpc_url: ephemeral_wallet_rpc_url.to_string(),
+            timeout,
+        })
     }
 }
 
 fn parse_scalar_hex(h: &str) -> CommonResult<Scalar> {
-    let bytes: [u8; 32] = hex::decode(h.trim())
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| CommonError::Encoding {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    let decoded = Zeroizing::new(hex::decode(h.trim()).map_err(|_| CommonError::Encoding {
+        message: "expected 32-byte scalar hex".into(),
+    })?);
+    if decoded.len() != 32 {
+        return Err(CommonError::Encoding {
             message: "expected 32-byte scalar hex".into(),
-        })?;
-    Ok(Scalar::from_bytes_mod_order(bytes))
+        });
+    }
+    bytes.copy_from_slice(&decoded);
+    Ok(Scalar::from_bytes_mod_order(*bytes))
 }
 
 impl HostWalletCallback for LiveRecoveryWallet2 {
     fn get_chain_tip(&self) -> CommonResult<u64> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         block_on(w.get_chain_tip()).map_err(CommonError::from)
     }
 
     fn is_chain_paused(&self) -> CommonResult<bool> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         block_on(w.is_chain_paused()).map_err(CommonError::from)
     }
 
     fn get_receive_address(&self) -> CommonResult<String> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         block_on(w.get_receive_address()).map_err(CommonError::from)
     }
 
     fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         block_on(w.estimate_fee(amount)).map_err(CommonError::from)
     }
 
@@ -418,7 +585,9 @@ impl HostWalletCallback for LiveRecoveryWallet2 {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         let core_split = split.to_core()?;
         let r =
             block_on(w.send_to_split_address(&core_split, amount)).map_err(CommonError::from)?;
@@ -429,7 +598,9 @@ impl HostWalletCallback for LiveRecoveryWallet2 {
     }
 
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         let core_req = LockCheckRequest {
             split: req.split.to_core()?,
             view_key: parse_scalar_hex(&req.view_key_hex)?,
@@ -444,7 +615,9 @@ impl HostWalletCallback for LiveRecoveryWallet2 {
     }
 
     fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         let core_req = SweepRequest {
             split: req.split.to_core()?,
             spend_key: parse_scalar_hex(&req.spend_key_hex)?,
@@ -469,14 +642,18 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         let core_split = split.to_core()?;
         let built = block_on(w.build_split_lock(&core_split, amount)).map_err(CommonError::from)?;
         Ok(built.as_ref().map(CommonBuiltLock::from))
     }
 
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         let core_built: BuiltLock = built.into();
         let r = block_on(w.relay_lock(&core_built)).map_err(CommonError::from)?;
         Ok(CommonLockReceipt {
@@ -486,7 +663,9 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
     }
 
     fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         let core_split = split.to_core()?;
         let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
         Ok(match o {
@@ -502,18 +681,186 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
         tx_hashes: Vec<String>,
         min_conf: u32,
     ) -> CommonResult<Option<String>> {
-        let w = self.wallet()?;
+        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+            message: "recovery wallet mutex poisoned".into(),
+        })?;
         block_on(w.sweep_confirmed(&tx_hashes, min_conf)).map_err(CommonError::from)
     }
 
+    /// Queries incoming ZPH transfers for `split` via an ephemeral view-only
+    /// wallet opened on `ephemeral_wallet_rpc_url` (`N-C3`), enabling Bob
+    /// recovery to reconstruct full `SwapTerms`.
     fn incoming_amounts_for_split(
         &self,
-        _split: CommonSplitAddress,
-        _view_secret_hex: String,
-        _restore_height: u64,
+        split: CommonSplitAddress,
+        mut view_secret_hex: String,
+        restore_height: u64,
     ) -> CommonResult<Vec<u64>> {
-        Ok(Vec::new())
+        let res = (|| -> CommonResult<Vec<u64>> {
+            let core_split = split.to_core()?;
+            let mut view_key = parse_scalar_hex(&view_secret_hex)?;
+            let check = core_split.check(&view_key, None).map_err(CommonError::from);
+            let vk_le_hex = Zeroizing::new(hex::encode(view_key.as_bytes()));
+            view_key.zeroize();
+            check?;
+
+            // Serialize against any concurrent ephemeral wallet usage on this worker.
+            let _guard = self.wallet.lock().map_err(|_| CommonError::Wallet {
+                message: "recovery wallet mutex poisoned".into(),
+            })?;
+
+            let mut rand_bytes = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(rand_bytes.as_mut());
+            let filename = format!("parnote-recview-{}", hex::encode(&rand_bytes[..16]));
+            let password = Zeroizing::new(hex::encode(&rand_bytes[16..]));
+            let scan_height = restore_height.saturating_sub(SDK_HINT_RESCAN_MARGIN);
+
+            let mut gen_json = Zeroizing::new(String::with_capacity(512));
+            let _ = write!(
+                gen_json,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"generate_from_keys","params":{{"filename":"{}","address":"{}","viewkey":"{}","restore_height":{},"password":"{}","autosave_current":false}}}}"#,
+                filename,
+                core_split.address,
+                vk_le_hex.as_str(),
+                scan_height,
+                password.as_str()
+            );
+            post_ephemeral_wallet_rpc_raw(
+                &self.ephemeral_wallet_rpc_url,
+                self.timeout,
+                "generate_from_keys",
+                Zeroizing::new(gen_json.as_bytes().to_vec()),
+            )?;
+
+            let query_res = (|| -> CommonResult<Vec<u64>> {
+                let verify_addr = |rpc_id: u64| -> CommonResult<()> {
+                    let v = post_ephemeral_wallet_rpc(
+                        &self.ephemeral_wallet_rpc_url,
+                        self.timeout,
+                        rpc_id,
+                        "get_address",
+                        json!({ "account_index": 0 }),
+                    )?;
+                    let got = v.get("address").and_then(Value::as_str).unwrap_or("");
+                    if got != core_split.address {
+                        return Err(CommonError::Wallet {
+                            message: "open ephemeral recovery wallet address mismatch".into(),
+                        });
+                    }
+                    Ok(())
+                };
+
+                verify_addr(2)?;
+                post_ephemeral_wallet_rpc(
+                    &self.ephemeral_wallet_rpc_url,
+                    self.timeout,
+                    3,
+                    "refresh",
+                    json!({}),
+                )?;
+                let inc = post_ephemeral_wallet_rpc(
+                    &self.ephemeral_wallet_rpc_url,
+                    self.timeout,
+                    4,
+                    "incoming_transfers",
+                    json!({ "transfer_type": "all", "account_index": 0 }),
+                )?;
+                let xfers = post_ephemeral_wallet_rpc(
+                    &self.ephemeral_wallet_rpc_url,
+                    self.timeout,
+                    5,
+                    "get_transfers",
+                    json!({ "in": true, "pool": true, "account_index": 0 }),
+                )?;
+                verify_addr(6)?;
+
+                let mut amounts = Vec::new();
+                let mut collect_entries = |arr_opt: Option<&Vec<Value>>| {
+                    if let Some(entries) = arr_opt {
+                        for entry in entries {
+                            let asset_ok = match entry.get("asset_type").and_then(Value::as_str) {
+                                Some(a) => a == "ZPH",
+                                None => true,
+                            };
+                            if !asset_ok {
+                                continue;
+                            }
+                            if let Some(amt) = entry.get("amount").and_then(Value::as_u64)
+                                && amt > 0
+                            {
+                                amounts.push(amt);
+                            }
+                        }
+                    }
+                };
+                collect_entries(inc.get("transfers").and_then(Value::as_array));
+                collect_entries(xfers.get("in").and_then(Value::as_array));
+                collect_entries(xfers.get("pool").and_then(Value::as_array));
+                amounts.sort_unstable();
+                amounts.dedup();
+                Ok(amounts)
+            })();
+
+            let _ = post_ephemeral_wallet_rpc(
+                &self.ephemeral_wallet_rpc_url,
+                self.timeout,
+                7,
+                "close_wallet",
+                json!({ "autosave_current": false }),
+            );
+            query_res
+        })();
+        view_secret_hex.zeroize();
+        res
     }
+}
+
+fn ensure_recovery_wals_dir(wallet_dir: &Path) -> CliResult<PathBuf> {
+    let rec_dir = wallet_dir.join("recovery_wals");
+    let mut db = DirBuilder::new();
+    db.recursive(true).mode(0o700);
+    db.create(&rec_dir).map_err(|e| {
+        CliError::safety_veto(
+            "RECOVERY_WAL_DIR_CREATE_FAILED",
+            format!("cannot create {}: {e}", rec_dir.display()),
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(&rec_dir).map_err(|e| {
+        CliError::safety_veto(
+            "RECOVERY_WAL_DIR_STAT_FAILED",
+            format!("cannot stat {}: {e}", rec_dir.display()),
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(CliError::safety_veto(
+            "RECOVERY_WAL_DIR_NOT_DIR",
+            format!("{} must be a real directory", rec_dir.display()),
+        ));
+    }
+    // SAFETY: `geteuid()` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(CliError::safety_veto(
+            "RECOVERY_WAL_DIR_BAD_OWNER",
+            format!(
+                "{} owner uid {} does not match euid {}",
+                rec_dir.display(),
+                meta.uid(),
+                euid
+            ),
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        return Err(CliError::safety_veto(
+            "RECOVERY_WAL_DIR_BAD_PERMS",
+            format!(
+                "{} has insecure mode {:04o}; expected 0700",
+                rec_dir.display(),
+                meta.mode() & 0o777
+            ),
+        ));
+    }
+    Ok(rec_dir)
 }
 
 /// Executes standalone seed-only recovery (convenience wrapper using live
@@ -564,6 +911,36 @@ pub fn run_seed_only_recovery_with_wallet(
     if let Some(wurl) = &cfg.target_wallet_rpc_url {
         let _ = validate_recovery_url(wurl, cfg.allow_private_urls)?;
     }
+    if let Some(eph_url) = &cfg.ephemeral_wallet_rpc_url {
+        let _ = validate_recovery_url(eph_url, cfg.allow_private_urls)?;
+        let eph_norm = normalize_rpc_url(eph_url);
+        if eph_norm == normalize_rpc_url(&cfg.target_daemon_url) {
+            return Err(CliError::safety_veto(
+                "EPHEMERAL_WALLET_RPC_NOT_DISJOINT",
+                "--ephemeral-wallet-rpc must be strictly disjoint from --target-daemon",
+            ));
+        }
+        if let Some(wurl) = &cfg.target_wallet_rpc_url
+            && eph_norm == normalize_rpc_url(wurl)
+        {
+            return Err(CliError::safety_veto(
+                "EPHEMERAL_WALLET_RPC_NOT_DISJOINT",
+                "--ephemeral-wallet-rpc must be strictly disjoint from --target-wallet-rpc",
+            ));
+        }
+    }
+    if cfg.execute_sweep && wallet_override.is_none() && cfg.ephemeral_wallet_rpc_url.is_none() {
+        return Err(CliError::usage(
+            "MISSING_EPHEMERAL_WALLET_RPC",
+            "--execute-sweep requires a dedicated --ephemeral-wallet-rpc <URL> strictly disjoint from --target-wallet-rpc and --target-daemon",
+        ));
+    }
+
+    // Lock durable 0700 wallet directory if provided (required before executing Live plans).
+    let _wallet_dir_lock = match &cfg.wallet_dir {
+        Some(dir) => Some(WalletDirLock::acquire(dir)?),
+        None => None,
+    };
 
     // C-02: Refuse mainnet explicitly until Phase 5 finalized pins exist;
     // require devnet pins on devnet.
@@ -666,22 +1043,30 @@ pub fn run_seed_only_recovery_with_wallet(
         .scan_seed_only_recovery(cfg.target_destination.clone(), Some(cfg.gap_limit))
         .map_err(|e| CliError::rpc_quorum("RECOVERY_SCAN_FAILED", e.to_string()))?;
 
-    // Lazily instantiate live Wallet2 only when execution actually needs it.
+    // Lazily instantiate persistent live Wallet2 ONLY when ephemeral_wallet_rpc_url is provided.
     let live_wallet: Option<Arc<LiveRecoveryWallet2>> =
         if (cfg.execute_sweep || cfg.execute_settle) && wallet_override.is_none() {
-            Some(Arc::new(LiveRecoveryWallet2::new(
-                &cfg.target_daemon_url,
-                cfg.target_wallet_rpc_url.as_deref(),
-            )))
+            match cfg.ephemeral_wallet_rpc_url.as_deref() {
+                Some(eph) => Some(Arc::new(LiveRecoveryWallet2::new(
+                    &cfg.target_daemon_url,
+                    cfg.target_wallet_rpc_url.as_deref(),
+                    eph,
+                )?)),
+                None => None,
+            }
         } else {
             None
         };
-    let wallet_cb = || -> Arc<dyn HostWalletCallback> {
+    let wallet_cb = || -> CliResult<Arc<dyn HostWalletCallback>> {
         if let Some(w) = &wallet_override {
-            Arc::clone(w)
+            Ok(Arc::clone(w))
+        } else if let Some(lw) = &live_wallet {
+            Ok(Arc::clone(lw) as Arc<dyn HostWalletCallback>)
         } else {
-            Arc::clone(live_wallet.as_ref().expect("live wallet initialized"))
-                as Arc<dyn HostWalletCallback>
+            Err(CliError::usage(
+                "MISSING_EPHEMERAL_WALLET_RPC",
+                "target-chain recovery execution requires a dedicated --ephemeral-wallet-rpc <URL> strictly disjoint from --target-wallet-rpc and --target-daemon",
+            ))
         }
     };
     let two_phase_cb = || -> Option<Arc<dyn HostWalletTwoPhaseCallback>> {
@@ -694,8 +1079,15 @@ pub fn run_seed_only_recovery_with_wallet(
         }
     };
 
+    let confirm_timeout = Duration::from_secs(cfg.confirm_timeout_secs.max(1));
+    let confirm_poll = Duration::from_millis(cfg.confirm_poll_ms.max(1));
     let read_only = !cfg.execute_settle && !cfg.execute_sweep;
     let mut items = Vec::with_capacity(found.len());
+    let mut failed_count: usize = 0;
+    let mut any_executed = false;
+    let mut any_tx_hashes = false;
+    let mut first_err: Option<CliError> = None;
+
     for item in found {
         let decoded_state = EscrowState::decode(&item.raw_state_bytes).ok();
         let on_chain_payout = match &decoded_state {
@@ -703,20 +1095,23 @@ pub fn run_seed_only_recovery_with_wallet(
             _ => 0,
         };
 
+        let mut item_wal_path: Option<String> = None;
+        let mut item_error_code: Option<String> = None;
+
         let (planned_action, executed, tx_hashes, execution_note) = match &item.plan {
             CommonRecoveryPlan::Sweep { request } => {
                 if cfg.execute_sweep {
-                    cfg.guards.enforce(
-                        &FundMoveActual {
-                            amount_lamports: on_chain_payout,
-                            escrow_program: escrow_prog.clone(),
-                            deployer_fee_bps: fee_bps,
-                        },
-                        stdin_is_tty,
-                    )?;
-                    let receipt = wallet_cb()
-                        .sweep_split_output(request.clone())
-                        .map_err(|e| {
+                    let step_res: CliResult<(Vec<String>, String)> = (|| {
+                        cfg.guards.enforce(
+                            &FundMoveActual {
+                                amount_lamports: on_chain_payout,
+                                escrow_program: escrow_prog.clone(),
+                                deployer_fee_bps: fee_bps,
+                            },
+                            stdin_is_tty,
+                        )?;
+                        let w = wallet_cb()?;
+                        let receipt = w.sweep_split_output(request.clone()).map_err(|e| {
                             CliError::rpc_quorum(
                                 "TARGET_SWEEP_EXECUTION_FAILED",
                                 format!(
@@ -725,25 +1120,36 @@ pub fn run_seed_only_recovery_with_wallet(
                                 ),
                             )
                         })?;
-                    if receipt.tx_hashes.is_empty() {
-                        return Err(CliError::rpc_quorum(
-                            "TARGET_SWEEP_EMPTY_TX_HASHES",
+                        if receipt.tx_hashes.is_empty() {
+                            return Err(CliError::rpc_quorum(
+                                "TARGET_SWEEP_EMPTY_TX_HASHES",
+                                format!(
+                                    "target-chain wallet returned zero tx hashes for {}",
+                                    item.state_address
+                                ),
+                            ));
+                        }
+                        Ok((
+                            receipt.tx_hashes.clone(),
                             format!(
-                                "target-chain wallet returned zero tx hashes for {}",
-                                item.state_address
+                                "broadcast {} target-chain sweep tx(s) -> {}",
+                                receipt.tx_hashes.len(),
+                                cfg.target_destination
                             ),
-                        ));
+                        ))
+                    })();
+                    match step_res {
+                        Ok((hashes, note)) => ("sweep".to_string(), true, hashes, note),
+                        Err(e) => {
+                            failed_count += 1;
+                            item_error_code = Some(e.code.clone());
+                            let note = format!("error ({}): {}", e.code, e.message);
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            ("sweep".to_string(), false, Vec::new(), note)
+                        }
                     }
-                    (
-                        "sweep".to_string(),
-                        true,
-                        receipt.tx_hashes.clone(),
-                        format!(
-                            "broadcast {} target-chain sweep tx(s) -> {}",
-                            receipt.tx_hashes.len(),
-                            cfg.target_destination
-                        ),
-                    )
                 } else {
                     (
                         "sweep".to_string(),
@@ -756,101 +1162,127 @@ pub fn run_seed_only_recovery_with_wallet(
             }
             CommonRecoveryPlan::Settle => {
                 if cfg.execute_settle {
-                    let Some(EscrowState::Full(full)) = &decoded_state else {
-                        return Err(CliError::safety_veto(
-                            "SETTLE_REQUIRES_FULL_STATE",
-                            format!(
-                                "cannot execute settle_public on non-full state {}",
-                                item.state_address
-                            ),
-                        ));
-                    };
-                    cfg.guards.enforce(
-                        &FundMoveActual {
-                            amount_lamports: full.payout_amount,
-                            escrow_program: escrow_prog.clone(),
-                            deployer_fee_bps: fee_bps,
-                        },
-                        stdin_is_tty,
-                    )?;
-                    let state_pk = Pubkey::from_base58(&item.state_address)
-                        .map_err(|e| CliError::safety_veto("INVALID_STATE_PDA", e.to_string()))?;
-                    let addrs = parnote_sdk_core::escrow::SwapAddresses::from_terms_hash(
-                        full.terms_hash,
-                        &esc_pk,
-                    );
-                    let vault_pk = addrs.vault;
-                    let winner_sk = match item.role {
-                        CommonRole::Alice => root.alice_refund_auth(item.key_index),
-                        CommonRole::Bob => root.bob_claim_auth(item.key_index),
-                    };
-                    let winner_pk = address(&winner_sk);
-                    let fee_payer_sk = root.solana_main_account();
-                    let fee_payer_pk = address(&fee_payer_sk);
-                    let dest_pk = match &cfg.settle_destination {
-                        Some(d) => Pubkey::from_base58(d).map_err(|e| {
-                            CliError::usage("INVALID_SETTLE_DESTINATION", e.to_string())
-                        })?,
-                        None => fee_payer_pk,
-                    };
-                    let ix = eix::settle_public(
-                        &deployment,
-                        &state_pk,
-                        &vault_pk,
-                        &winner_pk,
-                        &dest_pk,
-                        &fee_payer_pk,
-                    )
-                    .map_err(|e| CliError::safety_veto("SETTLE_IX_FAILED", e.to_string()))?;
-                    let bh = fetch_recent_blockhash(&cfg.rpc_urls, transport.as_ref())?;
-                    let mut tx = unsigned(
-                        &[ix],
-                        &TxParams {
-                            fee_payer: fee_payer_pk,
-                            recent_blockhash: bh,
-                            cu_limit: 60_000,
-                            unit_price: 100,
-                            tables: Vec::new(),
-                        },
-                    )
-                    .map_err(|e| CliError::safety_veto("SETTLE_TX_BUILD_FAILED", e.to_string()))?;
-                    if winner_pk == fee_payer_pk {
-                        tx.sign(&[&fee_payer_sk])
-                    } else {
-                        tx.sign(&[&fee_payer_sk, &winner_sk])
-                    }
-                    .map_err(|e| CliError::safety_veto("SETTLE_TX_SIGN_FAILED", e.to_string()))?;
-                    let sig_b58 = bs58::encode(tx.signature()).into_string();
-                    let bcast = client.broadcast_transaction(tx.serialize()).map_err(|e| {
-                        CliError::rpc_quorum(
-                            "SETTLE_BROADCAST_FAILED",
-                            format!(
-                                "settle_public broadcast failed for {}: {e}",
-                                item.state_address
-                            ),
+                    let mut broadcast_sig: Option<String> = None;
+                    let step_res: CliResult<(Vec<String>, String)> = (|| {
+                        let Some(EscrowState::Full(full)) = &decoded_state else {
+                            return Err(CliError::safety_veto(
+                                "SETTLE_REQUIRES_FULL_STATE",
+                                format!(
+                                    "cannot execute settle_public on non-full state {}",
+                                    item.state_address
+                                ),
+                            ));
+                        };
+                        cfg.guards.enforce(
+                            &FundMoveActual {
+                                amount_lamports: full.payout_amount,
+                                escrow_program: escrow_prog.clone(),
+                                deployer_fee_bps: fee_bps,
+                            },
+                            stdin_is_tty,
+                        )?;
+                        let state_pk = Pubkey::from_base58(&item.state_address).map_err(|e| {
+                            CliError::safety_veto("INVALID_STATE_PDA", e.to_string())
+                        })?;
+                        let addrs = parnote_sdk_core::escrow::SwapAddresses::from_terms_hash(
+                            full.terms_hash,
+                            &esc_pk,
+                        );
+                        let vault_pk = addrs.vault;
+                        let winner_sk = match item.role {
+                            CommonRole::Alice => root.alice_refund_auth(item.key_index),
+                            CommonRole::Bob => root.bob_claim_auth(item.key_index),
+                        };
+                        let winner_pk = address(&winner_sk);
+                        let fee_payer_sk = root.solana_main_account();
+                        let fee_payer_pk = address(&fee_payer_sk);
+                        let dest_pk = match &cfg.settle_destination {
+                            Some(d) => Pubkey::from_base58(d).map_err(|e| {
+                                CliError::usage("INVALID_SETTLE_DESTINATION", e.to_string())
+                            })?,
+                            None => fee_payer_pk,
+                        };
+                        let ix = eix::settle_public(
+                            &deployment,
+                            &state_pk,
+                            &vault_pk,
+                            &winner_pk,
+                            &dest_pk,
+                            &fee_payer_pk,
                         )
-                    })?;
-                    if bcast.acks.is_empty() || !bcast.mismatched.is_empty() {
-                        return Err(CliError::rpc_quorum(
-                            "SETTLE_BROADCAST_REJECTED",
+                        .map_err(|e| CliError::safety_veto("SETTLE_IX_FAILED", e.to_string()))?;
+                        let bh = fetch_recent_blockhash(&cfg.rpc_urls, transport.as_ref())?;
+                        let mut tx = unsigned(
+                            &[ix],
+                            &TxParams {
+                                fee_payer: fee_payer_pk,
+                                recent_blockhash: bh,
+                                cu_limit: 60_000,
+                                unit_price: 100,
+                                tables: Vec::new(),
+                            },
+                        )
+                        .map_err(|e| {
+                            CliError::safety_veto("SETTLE_TX_BUILD_FAILED", e.to_string())
+                        })?;
+                        if winner_pk == fee_payer_pk {
+                            tx.sign(&[&fee_payer_sk])
+                        } else {
+                            tx.sign(&[&fee_payer_sk, &winner_sk])
+                        }
+                        .map_err(|e| {
+                            CliError::safety_veto("SETTLE_TX_SIGN_FAILED", e.to_string())
+                        })?;
+                        let sig_b58 = bs58::encode(tx.signature()).into_string();
+                        let bcast = client.broadcast_transaction(tx.serialize()).map_err(|e| {
+                            CliError::rpc_quorum(
+                                "SETTLE_BROADCAST_FAILED",
+                                format!(
+                                    "settle_public broadcast failed for {}: {e}",
+                                    item.state_address
+                                ),
+                            )
+                        })?;
+                        if bcast.acks.is_empty() || !bcast.mismatched.is_empty() {
+                            return Err(CliError::rpc_quorum(
+                                "SETTLE_BROADCAST_REJECTED",
+                                format!(
+                                    "settle_public broadcast acks={} mismatched={} failed={}",
+                                    bcast.acks.len(),
+                                    bcast.mismatched.len(),
+                                    bcast.failed.len()
+                                ),
+                            ));
+                        }
+                        broadcast_sig = Some(sig_b58.clone());
+                        confirm_signature_on_rpcs(
+                            &cfg.rpc_urls,
+                            transport.as_ref(),
+                            &sig_b58,
+                            confirm_timeout,
+                            confirm_poll,
+                        )?;
+                        Ok((
+                            vec![sig_b58.clone()],
                             format!(
-                                "settle_public broadcast acks={} mismatched={} failed={}",
-                                bcast.acks.len(),
-                                bcast.mismatched.len(),
-                                bcast.failed.len()
+                                "signed, broadcast, and finalized settle_public {sig_b58} -> {}",
+                                dest_pk.to_base58()
                             ),
-                        ));
+                        ))
+                    })();
+                    match step_res {
+                        Ok((hashes, note)) => ("settle".to_string(), true, hashes, note),
+                        Err(e) => {
+                            failed_count += 1;
+                            item_error_code = Some(e.code.clone());
+                            let note = format!("error ({}): {}", e.code, e.message);
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            let partial = broadcast_sig.into_iter().collect();
+                            ("settle".to_string(), false, partial, note)
+                        }
                     }
-                    confirm_signature_on_rpcs(&cfg.rpc_urls, transport.as_ref(), &sig_b58)?;
-                    (
-                        "settle".to_string(),
-                        true,
-                        vec![sig_b58.clone()],
-                        format!(
-                            "signed, broadcast, and confirmed settle_public {sig_b58} -> {}",
-                            dest_pk.to_base58()
-                        ),
-                    )
                 } else {
                     (
                         "settle".to_string(),
@@ -862,85 +1294,207 @@ pub fn run_seed_only_recovery_with_wallet(
                 }
             }
             CommonRecoveryPlan::Live { own_spend_ok, .. } => {
+                let plan_label = format!("live(own_spend_ok={own_spend_ok})");
                 if cfg.execute_settle || cfg.execute_sweep {
-                    cfg.guards.enforce(
-                        &FundMoveActual {
-                            amount_lamports: on_chain_payout,
-                            escrow_program: escrow_prog.clone(),
-                            deployer_fee_bps: fee_bps,
-                        },
-                        stdin_is_tty,
-                    )?;
-                    let settle_dest = cfg
-                        .settle_destination
-                        .clone()
-                        .unwrap_or_else(|| client.wallet_public_solana_address());
-                    let w = wallet_cb();
-                    let tp = two_phase_cb();
-                    let tmp_id =
-                        format!("parnote-recover-{}-{}", std::process::id(), item.key_index);
-                    let rec_dir = std::env::temp_dir().join(&tmp_id);
-                    let _ = std::fs::create_dir_all(&rec_dir);
-                    let wal_p = rec_dir.join(format!("{}.wal", item.state_address));
-                    let head_p = rec_dir.join(format!("{}.head", item.state_address));
-                    let sess = client
-                        .recover_swap_session(
-                            CommonRecoverSwapParams {
-                                found: item.clone(),
-                                candidate_amounts: Vec::new(),
-                                max_conf: 200,
-                                t0_profile: CommonT0Profile::Standard,
-                                target_destination: cfg.target_destination.clone(),
-                                settle_destination: settle_dest,
-                                wal_path: Some(wal_p.to_string_lossy().into_owned()),
-                                head_path: Some(head_p.to_string_lossy().into_owned()),
-                                settle_shielded: false,
-                                forbid_main_account_linkage: Some(false),
+                    let mut collected_hashes: Vec<String> = Vec::new();
+                    let step_res: CliResult<(bool, String)> = (|| {
+                        cfg.guards.enforce(
+                            &FundMoveActual {
+                                amount_lamports: on_chain_payout,
+                                escrow_program: escrow_prog.clone(),
+                                deployer_fee_bps: fee_bps,
                             },
-                            None,
-                            Some(Arc::clone(&w)),
-                            tp.clone(),
-                            None,
-                        )
-                        .map_err(|e| {
-                            let _ = std::fs::remove_dir_all(&rec_dir);
-                            CliError::rpc_quorum(
-                                "LIVE_RECOVERY_OPEN_FAILED",
-                                format!(
-                                    "recover_swap_session failed for {}: {e}",
-                                    item.state_address
-                                ),
+                            stdin_is_tty,
+                        )?;
+                        // N-C1: NEVER use /tmp for recovery WALs! Require durable 0700 --wallet-dir.
+                        let wallet_dir = cfg.wallet_dir.as_deref().ok_or_else(|| {
+                            CliError::usage(
+                                "MISSING_WALLET_DIR",
+                                "executing live recovery requires --wallet-dir <PATH> (mode 0700, flock-locked) so recovery WALs persist durably",
                             )
                         })?;
-                    let step_res = sess.step(w, tp);
-                    let _ = std::fs::remove_dir_all(&rec_dir);
-                    let step = step_res.map_err(|e| {
-                        CliError::rpc_quorum(
-                            "LIVE_RECOVERY_STEP_FAILED",
-                            format!(
-                                "recovered session step failed for {}: {e}",
-                                item.state_address
-                            ),
-                        )
-                    })?;
-                    let mut hashes = Vec::new();
-                    if let Some(sig) = step.tx_signature_b58 {
-                        hashes.push(sig);
+                        let rec_dir = ensure_recovery_wals_dir(wallet_dir)?;
+                        let w = wallet_cb()?;
+                        let tp = two_phase_cb();
+                        let settle_dest = cfg
+                            .settle_destination
+                            .clone()
+                            .unwrap_or_else(|| client.wallet_public_solana_address());
+                        let wal_p = rec_dir.join(format!("{}.wal", item.state_address));
+                        let head_p = rec_dir.join(format!("{}.head", item.state_address));
+                        let wal_str = wal_p.to_string_lossy().into_owned();
+                        let head_str = head_p.to_string_lossy().into_owned();
+                        item_wal_path = Some(wal_str.clone());
+
+                        // Resume existing durable WAL if present; otherwise open fresh recovered session.
+                        let sess = if wal_p.exists() {
+                            let Some(EscrowState::Full(full)) = &decoded_state else {
+                                return Err(CliError::safety_veto(
+                                    "LIVE_RECOVERY_REQUIRES_FULL_STATE",
+                                    format!(
+                                        "cannot resume live recovery on non-full state {}",
+                                        item.state_address
+                                    ),
+                                ));
+                            };
+                            client
+                                .resume_swap_session(
+                                    CommonResumeSwapParams {
+                                        swap_id_hex: hex::encode(full.terms_hash),
+                                        wal_path: wal_str.clone(),
+                                        head_path: Some(head_str.clone()),
+                                        t0_profile: CommonT0Profile::Standard,
+                                        target_destination: cfg.target_destination.clone(),
+                                        settle_destination: settle_dest,
+                                        settle_shielded: false,
+                                        forbid_main_account_linkage: Some(false),
+                                    },
+                                    None,
+                                    None,
+                                )
+                                .map_err(|e| {
+                                    CliError::rpc_quorum(
+                                        "LIVE_RECOVERY_RESUME_FAILED",
+                                        format!(
+                                            "resume_swap_session failed for {}: {e}",
+                                            item.state_address
+                                        ),
+                                    )
+                                })?
+                        } else {
+                            client
+                                .recover_swap_session(
+                                    CommonRecoverSwapParams {
+                                        found: item.clone(),
+                                        candidate_amounts: Vec::new(),
+                                        max_conf: 200,
+                                        t0_profile: CommonT0Profile::Standard,
+                                        target_destination: cfg.target_destination.clone(),
+                                        settle_destination: settle_dest,
+                                        wal_path: Some(wal_str.clone()),
+                                        head_path: Some(head_str.clone()),
+                                        settle_shielded: false,
+                                        forbid_main_account_linkage: Some(false),
+                                    },
+                                    None,
+                                    Some(Arc::clone(&w)),
+                                    tp.clone(),
+                                    None,
+                                )
+                                .map_err(|e| {
+                                    CliError::rpc_quorum(
+                                        "LIVE_RECOVERY_OPEN_FAILED",
+                                        format!(
+                                            "recover_swap_session failed for {}: {e}",
+                                            item.state_address
+                                        ),
+                                    )
+                                })?
+                        };
+
+                        // N-C1 / N-C2: Drive recovered session in a bounded --follow loop;
+                        // NEVER delete non-terminal WALs on Wait / NeedsUser / timeout!
+                        let max_wait = Duration::from_secs(cfg.max_wait_secs);
+                        let poll_sleep = Duration::from_millis(cfg.follow_poll_ms.max(1));
+                        let loop_start = Instant::now();
+                        let max_steps: usize = if cfg.follow { 64 } else { 1 };
+                        let mut final_note = String::new();
+
+                        for step_idx in 0..max_steps {
+                            let step = sess.step(Arc::clone(&w), tp.clone()).map_err(|e| {
+                                CliError::rpc_quorum(
+                                    "LIVE_RECOVERY_STEP_FAILED",
+                                    format!(
+                                        "recovered session step {} failed for {}: {e}",
+                                        step_idx, item.state_address
+                                    ),
+                                )
+                            })?;
+                            if let Some(sig) = step.tx_signature_b58
+                                && !collected_hashes.contains(&sig)
+                            {
+                                collected_hashes.push(sig);
+                            }
+                            if let Some(ltx) = step.lock_tx_hash
+                                && !collected_hashes.contains(&ltx)
+                            {
+                                collected_hashes.push(ltx);
+                            }
+                            for sh in step.sweep_tx_hashes {
+                                if !collected_hashes.contains(&sh) {
+                                    collected_hashes.push(sh);
+                                }
+                            }
+
+                            match step.action {
+                                CommonSwapAction::Done { outcome } => {
+                                    final_note = format!(
+                                        "recovered-party session completed: {outcome:?} (wal={wal_str})"
+                                    );
+                                    break;
+                                }
+                                CommonSwapAction::NeedsUser { reason } => {
+                                    final_note = format!(
+                                        "needs_user: {reason} (WAL preserved at {wal_str})"
+                                    );
+                                    break;
+                                }
+                                CommonSwapAction::Wait { reason } => {
+                                    if !cfg.follow || cfg.max_wait_secs == 0 {
+                                        final_note = format!(
+                                            "waiting: {reason} (WAL preserved at {wal_str}; pass --follow to continue waiting)"
+                                        );
+                                        break;
+                                    }
+                                    let elapsed = loop_start.elapsed();
+                                    if elapsed >= max_wait {
+                                        final_note = format!(
+                                            "wait_timeout ({}s): {reason} (WAL preserved at {wal_str})",
+                                            cfg.max_wait_secs
+                                        );
+                                        break;
+                                    }
+                                    let sleep_for =
+                                        poll_sleep.min(max_wait.saturating_sub(elapsed));
+                                    if !sleep_for.is_zero() {
+                                        std::thread::sleep(sleep_for);
+                                    }
+                                    if step_idx + 1 == max_steps {
+                                        final_note = format!(
+                                            "wait_step_cap: {reason} (WAL preserved at {wal_str})"
+                                        );
+                                    }
+                                }
+                                other => {
+                                    final_note = format!(
+                                        "recovered-party step completed: {other:?} (WAL preserved at {wal_str})"
+                                    );
+                                    if !cfg.follow {
+                                        break;
+                                    }
+                                    if cfg.max_wait_secs > 0 && loop_start.elapsed() >= max_wait {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok((!collected_hashes.is_empty(), final_note))
+                    })();
+                    match step_res {
+                        Ok((did_exec, note)) => (plan_label, did_exec, collected_hashes, note),
+                        Err(e) => {
+                            failed_count += 1;
+                            item_error_code = Some(e.code.clone());
+                            let note = format!("error ({}): {}", e.code, e.message);
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            (plan_label, false, collected_hashes, note)
+                        }
                     }
-                    if let Some(ltx) = step.lock_tx_hash {
-                        hashes.push(ltx);
-                    }
-                    hashes.extend(step.sweep_tx_hashes);
-                    let did_exec = !hashes.is_empty();
-                    (
-                        format!("live(own_spend_ok={own_spend_ok})"),
-                        did_exec,
-                        hashes,
-                        format!("recovered-party step completed: {:?}", step.action),
-                    )
                 } else {
                     (
-                        format!("live(own_spend_ok={own_spend_ok})"),
+                        plan_label,
                         false,
                         Vec::new(),
                         "read-only mode: pass --execute-settle/--execute-sweep to step recovered-party session"
@@ -967,6 +1521,12 @@ pub fn run_seed_only_recovery_with_wallet(
                 "unknown recovery action".to_string(),
             ),
         };
+        if executed {
+            any_executed = true;
+        }
+        if !tx_hashes.is_empty() {
+            any_tx_hashes = true;
+        }
         items.push(RecoveryItemReport {
             role: format!("{:?}", item.role),
             key_index: item.key_index,
@@ -977,7 +1537,20 @@ pub fn run_seed_only_recovery_with_wallet(
             executed,
             tx_hashes,
             execution_note,
+            wal_path: item_wal_path,
+            error_code: item_error_code,
         });
+    }
+
+    // R2-M2-P1-03: If at least one item executed or broadcast a tx hash, NEVER
+    // discard those tx hashes! Return the full report with failed_count > 0 so
+    // callers and operators retain every confirmed/broadcast signature.
+    if failed_count > 0
+        && !any_executed
+        && !any_tx_hashes
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
 
     Ok(RecoveryReport {
@@ -999,6 +1572,7 @@ pub fn run_seed_only_recovery_with_wallet(
         rpc_operators: endpoints.iter().map(|e| e.operator_id.clone()).collect(),
         target_daemon_url: cfg.target_daemon_url.clone(),
         found_count: items.len(),
+        failed_count,
         items,
     })
 }

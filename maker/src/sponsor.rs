@@ -16,11 +16,13 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ark_bn254::{Bn254, Fr};
 use ark_groth16::{Groth16, PreparedVerifyingKey, VerifyingKey, prepare_verifying_key};
+use ark_serialize::CanonicalDeserialize;
+use ed25519_dalek::SigningKey;
 use parnote_sdk_core::{
     consts::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH},
     crypto::bn254::{fr_from_be, pack_amounts},
@@ -34,7 +36,8 @@ use parnote_sdk_core::{
     },
     prover::{N_PUBLIC, ProverKey, encoding::proof_from_128},
     solana::{
-        message::{Message, Transaction},
+        build::{TxParams, unsigned},
+        message::{AccountMeta, Instruction, Message, Transaction},
         pubkey::{
             Pubkey,
             well_known::{SYSTEM_PROGRAM, compute_budget, spl_memo_v2},
@@ -85,6 +88,14 @@ impl ArkGroth16Verifier {
     pub fn from_pinned_pk_bytes(pk_bytes: &[u8], pin_sha256: &[u8; 32]) -> Result<Self> {
         let pk = ProverKey::from_bytes_pinned(pk_bytes, pin_sha256)?;
         Ok(Self::from_prover_key(&pk))
+    }
+
+    /// Loads a compressed BN254 Groth16 `VerifyingKey` directly from raw bytes (`R2-M2-P1-02`).
+    pub fn from_vk_bytes(vk_bytes: &[u8]) -> Result<Self> {
+        let vk = VerifyingKey::<Bn254>::deserialize_compressed(vk_bytes).map_err(|e| {
+            MakerError::Config(format!("deserialize pool Groth16 verifying key: {e}"))
+        })?;
+        Ok(Self::from_verifying_key(&vk))
     }
 }
 
@@ -301,9 +312,140 @@ pub struct SponsoredRentLease {
     pub expires_at_utc: i64,
 }
 
+/// Optional live on-chain nullifier spentness checker (`nf -> Ok(true)` iff spent).
+pub type NullifierSpentChecker = Arc<dyn Fn(&[u8; 32]) -> Result<bool> + Send + Sync>;
+
+/// Detached immutable snapshot of `SponsorController` settings allowing Groth16
+/// verification, co-signing, and blocking bundle submission OUTSIDE the global
+/// `MakerState` mutex (`R2-M2-P1-02`, `R2-M2-P2-03`).
+#[derive(Clone)]
+pub struct DetachedSponsorVerifier {
+    pub maker_fee_payer: Pubkey,
+    pub self_fee_recipient: Pubkey,
+    pub deployment: EscrowDeployment,
+    pub max_global_rent_lamports: u64,
+    pub max_per_requester_rent_lamports: u64,
+    pub outstanding_global_rent: u64,
+    pub outstanding_for_requester: u64,
+    pub verifier: Option<Arc<dyn Groth16ProofVerifier>>,
+    pub nullifier_checker: Option<NullifierSpentChecker>,
+    pub jito_tip_pubkey: Option<Pubkey>,
+    pub jito_tip_lamports: u64,
+}
+
+impl DetachedSponsorVerifier {
+    pub fn verify_request(
+        &self,
+        req: &SponsorRequest,
+        ctx: &SponsorChainContext,
+    ) -> Result<VerifiedSponsorBundle> {
+        let mut temp = SponsorController::new(
+            self.maker_fee_payer,
+            self.self_fee_recipient,
+            self.deployment,
+            self.max_global_rent_lamports,
+            self.max_per_requester_rent_lamports,
+            self.verifier.clone(),
+        );
+        temp.outstanding_global_rent = self.outstanding_global_rent;
+        if self.outstanding_for_requester > 0 {
+            temp.outstanding_per_requester
+                .insert(req.requester_id.clone(), self.outstanding_for_requester);
+        }
+        temp.nullifier_checker = self.nullifier_checker.clone();
+        temp.jito_tip_pubkey = self.jito_tip_pubkey;
+        temp.jito_tip_lamports = self.jito_tip_lamports;
+        temp.verify_request(req, ctx)
+    }
+}
+
+/// Signed atomic bundle payload `(tx1_create_swap, tx2_fund_swap, optional_tip_tx)`.
+pub type SignedAtomicBundle = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+/// Co-signs `create_swap_wire` and `fund_swap_wire` with `maker_fee_payer_sk`
+/// (`R2-M2-P1-02`) and builds + signs an internal Jito `tip_tx` to the pinned
+/// `jito_tip_pubkey` (NEVER signing arbitrary caller-supplied `tip_tx_wire`!).
+pub fn cosign_and_build_atomic_bundle(
+    maker_fee_payer_sk: &SigningKey,
+    req: &SponsorRequest,
+    jito_tip_pubkey: Option<Pubkey>,
+    jito_tip_lamports: u64,
+) -> Result<SignedAtomicBundle> {
+    let maker_pk = Pubkey(maker_fee_payer_sk.verifying_key().to_bytes());
+    let mut tx1 = Transaction::decode(&req.create_swap_wire).map_err(|e| {
+        MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            format!("decode create_swap_wire for cosign: {e}"),
+        )
+    })?;
+    let mut tx2 = Transaction::decode(&req.fund_swap_wire).map_err(|e| {
+        MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            format!("decode fund_swap_wire for cosign: {e}"),
+        )
+    })?;
+    tx1.sign(&[maker_fee_payer_sk])?;
+    tx2.sign(&[maker_fee_payer_sk])?;
+    let signed_tx1 = tx1.serialize();
+    let signed_tx2 = tx2.serialize();
+
+    // R2-M2-P1-02: Build and sign Jito tip_tx INTERNALLY to the pinned Jito tip pubkey!
+    // NEVER sign caller-supplied tip_tx_wire transfers!
+    let signed_tip = if let Some(tip_dest) = jito_tip_pubkey {
+        if jito_tip_lamports == 0 {
+            return Err(MakerError::http(
+                HttpErrorCode::SponsorUnavailable,
+                "jito_tip_lamports must be > 0 when jito_tip_pubkey is configured",
+            ));
+        }
+        let mut data = Vec::with_capacity(12);
+        data.extend_from_slice(&2u32.to_le_bytes()); // SystemProgram::Transfer
+        data.extend_from_slice(&jito_tip_lamports.to_le_bytes());
+        let ix = Instruction {
+            program_id: SYSTEM_PROGRAM,
+            accounts: vec![
+                AccountMeta::writable(maker_pk, true),
+                AccountMeta::writable(tip_dest, false),
+            ],
+            data,
+        };
+        let mut tip_tx = unsigned(
+            &[ix],
+            &TxParams {
+                fee_payer: maker_pk,
+                recent_blockhash: tx1.message.recent_blockhash,
+                cu_limit: 50_000,
+                unit_price: 0,
+                tables: Vec::new(),
+            },
+        )?;
+        tip_tx.sign(&[maker_fee_payer_sk])?;
+        Some(tip_tx.serialize())
+    } else {
+        // NEVER sign caller-supplied tip_tx_wire; reject any unsigned maker-signed tip_tx_wire!
+        if let Some(ref tip_wire) = req.tip_tx_wire {
+            let tx_tip = Transaction::decode(tip_wire).map_err(|e| {
+                MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    format!("malformed tip_tx_wire: {e}"),
+                )
+            })?;
+            if tx_tip.message.signers().contains(&maker_pk) {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "maker refuses to sign caller-supplied tip_tx_wire; configure jito_tip_pubkey",
+                ));
+            }
+        }
+        req.tip_tx_wire.clone()
+    };
+
+    Ok((signed_tx1, signed_tx2, signed_tip))
+}
+
 /// Tracks global & per-requester outstanding sponsored rent (persisted
 /// atomically on disk) and enforces ALL `NEW-3` wire-decoded + cryptographic
-/// Groth16 verification gates (`M2-P0-02`).
+/// Groth16 verification gates (`M2-P0-02`, `R2-M2-P1-02`).
 pub struct SponsorController {
     pub maker_fee_payer: Pubkey,
     pub self_fee_recipient: Pubkey,
@@ -315,6 +457,10 @@ pub struct SponsorController {
     leases: BTreeMap<String, SponsoredRentLease>,
     leases_path: Option<PathBuf>,
     verifier: Option<Arc<dyn Groth16ProofVerifier>>,
+    nullifier_checker: Option<NullifierSpentChecker>,
+    pub jito_tip_pubkey: Option<Pubkey>,
+    pub jito_tip_lamports: u64,
+    corrupt_recovery_notice: Option<(String, String)>,
 }
 
 impl core::fmt::Debug for SponsorController {
@@ -348,6 +494,10 @@ impl SponsorController {
             leases: BTreeMap::new(),
             leases_path: None,
             verifier,
+            nullifier_checker: None,
+            jito_tip_pubkey: None,
+            jito_tip_lamports: 10_000,
+            corrupt_recovery_notice: None,
         }
     }
 
@@ -355,8 +505,95 @@ impl SponsorController {
         self.verifier = Some(verifier);
     }
 
+    pub fn set_nullifier_checker(&mut self, checker: NullifierSpentChecker) {
+        self.nullifier_checker = Some(checker);
+    }
+
+    pub fn set_jito_tip_config(&mut self, tip_pubkey: Option<Pubkey>, tip_lamports: u64) {
+        self.jito_tip_pubkey = tip_pubkey;
+        self.jito_tip_lamports = tip_lamports;
+    }
+
+    pub fn take_corrupt_recovery_notice(&mut self) -> Option<(String, String)> {
+        self.corrupt_recovery_notice.take()
+    }
+
+    /// Produces a detached verification snapshot so Groth16 verification and
+    /// blocking HTTP bundle submission run completely OUTSIDE `MakerState`'s mutex
+    /// (`R2-M2-P1-02`, `R2-M2-P2-03`).
+    pub fn detached_verifier_for(&self, requester_id: &str) -> DetachedSponsorVerifier {
+        DetachedSponsorVerifier {
+            maker_fee_payer: self.maker_fee_payer,
+            self_fee_recipient: self.self_fee_recipient,
+            deployment: self.deployment,
+            max_global_rent_lamports: self.max_global_rent_lamports,
+            max_per_requester_rent_lamports: self.max_per_requester_rent_lamports,
+            outstanding_global_rent: self.outstanding_global_rent,
+            outstanding_for_requester: self
+                .outstanding_per_requester
+                .get(requester_id)
+                .copied()
+                .unwrap_or(0),
+            verifier: self.verifier.clone(),
+            nullifier_checker: self.nullifier_checker.clone(),
+            jito_tip_pubkey: self.jito_tip_pubkey,
+            jito_tip_lamports: self.jito_tip_lamports,
+        }
+    }
+
+    /// Atomically reserves a rent lease after cap re-check (prior to submitting
+    /// outside the mutex), returning an error if concurrent reservations hit caps.
+    pub fn reserve_lease(
+        &mut self,
+        swap_id_hex: String,
+        requester_id: String,
+        rent_lamports: u64,
+        now_utc: i64,
+    ) -> Result<()> {
+        self.prune_expired_leases(now_utc);
+        if self.leases.contains_key(&swap_id_hex) {
+            return Err(MakerError::http(
+                HttpErrorCode::Conflict,
+                "swap sponsorship already in progress or leased",
+            ));
+        }
+        if self.outstanding_global_rent.saturating_add(rent_lamports)
+            > self.max_global_rent_lamports
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::CapacityExhausted,
+                "global sponsored rent cap exceeded",
+            ));
+        }
+        let per_req = self
+            .outstanding_per_requester
+            .get(&requester_id)
+            .copied()
+            .unwrap_or(0);
+        if per_req.saturating_add(rent_lamports) > self.max_per_requester_rent_lamports {
+            return Err(MakerError::http(
+                HttpErrorCode::CapacityExhausted,
+                "per-requester sponsored rent cap exceeded",
+            ));
+        }
+        self.leases.insert(
+            swap_id_hex.clone(),
+            SponsoredRentLease {
+                swap_id_hex,
+                requester_id,
+                rent_lamports,
+                created_at_utc: now_utc,
+                expires_at_utc: now_utc.saturating_add(SPONSOR_LEASE_TTL_S),
+            },
+        );
+        self.recompute_outstanding();
+        self.persist_leases()?;
+        Ok(())
+    }
+
     /// Attaches an atomic on-disk lease persistence file (`<dir>/sponsor_leases.json`)
-    /// and restores any live leases across daemon restarts.
+    /// and restores any live leases across daemon restarts. Corrupt files are
+    /// moved aside (`*.corrupt.<ts>`) so boot recovery NEVER fails (`R2-M2-P2-06`).
     pub fn enable_persistence(&mut self, dir: &Path) -> Result<()> {
         let mut db = fs::DirBuilder::new();
         db.recursive(true).mode(0o700);
@@ -366,10 +603,29 @@ impl SponsorController {
         if path.exists() {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| MakerError::Io(format!("read {}: {e}", path.display())))?;
-            let loaded: BTreeMap<String, SponsoredRentLease> = serde_json::from_str(&raw)
-                .map_err(|e| MakerError::Io(format!("parse sponsor leases: {e}")))?;
-            self.leases = loaded;
-            self.recompute_outstanding();
+            match serde_json::from_str::<BTreeMap<String, SponsoredRentLease>>(&raw) {
+                Ok(loaded) => {
+                    self.leases = loaded;
+                    self.recompute_outstanding();
+                }
+                Err(e) => {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = path.with_extension(format!("json.corrupt.{ts}"));
+                    let _ = fs::rename(&path, &backup);
+                    eprintln!(
+                        "CRITICAL: corrupt sponsor leases {} moved to {}: {e}",
+                        path.display(),
+                        backup.display()
+                    );
+                    self.corrupt_recovery_notice =
+                        Some((backup.display().to_string(), e.to_string()));
+                    self.leases.clear();
+                    self.recompute_outstanding();
+                }
+            }
         }
         self.leases_path = Some(path);
         Ok(())
@@ -805,6 +1061,15 @@ impl SponsorController {
                     "tip_tx_wire must not use lookup tables",
                 ));
             }
+            if let Some(tip_dest) = self.jito_tip_pubkey
+                && tx_tip.message.signers().contains(&self.maker_fee_payer)
+                && !tx_tip.message.static_keys.contains(&tip_dest)
+            {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "maker refuses to sign arbitrary caller-supplied tip_tx_wire",
+                ));
+            }
             if tx_tip.message.static_keys.contains(&spl_memo_v2()) {
                 return Err(MakerError::http(
                     HttpErrorCode::InvalidRequest,
@@ -868,6 +1133,14 @@ impl SponsorController {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 "input nullifier already spent",
+            ));
+        }
+        if let Some(ref checker) = self.nullifier_checker
+            && (checker(&fund_args.nf_0)? || checker(&fund_args.nf_1)?)
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "input nullifier already spent on-chain",
             ));
         }
 

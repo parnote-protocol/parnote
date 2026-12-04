@@ -10,8 +10,8 @@ use std::{fs, path::PathBuf, process::ExitCode};
 use clap::{Parser, ValueEnum, error::ErrorKind};
 use parnote_cli::{
     hygiene::{
-        SecretSource, WalletDirLock, harden_process, reject_forbidden_cli_args,
-        reject_forbidden_env_vars, stdin_is_tty,
+        SecretSource, harden_process, reject_forbidden_cli_args, reject_forbidden_env_vars,
+        stdin_is_tty,
     },
     output::{CliError, CliExitCode, CliResult, FundMoveGuards, ok_json_envelope},
     recover::{
@@ -84,9 +84,14 @@ struct RecoverCli {
     #[arg(long)]
     target_daemon: String,
 
-    /// Optional user-supplied target-chain wallet-rpc URL (defaults to --target-daemon).
+    /// Optional user-supplied primary target-chain wallet-rpc URL.
     #[arg(long)]
     target_wallet_rpc: Option<String>,
+
+    /// Dedicated ephemeral zephyr-wallet-rpc URL strictly disjoint from --target-wallet-rpc
+    /// and --target-daemon (required when --execute-sweep or live recovery is invoked).
+    #[arg(long)]
+    ephemeral_wallet_rpc: Option<String>,
 
     /// Target-chain sweep destination address.
     #[arg(long)]
@@ -112,6 +117,19 @@ struct RecoverCli {
     #[arg(long)]
     execute_sweep: bool,
 
+    /// Drive live recovered-party sessions in a bounded wait/step loop while preserving
+    /// durable recovery WALs inside <wallet-dir>/recovery_wals/.
+    #[arg(long)]
+    follow: bool,
+
+    /// Maximum seconds --follow waits on SDK wait hints before exiting cleanly (0 = single step).
+    #[arg(long, default_value_t = 300)]
+    max_wait_secs: u64,
+
+    /// Timeout in seconds for finalized quorum polling on Solana settlement transactions.
+    #[arg(long, default_value_t = 45)]
+    confirm_timeout_secs: u64,
+
     /// Non-interactive confirmation flag when --execute-settle or --execute-sweep is set.
     #[arg(long)]
     yes: bool,
@@ -124,7 +142,7 @@ struct RecoverCli {
 }
 
 enum RecoverOutcome {
-    Output(Value, bool),
+    Output(Value, bool, bool),
     PrintedExitOk,
 }
 
@@ -137,7 +155,7 @@ fn main() -> ExitCode {
     let want_json = std::env::args_os().any(|a| a == "--json");
     match run() {
         Ok(RecoverOutcome::PrintedExitOk) => CliExitCode::Ok.to_exit_code(),
-        Ok(RecoverOutcome::Output(payload, json_mode)) => {
+        Ok(RecoverOutcome::Output(payload, json_mode, had_failures)) => {
             if json_mode {
                 println!(
                     "{}",
@@ -150,7 +168,11 @@ fn main() -> ExitCode {
                     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
                 );
             }
-            CliExitCode::Ok.to_exit_code()
+            if had_failures {
+                CliExitCode::RpcQuorumFailure.to_exit_code()
+            } else {
+                CliExitCode::Ok.to_exit_code()
+            }
         }
         Err(err) => {
             if want_json {
@@ -205,11 +227,6 @@ fn run() -> CliResult<RecoverOutcome> {
         Err(e) => return Err(CliError::usage("CLI_PARSE_ERROR", e.to_string())),
     };
 
-    let _lock = match &cli.wallet_dir {
-        Some(dir) => Some(WalletDirLock::acquire(dir)?),
-        None => None,
-    };
-
     let devnet_pins = cli
         .devnet_pins
         .as_ref()
@@ -228,11 +245,18 @@ fn run() -> CliResult<RecoverOutcome> {
         rpc_urls: cli.rpc_urls,
         target_daemon_url: cli.target_daemon,
         target_wallet_rpc_url: cli.target_wallet_rpc,
+        ephemeral_wallet_rpc_url: cli.ephemeral_wallet_rpc,
+        wallet_dir: cli.wallet_dir,
         target_destination: cli.target_destination,
         settle_destination: cli.settle_destination,
         gap_limit: cli.gap_limit,
         execute_settle: cli.execute_settle,
         execute_sweep: cli.execute_sweep,
+        follow: cli.follow,
+        max_wait_secs: cli.max_wait_secs,
+        follow_poll_ms: 2_000,
+        confirm_timeout_secs: cli.confirm_timeout_secs,
+        confirm_poll_ms: 500,
         allow_private_urls: cli.allow_private_urls,
         devnet_pins,
         guards: FundMoveGuards {
@@ -244,8 +268,10 @@ fn run() -> CliResult<RecoverOutcome> {
     };
 
     let report = run_seed_only_recovery(&cfg, &wallet_secret, None, None, stdin_is_tty())?;
+    let had_failures = report.failed_count > 0;
     Ok(RecoverOutcome::Output(
         recovery_report_json(&report),
         cli.json,
+        had_failures,
     ))
 }

@@ -3582,3 +3582,578 @@ fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announce
 
     server.stop();
 }
+
+#[test]
+fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed() {
+    reset_sigusr1_kill_switch();
+
+    // 1. MakerConfig validates disjoint ephemeral_wallet_rpc_urls paired 1:1 with wallet_rpc_urls!
+    let tmp = tempfile::tempdir().unwrap();
+    let esc_b58 = Pubkey([0x22; 32]).to_base58();
+    let mut cfg = MakerConfig::dev_default(
+        tmp.path().join("data"),
+        tmp.path().join("head"),
+        esc_b58.clone(),
+        50,
+    );
+    cfg.wallet_rpc_urls = vec!["http://127.0.0.1:18082".into()];
+    assert!(
+        cfg.validate().is_err(),
+        "missing ephemeral_wallet_rpc_urls must fail"
+    );
+    cfg.ephemeral_wallet_rpc_urls = vec!["http://127.0.0.1:18082".into()];
+    assert!(
+        cfg.validate().is_err(),
+        "overlapping ephemeral URL must fail"
+    );
+    cfg.ephemeral_wallet_rpc_urls = vec!["http://127.0.0.1:18083".into()];
+    assert!(cfg.validate().is_ok());
+
+    // 2. Multi-worker WalletRpcPool: build_split_lock and relay_lock MUST hit the EXACT same worker slot!
+    struct RecordingTwoPhaseWorker {
+        id: usize,
+        log: Arc<Mutex<Vec<(usize, String)>>>,
+    }
+    impl HostWalletCallback for RecordingTwoPhaseWorker {
+        fn get_chain_tip(&self) -> CommonResult<u64> {
+            Ok(500_000)
+        }
+        fn is_chain_paused(&self) -> CommonResult<bool> {
+            Ok(false)
+        }
+        fn get_receive_address(&self) -> CommonResult<String> {
+            Ok("ZEPHYRdest".into())
+        }
+        fn estimate_fee(&self, _: u64) -> CommonResult<u64> {
+            Ok(1_000)
+        }
+        fn send_to_split_address(
+            &self,
+            _: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<CommonLockReceipt> {
+            Ok(CommonLockReceipt {
+                tx_hash: "s".into(),
+                fee: 1,
+            })
+        }
+        fn check_lock_output(&self, _: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+            Ok(CommonLockVerdict::NotFound)
+        }
+        fn sweep_split_output(&self, _: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+            Ok(CommonSweepReceipt {
+                tx_hashes: vec![],
+                amount: 0,
+                fee: 0,
+                remaining_balance: Some(0),
+            })
+        }
+    }
+    impl HostWalletTwoPhaseCallback for RecordingTwoPhaseWorker {
+        fn build_split_lock(
+            &self,
+            split: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<Option<CommonBuiltLock>> {
+            let tx_hash = format!("tx-from-worker-{}-{}", self.id, split.address);
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.id, format!("build:{tx_hash}")));
+            Ok(Some(CommonBuiltLock {
+                tx_hash,
+                fee: 500,
+                tx_metadata: b"aa".to_vec(),
+            }))
+        }
+        fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.id, format!("relay:{}", built.tx_hash)));
+            Ok(CommonLockReceipt {
+                tx_hash: built.tx_hash.clone(),
+                fee: built.fee,
+            })
+        }
+        fn own_outgoing_to_split(&self, _: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+            Ok(CommonOwnOutgoing::NotFound)
+        }
+        fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> CommonResult<Option<String>> {
+            Ok(None)
+        }
+        fn incoming_amounts_for_split(
+            &self,
+            _: CommonSplitAddress,
+            _: String,
+            _: u64,
+        ) -> CommonResult<Vec<u64>> {
+            Ok(vec![])
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<Arc<WalletWorker>> = (0..3)
+        .map(|id| {
+            let w = Arc::new(RecordingTwoPhaseWorker {
+                id,
+                log: Arc::clone(&log),
+            });
+            Arc::new(WalletWorker {
+                id,
+                wallet: w.clone(),
+                two_phase: Some(w),
+                healthy: AtomicBool::new(true),
+            })
+        })
+        .collect();
+    let pool = WalletRpcPool::try_new(workers, Duration::from_secs(2)).unwrap();
+
+    for i in 0..6u32 {
+        let split_addr = format!("ZEPHYRsplit{i}");
+        let split = CommonSplitAddress {
+            address: split_addr.clone(),
+            spend_hex: "11".repeat(32),
+            view_hex: "22".repeat(32),
+            prefix: 18,
+        };
+        let built = pool.build_split_lock(split, 10_000).unwrap().unwrap();
+        let build_worker = pool.pinned_worker_id(&split_addr).unwrap();
+        assert_eq!(
+            pool.pinned_worker_id_for_tx(&built.tx_hash),
+            Some(build_worker)
+        );
+        let _ = pool.get_chain_tip().unwrap();
+        let _ = pool.get_chain_tip().unwrap();
+        let rec = pool.relay_lock(built.clone()).unwrap();
+        assert_eq!(rec.tx_hash, built.tx_hash);
+
+        let entries = log.lock().unwrap();
+        let build_entry = entries
+            .iter()
+            .find(|(_, m)| m == &format!("build:{}", built.tx_hash))
+            .unwrap();
+        let relay_entry = entries
+            .iter()
+            .find(|(_, m)| m == &format!("relay:{}", built.tx_hash))
+            .unwrap();
+        assert_eq!(
+            build_entry.0, relay_entry.0,
+            "relay_lock MUST execute on the EXACT worker slot that built the tx"
+        );
+        drop(entries);
+
+        pool.unpin_split(&split_addr);
+        assert!(pool.pinned_worker_id(&split_addr).is_none());
+        assert!(pool.pinned_worker_id_for_tx(&built.tx_hash).is_none());
+    }
+
+    // 3. Real ZPH balance fail-closed: fresh daemon rejects SolToZph quotes until update_zph_inventory!
+    let env = setup_env(50, true);
+    let fresh_tmp = tempfile::tempdir().unwrap();
+    let fresh_cfg = MakerConfig::dev_default(
+        fresh_tmp.path().join("d"),
+        fresh_tmp.path().join("h"),
+        env.esc_id.to_base58(),
+        50,
+    );
+    let fresh_daemon = MakerDaemon::new(
+        fresh_cfg,
+        &env.maker_root,
+        Arc::clone(&env.maker_client),
+        "ZEPHYRdest".into(),
+        address(&env.maker_root.solana_main_account()).to_base58(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    fresh_daemon
+        .update_reference_feed(5_000_000_000, START_TS)
+        .unwrap();
+    fresh_daemon.update_sol_inventory(50 * LAMPORTS_PER_SOL);
+    let err = fresh_daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        )
+        .unwrap_err();
+    assert_eq!(err.http_status_and_code().1, "CAPACITY_EXHAUSTED");
+    fresh_daemon.update_zph_inventory(10_000_000_000_000_000);
+    assert!(
+        fresh_daemon
+            .handle_quote(
+                "sol_to_zph",
+                "zephyr:ZPH",
+                Some(LAMPORTS_PER_SOL),
+                None,
+                START_TS
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
+    reset_sigusr1_kill_switch();
+    let env = setup_env(50, true);
+    let pinned_jito_tip_pk = Pubkey([0x7A; 32]);
+    let maker_payer = address(&env.maker_root.solana_main_account());
+    let maker_fee_rec = maker_payer;
+    let pool_prog = Pubkey([0x11; 32]);
+    let root_history = Pubkey([0x12; 32]);
+    let pool_accounts = PoolAccounts::new(pool_prog, root_history);
+
+    let (body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("create_swap"),
+        true,
+        0,
+    );
+    let init = env
+        .daemon
+        .handle_swap_init(&body, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let addrs = terms.addresses(&env.esc_id);
+    let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
+    let vault_req = terms.payout_amount + df + terms.claim_stipend;
+
+    let pk = Groth16::<Bn254>::generate_random_parameters_with_reduction(
+        SevenPublicTestCircuit {
+            publics: [Fr::from(0u64); 7],
+        },
+        &mut OsRng,
+    )
+    .unwrap();
+    let verifier = Arc::new(ArkGroth16Verifier::from_verifying_key(&pk.vk));
+    env.daemon.set_sponsor_verifier(verifier);
+    env.daemon
+        .set_sponsor_jito_tip_config(Some(pinned_jito_tip_pk), 12_345);
+
+    let ctx = SponsorChainContext {
+        pool_program_id: pool_prog,
+        root_history,
+        frozen_alt_key: None,
+        state_rent_lamports: 3_674_880,
+        rent_min_0_lamports: 890_880,
+        gas_and_tip_lamports: 20_000,
+        known_roots: vec![[0x01; 32]],
+        spent_nullifiers: vec![],
+    };
+    let ctx_c = ctx.clone();
+    env.daemon
+        .set_sponsor_context_provider(Arc::new(move || Ok(ctx_c.clone())));
+
+    struct CapturingSubmitter {
+        captured: Arc<Mutex<Option<parnote_maker::sponsor::SignedAtomicBundle>>>,
+    }
+    impl parnote_maker::sponsor::AtomicBundleSubmitter for CapturingSubmitter {
+        fn submit_atomic(
+            &self,
+            tx1: &[u8],
+            tx2: &[u8],
+            tip: Option<&[u8]>,
+        ) -> parnote_maker::error::Result<parnote_maker::sponsor::SponsorSubmission> {
+            *self.captured.lock().unwrap() =
+                Some((tx1.to_vec(), tx2.to_vec(), tip.map(|t| t.to_vec())));
+            Ok(parnote_maker::sponsor::SponsorSubmission {
+                mode: parnote_maker::sponsor::AtomicSubmissionMode::JitoBundle {
+                    tip_lamports: 12_345,
+                },
+                bundle_or_tx_id: "captured-bundle-1".into(),
+                rent_advanced_lamports: 3_674_880,
+            })
+        }
+    }
+    let captured = Arc::new(Mutex::new(None));
+    env.daemon
+        .set_sponsor_submitter(Arc::new(CapturingSubmitter {
+            captured: Arc::clone(&captured),
+        }));
+
+    let min_fee =
+        ctx.state_rent_lamports + 2 * ctx.rent_min_0_lamports + ctx.gas_and_tip_lamports + 50_000;
+    let dep = EscrowDeployment::new(env.esc_id, 50, maker_fee_rec).unwrap();
+    let args = TransactArgs {
+        proof: [0u8; 128],
+        root: [0x01; 32],
+        nf_0: [0x02; 32],
+        nf_1: [0x03; 32],
+        cm_0: [0x04; 32],
+        cm_1: [0x05; 32],
+        public_in: 0,
+        public_out: vault_req,
+        fee: min_fee,
+        root_index: 0,
+        flags: FLAG_BIND_FEE_RECIPIENT | FLAG_HAS_ADAPTER_DATA_HASH,
+        ct_0: [0u8; 89],
+        ct_1: [0u8; 89],
+        adapter_data_hash: Some(addrs.terms_hash),
+    };
+    let (tx1, tx2, _caller_tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        args,
+        false,
+        false,
+    );
+
+    let mk = env.maker_root.maker_key().verifying_key().to_bytes();
+    let solve_sponsor_body = |swap_id: &str, sess_tok: &str, tip_hex: Option<String>| -> Value {
+        let q = env
+            .daemon
+            .handle_quote(
+                "sol_to_zph",
+                "zephyr:ZPH",
+                Some(LAMPORTS_PER_SOL),
+                None,
+                START_TS,
+            )
+            .unwrap();
+        let mut b = json!({
+            "swap_id_hex": swap_id,
+            "session_token": sess_tok,
+            "create_swap_wire_hex": hex::encode(&tx1),
+            "fund_swap_wire_hex": hex::encode(&tx2),
+            "pow": { "nonce_hex": q.pow_challenge.nonce_hex }
+        });
+        if let Some(th) = tip_hex {
+            b["tip_tx_wire_hex"] = json!(th);
+        }
+        let rh: [u8; 32] = Sha256::digest(to_jcs_string(&b).unwrap().as_bytes()).into();
+        let nonce: [u8; 16] = hex::decode(&q.pow_challenge.nonce_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        b["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+            &mk,
+            &nonce,
+            &rh,
+            q.pow_challenge.pow_bits
+        )));
+        b
+    };
+
+    // 1. Unknown swap_id_hex -> REJECTED!
+    let bad_swap = solve_sponsor_body(&"ff".repeat(32), &init.session_token, None);
+    assert!(
+        env.daemon
+            .handle_sponsor_http(&bad_swap, START_TS, None)
+            .is_err()
+    );
+
+    // 2. session_token from another swap -> REJECTED!
+    let (body2, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("create_swap"),
+        true,
+        1,
+    );
+    let init2 = env
+        .daemon
+        .handle_swap_init(&body2, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    let bad_tok = solve_sponsor_body(&init.swap_id_hex, &init2.session_token, None);
+    assert!(
+        env.daemon
+            .handle_sponsor_http(&bad_tok, START_TS, None)
+            .is_err()
+    );
+
+    // 3. swap_id_hex belongs to init2 while tx1 belongs to init -> decoded swap_id mismatch REJECTED!
+    let mismatched_decoded = solve_sponsor_body(&init2.swap_id_hex, &init2.session_token, None);
+    assert!(
+        env.daemon
+            .handle_sponsor_http(&mismatched_decoded, START_TS, None)
+            .is_err()
+    );
+
+    // 4. Malicious caller-supplied tip_tx_wire transferring from maker_fee_payer to attacker -> REJECTED!
+    let mut attacker_tip_data = Vec::with_capacity(12);
+    attacker_tip_data.extend_from_slice(&2u32.to_le_bytes());
+    attacker_tip_data.extend_from_slice(&10_000u64.to_le_bytes());
+    let attacker_tip_ix = Instruction {
+        program_id: parnote_sdk_core::solana::pubkey::well_known::SYSTEM_PROGRAM,
+        accounts: vec![
+            AccountMeta::writable(maker_payer, true),
+            AccountMeta::writable(Pubkey([0xEE; 32]), false),
+        ],
+        data: attacker_tip_data,
+    };
+    let bad_tip_tx = Transaction::unsigned(
+        Message::compile_v0(&maker_payer, &[attacker_tip_ix], &[], [0x44; 32]).unwrap(),
+    )
+    .serialize();
+    let bad_tip_body = solve_sponsor_body(
+        &init.swap_id_hex,
+        &init.session_token,
+        Some(hex::encode(&bad_tip_tx)),
+    );
+    assert!(
+        env.daemon
+            .handle_sponsor_http(&bad_tip_body, START_TS, None)
+            .is_err()
+    );
+
+    // 5. Valid POST /swap/sponsor -> co-signs tx1 & tx2 + builds signed internal tip_tx to pinned_jito_tip_pk!
+    let good_body = solve_sponsor_body(&init.swap_id_hex, &init.session_token, None);
+    let sub = env
+        .daemon
+        .handle_sponsor_http(&good_body, START_TS, None)
+        .unwrap();
+    assert_eq!(sub.bundle_or_tx_id, "captured-bundle-1");
+
+    let (sub_tx1, sub_tx2, sub_tip_opt) = captured.lock().unwrap().take().unwrap();
+    let d1 = Transaction::decode(&sub_tx1).unwrap();
+    let d2 = Transaction::decode(&sub_tx2).unwrap();
+    let d_tip =
+        Transaction::decode(&sub_tip_opt.expect("internal Jito tip_tx must be built")).unwrap();
+    assert!(
+        parnote_sdk_core::solana::message::verify_strict(
+            &maker_payer,
+            &d1.message.serialize(),
+            &d1.signatures[0]
+        ),
+        "submitted create_swap tx1 MUST carry valid maker_fee_payer Ed25519 signature"
+    );
+    assert!(
+        parnote_sdk_core::solana::message::verify_strict(
+            &maker_payer,
+            &d2.message.serialize(),
+            &d2.signatures[0]
+        ),
+        "submitted fund_swap tx2 MUST carry valid maker_fee_payer Ed25519 signature"
+    );
+    assert!(
+        parnote_sdk_core::solana::message::verify_strict(
+            &maker_payer,
+            &d_tip.message.serialize(),
+            &d_tip.signatures[0]
+        ),
+        "submitted Jito tip_tx MUST carry valid maker_fee_payer Ed25519 signature"
+    );
+    assert!(
+        d_tip.message.static_keys.contains(&pinned_jito_tip_pk),
+        "Jito tip_tx MUST pay ONLY the pinned Jito tip pubkey"
+    );
+}
+
+#[test]
+fn r2_m2_p2_robustness_cached_tip_cosign_restart_auto_pause_admin_resume_and_corrupt_housekeeping()
+{
+    reset_sigusr1_kill_switch();
+
+    // 1. R2-M2-P2-01: CachedApiClockTip rejects swap intake (503 PAUSED) when uninitialized/stale!
+    let env = setup_env(50, true);
+    let cached = Arc::new(parnote_maker::http_api::CachedApiClockTip::new(60));
+    assert!(cached.target_tip_checked().is_none());
+    let mut http_srv =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), cached.clone()).unwrap();
+    let (init_body, _) =
+        build_solved_init_body(&env, "sol_to_zph", LAMPORTS_PER_SOL, None, true, 0);
+    let stale_res = ureq::post(&format!("{}/swap/init", http_srv.base_url())).send_json(init_body);
+    match stale_res {
+        Err(ureq::Error::Status(503, resp)) => {
+            let v: Value = resp.into_json().unwrap();
+            assert_eq!(v["error"]["code"], json!("PAUSED"));
+        }
+        other => panic!("expected 503 PAUSED when cached tip missing, got {other:?}"),
+    }
+    http_srv.stop();
+
+    // 2. R2-M2-P2-04: Pinned active session_token survives 4,096+ PowGate flood evictions!
+    let mut pg = parnote_maker::pow::PowGate::new([0xAA; 32], 0, 90);
+    pg.register_active_session_token("active-swap-token-1", START_TS);
+    pg.global_per_min_cap = 10_000;
+    for i in 0..4_200u32 {
+        let ch = pg.issue_challenge(START_TS + 10, &mut OsRng);
+        let nonce: [u8; 16] = hex::decode(&ch.nonce_hex).unwrap().try_into().unwrap();
+        let sol = solve_pow(&[0xAA; 32], &nonce, &[i as u8; 32], 0);
+        let _ = pg.verify_and_consume(
+            &parnote_maker::pow::PowSolution {
+                nonce_hex: ch.nonce_hex,
+                solution_hex: hex::encode(sol),
+            },
+            &[i as u8; 32],
+            START_TS + 10,
+            None,
+        );
+    }
+    pg.prune(START_TS + 7_200);
+    assert!(
+        pg.check_session_token("active-swap-token-1", START_TS + 7_200)
+            .is_ok(),
+        "pinned active swap session_token MUST survive 4,096-entry flood eviction"
+    );
+
+    // 3. R2-M2-P2-05: POST /admin/resume over 0600 admin UDS clears operator kill switch!
+    let admin_sock = env._tmp.path().join("r2_admin.sock");
+    let clock_dyn: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut admin_srv =
+        MakerAdminServer::start(&admin_sock, Arc::clone(&env.daemon), clock_dyn).unwrap();
+    env.daemon.engage_kill_switch("test operator pause");
+    assert!(env.daemon.is_paused());
+    let mut uds = std::os::unix::net::UnixStream::connect(&admin_sock).unwrap();
+    uds.write_all(b"POST /admin/resume HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let mut resp_str = String::new();
+    uds.read_to_string(&mut resp_str).unwrap();
+    assert!(
+        resp_str.contains("200 OK"),
+        "admin resume failed: {resp_str}"
+    );
+    assert!(
+        !env.daemon.is_paused(),
+        "POST /admin/resume MUST clear kill switch"
+    );
+    admin_srv.stop();
+
+    // 4. R2-M2-P2-06: Corrupt retention_schedule.json & sponsor_leases.json quarantined aside without blocking boot!
+    let ctmp = tempfile::tempdir().unwrap();
+    let data_dir = ctmp.path().join("data");
+    let head_dir = ctmp.path().join("head");
+    std::fs::create_dir_all(data_dir.join("retention")).unwrap();
+    std::fs::create_dir_all(data_dir.join("sponsor")).unwrap();
+    std::fs::write(
+        data_dir.join("retention/retention_schedule.json"),
+        "{corrupt",
+    )
+    .unwrap();
+    std::fs::write(data_dir.join("sponsor/sponsor_leases.json"), "[corrupt").unwrap();
+
+    let ccfg = MakerConfig::dev_default(data_dir.clone(), head_dir, env.esc_id.to_base58(), 50);
+    let cdaemon = MakerDaemon::new(
+        ccfg,
+        &env.maker_root,
+        Arc::clone(&env.maker_client),
+        "ZEPHYRdest".into(),
+        address(&env.maker_root.solana_main_account()).to_base58(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("corrupt housekeeping files MUST NOT block MakerDaemon boot");
+    let alerts = cdaemon.alerts();
+    let corrupt_alerts = alerts
+        .iter()
+        .filter(|a| matches!(a, OperatorAlert::HousekeepingCorrupt { .. }))
+        .count();
+    assert_eq!(
+        corrupt_alerts, 2,
+        "both corrupt housekeeping files must alert CRITICAL"
+    );
+    assert!(!data_dir.join("retention/retention_schedule.json").exists());
+    assert!(!data_dir.join("sponsor/sponsor_leases.json").exists());
+}

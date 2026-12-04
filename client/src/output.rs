@@ -194,29 +194,32 @@ impl FundMoveGuards {
                     "user declined interactive confirmation (must type exact 'yes')",
                 ));
             }
-            return Ok(());
+        } else {
+            if self.max_amount.is_none() {
+                return Err(CliError::usage(
+                    "MISSING_SAFETY_GUARD",
+                    "--yes on fund-moving commands requires --max-amount <LAMPORTS>",
+                ));
+            }
+            if self.expected_escrow_program.is_none() {
+                return Err(CliError::usage(
+                    "MISSING_SAFETY_GUARD",
+                    "--yes on fund-moving commands requires --expected-escrow-program <BASE58>",
+                ));
+            }
+            if self.expected_deployer_fee_bps.is_none() {
+                return Err(CliError::usage(
+                    "MISSING_SAFETY_GUARD",
+                    "--yes on fund-moving commands requires --expected-deployer-fee-bps <U16>",
+                ));
+            }
         }
 
-        let max_amount = self.max_amount.ok_or_else(|| {
-            CliError::usage(
-                "MISSING_SAFETY_GUARD",
-                "--yes on fund-moving commands requires --max-amount <LAMPORTS>",
-            )
-        })?;
-        let expected_prog = self.expected_escrow_program.as_deref().ok_or_else(|| {
-            CliError::usage(
-                "MISSING_SAFETY_GUARD",
-                "--yes on fund-moving commands requires --expected-escrow-program <BASE58>",
-            )
-        })?;
-        let expected_bps = self.expected_deployer_fee_bps.ok_or_else(|| {
-            CliError::usage(
-                "MISSING_SAFETY_GUARD",
-                "--yes on fund-moving commands requires --expected-deployer-fee-bps <U16>",
-            )
-        })?;
-
-        if actual.amount_lamports > max_amount {
+        // R2-M2-P2-02: ALWAYS enforce any provided safety veto flags in
+        // BOTH interactive TTY ("yes") and non-interactive (--yes) modes.
+        if let Some(max_amount) = self.max_amount
+            && actual.amount_lamports > max_amount
+        {
             return Err(CliError::safety_veto(
                 "MAX_AMOUNT_EXCEEDED",
                 format!(
@@ -225,7 +228,9 @@ impl FundMoveGuards {
                 ),
             ));
         }
-        if actual.escrow_program != expected_prog {
+        if let Some(expected_prog) = self.expected_escrow_program.as_deref()
+            && actual.escrow_program != expected_prog
+        {
             return Err(CliError::safety_veto(
                 "ESCROW_PROGRAM_MISMATCH",
                 format!(
@@ -234,7 +239,9 @@ impl FundMoveGuards {
                 ),
             ));
         }
-        if actual.deployer_fee_bps != expected_bps {
+        if let Some(expected_bps) = self.expected_deployer_fee_bps
+            && actual.deployer_fee_bps != expected_bps
+        {
             return Err(CliError::safety_veto(
                 "DEPLOYER_FEE_BPS_MISMATCH",
                 format!(

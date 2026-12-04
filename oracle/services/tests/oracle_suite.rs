@@ -1411,6 +1411,7 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
         window_start_slot: 200_000,
         finalized_slot: 210_000,
         timestamp: now,
+        sign_now_utc: Some(now),
         ttl_s: 240,
         min_payout_lamports: 500_000_000,
         adapters_file: &adapters_file,
@@ -1948,4 +1949,181 @@ fn or_04_stale_informational_and_sol_drift_state_machine() {
     assert_eq!(zph["sol_drift_since_last_swap"], json!(true));
     assert_eq!(zph["sources"][0]["status"], json!("INFORMATIONAL"));
     assert_eq!(zph["sources"][0]["weight_applied_bps"], json!(0));
+}
+
+#[test]
+fn r2_m3_p1_01_and_p2_tls_pyth_prev_replay_and_key_rotation() {
+    let now = 1_800_000_000i64;
+
+    // 1. R2-M3-P2-01: combine_sol_usd clears pyth_price_e8 when stale or mismatched!
+    let mut mismatch_pyth = sol_usd_3_feeds(15_000_000_000, now, 209_995);
+    mismatch_pyth.pyth_price_e8 = Some(99_000_000_000); // contradicts feed sample!
+    let (_p, st_mis, obj_mis) = combine_sol_usd(&mismatch_pyth, now, 210_000);
+    assert_eq!(st_mis, "DEGRADED");
+    assert!(obj_mis["pyth_price_e8"].is_null());
+    assert!(obj_mis["pyth_slot"].is_null());
+
+    let mut stale_pyth = sol_usd_3_feeds(15_000_000_000, now, 209_995);
+    stale_pyth.pyth_slot = Some(100_000); // stale slot
+    let (_p2, st_stale, obj_stale) = combine_sol_usd(&stale_pyth, now, 210_000);
+    assert_eq!(st_stale, "DEGRADED");
+    assert!(obj_stale["pyth_price_e8"].is_null());
+    assert!(obj_stale["pyth_slot"].is_null());
+
+    // 2. N-O2: Rotating delegated key_id on same (env, genesis) continues sequence 1 -> 2!
+    let dir = temp_dir("key_rotation");
+    let state_path = dir.join("signer.state.json");
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let del_sk_1 = SigningKey::from_bytes(&[0x33; 32]);
+    let del_sk_2 = SigningKey::from_bytes(&[0x44; 32]);
+    let cert1 = issue_delegation_certificate(
+        &dev_root,
+        &bs58::encode(del_sk_1.verifying_key().to_bytes()).into_string(),
+        OracleEnv::Dev,
+        GENESIS,
+        "key-rot-1",
+        now - 3600,
+        now + 86_400,
+    )
+    .unwrap();
+    let cert2 = issue_delegation_certificate(
+        &dev_root,
+        &bs58::encode(del_sk_2.verifying_key().to_bytes()).into_string(),
+        OracleEnv::Dev,
+        GENESIS,
+        "key-rot-2",
+        now - 3600,
+        now + 86_400,
+    )
+    .unwrap();
+
+    let mut signer1 = IsolatedOracleSigner::open_persistent(
+        del_sk_1,
+        cert1,
+        OracleEnv::Dev,
+        GENESIS.into(),
+        state_path.clone(),
+        true,
+    )
+    .unwrap();
+    let p1 = json!({
+        "domain": "parnote-oracle-v1",
+        "version": 1,
+        "env": "dev",
+        "cluster_genesis_hash": GENESIS,
+        "sequence": 1,
+        "prev_snapshot_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "timestamp": now,
+        "expires_at": now + 240,
+        "window_start_slot": 200_000,
+        "finalized_slot": 210_000,
+        "finalized_blockhash": "11111111111111111111111111111111",
+        "claims_root_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "registry_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "assets": []
+    });
+    let (sha1, _) = signer1.sign_snapshot_at(&p1, now).unwrap();
+
+    // Rotate to del_sk_2 ("key-rot-2") using same state file -> MUST continue at sequence 2!
+    let mut signer2 = IsolatedOracleSigner::open_persistent(
+        del_sk_2,
+        cert2,
+        OracleEnv::Dev,
+        GENESIS.into(),
+        state_path,
+        false,
+    )
+    .unwrap();
+    assert_eq!(signer2.next_sequence(), 2);
+    assert_eq!(signer2.prev_snapshot_sha256(), sha1);
+    assert!(
+        signer2.sign_snapshot_at(&p1, now).is_err(),
+        "rotated key MUST NOT reset to sequence 1"
+    );
+    let mut p2 = p1.clone();
+    p2["sequence"] = json!(2);
+    p2["prev_snapshot_sha256"] = json!(sha1);
+    assert!(signer2.sign_snapshot_at(&p2, now).is_ok());
+
+    // 3. R2-M3-P1-01: oracle-collector rejects plaintext http:// RPC on --env prod!
+    let out = Command::new(env!("CARGO_BIN_EXE_oracle-collector"))
+        .args([
+            "--env",
+            "prod",
+            "--adapters-file",
+            "/tmp/a.json",
+            "--monitor-state",
+            "/tmp/m.json",
+            "--delegated-key-file",
+            "/tmp/k.hex",
+            "--delegation-cert-file",
+            "/tmp/c.json",
+            "--signer-state",
+            "/tmp/s.json",
+            "--out-dir",
+            "/tmp/out",
+            "--rpc",
+            "http://rpc1.example.com",
+            "--rpc",
+            "https://rpc2.example.org",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "oracle-collector MUST reject plaintext http:// RPC when --env prod"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("https://"),
+        "error message should mention https://"
+    );
+
+    // 4. N-O1: ReplayContext::from_prev_snapshot extracts previously quarantined adapters!
+    let elf = b"escrow-v3-elf";
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "quar-adapter".into(),
+            program_id: ESC_50.into(),
+            deployer_fee_bps: 50,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf)),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Established,
+        }],
+    };
+    let reg_sha = adapters_file.registry_sha256().unwrap();
+    let prev_snap = parnote_oracle_verify::snapshot::VerifiedSnapshot {
+        env: OracleEnv::Dev,
+        sequence: 1,
+        delegated_pubkey_b58: "11111111111111111111111111111111".into(),
+        timestamp: now,
+        expires_at: now + 240,
+        window_start_slot: 200_000,
+        finalized_slot: 210_000,
+        finalized_blockhash: "11111111111111111111111111111111".into(),
+        claims_root_sha256: GENESIS_PREV_SNAPSHOT_SHA256.into(),
+        registry_sha256: reg_sha,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256.into(),
+        payload_jcs: "{}".into(),
+        payload_sha256_hex: GENESIS_PREV_SNAPSHOT_SHA256.into(),
+        payload: json!({
+            "assets": [{
+                "asset": "ZPH",
+                "sources": [{
+                    "program_id": ESC_50,
+                    "status": "QUARANTINED",
+                    "quarantine_since_slot": 200_371
+                }]
+            }]
+        }),
+    };
+    let ctx = ReplayContext::from_prev_snapshot(&prev_snap, &adapters_file);
+    assert_eq!(
+        ctx.previously_quarantined_adapters.get(ESC_50),
+        Some(&200_371)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -58,6 +58,11 @@ pub enum MakerError {
         swap_id_hex: String,
         reason: String,
     },
+    /// Unrecoverable runtime WAL/fsync error requiring process exit for supervisor restart (`R2-M2-P2-02`).
+    FatalFsync {
+        swap_id_hex: String,
+        reason: String,
+    },
     Http {
         code: HttpErrorCode,
         message: String,
@@ -91,7 +96,9 @@ impl MakerError {
                 retry_after_s,
                 ..
             } => (code.status(), code.code_str(), *retry_after_s),
-            MakerError::LeaseHeld(_) | MakerError::WalRollback { .. } => (503, "PAUSED", None),
+            MakerError::LeaseHeld(_)
+            | MakerError::WalRollback { .. }
+            | MakerError::FatalFsync { .. } => (503, "PAUSED", None),
             _ => (500, "INTERNAL", None),
         }
     }
@@ -113,9 +120,9 @@ impl MakerError {
                 HttpErrorCode::CapacityExhausted => "maker capacity temporarily exhausted",
                 HttpErrorCode::Internal => "internal server error",
             },
-            MakerError::LeaseHeld(_) | MakerError::WalRollback { .. } => {
-                "maker temporarily paused for new swaps"
-            }
+            MakerError::LeaseHeld(_)
+            | MakerError::WalRollback { .. }
+            | MakerError::FatalFsync { .. } => "maker temporarily paused for new swaps",
             _ => "internal server error",
         }
     }
@@ -132,6 +139,12 @@ impl fmt::Display for MakerError {
                 reason,
             } => {
                 write!(f, "CRITICAL wal_rollback ({swap_id_hex}): {reason}")
+            }
+            MakerError::FatalFsync {
+                swap_id_hex,
+                reason,
+            } => {
+                write!(f, "CRITICAL fatal_fsync ({swap_id_hex}): {reason}")
             }
             MakerError::Http { code, message, .. } => write!(f, "{}: {message}", code.code_str()),
             MakerError::Sdk(m) => write!(f, "sdk: {m}"),
@@ -185,5 +198,18 @@ pub enum OperatorAlert {
     WalletWorkerHung {
         worker_id: usize,
         method: String,
+    },
+    HousekeepingCorrupt {
+        file: String,
+        backup: String,
+        reason: String,
+    },
+    RecoveryRetryQueued {
+        swap_id_hex: String,
+        attempts: u32,
+        reason: String,
+    },
+    AutoPauseEngaged {
+        reason: String,
     },
 }

@@ -26,7 +26,45 @@ use parnote_oracle_verify::{
     jcs::parse_integer_json,
     replay::StandardSolanaRpc,
     snapshot::{DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, OracleEnv},
+    solana_tx::host_key,
 };
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct CollectorSolUsdInputFile {
+    #[serde(default)]
+    feeds: Vec<SolUsdSample>,
+    pyth_slot: Option<u64>,
+    pyth_price_e8: Option<u64>,
+    sol_usd_at_last_swap_e8: Option<u64>,
+    max_feed_age_s: Option<i64>,
+    #[serde(default)]
+    trade_time_sol_usd_by_slot: BTreeMap<u64, u64>,
+    #[serde(default)]
+    avg_7d_daily_volume_lamports: BTreeMap<String, u64>,
+}
+
+fn validate_rpc_url(url: &str, env: OracleEnv) -> Result<(), String> {
+    let trimmed = url.trim();
+    match env {
+        OracleEnv::Prod => {
+            if !trimmed.starts_with("https://") {
+                return Err(format!(
+                    "prod --rpc URL '{trimmed}' must use https:// (plaintext http:// forbidden)"
+                ));
+            }
+        }
+        OracleEnv::Dev => {
+            if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+                return Err(format!(
+                    "invalid --rpc URL '{trimmed}' (expected https:// or http://)"
+                ));
+            }
+        }
+    }
+    let _ = host_key(trimmed)?;
+    Ok(())
+}
 
 fn print_usage() {
     eprintln!(
@@ -241,6 +279,12 @@ fn main() -> ExitCode {
         eprintln!("error: at least 2 distinct-host --rpc URLs are required");
         return ExitCode::from(2);
     }
+    for url in &rpc_urls {
+        if let Err(e) = validate_rpc_url(url, env) {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    }
 
     let genesis = override_genesis.unwrap_or_else(|| match env {
         OracleEnv::Dev => DEVNET_GENESIS_HASH.to_string(),
@@ -332,6 +376,7 @@ fn main() -> ExitCode {
         OracleEnv::Dev => "devnet".to_string(),
         OracleEnv::Prod => "mainnet-beta".to_string(),
     };
+    let mut avg_7d: BTreeMap<String, u64> = BTreeMap::new();
     let sol_usd = if let Some(path) = sol_usd_file {
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
@@ -340,25 +385,45 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let samples: Vec<SolUsdSample> = match serde_json::from_str(&raw) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error parsing sol-usd samples: {e}");
-                return ExitCode::from(1);
+        if let Ok(structured) = serde_json::from_str::<CollectorSolUsdInputFile>(&raw) {
+            avg_7d = structured.avg_7d_daily_volume_lamports;
+            let pyth_price_e8 = structured.pyth_price_e8.or_else(|| {
+                structured
+                    .feeds
+                    .iter()
+                    .find(|s| s.source.eq_ignore_ascii_case("pyth"))
+                    .map(|s| s.price_e8)
+            });
+            SolUsdInput {
+                feeds: structured.feeds,
+                pyth_cluster,
+                pyth_price_e8,
+                pyth_slot: structured.pyth_slot.or(Some(finalized_slot)),
+                sol_usd_at_last_swap_e8: structured.sol_usd_at_last_swap_e8,
+                max_feed_age_s: structured.max_feed_age_s.unwrap_or(60),
+                trade_time_sol_usd_by_slot: structured.trade_time_sol_usd_by_slot,
             }
-        };
-        let pyth_price_e8 = samples
-            .iter()
-            .find(|s| s.source == "pyth")
-            .map(|s| s.price_e8);
-        SolUsdInput {
-            feeds: samples,
-            pyth_cluster,
-            pyth_price_e8,
-            pyth_slot: Some(finalized_slot),
-            sol_usd_at_last_swap_e8: None,
-            max_feed_age_s: 60,
-            trade_time_sol_usd_by_slot: BTreeMap::new(),
+        } else {
+            let samples: Vec<SolUsdSample> = match serde_json::from_str(&raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error parsing sol-usd samples: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let pyth_price_e8 = samples
+                .iter()
+                .find(|s| s.source.eq_ignore_ascii_case("pyth"))
+                .map(|s| s.price_e8);
+            SolUsdInput {
+                feeds: samples,
+                pyth_cluster,
+                pyth_price_e8,
+                pyth_slot: Some(finalized_slot),
+                sol_usd_at_last_swap_e8: None,
+                max_feed_age_s: 60,
+                trade_time_sol_usd_by_slot: BTreeMap::new(),
+            }
         }
     } else {
         SolUsdInput {
@@ -373,7 +438,6 @@ fn main() -> ExitCode {
     };
 
     let tracked_assets: Vec<String> = enabled_assets.iter().cloned().collect();
-    let avg_7d: BTreeMap<String, u64> = BTreeMap::new();
     let rpc_refs: Vec<&dyn StandardSolanaRpc> = rpc_clients
         .iter()
         .map(|c| c as &dyn StandardSolanaRpc)
@@ -385,6 +449,7 @@ fn main() -> ExitCode {
         window_start_slot,
         finalized_slot,
         timestamp: now_utc,
+        sign_now_utc: None,
         ttl_s,
         min_payout_lamports,
         adapters_file: &adapters,
