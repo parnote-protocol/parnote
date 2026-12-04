@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "parnote-oracle-verify"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+description = "Zero-unsafe, wasm32-compatible verifier library and replay CLI for parnote-oracle-v1 snapshots"
+publish = false
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:ureq"]
+
+[[bin]]
+name = "oracle-verify"
+path = "src/bin/oracle_verify.rs"
+required-features = ["cli"]
+
+[dependencies]
+bs58 = "0.5"
+clap = { version = "4.6", features = ["derive"], optional = true }
+ed25519-dalek = { version = "2.2", default-features = false }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"], optional = true }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["rand_core"] }
+
+[profile.test]
+opt-level = 2
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
