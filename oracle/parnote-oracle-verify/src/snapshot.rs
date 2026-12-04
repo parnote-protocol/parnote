@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Strict detached Ed25519 verification and two-tier root -> delegated key chain
-//! validation for `parnote-oracle-v1` snapshots (`ORACLE_AND_MEMO.md` Section 9).
+//! validation for `parnote-oracle-v1` snapshots (`ORACLE_AND_MEMO.md` Section 9, `O-08`).
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,21 @@ pub const SNAPSHOT_SIGN_PREFIX: &[u8] = b"parnote-oracle-v1\x00";
 pub const SNAPSHOT_VERSION: u64 = 1;
 pub const MIN_SNAPSHOT_TTL_S: i64 = 180;
 pub const MAX_SNAPSHOT_TTL_S: i64 = 300;
+/// Maximum permitted future timestamp skew relative to verifier wall clock (`O-08`).
+pub const MAX_FUTURE_TIMESTAMP_SKEW_S: i64 = 60;
 pub const GENESIS_PREV_SNAPSHOT_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Pinned devnet offline root pubkey compiled into `parnote-oracle-verify` (`O-08`).
+/// Tests may override explicitly via `--override-root`.
+pub const DEV_ROOT_PUBKEY: &str = "5oNDL3swdJJF1g9DzJiZ4ynHXgszjAEpUkxVYejchzrY";
+/// Unpinned Phase-5 mainnet offline root pubkey placeholder (fails closed until
+/// Phase 5 deployment pins the real offline mainnet root key, `O-08`).
+pub const PROD_ROOT_PUBKEY: &str = "UNPINNED_PHASE5_PROD_ROOT_PUBKEY";
+/// Standard Solana devnet cluster genesis hash.
+pub const DEVNET_GENESIS_HASH: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+/// Standard Solana mainnet-beta cluster genesis hash.
+pub const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 /// Distinct oracle environments with separate pinned offline root keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +47,13 @@ impl OracleEnv {
             OracleEnv::Prod => "prod",
         }
     }
+
+    pub fn pinned_genesis_hash(self) -> &'static str {
+        match self {
+            OracleEnv::Dev => DEVNET_GENESIS_HASH,
+            OracleEnv::Prod => MAINNET_GENESIS_HASH,
+        }
+    }
 }
 
 /// Pinned verifier policy: separate `dev` and `prod` offline root keys and
@@ -47,6 +67,16 @@ pub struct VerificationPolicy {
 }
 
 impl VerificationPolicy {
+    /// Constructs a policy from compiled-in pinned root keys and cluster genesis hashes.
+    pub fn pinned(env: OracleEnv) -> Self {
+        Self {
+            env,
+            dev_root_pubkey_b58: DEV_ROOT_PUBKEY.to_string(),
+            prod_root_pubkey_b58: PROD_ROOT_PUBKEY.to_string(),
+            expected_cluster_genesis_hash: env.pinned_genesis_hash().to_string(),
+        }
+    }
+
     pub fn expected_root_pubkey(&self) -> &str {
         match self.env {
             OracleEnv::Dev => &self.dev_root_pubkey_b58,
@@ -71,6 +101,7 @@ pub struct VerifiedSnapshot {
     pub expires_at: i64,
     pub window_start_slot: u64,
     pub finalized_slot: u64,
+    pub finalized_blockhash: String,
     pub claims_root_sha256: String,
     pub registry_sha256: String,
     pub prev_snapshot_sha256: String,
@@ -127,9 +158,11 @@ pub fn snapshot_preimage(snapshot_payload: &Value) -> Result<(String, Vec<u8>), 
     Ok((jcs, msg))
 }
 
-/// Parses raw JSON snapshot text (rejecting any float literals) and verifies
-/// the full two-tier root -> delegated key chain, cluster genesis hash, TTL
-/// (`180..=300 s`), expiry, monotonic `sequence`, and `prev_snapshot_sha256`.
+/// Parses raw JSON snapshot text (rejecting any float literals, unsafe ints,
+/// and duplicate keys) and verifies the full two-tier root -> delegated key
+/// chain, cluster genesis hash, TTL (`180..=300 s`), future-timestamp bound
+/// (`<= now_utc + 60`), expiry, contiguous monotonic `sequence`, and
+/// `prev_snapshot_sha256` (`O-08`).
 pub fn verify_snapshot_raw(
     raw_json: &str,
     policy: &VerificationPolicy,
@@ -138,6 +171,31 @@ pub fn verify_snapshot_raw(
 ) -> Result<VerifiedSnapshot, String> {
     let doc = parse_integer_json(raw_json)?;
     verify_snapshot_value(&doc, policy, prev, now_utc)
+}
+
+/// Verifies a contiguous sequence of snapshots in order starting from optional
+/// anchor `prev`, verifying cryptographic `prev_snapshot_sha256` linkage across
+/// every intermediate step (`O-08`).
+pub fn verify_snapshot_chain(
+    raw_snapshots: &[&str],
+    policy: &VerificationPolicy,
+    initial_prev: Option<&PrevSnapshotState>,
+    now_utc: i64,
+) -> Result<Vec<VerifiedSnapshot>, String> {
+    if raw_snapshots.is_empty() {
+        return Err("snapshot chain cannot be empty".into());
+    }
+    let mut verified = Vec::with_capacity(raw_snapshots.len());
+    let mut cur_prev = initial_prev.cloned();
+    for raw in raw_snapshots {
+        let v = verify_snapshot_raw(raw, policy, cur_prev.as_ref(), now_utc)?;
+        cur_prev = Some(PrevSnapshotState {
+            sequence: v.sequence,
+            payload_sha256_hex: v.payload_sha256_hex.clone(),
+        });
+        verified.push(v);
+    }
+    Ok(verified)
 }
 
 /// Verifies a parsed snapshot [`Value`].
@@ -238,10 +296,19 @@ pub fn verify_snapshot_value(
     }
     let timestamp = req_i64(pay_obj, "timestamp")?;
     let expires_at = req_i64(pay_obj, "expires_at")?;
-    let ttl = expires_at.saturating_sub(timestamp);
+    let ttl = expires_at
+        .checked_sub(timestamp)
+        .ok_or_else(|| "snapshot expires_at - timestamp overflow".to_string())?;
     if !(MIN_SNAPSHOT_TTL_S..=MAX_SNAPSHOT_TTL_S).contains(&ttl) {
         return Err(format!(
             "snapshot TTL {ttl}s outside required {MIN_SNAPSHOT_TTL_S}..={MAX_SNAPSHOT_TTL_S}s"
+        ));
+    }
+    // O-08: Bound future timestamps to now_utc + 60s.
+    if timestamp > now_utc.saturating_add(MAX_FUTURE_TIMESTAMP_SKEW_S) {
+        return Err(format!(
+            "snapshot timestamp {timestamp} exceeds future skew bound now_utc + {MAX_FUTURE_TIMESTAMP_SKEW_S} ({})",
+            now_utc.saturating_add(MAX_FUTURE_TIMESTAMP_SKEW_S)
         ));
     }
     if timestamp < del_not_before || timestamp > del_expires_at {
@@ -269,27 +336,43 @@ pub fn verify_snapshot_value(
     if window_start_slot > finalized_slot {
         return Err("window_start_slot > finalized_slot".into());
     }
+    let finalized_blockhash = req_str(pay_obj, "finalized_blockhash")?;
+    if finalized_blockhash.is_empty() {
+        return Err("finalized_blockhash must be non-empty".into());
+    }
 
-    // 3. Monotonic sequence & prev_snapshot_sha256 hash-chain verification
-    match prev {
-        None => {
-            if sequence == 1 && prev_snapshot_sha256 != GENESIS_PREV_SNAPSHOT_SHA256 {
-                return Err("sequence == 1 must carry all-zero prev_snapshot_sha256".into());
-            }
+    // 3. O-08: Strict genesis prev_snapshot_sha256 & contiguous chain verification!
+    if sequence == 1 {
+        if prev_snapshot_sha256 != GENESIS_PREV_SNAPSHOT_SHA256 {
+            return Err("sequence == 1 must carry all-zero prev_snapshot_sha256".into());
         }
-        Some(p) => {
-            if sequence <= p.sequence {
-                return Err(format!(
-                    "snapshot sequence rollback: {sequence} <= {}",
-                    p.sequence
-                ));
-            }
-            if sequence == p.sequence + 1 && prev_snapshot_sha256 != p.payload_sha256_hex {
-                return Err(format!(
-                    "broken prev_snapshot_sha256 hash chain: got '{prev_snapshot_sha256}', expected '{}'",
-                    p.payload_sha256_hex
-                ));
-            }
+    } else if prev_snapshot_sha256 == GENESIS_PREV_SNAPSHOT_SHA256 {
+        return Err(format!(
+            "sequence {sequence} != 1 must NOT carry all-zero prev_snapshot_sha256"
+        ));
+    }
+
+    if let Some(p) = prev {
+        if sequence <= p.sequence {
+            return Err(format!(
+                "snapshot sequence rollback: {sequence} <= {}",
+                p.sequence
+            ));
+        }
+        let expected_next = p
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| "previous sequence overflow".to_string())?;
+        if sequence != expected_next {
+            return Err(format!(
+                "non-contiguous snapshot sequence gap: got {sequence}, expected {expected_next} (provide intermediate snapshots to verify chain)"
+            ));
+        }
+        if prev_snapshot_sha256 != p.payload_sha256_hex {
+            return Err(format!(
+                "broken prev_snapshot_sha256 hash chain: got '{prev_snapshot_sha256}', expected '{}'",
+                p.payload_sha256_hex
+            ));
         }
     }
 
@@ -305,6 +388,7 @@ pub fn verify_snapshot_value(
         expires_at,
         window_start_slot,
         finalized_slot,
+        finalized_blockhash: finalized_blockhash.to_string(),
         claims_root_sha256: claims_root_sha256.to_string(),
         registry_sha256: registry_sha256.to_string(),
         prev_snapshot_sha256: prev_snapshot_sha256.to_string(),

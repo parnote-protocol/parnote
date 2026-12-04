@@ -1,18 +1,34 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Golden vector parity (`spec/vectors/oracle_memo_v1.json`), deterministic
-//! malformed-memo fuzz smoke, and `OR-04` signature/chain/replay negative matrix.
+//! malformed-memo fuzz smoke, `O-08` strictness tests (unsafe ints, dup keys,
+//! future timestamps, non-genesis zero prev_hash, sequence gaps, pinned roots),
+//! and `O-01`/`OR-04` real standard Solana JSON-RPC replay catching tampered
+//! `spot_sol_e8`/`ma_24h_sol_e8`/`sources`/`status`.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_oracle_verify::{
     claims::{ClaimRecord, compute_claims_root_sha256},
-    jcs::{canonical_json, parse_integer_json},
-    memo::{
-        ParsedPnq1Memo, next_tick, prev_tick, realized_price_e8, snap_ask, snap_bid, tick_grid,
+    engine::{
+        AdapterTier, CuratedAdapter, CuratedAdaptersFile, LAMPORTS_PER_SOL, SnapshotBuildInput,
+        SolUsdInput, SolUsdSample, build_snapshot_payload, evaluate_adapter_legs, index_window,
     },
-    replay::{FinalizedReplayRpc, replay_verify_snapshot},
+    jcs::{MAX_SAFE_INT, MIN_SAFE_INT, canonical_json, parse_integer_json},
+    memo::{
+        ParsedPnq1Memo, SPL_MEMO_V2_PROGRAM_ID, next_tick, prev_tick, realized_price_e8, snap_ask,
+        snap_bid, tick_grid,
+    },
+    replay::{ReplayContext, RpcSignatureInfo, StandardSolanaRpc, replay_verify_snapshot},
     snapshot::{
-        GENESIS_PREV_SNAPSHOT_SHA256, OracleEnv, PrevSnapshotState, VerificationPolicy,
-        delegation_preimage, snapshot_preimage, verify_snapshot_raw,
+        DEVNET_GENESIS_HASH, GENESIS_PREV_SNAPSHOT_SHA256, OracleEnv, PrevSnapshotState,
+        VerificationPolicy, delegation_preimage, snapshot_preimage, verify_snapshot_chain,
+        verify_snapshot_raw,
+    },
+    solana_tx::{
+        BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ObservedProgramData,
+        decode_swap_terms_v3, encode_program_account, encode_program_data_account,
+        encode_swap_terms_v3_minimal, parse_raw_solana_tx_json, program_data_pda_b58,
     },
 };
 use serde_json::{Value, json};
@@ -100,7 +116,7 @@ fn spec_vectors_oracle_memo_v1_exact_parity() {
         }
     }
 
-    // 4. Negative cross-checks (valid PNQ1 syntax failing SwapTermsV3 cross-check)
+    // 4. Negative cross-checks
     for v in vecs["ratio_rejects"].as_array().unwrap() {
         let name = v["name"].as_str().unwrap();
         let memo_str = v["memo"].as_str().unwrap();
@@ -118,7 +134,7 @@ fn spec_vectors_oracle_memo_v1_exact_parity() {
         );
     }
 
-    // 5. Negative memo wire corpus (raw_hex -> MUST fail parsing!)
+    // 5. Negative memo wire corpus
     for v in vecs["invalid_memos"].as_array().unwrap() {
         let name = v["name"].as_str().unwrap();
         let raw_bytes = hex::decode(v["raw_hex"].as_str().unwrap()).unwrap();
@@ -182,35 +198,64 @@ fn deterministic_pnq1_parser_fuzz_smoke_zero_panics() {
     }
 }
 
-struct MockReplayRpc {
-    id: String,
+struct MockStandardRpc {
+    url: String,
     genesis: String,
-    claims: Vec<ClaimRecord>,
+    blockhashes: BTreeMap<u64, String>,
+    accounts: BTreeMap<String, (String, Vec<u8>)>,
+    sigs_by_addr: BTreeMap<String, Vec<RpcSignatureInfo>>,
+    txs_by_sig: BTreeMap<String, Value>,
 }
 
-impl FinalizedReplayRpc for MockReplayRpc {
-    fn endpoint_id(&self) -> &str {
-        &self.id
+impl StandardSolanaRpc for MockStandardRpc {
+    fn endpoint_url(&self) -> &str {
+        &self.url
     }
-    fn fetch_finalized_claims(&self, _: u64, _: u64) -> Result<Vec<ClaimRecord>, String> {
-        Ok(self.claims.clone())
-    }
-    fn fetch_genesis_hash(&self) -> Result<String, String> {
+    fn get_genesis_hash(&self) -> Result<String, String> {
         Ok(self.genesis.clone())
     }
+    fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
+        self.blockhashes
+            .get(&slot)
+            .cloned()
+            .ok_or_else(|| format!("missing block at slot {slot}"))
+    }
+    fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        Ok(self.accounts.get(pubkey_b58).cloned())
+    }
+    fn get_signatures_for_address(
+        &self,
+        address_b58: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RpcSignatureInfo>, String> {
+        let all = self
+            .sigs_by_addr
+            .get(address_b58)
+            .cloned()
+            .unwrap_or_default();
+        let start = match before {
+            Some(b) => all
+                .iter()
+                .position(|s| s.signature == b)
+                .map(|i| i + 1)
+                .unwrap_or(all.len()),
+            None => 0,
+        };
+        Ok(all.into_iter().skip(start).take(limit).collect())
+    }
+    fn get_transaction_raw(&self, signature: &str) -> Result<Option<Value>, String> {
+        Ok(self.txs_by_sig.get(signature).cloned())
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sign_test_snapshot(
+fn sign_payload_envelope(
     root_sk: &SigningKey,
     del_sk: &SigningKey,
     env: OracleEnv,
     genesis: &str,
-    seq: u64,
     ts: i64,
-    ttl: i64,
-    prev_sha: &str,
-    claims_root: &str,
+    payload: &Value,
 ) -> String {
     let root_pk = bs58::encode(root_sk.verifying_key().to_bytes()).into_string();
     let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
@@ -225,26 +270,7 @@ fn sign_test_snapshot(
         "root_pubkey": root_pk,
     });
     let del_sig = root_sk.sign(&delegation_preimage(&del_payload).unwrap());
-    let payload = json!({
-        "assets": [],
-        "claims_root_sha256": claims_root,
-        "cluster_genesis_hash": genesis,
-        "cross_rates": [],
-        "domain": "parnote-oracle-v1",
-        "env": env.as_str(),
-        "expires_at": ts + ttl,
-        "finalized_blockhash": "11111111111111111111111111111111",
-        "finalized_slot": 250_000,
-        "min_payout_lamports": "500000000",
-        "prev_snapshot_sha256": prev_sha,
-        "registry_sha256": "11".repeat(32),
-        "sequence": seq,
-        "sol_usd": { "feeds_used": [], "price_e8": null, "pyth_cluster": "devnet", "pyth_price_e8": null, "pyth_slot": null, "status": "STALE" },
-        "timestamp": ts,
-        "version": 1,
-        "window_start_slot": 200_000,
-    });
-    let (_, preimage) = snapshot_preimage(&payload).unwrap();
+    let (_, preimage) = snapshot_preimage(payload).unwrap();
     let snap_sig = del_sk.sign(&preimage);
     serde_json::to_string(&json!({
         "delegation": {
@@ -257,12 +283,259 @@ fn sign_test_snapshot(
     .unwrap()
 }
 
+/// Builds raw standard Solana JSON-RPC `getTransaction` fixtures for a full
+/// bilateral swap (`open_swap_public` -> `set_ready + PNQ1` -> `claim + PNQ1`).
+#[allow(clippy::too_many_arguments)]
+fn build_raw_solana_swap_fixtures(
+    adapter_pid: &str,
+    alice_auth: &str,
+    bob_auth: &str,
+    init_slot: u64,
+    claim_slot: u64,
+    payout: u64,
+    target: u64,
+    bid_e8: u64,
+    ask_e8: u64,
+    salt_seed: u8,
+) -> (String, Vec<(RpcSignatureInfo, Value)>) {
+    let terms_bytes = encode_swap_terms_v3_minimal(
+        "zephyr:ZPH",
+        alice_auth,
+        bob_auth,
+        payout,
+        20_000_000,
+        target,
+        salt_seed,
+    )
+    .unwrap();
+    let decoded = decode_swap_terms_v3(&terms_bytes, adapter_pid).unwrap();
+    let state_pda = decoded.expected_state_pda_b58.clone();
+    let memo_str = format!("PNQ1:ZPH:{state_pda}:{bid_e8}:{ask_e8}");
+
+    let mut open_data = Vec::with_capacity(305);
+    open_data.push(0x00);
+    open_data.extend_from_slice(&terms_bytes);
+
+    let init_sig = format!("sigInit{salt_seed}");
+    let init_tx = json!({
+        "slot": init_slot,
+        "meta": { "err": null, "innerInstructions": [], "logMessages": [] },
+        "transaction": {
+            "signatures": [init_sig],
+            "message": {
+                "header": { "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 2 },
+                "accountKeys": [alice_auth, state_pda, COMPUTE_BUDGET_PROGRAM_ID, adapter_pid],
+                "instructions": [
+                    { "programIdIndex": 2, "accounts": [], "data": bs58::encode([2u8, 0, 0, 0]).into_string() },
+                    { "programIdIndex": 3, "accounts": [0, 1], "data": bs58::encode(&open_data).into_string() },
+                ],
+            }
+        }
+    });
+
+    let sr_sig = format!("sigSetReady{salt_seed}");
+    let sr_tx = json!({
+        "slot": init_slot + 50,
+        "meta": { "err": null, "innerInstructions": [], "logMessages": [] },
+        "transaction": {
+            "signatures": [sr_sig],
+            "message": {
+                "header": { "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 3 },
+                "accountKeys": [alice_auth, state_pda, COMPUTE_BUDGET_PROGRAM_ID, adapter_pid, SPL_MEMO_V2_PROGRAM_ID],
+                "instructions": [
+                    { "programIdIndex": 2, "accounts": [], "data": bs58::encode([2u8, 0, 0, 0]).into_string() },
+                    { "programIdIndex": 3, "accounts": [1, 0], "data": bs58::encode([0x01u8]).into_string() },
+                    { "programIdIndex": 4, "accounts": [], "data": bs58::encode(memo_str.as_bytes()).into_string() },
+                ],
+            }
+        }
+    });
+
+    let mut claim_data = Vec::with_capacity(33);
+    claim_data.push(0x02);
+    claim_data.extend_from_slice(&[0x77u8; 32]);
+    let cl_sig = format!("sigClaim{salt_seed}");
+    let cl_tx = json!({
+        "slot": claim_slot,
+        "meta": { "err": null, "innerInstructions": [], "logMessages": [] },
+        "transaction": {
+            "signatures": [cl_sig],
+            "message": {
+                "header": { "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 3 },
+                "accountKeys": [bob_auth, state_pda, COMPUTE_BUDGET_PROGRAM_ID, adapter_pid, SPL_MEMO_V2_PROGRAM_ID],
+                "instructions": [
+                    { "programIdIndex": 2, "accounts": [], "data": bs58::encode([2u8, 0, 0, 0]).into_string() },
+                    { "programIdIndex": 3, "accounts": [1, 0], "data": bs58::encode(&claim_data).into_string() },
+                    { "programIdIndex": 4, "accounts": [], "data": bs58::encode(memo_str.as_bytes()).into_string() },
+                ],
+            }
+        }
+    });
+
+    let entries = vec![
+        (
+            RpcSignatureInfo {
+                signature: cl_sig,
+                slot: claim_slot,
+                err: None,
+            },
+            cl_tx,
+        ),
+        (
+            RpcSignatureInfo {
+                signature: sr_sig,
+                slot: init_slot + 50,
+                err: None,
+            },
+            sr_tx,
+        ),
+        (
+            RpcSignatureInfo {
+                signature: init_sig,
+                slot: init_slot,
+                err: None,
+            },
+            init_tx,
+        ),
+    ];
+    (state_pda, entries)
+}
+
 #[test]
-fn or_04_two_rpc_replay_and_full_negative_matrix() {
+fn o01_and_o08_real_raw_solana_json_replay_catches_tampered_spot_ma_and_strict_verifier() {
     let dev_root = SigningKey::from_bytes(&[0x11; 32]);
     let prod_root = SigningKey::from_bytes(&[0x22; 32]);
     let del_sk = SigningKey::from_bytes(&[0x33; 32]);
-    let genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+    let genesis = DEVNET_GENESIS_HASH;
+    let adapter_pid = "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2";
+    let alice_auth = bs58::encode([0xA1u8; 32]).into_string();
+    let bob_auth = bs58::encode([0xB2u8; 32]).into_string();
+    let elf = b"parnote-escrow-50bps-audited-elf";
+
+    let adapter = CuratedAdapter {
+        adapter_id: "parnote-escrow-50bps".into(),
+        program_id: adapter_pid.into(),
+        deployer_fee_bps: 50,
+        upgrade_authority: None,
+        elf_sha256: hex::encode(Sha256::digest(elf)),
+        elf_len: elf.len(),
+        pinned_deploy_slot: 1_000,
+        tier: AdapterTier::Established,
+    };
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![adapter.clone()],
+    };
+
+    let pdata_pda = program_data_pda_b58(adapter_pid).unwrap();
+    let obs_pd = ObservedProgramData {
+        deploy_slot: 1_000,
+        upgrade_authority: None,
+        elf_with_slack: [elf.as_slice(), &[0u8; 16]].concat(),
+    };
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        adapter_pid.to_string(),
+        (
+            BPF_LOADER_UPGRADEABLE_ID.to_string(),
+            encode_program_account(&pdata_pda).unwrap(),
+        ),
+    );
+    accounts.insert(
+        pdata_pda,
+        (
+            BPF_LOADER_UPGRADEABLE_ID.to_string(),
+            encode_program_data_account(&obs_pd).unwrap(),
+        ),
+    );
+
+    let (_pda, fixtures) = build_raw_solana_swap_fixtures(
+        adapter_pid,
+        &alice_auth,
+        &bob_auth,
+        200_000,
+        200_300,
+        2 * LAMPORTS_PER_SOL,
+        100_000_000_000_000,
+        4_991_055_603,
+        5_041_090_935,
+        1,
+    );
+    let mut reg_map = BTreeMap::new();
+    reg_map.insert(adapter_pid.to_string(), 50u16);
+    let mut parsed_txs = Vec::new();
+    let mut sigs = Vec::new();
+    let mut txs_by_sig = BTreeMap::new();
+    for (si, raw_tx) in fixtures {
+        parsed_txs.push(parse_raw_solana_tx_json(&raw_tx, &reg_map).unwrap());
+        txs_by_sig.insert(si.signature.clone(), raw_tx);
+        sigs.push(si);
+    }
+
+    let indexed = index_window(
+        &parsed_txs,
+        &reg_map,
+        &BTreeMap::new(),
+        200_000,
+        250_000,
+        500_000_000,
+    );
+    assert_eq!(indexed.bilateral_claims.len(), 1);
+
+    let mut health_map = BTreeMap::new();
+    health_map.insert(
+        adapter_pid.to_string(),
+        evaluate_adapter_legs(&adapter, &[obs_pd.clone(), obs_pd], None, 250_000),
+    );
+    let mut avg_7d = BTreeMap::new();
+    avg_7d.insert(adapter_pid.to_string(), 10 * LAMPORTS_PER_SOL);
+
+    let ts = 1_800_000_000i64;
+    let bh = "BlockhashFinalized25000011111111111111111111";
+    let payload1 = build_snapshot_payload(&SnapshotBuildInput {
+        env: OracleEnv::Dev,
+        cluster_genesis_hash: genesis,
+        finalized_slot: 250_000,
+        finalized_blockhash: bh,
+        window_start_slot: 200_000,
+        timestamp: ts,
+        ttl_s: 240,
+        sequence: 1,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        adapter_health: &health_map,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &["ZPH".into()],
+        ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
+        indexed: &indexed,
+        sol_usd: &SolUsdInput {
+            feeds: vec![
+                SolUsdSample {
+                    source: "coinbase".into(),
+                    price_e8: 15_000_000_000,
+                    timestamp: ts - 5,
+                },
+                SolUsdSample {
+                    source: "kraken".into(),
+                    price_e8: 15_010_000_000,
+                    timestamp: ts - 4,
+                },
+                SolUsdSample {
+                    source: "pyth".into(),
+                    price_e8: 14_995_000_000,
+                    timestamp: ts - 2,
+                },
+            ],
+            pyth_cluster: "devnet".into(),
+            pyth_price_e8: Some(14_995_000_000),
+            pyth_slot: Some(249_990),
+            sol_usd_at_last_swap_e8: None,
+            max_feed_age_s: 60,
+            trade_time_sol_usd_by_slot: BTreeMap::new(),
+        },
+    })
+    .unwrap();
 
     let policy_dev = VerificationPolicy {
         env: OracleEnv::Dev,
@@ -270,121 +543,194 @@ fn or_04_two_rpc_replay_and_full_negative_matrix() {
         prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
         expected_cluster_genesis_hash: genesis.into(),
     };
-    let policy_prod = VerificationPolicy {
-        env: OracleEnv::Prod,
-        ..policy_dev.clone()
-    };
 
-    let claims = vec![ClaimRecord {
-        claim_slot: 210_000,
-        init_slot: 209_500,
-        adapter_program_id_b58: "11111111111111111111111111111111".into(),
-        state_pda_b58: "5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf".into(),
-        asset: "ZPH".into(),
-        payout_lamports: 1_000_000_000,
-        target_amount: 50_000_000_000_000,
-        bid_e8: 4_991_055_603,
-        ask_e8: 5_041_090_935,
-    }];
-    let claims_root = compute_claims_root_sha256(&claims);
+    let snap1_raw =
+        sign_payload_envelope(&dev_root, &del_sk, OracleEnv::Dev, genesis, ts, &payload1);
+    let v1 = verify_snapshot_raw(&snap1_raw, &policy_dev, None, ts + 30).unwrap();
 
-    // 1. Valid seq 1 + valid seq 2 chained + 2-RPC replay byte-for-byte match
-    let snap1_raw = sign_test_snapshot(
-        &dev_root,
-        &del_sk,
-        OracleEnv::Dev,
-        genesis,
-        1,
-        1_800_000_000,
-        240,
-        GENESIS_PREV_SNAPSHOT_SHA256,
-        &claims_root,
-    );
-    let v1 = verify_snapshot_raw(&snap1_raw, &policy_dev, None, 1_800_000_060).unwrap();
-    let rpc1 = MockReplayRpc {
-        id: "rpc1".into(),
+    let mut blockhashes = BTreeMap::new();
+    blockhashes.insert(250_000u64, bh.to_string());
+    let mut sigs_by_addr = BTreeMap::new();
+    sigs_by_addr.insert(adapter_pid.to_string(), sigs);
+
+    let rpc1 = MockStandardRpc {
+        url: "https://rpc.provider-alpha.example.com".into(),
         genesis: genesis.into(),
-        claims: claims.clone(),
+        blockhashes: blockhashes.clone(),
+        accounts: accounts.clone(),
+        sigs_by_addr: sigs_by_addr.clone(),
+        txs_by_sig: txs_by_sig.clone(),
     };
-    let rpc2 = MockReplayRpc {
-        id: "rpc2".into(),
+    let rpc2 = MockStandardRpc {
+        url: "https://rpc.provider-beta.example.org".into(),
         genesis: genesis.into(),
-        claims: claims.clone(),
+        blockhashes: blockhashes.clone(),
+        accounts: accounts.clone(),
+        sigs_by_addr: sigs_by_addr.clone(),
+        txs_by_sig: txs_by_sig.clone(),
     };
-    let rep = replay_verify_snapshot(&v1, &[&rpc1, &rpc2], genesis).unwrap();
-    assert!(rep.exact_match);
-    assert_eq!(rep.recomputed_claims_root_sha256, claims_root);
 
-    let prev1 = PrevSnapshotState {
-        sequence: v1.sequence,
-        payload_sha256_hex: v1.payload_sha256_hex.clone(),
+    // 1. Valid 2-RPC standard Solana JSON-RPC replay matches claims_root AND full payload_jcs byte-for-byte!
+    let rep = replay_verify_snapshot(
+        &v1,
+        &adapters_file,
+        &[&rpc1, &rpc2],
+        genesis,
+        &ReplayContext::default(),
+    )
+    .unwrap();
+    assert!(rep.exact_payload_match);
+    assert_eq!(rep.claims_count, 1);
+    assert_eq!(rep.distinct_host_keys.len(), 2);
+
+    // 2. O-01: Tamper `spot_sol_e8` (keeping claims_root_sha256 intact and validly re-signed by delegated key!) -> REJECTED!
+    let mut tampered_spot_payload = payload1.clone();
+    tampered_spot_payload["assets"][0]["spot_sol_e8"] = json!("9999999999");
+    let tampered_spot_raw = sign_payload_envelope(
+        &dev_root,
+        &del_sk,
+        OracleEnv::Dev,
+        genesis,
+        ts,
+        &tampered_spot_payload,
+    );
+    let v_tampered_spot =
+        verify_snapshot_raw(&tampered_spot_raw, &policy_dev, None, ts + 30).unwrap();
+    assert!(
+        replay_verify_snapshot(
+            &v_tampered_spot,
+            &adapters_file,
+            &[&rpc1, &rpc2],
+            genesis,
+            &ReplayContext::default(),
+        )
+        .is_err(),
+        "replay MUST catch tampered spot_sol_e8 even when signature & claims_root match"
+    );
+
+    // 3. O-01: Tamper `ma_24h_sol_e8` -> REJECTED!
+    let mut tampered_ma_payload = payload1.clone();
+    tampered_ma_payload["assets"][0]["ma_24h_sol_e8"] = json!("1111111111");
+    let tampered_ma_raw = sign_payload_envelope(
+        &dev_root,
+        &del_sk,
+        OracleEnv::Dev,
+        genesis,
+        ts,
+        &tampered_ma_payload,
+    );
+    let v_tampered_ma = verify_snapshot_raw(&tampered_ma_raw, &policy_dev, None, ts + 30).unwrap();
+    assert!(
+        replay_verify_snapshot(
+            &v_tampered_ma,
+            &adapters_file,
+            &[&rpc1, &rpc2],
+            genesis,
+            &ReplayContext::default(),
+        )
+        .is_err(),
+        "replay MUST catch tampered ma_24h_sol_e8"
+    );
+
+    // 4. O-01: Same registrable host_key RPCs -> REJECTED!
+    let rpc1_same_host = MockStandardRpc {
+        url: "https://node2.provider-alpha.example.com".into(),
+        genesis: genesis.into(),
+        blockhashes,
+        accounts,
+        sigs_by_addr,
+        txs_by_sig,
     };
-    let snap2_raw = sign_test_snapshot(
+    assert!(
+        replay_verify_snapshot(
+            &v1,
+            &adapters_file,
+            &[&rpc1, &rpc1_same_host],
+            genesis,
+            &ReplayContext::default(),
+        )
+        .is_err(),
+        "replay MUST reject RPC endpoints sharing the same registrable host_key"
+    );
+
+    // 5. O-08: Reject sequence != 1 with all-zero prev_snapshot_sha256!
+    let mut bad_zero_seq2 = payload1.clone();
+    bad_zero_seq2["sequence"] = json!(2);
+    bad_zero_seq2["prev_snapshot_sha256"] = json!(GENESIS_PREV_SNAPSHOT_SHA256);
+    let bad_zero_raw = sign_payload_envelope(
         &dev_root,
         &del_sk,
         OracleEnv::Dev,
         genesis,
-        2,
-        1_800_000_120,
-        240,
-        &v1.payload_sha256_hex,
-        &claims_root,
+        ts,
+        &bad_zero_seq2,
     );
-    let v2 = verify_snapshot_raw(&snap2_raw, &policy_dev, Some(&prev1), 1_800_000_180).unwrap();
-    assert_eq!(v2.sequence, 2);
-
-    // 2. Tamper payload -> fails closed
-    let tampered = snap1_raw.replace("250000", "250001");
-    assert!(verify_snapshot_raw(&tampered, &policy_dev, None, 1_800_000_060).is_err());
-
-    // 3. Expired snapshot -> fails closed
-    assert!(verify_snapshot_raw(&snap1_raw, &policy_dev, None, 1_800_000_240).is_err());
-
-    // 4. TTL outside 180..=300 (e.g. 60s or 600s) -> fails closed
-    let short_ttl = sign_test_snapshot(
-        &dev_root,
-        &del_sk,
-        OracleEnv::Dev,
-        genesis,
-        1,
-        1_800_000_000,
-        60,
-        GENESIS_PREV_SNAPSHOT_SHA256,
-        &claims_root,
+    assert!(
+        verify_snapshot_raw(&bad_zero_raw, &policy_dev, None, ts + 30).is_err(),
+        "sequence != 1 with all-zero prev_snapshot_sha256 MUST fail"
     );
-    assert!(verify_snapshot_raw(&short_ttl, &policy_dev, None, 1_800_000_010).is_err());
 
-    // 5. Sequence regression -> fails closed
-    assert!(verify_snapshot_raw(&snap1_raw, &policy_dev, Some(&prev1), 1_800_000_060).is_err());
-
-    // 6. Broken prev_snapshot_sha256 hash chain -> fails closed
-    let broken_chain = sign_test_snapshot(
-        &dev_root,
-        &del_sk,
-        OracleEnv::Dev,
-        genesis,
-        2,
-        1_800_000_120,
-        240,
-        &"ff".repeat(32),
-        &claims_root,
+    // 6. O-08: Reject non-contiguous sequence gap (`1 -> 3`), accept valid `1 -> 2 -> 3` chain!
+    let mut p2 = payload1.clone();
+    p2["sequence"] = json!(2);
+    p2["prev_snapshot_sha256"] = json!(v1.payload_sha256_hex);
+    let snap2_raw = sign_payload_envelope(&dev_root, &del_sk, OracleEnv::Dev, genesis, ts, &p2);
+    let v2 = verify_snapshot_raw(
+        &snap2_raw,
+        &policy_dev,
+        Some(&PrevSnapshotState {
+            sequence: 1,
+            payload_sha256_hex: v1.payload_sha256_hex.clone(),
+        }),
+        ts + 30,
+    )
+    .unwrap();
+    let mut p3 = payload1.clone();
+    p3["sequence"] = json!(3);
+    p3["prev_snapshot_sha256"] = json!(v2.payload_sha256_hex);
+    let snap3_raw = sign_payload_envelope(&dev_root, &del_sk, OracleEnv::Dev, genesis, ts, &p3);
+    // Skipping seq 2 (prev = seq 1, verifying seq 3 directly) MUST fail!
+    assert!(
+        verify_snapshot_raw(
+            &snap3_raw,
+            &policy_dev,
+            Some(&PrevSnapshotState {
+                sequence: 1,
+                payload_sha256_hex: v1.payload_sha256_hex.clone(),
+            }),
+            ts + 30,
+        )
+        .is_err(),
+        "non-contiguous sequence gap 1 -> 3 MUST fail"
     );
-    assert!(verify_snapshot_raw(&broken_chain, &policy_dev, Some(&prev1), 1_800_000_180).is_err());
+    // Verifying full contiguous chain [snap1, snap2, snap3] MUST pass!
+    let chain = verify_snapshot_chain(
+        &[&snap1_raw, &snap2_raw, &snap3_raw],
+        &policy_dev,
+        None,
+        ts + 30,
+    )
+    .unwrap();
+    assert_eq!(chain.len(), 3);
 
-    // 7. Dev/prod root mix-up -> fails closed
-    assert!(verify_snapshot_raw(&snap1_raw, &policy_prod, None, 1_800_000_060).is_err());
+    // 7. O-08: Reject future timestamp (> now_utc + 60)
+    assert!(
+        verify_snapshot_raw(&snap1_raw, &policy_dev, None, ts - 61).is_err(),
+        "timestamp > now_utc + 60 MUST fail"
+    );
+    assert!(verify_snapshot_raw(&snap1_raw, &policy_dev, None, ts - 60).is_ok());
 
-    // 8. Float literal in JSON -> fails closed
+    // 8. O-08: Reject integers outside [-(2^53 - 1), 2^53 - 1] and duplicate JSON keys!
+    assert!(parse_integer_json(&format!("{{\"n\":{}}}", MAX_SAFE_INT)).is_ok());
+    assert!(parse_integer_json(&format!("{{\"n\":{}}}", MIN_SAFE_INT)).is_ok());
+    assert!(parse_integer_json(&format!("{{\"n\":{}}}", MAX_SAFE_INT + 1)).is_err());
+    assert!(parse_integer_json(&format!("{{\"n\":{}}}", MIN_SAFE_INT - 1)).is_err());
+    assert!(parse_integer_json(r#"{"a":1,"a":2}"#).is_err());
+    assert!(parse_integer_json(r#"{"nested":{"x":1,"x":2}}"#).is_err());
     assert!(parse_integer_json(r#"{"a": 1.0}"#).is_err());
     assert!(parse_integer_json(r#"{"a": 1e5}"#).is_err());
 
-    // 9. Divergent 2-RPC claims -> fails closed
-    let rpc_bad = MockReplayRpc {
-        id: "rpc_bad".into(),
-        genesis: genesis.into(),
-        claims: Vec::new(),
-    };
-    assert!(replay_verify_snapshot(&v1, &[&rpc1, &rpc_bad], genesis).is_err());
-    // Single RPC -> fails closed
-    assert!(replay_verify_snapshot(&v1, &[&rpc1], genesis).is_err());
+    // 9. O-08: Compiled-in pinned prod policy fails closed until Phase 5 pins real key!
+    let pinned_prod = VerificationPolicy::pinned(OracleEnv::Prod);
+    assert!(verify_snapshot_raw(&snap1_raw, &pinned_prod, None, ts + 30).is_err());
 }

@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `oracle-verify`: standalone CLI for verifying `parnote-oracle-v1` snapshots
-//! and replaying `[window_start_slot, finalized_slot]` across `>= 2` finalized RPCs.
+//! against compiled-in pinned root keys and replaying `[window_start_slot, finalized_slot]`
+//! across `>= 2` distinct-host standard Solana JSON-RPC endpoints (`O-01`, `O-08`).
 
 #![forbid(unsafe_code)]
 
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{fs, io::Read, path::PathBuf, process::ExitCode, time::Duration};
 
+use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use parnote_oracle_verify::{
-    claims::ClaimRecord,
-    replay::{FinalizedReplayRpc, replay_verify_snapshot},
+    engine::CuratedAdaptersFile,
+    replay::{ReplayContext, RpcSignatureInfo, StandardSolanaRpc, replay_verify_snapshot},
     snapshot::{OracleEnv, PrevSnapshotState, VerificationPolicy, verify_snapshot_raw},
 };
 use serde_json::{Value, json};
+
+const MAX_RPC_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum EnvArg {
@@ -33,7 +37,7 @@ impl From<EnvArg> for OracleEnv {
 #[command(
     name = "oracle-verify",
     version,
-    about = "Independent verifier and 2-RPC replay CLI for parnote-oracle-v1 snapshots"
+    about = "Independent verifier and 2-RPC standard Solana replay CLI for parnote-oracle-v1 snapshots"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,92 +46,220 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Verify a signed parnote-oracle-v1 snapshot file offline against pinned root keys.
+    /// Verify a signed parnote-oracle-v1 snapshot file offline against compiled-in pinned root keys.
     VerifySnapshot {
         #[arg(long)]
         snapshot_file: PathBuf,
         #[arg(long, value_enum)]
         env: EnvArg,
-        #[arg(long)]
-        dev_root_pubkey: String,
-        #[arg(long)]
-        prod_root_pubkey: String,
-        #[arg(long)]
-        expected_genesis_hash: String,
+        /// Current wall-clock UTC seconds.
         #[arg(long)]
         now_utc: i64,
+        /// Override compiled-in pinned root pubkey (TESTING ONLY).
+        #[arg(long)]
+        override_root: Option<String>,
+        /// Override compiled-in cluster genesis hash (TESTING ONLY).
+        #[arg(long)]
+        override_genesis: Option<String>,
         #[arg(long)]
         prev_sequence: Option<u64>,
         #[arg(long)]
         prev_payload_sha256: Option<String>,
     },
-    /// Replay and verify a snapshot against >= 2 independent finalized JSON-RPC endpoints.
+    /// Replay and verify a snapshot against >= 2 distinct-host standard finalized Solana RPC endpoints.
     Replay {
         #[arg(long)]
         snapshot_file: PathBuf,
+        /// Path to curated `oracle-adapters.json` (SHA-256 verified against snapshot.registry_sha256).
+        #[arg(long)]
+        adapters_file: PathBuf,
         #[arg(long, value_enum)]
         env: EnvArg,
-        #[arg(long)]
-        dev_root_pubkey: String,
-        #[arg(long)]
-        prod_root_pubkey: String,
-        #[arg(long)]
-        expected_genesis_hash: String,
+        /// Current wall-clock UTC seconds.
         #[arg(long)]
         now_utc: i64,
-        /// At least 2 independent finalized RPC or claim-export endpoints.
+        /// Override compiled-in pinned root pubkey (TESTING ONLY).
+        #[arg(long)]
+        override_root: Option<String>,
+        /// Override compiled-in cluster genesis hash (TESTING ONLY).
+        #[arg(long)]
+        override_genesis: Option<String>,
+        /// At least 2 independent finalized standard Solana JSON-RPC endpoints with distinct host keys.
         #[arg(long = "rpc", required = true)]
         rpcs: Vec<String>,
     },
 }
 
-struct HttpJsonReplayRpc {
+struct HttpSolanaReplayRpc {
     url: String,
+    agent: ureq::Agent,
 }
 
-impl FinalizedReplayRpc for HttpJsonReplayRpc {
-    fn endpoint_id(&self) -> &str {
-        &self.url
+impl HttpSolanaReplayRpc {
+    fn new(url: String) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout(Duration::from_secs(45))
+            .build();
+        Self { url, agent }
     }
 
-    fn fetch_genesis_hash(&self) -> Result<String, String> {
-        let resp: Value = ureq::post(&self.url)
+    fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let resp = self
+            .agent
+            .post(&self.url)
+            .set("content-type", "application/json")
             .send_json(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
-                "method": "getGenesisHash",
-                "params": []
+                "method": method,
+                "params": params,
             }))
-            .map_err(|e| format!("RPC {} getGenesisHash error: {e}", self.url))?
-            .into_json()
-            .map_err(|e| format!("RPC {} JSON parse error: {e}", self.url))?;
-        resp.get("result")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .ok_or_else(|| format!("RPC {} missing genesis hash result", self.url))
+            .map_err(|e| format!("RPC {} {method} error: {e}", self.url))?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_RPC_BODY_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("RPC {} {method} read error: {e}", self.url))?;
+        let v: Value = serde_json::from_slice(&buf)
+            .map_err(|e| format!("RPC {} {method} JSON error: {e}", self.url))?;
+        if let Some(err) = v.get("error")
+            && !err.is_null()
+        {
+            return Err(format!("RPC {} {method} returned error: {err}", self.url));
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl StandardSolanaRpc for HttpSolanaReplayRpc {
+    fn endpoint_url(&self) -> &str {
+        &self.url
     }
 
-    fn fetch_finalized_claims(
-        &self,
-        window_start_slot: u64,
-        finalized_slot: u64,
-    ) -> Result<Vec<ClaimRecord>, String> {
-        let resp: Value = ureq::post(&self.url)
-            .send_json(json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "getParnoteFinalizedClaims",
-                "params": [window_start_slot, finalized_slot]
-            }))
-            .map_err(|e| format!("RPC {} claims error: {e}", self.url))?
-            .into_json()
-            .map_err(|e| format!("RPC {} JSON parse error: {e}", self.url))?;
-        let val = resp
-            .get("result")
-            .cloned()
-            .ok_or_else(|| format!("RPC {} missing claims result", self.url))?;
-        serde_json::from_value(val).map_err(|e| format!("RPC {} decode claims: {e}", self.url))
+    fn get_genesis_hash(&self) -> Result<String, String> {
+        self.rpc_call("getGenesisHash", json!([]))?
+            .as_str()
+            .map(ToString::to_string)
+            .ok_or_else(|| format!("RPC {} getGenesisHash missing string result", self.url))
     }
+
+    fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
+        let res = self.rpc_call(
+            "getBlock",
+            json!([slot, {
+                "commitment": "finalized",
+                "encoding": "json",
+                "transactionDetails": "none",
+                "rewards": false,
+                "maxSupportedTransactionVersion": 0,
+            }]),
+        )?;
+        res.get("blockhash")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .ok_or_else(|| format!("RPC {} getBlock({slot}) missing blockhash", self.url))
+    }
+
+    fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        let res = self.rpc_call(
+            "getAccountInfo",
+            json!([pubkey_b58, { "commitment": "finalized", "encoding": "base64" }]),
+        )?;
+        let Some(val) = res.get("value").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let owner = val
+            .get("owner")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("RPC {} getAccountInfo missing owner", self.url))?
+            .to_string();
+        let data_b64 = val
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("RPC {} getAccountInfo missing base64 data", self.url))?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map_err(|e| format!("RPC {} getAccountInfo base64 decode: {e}", self.url))?;
+        Ok(Some((owner, raw)))
+    }
+
+    fn get_signatures_for_address(
+        &self,
+        address_b58: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RpcSignatureInfo>, String> {
+        let mut opts = serde_json::Map::new();
+        opts.insert("commitment".into(), json!("finalized"));
+        opts.insert("limit".into(), json!(limit));
+        if let Some(b) = before {
+            opts.insert("before".into(), json!(b));
+        }
+        let res = self.rpc_call(
+            "getSignaturesForAddress",
+            json!([address_b58, Value::Object(opts)]),
+        )?;
+        let arr = res
+            .as_array()
+            .ok_or_else(|| format!("RPC {} getSignaturesForAddress not an array", self.url))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let signature = item
+                .get("signature")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "signature info missing signature".to_string())?
+                .to_string();
+            let slot = item
+                .get("slot")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "signature info missing slot".to_string())?;
+            let err = item.get("err").filter(|e| !e.is_null()).cloned();
+            out.push(RpcSignatureInfo {
+                signature,
+                slot,
+                err,
+            });
+        }
+        Ok(out)
+    }
+
+    fn get_transaction_raw(&self, signature: &str) -> Result<Option<Value>, String> {
+        let res = self.rpc_call(
+            "getTransaction",
+            json!([signature, {
+                "commitment": "finalized",
+                "encoding": "json",
+                "maxSupportedTransactionVersion": 0,
+            }]),
+        )?;
+        if res.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(res))
+        }
+    }
+}
+
+fn build_policy(
+    env: OracleEnv,
+    override_root: Option<String>,
+    override_genesis: Option<String>,
+) -> VerificationPolicy {
+    let mut policy = VerificationPolicy::pinned(env);
+    if let Some(r) = override_root {
+        match env {
+            OracleEnv::Dev => policy.dev_root_pubkey_b58 = r,
+            OracleEnv::Prod => policy.prod_root_pubkey_b58 = r,
+        }
+    }
+    if let Some(g) = override_genesis {
+        policy.expected_cluster_genesis_hash = g;
+    }
+    policy
 }
 
 fn main() -> ExitCode {
@@ -152,21 +284,15 @@ fn run(cli: Cli) -> Result<Value, String> {
         Cmd::VerifySnapshot {
             snapshot_file,
             env,
-            dev_root_pubkey,
-            prod_root_pubkey,
-            expected_genesis_hash,
             now_utc,
+            override_root,
+            override_genesis,
             prev_sequence,
             prev_payload_sha256,
         } => {
             let raw = fs::read_to_string(&snapshot_file)
                 .map_err(|e| format!("read {}: {e}", snapshot_file.display()))?;
-            let policy = VerificationPolicy {
-                env: env.into(),
-                dev_root_pubkey_b58: dev_root_pubkey,
-                prod_root_pubkey_b58: prod_root_pubkey,
-                expected_cluster_genesis_hash: expected_genesis_hash,
-            };
+            let policy = build_policy(env.into(), override_root, override_genesis);
             let prev = match (prev_sequence, prev_payload_sha256) {
                 (Some(sequence), Some(payload_sha256_hex)) => Some(PrevSnapshotState {
                     sequence,
@@ -188,35 +314,39 @@ fn run(cli: Cli) -> Result<Value, String> {
                 "payload_sha256": verified.payload_sha256_hex,
                 "window_start_slot": verified.window_start_slot,
                 "finalized_slot": verified.finalized_slot,
+                "finalized_blockhash": verified.finalized_blockhash,
             }))
         }
         Cmd::Replay {
             snapshot_file,
+            adapters_file,
             env,
-            dev_root_pubkey,
-            prod_root_pubkey,
-            expected_genesis_hash,
             now_utc,
+            override_root,
+            override_genesis,
             rpcs,
         } => {
             let raw = fs::read_to_string(&snapshot_file)
                 .map_err(|e| format!("read {}: {e}", snapshot_file.display()))?;
-            let policy = VerificationPolicy {
-                env: env.into(),
-                dev_root_pubkey_b58: dev_root_pubkey,
-                prod_root_pubkey_b58: prod_root_pubkey,
-                expected_cluster_genesis_hash: expected_genesis_hash.clone(),
-            };
+            let adapters_raw = fs::read_to_string(&adapters_file)
+                .map_err(|e| format!("read {}: {e}", adapters_file.display()))?;
+            let adapters: CuratedAdaptersFile = serde_json::from_str(&adapters_raw)
+                .map_err(|e| format!("parse {}: {e}", adapters_file.display()))?;
+            let policy = build_policy(env.into(), override_root, override_genesis);
             let verified = verify_snapshot_raw(&raw, &policy, None, now_utc)?;
-            let clients: Vec<HttpJsonReplayRpc> = rpcs
-                .into_iter()
-                .map(|url| HttpJsonReplayRpc { url })
-                .collect();
-            let refs: Vec<&dyn FinalizedReplayRpc> = clients
+            let clients: Vec<HttpSolanaReplayRpc> =
+                rpcs.into_iter().map(HttpSolanaReplayRpc::new).collect();
+            let refs: Vec<&dyn StandardSolanaRpc> = clients
                 .iter()
-                .map(|c| c as &dyn FinalizedReplayRpc)
+                .map(|c| c as &dyn StandardSolanaRpc)
                 .collect();
-            let report = replay_verify_snapshot(&verified, &refs, &expected_genesis_hash)?;
+            let report = replay_verify_snapshot(
+                &verified,
+                &adapters,
+                &refs,
+                &policy.expected_cluster_genesis_hash,
+                &ReplayContext::default(),
+            )?;
             Ok(json!(report))
         }
     }

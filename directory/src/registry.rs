@@ -1,20 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Anti-Sybil registry builder, isolated signer, and separate indicative ranking
-//! publisher (`MIRROR_AND_REGISTRY.md` Section 5, `DR-01`).
+//! Anti-Sybil registry builder, isolated persistent signer, and separate
+//! indicative ranking publisher (`MIRROR_AND_REGISTRY.md` Section 5, `DR-01`, `D-05`, `D-06`).
 //!
 //! Strict guarantees:
 //! - Emits `parnote-registry.json` matching frozen `MIRROR_AND_REGISTRY.md` rev 4
-//!   with **ZERO added fields**.
-//! - Collapses Sybil makers by registrable host key (`parnote_sdk_core::rpc::host_key`):
-//!   at most ONE maker per registrable host key is admitted.
-//! - Drops any probe-discriminating maker (`weight = 0`, excluded from `parnote-registry.json`).
-//! - Publishes indicative maker ranking in a **separate signed document**
-//!   (`parnote-directory-ranking-v1`).
-//! - Isolated signer enforces separate `dev`/`prod` keys, monotonic `sequence`,
-//!   and Section 5.3's `3,600 s` re-sign freshness window (`MAX_NODE_AGE_S`).
+//!   with **ZERO added fields** (8 top-level keys, 1 maker key, 10 mirror keys).
+//! - Deduplicates makers by **BOTH** `maker_key_b58` AND ALL registrable host keys
+//!   across `announcement.endpoints` (preventing multi-endpoint & proxy duplication).
+//! - Drops probe-discriminating makers (`weight = 0`) and any maker whose
+//!   `announcement.expires_at < now_utc + ttl_s`.
+//! - Clamps / enforces `0 < ttl_s <= 3_600 s` (`MAX_FRESHNESS_WINDOW_S`).
+//! - Publishes `registry_sha256` and indicative maker ranking in the **separate
+//!   signed document** (`parnote-directory-ranking-v1`).
+//! - Isolated persistent signer enforces process hardening (`RLIMIT_CORE = 0`,
+//!   `PR_SET_DUMPABLE = 0`), strict `0600` + `O_NOFOLLOW` key loading, pinned
+//!   dev/prod pubkey check, and atomic `0600` `fsync`ed `sequence` persistence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
+use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_sdk_core::{
     mirror::registry::{MAX_NODE_AGE_S, REGISTRY_TAG, canonical_json},
@@ -24,8 +34,10 @@ use parnote_sdk_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
-use crate::prober::{MirrorHealthSample, ProbedMaker};
+use crate::prober::{ProbedMaker, ProbedMirror};
 
 /// Domain tag for the separate signed indicative ranking document.
 pub const DIRECTORY_RANKING_DOMAIN: &[u8] = b"parnote-directory-ranking-v1\x00";
@@ -34,6 +46,131 @@ pub const DIRECTORY_RANKING_DOMAIN: &[u8] = b"parnote-directory-ranking-v1\x00";
 pub const RECOMMENDED_RESIGN_CADENCE_S: i64 = 600;
 /// Hard Section 5.3 node freshness ceiling (`3,600 s`).
 pub const MAX_FRESHNESS_WINDOW_S: i64 = MAX_NODE_AGE_S;
+
+/// Compiled-in devnet directory pubkey pin (overridable via `--expected-pubkey`).
+pub const PINNED_DEV_DIRECTORY_PUBKEY: &str = "UNPINNED_DEV_DIRECTORY_PUBKEY";
+/// Compiled-in mainnet directory pubkey pin (replaced at Phase 5 mainnet ceremony).
+pub const PINNED_PROD_DIRECTORY_PUBKEY: &str = "UNPINNED_PHASE5_PROD_DIRECTORY_PUBKEY";
+
+const MAX_KEY_FILE_BYTES: usize = 256;
+
+/// Disables core dumps (`RLIMIT_CORE = 0`) and Linux `PR_SET_DUMPABLE = 0`.
+pub fn harden_directory_process() -> Result<(), String> {
+    let lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid stack-allocated rlimit struct.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } != 0 {
+        return Err("setrlimit(RLIMIT_CORE, 0) failed".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_DUMPABLE with arg 0 takes no pointers.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err("prctl(PR_SET_DUMPABLE, 0) failed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Strictly opens and reads a `0600` owner-only regular file (`O_NOFOLLOW`)
+/// containing a 32-byte hex Ed25519 directory signing key into `Zeroizing`.
+pub fn read_directory_key_file_strict(path: &Path) -> Result<SigningKey, String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("open directory key {} (O_NOFOLLOW): {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("fstat directory key {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "directory key {} is not a regular file",
+            path.display()
+        ));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!(
+            "directory key {} permissions {:04o} != 0600",
+            path.display(),
+            mode
+        ));
+    }
+    // SAFETY: geteuid() is always safe.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "directory key {} owner uid {} != euid {euid}",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE_BYTES));
+    let mut chunk = Zeroizing::new([0u8; 128]);
+    loop {
+        let n = f
+            .read(&mut chunk[..])
+            .map_err(|e| format!("read directory key {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_KEY_FILE_BYTES {
+            return Err("directory key file exceeds size limit".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let text = std::str::from_utf8(raw.as_slice())
+        .map_err(|_| "directory key file is not UTF-8".to_string())?;
+    let hex_str = Zeroizing::new(text.trim().to_string());
+    let decoded = Zeroizing::new(
+        hex::decode(hex_str.as_str()).map_err(|e| format!("directory key hex decode: {e}"))?,
+    );
+    if decoded.len() != 32 {
+        return Err(format!(
+            "directory key must be 32 bytes, got {}",
+            decoded.len()
+        ));
+    }
+    let mut arr = Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&decoded);
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+/// Atomically writes a `0600` regular file (`O_NOFOLLOW`), `fsync`ing both file
+/// and parent directory.
+pub fn atomic_write_0600_fsync(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("open temp {}: {e}", tmp.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("fsync temp {}: {e}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod temp {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir_f) = File::open(parent)
+    {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,6 +184,13 @@ impl DirectoryEnv {
         match self {
             DirectoryEnv::Dev => "dev",
             DirectoryEnv::Prod => "prod",
+        }
+    }
+
+    pub fn pinned_pubkey_str(self) -> &'static str {
+        match self {
+            DirectoryEnv::Dev => PINNED_DEV_DIRECTORY_PUBKEY,
+            DirectoryEnv::Prod => PINNED_PROD_DIRECTORY_PUBKEY,
         }
     }
 }
@@ -66,34 +210,138 @@ pub struct MakerRankingEntry {
 
 /// Outputs of one directory build cycle:
 /// - `registry_json`: exact frozen rev-4 `parnote-registry.json` (ZERO added fields)
+/// - `registry_sha256`: `SHA256(JCS(registry_json))` embedded in `ranking_json`
 /// - `ranking_json`: separate signed indicative ranking document
-/// - `collapsed_sybil_count`: count of Sybil maker keys collapsed into host-key buckets
-/// - `dropped_discriminating_count`: count of probe-discriminating makers dropped (`weight = 0`)
 #[derive(Clone, Debug)]
 pub struct DirectoryPublishOutput {
+    pub sequence: u64,
+    pub registry_sha256: String,
     pub registry_json: Value,
     pub ranking_json: Value,
     pub admitted_makers: usize,
     pub admitted_mirrors: usize,
     pub collapsed_sybil_count: usize,
     pub dropped_discriminating_count: usize,
+    pub dropped_expiring_count: usize,
 }
 
-/// Isolated directory signer holding separate `dev` or `prod` signing keys
-/// and enforcing monotonic `sequence` and Section 5.3 `3,600 s` freshness.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedDirectoryState {
+    env: DirectoryEnv,
+    pubkey_b58: String,
+    last_sequence: u64,
+}
+
+/// Isolated directory signer holding separate `dev` or `prod` signing keys,
+/// enforcing pinned pubkey check, atomic `0600` `fsync`ed monotonic `sequence`
+/// persistence across restarts, and Section 5.3 `3,600 s` freshness (`D-05`, `D-06`).
 pub struct IsolatedDirectorySigner {
     env: DirectoryEnv,
     signing_key: SigningKey,
     last_sequence: u64,
+    state_path: Option<PathBuf>,
 }
 
 impl IsolatedDirectorySigner {
+    /// Creates an in-memory directory signer (unit tests).
     pub fn new(env: DirectoryEnv, signing_key: SigningKey) -> Self {
         Self {
             env,
             signing_key,
             last_sequence: 0,
+            state_path: None,
         }
+    }
+
+    /// Opens a persistent disk-backed isolated directory signer (`D-06`, `M3-P2-01`).
+    ///
+    /// Verifies `expected_pubkey` (if provided, or compiled-in pin when `None` is
+    /// NOT used), persists `last_sequence` in a `0600` `O_NOFOLLOW` `fsync`ed
+    /// atomic state file, and refuses missing state unless `allow_genesis_init`.
+    pub fn open_persistent(
+        env: DirectoryEnv,
+        signing_key: SigningKey,
+        expected_pubkey: Option<&Pubkey>,
+        state_path: PathBuf,
+        allow_genesis_init: bool,
+    ) -> Result<Self, String> {
+        let actual_pk = Pubkey(signing_key.verifying_key().to_bytes());
+        if let Some(exp) = expected_pubkey {
+            if actual_pk != *exp {
+                return Err(format!(
+                    "directory signing key pubkey '{}' does not match expected {} pin '{}'",
+                    actual_pk.to_base58(),
+                    env.as_str(),
+                    exp.to_base58()
+                ));
+            }
+        } else {
+            let compiled_pin = env.pinned_pubkey_str();
+            if compiled_pin.starts_with("UNPINNED_") {
+                return Err(format!(
+                    "{} directory pubkey pin is unpinned ({compiled_pin}); supply explicit --expected-pubkey",
+                    env.as_str()
+                ));
+            }
+            if actual_pk.to_base58() != compiled_pin {
+                return Err(format!(
+                    "directory signing key '{}' != compiled-in {} pin '{compiled_pin}'",
+                    actual_pk.to_base58(),
+                    env.as_str()
+                ));
+            }
+        }
+
+        let actual_pk_b58 = actual_pk.to_base58();
+        let last_sequence = if state_path.exists() {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&state_path)
+                .map_err(|e| format!("open directory state {}: {e}", state_path.display()))?;
+            let meta = f
+                .metadata()
+                .map_err(|e| format!("fstat directory state {}: {e}", state_path.display()))?;
+            if !meta.file_type().is_file() || (meta.mode() & 0o777) != 0o600 {
+                return Err(format!(
+                    "directory state {} must be a mode 0600 regular file",
+                    state_path.display()
+                ));
+            }
+            let mut raw = String::new();
+            f.read_to_string(&mut raw)
+                .map_err(|e| format!("read directory state {}: {e}", state_path.display()))?;
+            let st: PersistedDirectoryState = serde_json::from_str(&raw)
+                .map_err(|e| format!("parse directory state {}: {e}", state_path.display()))?;
+            if st.env != env {
+                return Err(format!(
+                    "directory state env '{}' != requested '{}'",
+                    st.env.as_str(),
+                    env.as_str()
+                ));
+            }
+            if st.pubkey_b58 != actual_pk_b58 {
+                return Err(format!(
+                    "directory state pubkey '{}' != signing key '{actual_pk_b58}'",
+                    st.pubkey_b58
+                ));
+            }
+            st.last_sequence
+        } else if allow_genesis_init {
+            0
+        } else {
+            return Err(format!(
+                "directory state {} missing and --init-genesis not authorized",
+                state_path.display()
+            ));
+        };
+
+        Ok(Self {
+            env,
+            signing_key,
+            last_sequence,
+            state_path: Some(state_path),
+        })
     }
 
     pub fn pubkey(&self) -> Pubkey {
@@ -104,21 +352,32 @@ impl IsolatedDirectorySigner {
         self.env
     }
 
+    pub fn last_sequence(&self) -> u64 {
+        self.last_sequence
+    }
+
     /// Builds and signs BOTH the frozen rev-4 `parnote-registry.json` (ZERO
-    /// added fields) and the separate signed `parnote-directory-ranking.json`.
+    /// added fields) and the separate signed `parnote-directory-ranking.json`
+    /// carrying `registry_sha256` (`D-05`, `D-06`, `DR-01`).
     #[allow(clippy::too_many_arguments)]
     pub fn build_and_sign(
         &mut self,
         probed_makers: &[ProbedMaker],
-        probed_mirrors: &[MirrorHealthSample],
+        probed_mirrors: &[ProbedMirror],
         pinned_programs: &[(String, ProgramPin)],
         external_adapters_enabled: bool,
         now_utc: i64,
         ttl_s: i64,
     ) -> Result<DirectoryPublishOutput, String> {
-        if ttl_s <= 0 {
-            return Err("registry ttl_s must be positive".into());
+        if ttl_s <= 0 || ttl_s > MAX_FRESHNESS_WINDOW_S {
+            return Err(format!(
+                "registry ttl_s {ttl_s}s must be within 1..={MAX_FRESHNESS_WINDOW_S}s"
+            ));
         }
+        let expires_at = now_utc
+            .checked_add(ttl_s)
+            .ok_or_else(|| "registry expires_at overflow".to_string())?;
+
         // Section 5.3 re-sign freshness window check: drop any mirror older than 3,600 s.
         let mut seen_mirror_ops = BTreeSet::new();
         let mut seen_mirror_hosts = BTreeSet::new();
@@ -151,9 +410,11 @@ impl IsolatedDirectorySigner {
             }));
         }
 
-        // Anti-Sybil host-key collapse + probe-discrimination drop (`DR-01`)
-        let mut by_host: BTreeMap<String, Vec<&ProbedMaker>> = BTreeMap::new();
+        // Anti-Sybil dual deduplication (BOTH maker_key_b58 AND ALL announcement endpoint host_keys)
+        // + probe-discrimination drop + expiring-announcement drop (`D-03`, `D-05`, `DR-01`)
+        let mut healthy_candidates: Vec<&ProbedMaker> = Vec::new();
         let mut dropped_discriminating_count = 0usize;
+        let mut dropped_expiring_count = 0usize;
         let mut ranking_entries = Vec::new();
 
         for pm in probed_makers {
@@ -174,38 +435,72 @@ impl IsolatedDirectorySigner {
                 });
                 continue;
             }
-            by_host.entry(pm.host_key.clone()).or_default().push(pm);
+            if pm.announcement_expires_at < expires_at {
+                dropped_expiring_count += 1;
+                ranking_entries.push(MakerRankingEntry {
+                    maker_key_b58: pm.maker_key_b58.clone(),
+                    host_key: pm.host_key.clone(),
+                    endpoint: pm.endpoint.clone(),
+                    bid_e8: pm.bid_e8,
+                    ask_e8: pm.ask_e8,
+                    spread_bps: pm.spread_bps,
+                    weight: 0,
+                    dropped_reason: Some(format!(
+                        "announcement expires at {} before registry expires_at {expires_at}",
+                        pm.announcement_expires_at
+                    )),
+                });
+                continue;
+            }
+            healthy_candidates.push(pm);
         }
 
+        // Deterministic priority: tightest spread, then lowest maker_key, then endpoint.
+        healthy_candidates.sort_by(|a, b| {
+            (a.spread_bps, a.maker_key_b58.as_str(), a.endpoint.as_str()).cmp(&(
+                b.spread_bps,
+                b.maker_key_b58.as_str(),
+                b.endpoint.as_str(),
+            ))
+        });
+
+        let mut admitted_maker_keys: BTreeSet<String> = BTreeSet::new();
+        let mut admitted_host_keys: BTreeSet<String> = BTreeSet::new();
         let mut makers_json = Vec::new();
         let mut collapsed_sybil_count = 0usize;
-        for (_hk, mut group) in by_host {
-            // Deterministic representative per registrable host key: tightest spread, then lowest maker_key.
-            group.sort_by(|a, b| {
-                (a.spread_bps, a.maker_key_b58.as_str())
-                    .cmp(&(b.spread_bps, b.maker_key_b58.as_str()))
-            });
-            let winner = group[0];
-            collapsed_sybil_count += group.len().saturating_sub(1);
+
+        for cand in healthy_candidates {
+            let mut cand_hks: BTreeSet<String> =
+                cand.all_endpoint_host_keys.iter().cloned().collect();
+            cand_hks.insert(cand.host_key.clone());
+
+            let dup_key = admitted_maker_keys.contains(&cand.maker_key_b58);
+            let dup_host = cand_hks.iter().any(|hk| admitted_host_keys.contains(hk));
+            if dup_key || dup_host {
+                collapsed_sybil_count += 1;
+                continue;
+            }
+            admitted_maker_keys.insert(cand.maker_key_b58.clone());
+            admitted_host_keys.extend(cand_hks);
 
             // Exact 1 frozen maker key: `"announcement"` (base64 of signed MakerAnnouncementV1)
             makers_json.push(json!({
-                "announcement": base64_encode(&winner.raw_announcement),
+                "announcement": base64::engine::general_purpose::STANDARD.encode(&cand.raw_announcement),
             }));
 
-            // Weight inversely proportional to spread (higher weight for tighter spread)
-            let weight = 10_000u64 / (100u64 + winner.spread_bps);
+            let weight = 10_000u64 / (100u64 + cand.spread_bps);
             ranking_entries.push(MakerRankingEntry {
-                maker_key_b58: winner.maker_key_b58.clone(),
-                host_key: winner.host_key.clone(),
-                endpoint: winner.endpoint.clone(),
-                bid_e8: winner.bid_e8,
-                ask_e8: winner.ask_e8,
-                spread_bps: winner.spread_bps,
+                maker_key_b58: cand.maker_key_b58.clone(),
+                host_key: cand.host_key.clone(),
+                endpoint: cand.endpoint.clone(),
+                bid_e8: cand.bid_e8,
+                ask_e8: cand.ask_e8,
+                spread_bps: cand.spread_bps,
                 weight: weight.max(1),
                 dropped_reason: None,
             });
         }
+
         ranking_entries.sort_by(|a, b| {
             b.weight
                 .cmp(&a.weight)
@@ -224,9 +519,10 @@ impl IsolatedDirectorySigner {
             );
         }
 
-        self.last_sequence += 1;
-        let seq = self.last_sequence;
-        let expires_at = now_utc + ttl_s;
+        let seq = self
+            .last_sequence
+            .checked_add(1)
+            .ok_or_else(|| "directory sequence overflow".to_string())?;
 
         // Build EXACT frozen rev-4 parnote-registry.json body (7 body keys + 1 signature = 8 total, ZERO added fields!)
         let mut reg_body = Map::new();
@@ -249,17 +545,24 @@ impl IsolatedDirectorySigner {
         reg_body.insert("signature".into(), json!(hex::encode(reg_sig.to_bytes())));
         let registry_json = Value::Object(reg_body);
 
+        // Compute registry_sha256 over the full signed rev-4 JCS for binding in ranking doc!
+        let full_reg_jcs = canonical_json(&registry_json)
+            .map_err(|e| format!("signed registry JCS error: {e}"))?;
+        let registry_sha256 = hex::encode(Sha256::digest(full_reg_jcs.as_bytes()));
+
         // Build separate signed indicative ranking document (never merged into parnote-registry.json!)
         let ranking_payload = json!({
             "domain": "parnote-directory-ranking-v1",
             "env": self.env.as_str(),
             "sequence": seq,
+            "registry_sha256": registry_sha256,
             "generated_at": now_utc,
             "expires_at": expires_at,
             "recommended_resign_cadence_s": RECOMMENDED_RESIGN_CADENCE_S,
             "max_freshness_window_s": MAX_FRESHNESS_WINDOW_S,
             "collapsed_sybil_count": collapsed_sybil_count,
             "dropped_discriminating_count": dropped_discriminating_count,
+            "dropped_expiring_count": dropped_expiring_count,
             "entries": ranking_entries,
         });
         let rank_jcs =
@@ -272,13 +575,29 @@ impl IsolatedDirectorySigner {
             "signature": hex::encode(rank_sig.to_bytes()),
         });
 
+        // Persist updated monotonic sequence atomically BEFORE returning signatures!
+        if let Some(ref state_path) = self.state_path {
+            let st = PersistedDirectoryState {
+                env: self.env,
+                pubkey_b58: self.pubkey().to_base58(),
+                last_sequence: seq,
+            };
+            let bytes = serde_json::to_vec_pretty(&st)
+                .map_err(|e| format!("serialize directory state: {e}"))?;
+            atomic_write_0600_fsync(state_path, &bytes)?;
+        }
+        self.last_sequence = seq;
+
         Ok(DirectoryPublishOutput {
+            sequence: seq,
+            registry_sha256,
             registry_json,
             ranking_json,
             admitted_makers: makers_json.len(),
             admitted_mirrors: mirrors_json.len(),
             collapsed_sybil_count,
             dropped_discriminating_count,
+            dropped_expiring_count,
         })
     }
 }
@@ -304,28 +623,4 @@ pub fn verify_ranking_document(doc: &Value, signer_pubkey: &Pubkey) -> Result<()
         return Err("ranking document strict Ed25519 verification failed".into());
     }
     Ok(())
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

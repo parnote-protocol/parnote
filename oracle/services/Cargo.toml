@@ -9,7 +9,7 @@ version = "3.0.0"
 edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-or-later"
-description = "Parnote v3 oracle indexer, anti-wash aggregator, isolated oracle-signer, and keyless read-only oracle-api"
+description = "Parnote v3 oracle collector, indexer, anti-wash aggregator, isolated oracle-signer, and keyless read-only oracle-api"
 publish = false
 
 [[bin]]
@@ -20,18 +20,22 @@ path = "src/bin/oracle_signer.rs"
 name = "oracle-api"
 path = "src/bin/oracle_api.rs"
 
+[[bin]]
+name = "oracle-collector"
+path = "src/bin/oracle_collector.rs"
+
 [dependencies]
 parnote-oracle-verify = { path = "../parnote-oracle-verify", default-features = false }
+base64 = "0.22"
 bs58 = "0.5"
 ed25519-dalek = "2.2"
 hex = "0.4"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-zeroize = { version = "1.8", features = ["derive"] }
-
-[dev-dependencies]
 ureq = { version = "2.12", default-features = false, features = ["json"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.test]
 opt-level = 2

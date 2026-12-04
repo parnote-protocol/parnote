@@ -1,14 +1,36 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Integer-only RFC 8785 JCS canonicalization and float-rejecting JSON parsing.
+//! Integer-only RFC 8785 JCS canonicalization and strict float-, unsafe-int-,
+//! and duplicate-key-rejecting JSON parsing (`O-08`).
+
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-/// Rejects any floating-point number anywhere in a JSON value tree.
+/// Minimum safe IEEE-754 / RFC 8785 JSON integer (`-(2^53 - 1)`).
+pub const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+/// Maximum safe IEEE-754 / RFC 8785 JSON integer (`2^53 - 1`).
+pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+/// Rejects any floating-point number, any integer outside
+/// `[-(2^53 - 1), 2^53 - 1]`, and any non-ASCII object key anywhere in a JSON
+/// value tree (`O-08`).
 pub fn reject_floats(v: &Value) -> Result<(), String> {
     match v {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
+            if let Some(i) = n.as_i64() {
+                if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+                    return Err(format!(
+                        "JSON integer {i} outside safe JCS range [{MIN_SAFE_INT}, {MAX_SAFE_INT}]"
+                    ));
+                }
+                Ok(())
+            } else if let Some(u) = n.as_u64() {
+                if u > MAX_SAFE_INT as u64 {
+                    return Err(format!(
+                        "JSON integer {u} exceeds safe JCS ceiling {MAX_SAFE_INT}"
+                    ));
+                }
                 Ok(())
             } else {
                 Err(format!("floating-point JSON number is forbidden: {n}"))
@@ -32,64 +54,246 @@ pub fn reject_floats(v: &Value) -> Result<(), String> {
     }
 }
 
-/// Parses raw JSON text and strictly rejects any floating-point token (`.` or
-/// `e`/`E` inside numeric literals, e.g., `1.0` or `1e5`) as well as non-integer
-/// JSON numbers.
+/// Parses raw JSON text and strictly rejects:
+/// - Any floating-point literal (`.` or `e`/`E` inside numeric tokens)
+/// - Any integer outside `[-(2^53 - 1), 2^53 - 1]`
+/// - Any duplicate object keys in any nested object (`O-08`)
+/// - Any non-ASCII object keys or trailing tokens
 pub fn parse_integer_json(raw: &str) -> Result<Value, String> {
-    reject_raw_json_floats(raw)?;
+    let mut parser = StrictJsonValidator::new(raw);
+    parser.validate_document()?;
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     reject_floats(&v)?;
     Ok(v)
 }
 
-fn reject_raw_json_floats(raw: &str) -> Result<(), String> {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
+struct StrictJsonValidator<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+impl<'a> StrictJsonValidator<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            depth: 0,
         }
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if b == b'-' || b.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'.' || c == b'e' || c == b'E' {
-                    return Err(format!(
-                        "floating-point JSON literal forbidden near byte {start}"
-                    ));
-                }
-                if c.is_ascii_digit() {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-        i += 1;
     }
-    Ok(())
+
+    fn validate_document(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(format!("unexpected trailing byte at offset {}", self.pos));
+        }
+        Ok(())
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON input".to_string())?;
+        match b {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            b'-' | b'0'..=b'9' => self.parse_integer(),
+            b't' => self.expect_literal(b"true"),
+            b'f' => self.expect_literal(b"false"),
+            b'n' => self.expect_literal(b"null"),
+            other => Err(format!(
+                "unexpected JSON token 0x{other:02x} at offset {}",
+                self.pos
+            )),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeds limit".into());
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut keys = BTreeSet::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected string key at offset {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            if !key.is_ascii() {
+                return Err(format!("non-ASCII object key forbidden: {key}"));
+            }
+            if !keys.insert(key.clone()) {
+                return Err(format!("duplicate JSON object key forbidden: '{key}'"));
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            self.parse_value()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeds limit".into());
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            self.parse_value()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        self.pos += 1; // opening '"'
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err("unterminated JSON string escape".into());
+                }
+                if self.bytes[self.pos] == b'u' {
+                    if self.pos + 5 > self.bytes.len() {
+                        return Err("truncated \\u escape".into());
+                    }
+                    self.pos += 5;
+                } else {
+                    self.pos += 1;
+                }
+            } else if b == b'"' {
+                self.pos += 1;
+                let raw_slice = &self.src[start..self.pos];
+                return serde_json::from_str::<String>(raw_slice)
+                    .map_err(|e| format!("invalid JSON string at offset {start}: {e}"));
+            } else if b < 0x20 {
+                return Err(format!(
+                    "unescaped control byte in JSON string at {}",
+                    self.pos
+                ));
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_integer(&mut self) -> Result<(), String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digit_start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == b'.' || c == b'e' || c == b'E' {
+                return Err(format!(
+                    "floating-point JSON literal forbidden near byte {start}"
+                ));
+            }
+            if c.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digit_start {
+            return Err(format!("invalid JSON number at offset {start}"));
+        }
+        let lit = &self.src[start..self.pos];
+        if lit == "-0" {
+            return Err("negative zero literal forbidden in integer-only JSON".into());
+        }
+        let digits = lit.strip_prefix('-').unwrap_or(lit);
+        if digits.len() > 1 && digits.starts_with('0') {
+            return Err(format!("leading zero forbidden in JSON integer '{lit}'"));
+        }
+        let val: i64 = lit.parse().map_err(|_| {
+            format!("JSON integer '{lit}' outside safe JCS range [{MIN_SAFE_INT}, {MAX_SAFE_INT}]")
+        })?;
+        if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&val) {
+            return Err(format!(
+                "JSON integer {val} outside safe JCS range [{MIN_SAFE_INT}, {MAX_SAFE_INT}]"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Canonicalizes a JSON [`Value`] according to integer-only RFC 8785 JCS.
 pub fn canonical_json(v: &Value) -> Result<String, String> {
+    reject_floats(v)?;
     let mut out = String::new();
     write_canonical(v, &mut out)?;
     Ok(out)
@@ -101,8 +305,18 @@ fn write_canonical(v: &Value, out: &mut String) -> Result<(), String> {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
+                if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+                    return Err(format!(
+                        "JSON integer {i} outside safe JCS range [{MIN_SAFE_INT}, {MAX_SAFE_INT}]"
+                    ));
+                }
                 out.push_str(&i.to_string());
             } else if let Some(u) = n.as_u64() {
+                if u > MAX_SAFE_INT as u64 {
+                    return Err(format!(
+                        "JSON integer {u} exceeds safe JCS ceiling {MAX_SAFE_INT}"
+                    ));
+                }
                 out.push_str(&u.to_string());
             } else {
                 return Err(format!("floating-point JSON number forbidden: {n}"));

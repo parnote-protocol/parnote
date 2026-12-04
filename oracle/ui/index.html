@@ -3,22 +3,24 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="robots" content="noindex, nofollow" id="robots-meta">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' https://oracle-api-dev.parnote.org https://oracle-api.parnote.org">
+  <meta name="robots" content="noindex, nofollow">
   <title>Parnote Oracle Transparency Dashboard</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div id="dev-banner" class="dev-banner" hidden>
+  <div id="dev-banner" class="dev-banner">
     DEV ENVIRONMENT - TESTNET / DEVNET DATA ONLY - NOT FOR PRODUCTION PRICING
   </div>
 
   <main class="container">
     <header class="header">
       <h1>Parnote Oracle Transparency</h1>
+      <div id="verify-badge" class="verify-badge">UNVERIFIED - run oracle-verify</div>
       <p class="subtitle">Signed, integer-only, replay-verifiable bilateral swap price oracle (<code>parnote-oracle-v1</code>)</p>
       <div class="controls">
         <label for="api-url">Oracle API URL</label>
-        <input id="api-url" type="url" value="http://127.0.0.1:8090" autocomplete="off">
+        <input id="api-url" type="url" value="https://oracle-api-dev.parnote.org" autocomplete="off">
         <button id="refresh-btn" type="button">Refresh Snapshot</button>
       </div>
     </header>
@@ -35,7 +37,7 @@
 
     <section id="verify-section" class="card">
       <h2>Independent CLI Verification (<code>oracle-verify</code>)</h2>
-      <p>Verify this snapshot locally and replay <code>[window_start_slot, finalized_slot]</code> across at least 2 independent finalized Solana RPCs:</p>
+      <p>Browser display is unverified. Always verify this snapshot locally against compiled-in pinned root keys and replay <code>[window_start_slot, finalized_slot]</code> across at least 2 independent finalized Solana RPCs:</p>
       <pre id="verify-cmd" class="code-block">Loading...</pre>
       <button id="copy-cmd-btn" type="button">Copy CLI Command</button>
     </section>

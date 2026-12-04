@@ -1,89 +1,56 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Curated adapter registry (`oracle-adapters.json`) and continuous on-chain
 //! ELF SHA-256 + `upgrade_authority` + `ProgramData.slot` verifier with
-//! retroactive quarantine (`OR-03`, `ORACLE_AND_MEMO.md` Section 8).
+//! disk-persisted retroactive quarantine (`OR-03`, `O-04`, `O-05`).
+//!
+//! Hard rules:
+//! - Transient `< 2` RPC failure or RPC disagreement yields `UNVERIFIED`
+//!   (weight `0` for current cycle ONLY, non-sticky, no retroactive cutoff).
+//! - Real pin mismatch yields `QUARANTINED`, persisted atomically (`0600`,
+//!   `O_NOFOLLOW`, `fsync` + parent dir `fsync`) keyed by `(program_id, registry_sha256)`,
+//!   cleared ONLY when the adapter pin / `registry_sha256` updates.
+//! - Intra-cycle flip-flop cutoff is strictly
+//!   `min(observed_program_data_slot, last_verified_clean_slot + 1)`.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
-use parnote_oracle_verify::jcs::canonical_json;
+pub use parnote_oracle_verify::{
+    engine::{
+        AdapterHealth, AdapterRuntimeStatus, AdapterTier, CuratedAdapter, CuratedAdaptersFile,
+        compute_elf_sha256, evaluate_adapter_legs,
+    },
+    solana_tx::ObservedProgramData,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum AdapterTier {
-    Established,
-    Probation,
-    Informational,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CuratedAdapter {
-    pub adapter_id: String,
-    pub program_id: String,
-    pub deployer_fee_bps: u16,
-    pub upgrade_authority: Option<String>,
-    pub elf_sha256: String,
-    pub elf_len: usize,
-    pub pinned_deploy_slot: u64,
-    pub tier: AdapterTier,
+struct PersistedQuarantineEntry {
+    registry_sha256: String,
+    pinned_deploy_slot: u64,
+    quarantine_since_slot: u64,
+    reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CuratedAdaptersFile {
-    pub version: u64,
-    pub adapters: Vec<CuratedAdapter>,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedMonitorState {
+    /// Keyed by `program_id`.
+    quarantined: BTreeMap<String, PersistedQuarantineEntry>,
+    /// Keyed by `program_id`: last finalized slot verified clean.
+    last_verified_clean_slot: BTreeMap<String, u64>,
 }
 
-impl CuratedAdaptersFile {
-    /// Canonical `registry_sha256 = SHA256(JCS(oracle-adapters.json))`.
-    pub fn registry_sha256(&self) -> Result<String, String> {
-        let v: Value =
-            serde_json::to_value(self).map_err(|e| format!("serialize adapters: {e}"))?;
-        let jcs = canonical_json(&v)?;
-        Ok(hex::encode(Sha256::digest(jcs.as_bytes())))
-    }
-}
-
-/// Finalized on-chain `ProgramData` snapshot read from `>= 2` independent RPCs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObservedProgramData {
-    /// `ProgramData.slot` (last deploy/upgrade slot).
-    pub deploy_slot: u64,
-    /// `None` if immutable (`--final`), else base58 upgrade authority pubkey.
-    pub upgrade_authority: Option<String>,
-    /// Raw ELF bytes + trailing slack (`ProgramData[45..]`).
-    pub elf_with_slack: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum AdapterRuntimeStatus {
-    Active,
-    Probation,
-    Informational,
-    Quarantined,
-}
-
-/// Verified per-adapter runtime status persisted across snapshot cycles.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdapterHealth {
-    pub status: AdapterRuntimeStatus,
-    pub observed_deploy_slot: u64,
-    pub observed_elf_sha256: String,
-    pub observed_upgrade_authority: Option<String>,
-    pub quarantine_reason: Option<String>,
-    pub quarantine_since_slot: Option<u64>,
-    pub pinned_deploy_slot_at_quarantine: Option<u64>,
-}
-
-/// Continuous adapter verifier maintaining persistent quarantine across cycles
-/// until `oracle-adapters.json` explicitly updates its pin (`OR-03`).
+/// Continuous adapter verifier maintaining disk-persisted quarantine across
+/// cycles/restarts until `oracle-adapters.json` updates its pin (`OR-03`, `O-04`, `O-05`).
 #[derive(Clone, Debug, Default)]
 pub struct AdapterMonitor {
-    /// Keyed by `program_id`.
-    quarantined: BTreeMap<String, (u64, String, u64)>, // (quarantine_since_slot, reason, pinned_deploy_slot_when_quarantined)
+    state: PersistedMonitorState,
+    state_path: Option<PathBuf>,
 }
 
 impl AdapterMonitor {
@@ -91,28 +58,63 @@ impl AdapterMonitor {
         Self::default()
     }
 
-    /// Evaluates one curated adapter against its finalized on-chain `ProgramData`
-    /// observed across `>= 2` independent RPCs.
-    ///
-    /// Detects:
-    /// 1. `upgrade_authority` mismatch
-    /// 2. `elf_sha256` mismatch or truncated ELF or non-zero trailing slack bytes
-    /// 3. `ProgramData.slot != pinned_deploy_slot` (catches flip-flop upgrade+restore within one cycle!)
-    ///
-    /// Quarantine persists across subsequent cycles until `adapter.pinned_deploy_slot`
-    /// is explicitly updated in `oracle-adapters.json` to match the newly audited deploy slot.
-    pub fn evaluate(
+    /// Opens or creates a disk-persisted `AdapterMonitor` state file (`O-05`).
+    pub fn open_persistent(state_path: PathBuf) -> Result<Self, String> {
+        let state = if state_path.exists() {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&state_path)
+                .map_err(|e| format!("open monitor state {}: {e}", state_path.display()))?;
+            let meta = f
+                .metadata()
+                .map_err(|e| format!("fstat monitor state {}: {e}", state_path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "monitor state {} is not a regular file",
+                    state_path.display()
+                ));
+            }
+            let mut raw = String::new();
+            std::io::Read::read_to_string(&mut f, &mut raw)
+                .map_err(|e| format!("read monitor state {}: {e}", state_path.display()))?;
+            serde_json::from_str::<PersistedMonitorState>(&raw)
+                .map_err(|e| format!("parse monitor state {}: {e}", state_path.display()))?
+        } else {
+            PersistedMonitorState::default()
+        };
+        Ok(Self {
+            state,
+            state_path: Some(state_path),
+        })
+    }
+
+    pub fn last_verified_clean_slot(&self, program_id: &str) -> Option<u64> {
+        self.state.last_verified_clean_slot.get(program_id).copied()
+    }
+
+    pub fn last_verified_clean_slots(&self) -> &BTreeMap<String, u64> {
+        &self.state.last_verified_clean_slot
+    }
+
+    /// Evaluates one curated adapter at `current_finalized_slot` under `registry_sha256`
+    /// (`OR-03`, `O-04`, `O-05`).
+    pub fn evaluate_at(
         &mut self,
         adapter: &CuratedAdapter,
+        registry_sha256: &str,
         observed_legs: &[ObservedProgramData],
+        current_finalized_slot: u64,
     ) -> AdapterHealth {
-        // Check if previously quarantined under the same pin.
-        if let Some((since_slot, reason, old_pin)) = self.quarantined.get(&adapter.program_id) {
-            if *old_pin == adapter.pinned_deploy_slot {
+        // Check if previously quarantined under the SAME (program_id, registry_sha256, pinned_deploy_slot).
+        if let Some(prev) = self.state.quarantined.get(&adapter.program_id).cloned() {
+            if prev.registry_sha256 == registry_sha256
+                && prev.pinned_deploy_slot == adapter.pinned_deploy_slot
+            {
                 let obs_slot = observed_legs
                     .first()
                     .map(|o| o.deploy_slot)
-                    .unwrap_or(*since_slot);
+                    .unwrap_or(prev.quarantine_since_slot);
                 let obs_auth = observed_legs
                     .first()
                     .and_then(|o| o.upgrade_authority.clone());
@@ -125,160 +127,112 @@ impl AdapterMonitor {
                     observed_deploy_slot: obs_slot,
                     observed_elf_sha256: obs_sha,
                     observed_upgrade_authority: obs_auth,
-                    quarantine_reason: Some(reason.clone()),
-                    quarantine_since_slot: Some(*since_slot),
-                    pinned_deploy_slot_at_quarantine: Some(*old_pin),
+                    quarantine_reason: Some(prev.reason),
+                    quarantine_since_slot: Some(prev.quarantine_since_slot),
+                    pinned_deploy_slot_at_quarantine: Some(prev.pinned_deploy_slot),
+                    // Already quarantined in a previous cycle -> NOT a new transition!
+                    newly_quarantined: false,
+                    last_verified_clean_slot: self.last_verified_clean_slot(&adapter.program_id),
                 };
             } else {
-                // `oracle-adapters.json` pin was explicitly updated; re-evaluate fresh!
-                self.quarantined.remove(&adapter.program_id);
+                // Pin / registry_sha256 explicitly updated -> clear sticky quarantine & re-evaluate fresh!
+                self.state.quarantined.remove(&adapter.program_id);
+                let _ = self.persist();
             }
         }
 
-        if observed_legs.len() < 2 {
-            return self.mark_quarantined(
-                adapter,
-                0,
-                "00".repeat(32),
-                None,
-                "insufficient finalized RPC legs (< 2) for ProgramData verification".into(),
-            );
-        }
+        let prev_clean = self.last_verified_clean_slot(&adapter.program_id);
+        let health =
+            evaluate_adapter_legs(adapter, observed_legs, prev_clean, current_finalized_slot);
 
-        // All legs must agree byte-for-byte on ProgramData!
-        let first = &observed_legs[0];
-        if observed_legs.iter().skip(1).any(|l| l != first) {
-            return self.mark_quarantined(
-                adapter,
-                first.deploy_slot,
-                compute_elf_sha256(first, adapter.elf_len),
-                first.upgrade_authority.clone(),
-                "RPC disagreement on finalized ProgramData".into(),
-            );
-        }
-
-        let obs_sha = compute_elf_sha256(first, adapter.elf_len);
-
-        // 1. Check upgrade_authority
-        if first.upgrade_authority != adapter.upgrade_authority {
-            return self.mark_quarantined(
-                adapter,
-                first.deploy_slot,
-                obs_sha,
-                first.upgrade_authority.clone(),
-                format!(
-                    "upgrade_authority mismatch: observed {:?} != pinned {:?}",
-                    first.upgrade_authority, adapter.upgrade_authority
-                ),
-            );
-        }
-
-        // 2. Check ELF length, SHA-256, and trailing zero slack
-        if first.elf_with_slack.len() < adapter.elf_len {
-            return self.mark_quarantined(
-                adapter,
-                first.deploy_slot,
-                obs_sha,
-                first.upgrade_authority.clone(),
-                format!(
-                    "ProgramData ELF truncated: {} < {}",
-                    first.elf_with_slack.len(),
-                    adapter.elf_len
-                ),
-            );
-        }
-        let slack_dirty = first.elf_with_slack[adapter.elf_len..]
-            .iter()
-            .any(|&b| b != 0);
-        if slack_dirty {
-            return self.mark_quarantined(
-                adapter,
-                first.deploy_slot,
-                obs_sha,
-                first.upgrade_authority.clone(),
-                "ProgramData trailing slack contains non-zero bytes".into(),
-            );
-        }
-        if obs_sha != adapter.elf_sha256 {
-            return self.mark_quarantined(
-                adapter,
-                first.deploy_slot,
-                obs_sha,
-                first.upgrade_authority.clone(),
-                format!(
-                    "ELF SHA-256 mismatch: observed != pinned {}",
-                    adapter.elf_sha256
-                ),
-            );
-        }
-
-        // 3. Check ProgramData.slot == pinned_deploy_slot (catches flip-flop upgrade+restore!)
-        if first.deploy_slot != adapter.pinned_deploy_slot {
-            return self.mark_quarantined(
-                adapter,
-                first.deploy_slot,
-                obs_sha,
-                first.upgrade_authority.clone(),
-                format!(
-                    "ProgramData.slot changed from pinned {} to {} (possible flip-flop upgrade)",
-                    adapter.pinned_deploy_slot, first.deploy_slot
-                ),
-            );
-        }
-
-        let status = if adapter.deployer_fee_bps < 10 || adapter.tier == AdapterTier::Informational
-        {
-            AdapterRuntimeStatus::Informational
-        } else if adapter.tier == AdapterTier::Probation {
-            AdapterRuntimeStatus::Probation
-        } else {
+        match health.status {
+            AdapterRuntimeStatus::Unverified => {
+                // O-05: Transient RPC failure -> DO NOT persist quarantine, DO NOT advance clean slot!
+            }
+            AdapterRuntimeStatus::Quarantined => {
+                let cutoff = health
+                    .quarantine_since_slot
+                    .unwrap_or(health.observed_deploy_slot);
+                let reason = health
+                    .quarantine_reason
+                    .clone()
+                    .unwrap_or_else(|| "adapter pin mismatch".into());
+                self.state.quarantined.insert(
+                    adapter.program_id.clone(),
+                    PersistedQuarantineEntry {
+                        registry_sha256: registry_sha256.to_string(),
+                        pinned_deploy_slot: adapter.pinned_deploy_slot,
+                        quarantine_since_slot: cutoff,
+                        reason,
+                    },
+                );
+                let _ = self.persist();
+            }
             AdapterRuntimeStatus::Active
-        };
-
-        AdapterHealth {
-            status,
-            observed_deploy_slot: first.deploy_slot,
-            observed_elf_sha256: obs_sha,
-            observed_upgrade_authority: first.upgrade_authority.clone(),
-            quarantine_reason: None,
-            quarantine_since_slot: None,
-            pinned_deploy_slot_at_quarantine: None,
+            | AdapterRuntimeStatus::Probation
+            | AdapterRuntimeStatus::Informational => {
+                if let Some(clean) = health.last_verified_clean_slot {
+                    self.state
+                        .last_verified_clean_slot
+                        .insert(adapter.program_id.clone(), clean);
+                    let _ = self.persist();
+                }
+            }
         }
+        health
     }
 
-    fn mark_quarantined(
+    /// Convenience wrapper when caller does not supply an explicit `registry_sha256`
+    /// or `current_finalized_slot`.
+    pub fn evaluate(
         &mut self,
         adapter: &CuratedAdapter,
-        observed_deploy_slot: u64,
-        observed_elf_sha256: String,
-        observed_upgrade_authority: Option<String>,
-        reason: String,
+        observed_legs: &[ObservedProgramData],
     ) -> AdapterHealth {
-        self.quarantined.insert(
-            adapter.program_id.clone(),
-            (
-                observed_deploy_slot,
-                reason.clone(),
-                adapter.pinned_deploy_slot,
-            ),
-        );
-        AdapterHealth {
-            status: AdapterRuntimeStatus::Quarantined,
-            observed_deploy_slot,
-            observed_elf_sha256,
-            observed_upgrade_authority,
-            quarantine_reason: Some(reason),
-            quarantine_since_slot: Some(observed_deploy_slot),
-            pinned_deploy_slot_at_quarantine: Some(adapter.pinned_deploy_slot),
-        }
+        let synthetic_reg = format!("pin-{}-{}", adapter.program_id, adapter.pinned_deploy_slot);
+        let slot = observed_legs
+            .first()
+            .map(|o| o.deploy_slot)
+            .unwrap_or(adapter.pinned_deploy_slot);
+        self.evaluate_at(adapter, &synthetic_reg, observed_legs, slot)
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(&self.state)
+            .map_err(|e| format!("serialize monitor state: {e}"))?;
+        atomic_write_0600_fsync(path, &bytes)
     }
 }
 
-fn compute_elf_sha256(obs: &ObservedProgramData, elf_len: usize) -> String {
-    let slice = if obs.elf_with_slack.len() >= elf_len {
-        &obs.elf_with_slack[..elf_len]
-    } else {
-        &obs.elf_with_slack[..]
-    };
-    hex::encode(Sha256::digest(slice))
+/// Atomically writes a `0600` regular file (`O_NOFOLLOW`), `fsync`ing both file
+/// and parent directory.
+pub fn atomic_write_0600_fsync(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("open temp {}: {e}", tmp.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("fsync temp {}: {e}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod temp {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir_f) = File::open(parent)
+    {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
 }

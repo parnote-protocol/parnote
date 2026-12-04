@@ -1,6 +1,82 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Static transparency dashboard for keyless read-only parnote-oracle-api.
+// Security invariants (O-07, O-13, M3-P1-04):
+// - DEV banner and robots meta are static deployment properties and are NEVER
+//   toggled off by untrusted API JSON.
+// - Never interpolates untrusted del.root_pubkey, p.cluster_genesis_hash, or
+//   p.timestamp into the CLI verification command.
+// - Validates sequence (/^[0-9]{1,20}$/), env ({"dev","prod"}), and safe URL
+//   origin, and POSIX single-quotes every CLI argument.
+// - Displays prominent UNVERIFIED - run oracle-verify badge unless verified.
 "use strict";
+
+const UI_CONFIG = Object.freeze({
+  ENV: "dev",
+  PINNED_DEV_ROOT_PUBKEY: "5oNDL3swdJJF1g9DzJiZ4ynHXgszjAEpUkxVYejchzrY",
+  PINNED_PROD_ROOT_PUBKEY: "UNPINNED_PHASE5_PROD_ROOT_PUBKEY",
+  PINNED_DEV_GENESIS: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+  PINNED_PROD_GENESIS: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+});
+
+function shellQuote(value) {
+  const s = String(value);
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function validateSafeOrigin(apiBase) {
+  let parsed;
+  try {
+    parsed = new URL(String(apiBase));
+  } catch {
+    throw new Error("Invalid API URL");
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error("API URL must use https: (or http: loopback)");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("API URL must not contain credentials");
+  }
+  if (/[\s'"`$&;|<>\\]/.test(parsed.origin)) {
+    throw new Error("API URL origin contains disallowed characters");
+  }
+  return parsed.origin;
+}
+
+function buildVerifyCliCommand(envelope, apiBase, uiConfig) {
+  const cfg = uiConfig || UI_CONFIG;
+  const p = (envelope && envelope.payload) || {};
+  const seqStr = String(p.sequence);
+  if (!/^[0-9]{1,20}$/.test(seqStr)) {
+    throw new Error("Invalid snapshot sequence token");
+  }
+  const envStr = String(cfg.ENV);
+  if (envStr !== "dev" && envStr !== "prod") {
+    throw new Error("Invalid static UI_CONFIG.ENV");
+  }
+  const safeOrigin = validateSafeOrigin(apiBase);
+  const pinnedRoot =
+    envStr === "prod" ? cfg.PINNED_PROD_ROOT_PUBKEY : cfg.PINNED_DEV_ROOT_PUBKEY;
+  const pinnedGenesis =
+    envStr === "prod" ? cfg.PINNED_PROD_GENESIS : cfg.PINNED_DEV_GENESIS;
+  const snapFile = `snapshot_${seqStr}.json`;
+  const snapUrl = `${safeOrigin}/snapshot/${seqStr}`;
+
+  return [
+    `# Pinned ${envStr} root=${pinnedRoot} genesis=${pinnedGenesis}`,
+    `curl -fsSL ${shellQuote(snapUrl)} -o ${shellQuote(snapFile)} && \\`,
+    `oracle-verify replay \\`,
+    `  --snapshot-file ${shellQuote(snapFile)} \\`,
+    `  --adapters-file ${shellQuote("oracle-adapters.json")} \\`,
+    `  --env ${shellQuote(envStr)} \\`,
+    `  --now-utc "$(date +%s)" \\`,
+    `  --rpc ${shellQuote("https://rpc1.example.com")} \\`,
+    `  --rpc ${shellQuote("https://rpc2.example.org")}`,
+  ].join("\n");
+}
 
 function fmtE8(val) {
   if (val === null || val === undefined) {
@@ -28,19 +104,19 @@ function el(tag, className, text) {
 }
 
 function renderSnapshot(envelope, apiBase) {
-  const p = envelope.payload || {};
-  const del = (envelope.delegation && envelope.delegation.payload) || {};
+  const p = (envelope && envelope.payload) || {};
 
-  const devBanner = document.getElementById("dev-banner");
-  const robotsMeta = document.getElementById("robots-meta");
-  const isDev = p.env !== "prod";
-  devBanner.hidden = !isDev;
-  robotsMeta.setAttribute("content", isDev ? "noindex, nofollow" : "index, follow");
+  // Verification badge remains UNVERIFIED in static browser view.
+  const verifyBadge = document.getElementById("verify-badge");
+  if (verifyBadge) {
+    verifyBadge.textContent = "UNVERIFIED - run oracle-verify";
+  }
 
   const metaGrid = document.getElementById("meta-grid");
   metaGrid.replaceChildren();
   const metaRows = [
-    ["Environment", p.env],
+    ["Pinned UI Env", UI_CONFIG.ENV],
+    ["Reported Payload Env", p.env],
     ["Sequence", p.sequence],
     ["Timestamp (UTC)", p.timestamp],
     ["Expires At (UTC)", p.expires_at],
@@ -117,37 +193,47 @@ function renderSnapshot(envelope, apiBase) {
     assetsBox.appendChild(wrap);
   }
 
-  const cliCmd = [
-    `curl -fsSL ${apiBase}/snapshot/${p.sequence} -o snapshot_${p.sequence}.json && \\`,
-    `oracle-verify replay \\`,
-    `  --snapshot-file snapshot_${p.sequence}.json \\`,
-    `  --env ${p.env} \\`,
-    `  --dev-root-pubkey ${del.root_pubkey || "<DEV_ROOT_PUBKEY>"} \\`,
-    `  --prod-root-pubkey <PROD_ROOT_PUBKEY> \\`,
-    `  --expected-genesis-hash ${p.cluster_genesis_hash || "<GENESIS_HASH>"} \\`,
-    `  --now-utc ${p.timestamp} \\`,
-    `  --rpc https://rpc1.example.com \\`,
-    `  --rpc https://rpc2.example.org`,
-  ].join("\n");
-  document.getElementById("verify-cmd").textContent = cliCmd;
-}
-
-async function refresh() {
-  const apiBase = document.getElementById("api-url").value.replace(/\/+$/, "");
+  const verifyEl = document.getElementById("verify-cmd");
   try {
-    const resp = await fetch(`${apiBase}/latest`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    renderSnapshot(data, apiBase);
+    verifyEl.textContent = buildVerifyCliCommand(envelope, apiBase, UI_CONFIG);
   } catch (err) {
-    document.getElementById("meta-grid").textContent = `Failed to load snapshot from ${apiBase}/latest: ${err}`;
+    verifyEl.textContent = `Refused to construct CLI command: ${err.message}`;
   }
 }
 
-document.getElementById("refresh-btn").addEventListener("click", refresh);
-document.getElementById("copy-cmd-btn").addEventListener("click", () => {
-  const txt = document.getElementById("verify-cmd").textContent;
-  if (navigator.clipboard) navigator.clipboard.writeText(txt);
-});
+async function refresh() {
+  const rawInput = document.getElementById("api-url").value.trim();
+  let safeOrigin;
+  try {
+    safeOrigin = validateSafeOrigin(rawInput);
+  } catch (err) {
+    document.getElementById("meta-grid").textContent = `Rejected unsafe API URL: ${err.message}`;
+    return;
+  }
+  try {
+    const resp = await fetch(`${safeOrigin}/latest`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    renderSnapshot(data, safeOrigin);
+  } catch (err) {
+    document.getElementById("meta-grid").textContent = `Failed to load snapshot from ${safeOrigin}/latest: ${err}`;
+  }
+}
 
-window.addEventListener("DOMContentLoaded", refresh);
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  document.getElementById("refresh-btn").addEventListener("click", refresh);
+  document.getElementById("copy-cmd-btn").addEventListener("click", () => {
+    const txt = document.getElementById("verify-cmd").textContent;
+    if (navigator.clipboard) navigator.clipboard.writeText(txt);
+  });
+  window.addEventListener("DOMContentLoaded", refresh);
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    UI_CONFIG,
+    shellQuote,
+    validateSafeOrigin,
+    buildVerifyCliCommand,
+  };
+}

@@ -436,14 +436,17 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "parnote-oracle-verify"
 version = "3.0.0"
 dependencies = [
+ "base64",
  "bs58",
  "clap",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "serde",
  "serde_json",
  "sha2",
  "ureq",
+ "url",
 ]
 
 [[package]]

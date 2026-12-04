@@ -1,12 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Comprehensive Oracle test suite covering `OR-02`, `OR-03`, `OR-04`,
-//! anti-wash 2-tier capping, cross-adapter fee scaling / `INFORMATIONAL` /
-//! `PROBATION` cap, `UNINITIALIZED` & `STALE` null prices, `SOL_DRIFT`,
-//! isolated `oracle-signer`, and keyless read-only `oracle-api`.
+//! Comprehensive Oracle test suite covering `OR-02`, `OR-03`, `OR-04`, and
+//! every R1 audit finding (`O-02`..`O-15`, `M3-P1-02`, `M3-P1-03`, `M3-P1-04`):
+//! - Raw Solana JSON `getTransaction` decode + `oracle-collector` end-to-end pipeline + 2-RPC replay
+//! - Intra-cycle flip-flop upgrade (`[X, Y)` excluded via `min(observed_slot, clean_slot + 1)`)
+//! - Transient `< 2` RPC failure (`UNVERIFIED`, non-sticky) vs disk-persisted `QUARANTINED`
+//! - Cohort-level `PROBATION` cap (`<= 2,000 bps` across 6 probation adapters) + `avg_7d == 0` + bucket-capped `vol_24h`
+//! - Trade-time `SOL/USD` per swap + `>= 3` distinct fresh sources incl. Pyth + overflow `null`
+//! - Memo strictly last ix, malformed-memo denominator accounting, reserved asset gating
+//! - Stateful hardened `oracle-signer` (`1 -> 2 -> 3` across restarts + binary test + `0600` + clock skew)
+//! - Reloading signature-verifying `oracle-api` (rejects tampered snapshots + `X-Content-Type-Options: nosniff`)
+//! - Static UI CSP, static `noindex`/`dev-banner`, `UNVERIFIED` badge, and CLI shell-injection hardening
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, RwLock},
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 use ed25519_dalek::SigningKey;
@@ -16,33 +33,44 @@ use parnote_oracle_services::{
         ObservedProgramData,
     },
     aggregator::{
-        LAMPORTS_PER_SOL, SnapshotBuildInput, SolUsdInput, SolUsdSample, build_snapshot_payload,
+        LAMPORTS_PER_SOL, SnapshotBuildInput, SolUsdInput, SolUsdSample, asset_usd_e8,
+        build_snapshot_payload, combine_sol_usd,
     },
     api::{OracleApiServer, SnapshotStore},
+    collector::{CollectorCycleConfig, run_collector_cycle},
     indexer::{
-        COMPUTE_BUDGET_PROGRAM_ID, EscrowTxEvent, FinalizedTx, IndexedSwapTerms,
-        IndexerRejectReason, TopLevelInstruction, extract_transaction, index_window,
+        BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, EscrowTxEvent, FinalizedTx,
+        IndexedSwapTerms, IndexerRejectReason, TopLevelInstruction, encode_swap_terms_v3_minimal,
+        extract_transaction, index_window, index_window_with_assets,
     },
-    signer::{IsolatedOracleSigner, issue_delegation_certificate},
+    signer::{IsolatedOracleSigner, issue_delegation_certificate, read_delegated_key_file_strict},
 };
 use parnote_oracle_verify::{
-    claims::ClaimRecord,
     memo::{ParsedPnq1Memo, SPL_MEMO_V2_PROGRAM_ID},
-    replay::{FinalizedReplayRpc, replay_verify_snapshot},
-    snapshot::{
-        GENESIS_PREV_SNAPSHOT_SHA256, OracleEnv, PrevSnapshotState, VerificationPolicy,
-        verify_snapshot_raw,
-    },
+    replay::{ReplayContext, RpcSignatureInfo, StandardSolanaRpc, replay_verify_snapshot},
+    snapshot::{GENESIS_PREV_SNAPSHOT_SHA256, OracleEnv, VerificationPolicy, verify_snapshot_raw},
+    solana_tx::{ESCROW_STATE_SEED, TERMS_TAG, find_program_address},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const ESC_50: &str = "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2";
 const ESC_0: &str = "39d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV3";
-const ESC_PROB: &str = "49d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV4";
 const PDA_1: &str = "5TeWSsjg2gbxCyWVniXeCmwM7UtHTCK7svzJr5xYJzHf";
 const PDA_2: &str = "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw";
 const GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "parnote_oracle_suite_{prefix}_{}_{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
 
 fn cb_ix() -> TopLevelInstruction {
     TopLevelInstruction {
@@ -68,9 +96,39 @@ fn escrow_ix(program_id: &str) -> TopLevelInstruction {
     }
 }
 
+fn sol_usd_3_feeds(price_e8: u64, ts: i64, pyth_slot: u64) -> SolUsdInput {
+    SolUsdInput {
+        feeds: vec![
+            SolUsdSample {
+                source: "coinbase".into(),
+                price_e8,
+                timestamp: ts - 10,
+            },
+            SolUsdSample {
+                source: "kraken".into(),
+                price_e8,
+                timestamp: ts - 8,
+            },
+            SolUsdSample {
+                source: "pyth".into(),
+                price_e8,
+                timestamp: ts - 5,
+            },
+        ],
+        pyth_cluster: "devnet".into(),
+        pyth_price_e8: Some(price_e8),
+        pyth_slot: Some(pyth_slot),
+        sol_usd_at_last_swap_e8: Some(price_e8),
+        max_feed_age_s: 60,
+        trade_time_sol_usd_by_slot: BTreeMap::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn make_bilateral_swap_txs(
+fn make_bilateral_swap_txs_with_tag(
     adapter_pid: &str,
+    asset_chain_tag: &str,
+    asset_token: &str,
     pda: &str,
     init_slot: u64,
     claim_slot: u64,
@@ -81,7 +139,7 @@ fn make_bilateral_swap_txs(
     sr_memo: bool,
     cl_memo: bool,
 ) -> Vec<FinalizedTx> {
-    let memo_str = format!("PNQ1:ZPH:{pda}:{bid_e8}:{ask_e8}");
+    let memo_str = format!("PNQ1:{asset_token}:{pda}:{bid_e8}:{ask_e8}");
     let init_tx = FinalizedTx {
         slot: init_slot,
         signature: format!("init-{pda}-{init_slot}"),
@@ -94,10 +152,12 @@ fn make_bilateral_swap_txs(
             1,
             EscrowTxEvent::Init {
                 terms: IndexedSwapTerms {
-                    asset_chain_tag: "zephyr:ZPH".into(),
+                    asset_chain_tag: asset_chain_tag.into(),
                     state_pda_b58: pda.into(),
                     payout_amount: payout,
                     target_amount: target,
+                    alice_refund_auth_b58: None,
+                    bob_claim_auth_b58: None,
                 },
             },
         )),
@@ -119,6 +179,7 @@ fn make_bilateral_swap_txs(
             1,
             EscrowTxEvent::SetReady {
                 state_pda_b58: pda.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -139,11 +200,41 @@ fn make_bilateral_swap_txs(
             1,
             EscrowTxEvent::Claim {
                 state_pda_b58: pda.into(),
+                signer_b58: None,
             },
         )),
     };
 
     vec![init_tx, sr_tx, cl_tx]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_bilateral_swap_txs(
+    adapter_pid: &str,
+    pda: &str,
+    init_slot: u64,
+    claim_slot: u64,
+    payout: u64,
+    target: u64,
+    bid_e8: u64,
+    ask_e8: u64,
+    sr_memo: bool,
+    cl_memo: bool,
+) -> Vec<FinalizedTx> {
+    make_bilateral_swap_txs_with_tag(
+        adapter_pid,
+        "zephyr:ZPH",
+        "ZPH",
+        pda,
+        init_slot,
+        claim_slot,
+        payout,
+        target,
+        bid_e8,
+        ask_e8,
+        sr_memo,
+        cl_memo,
+    )
 }
 
 #[test]
@@ -170,6 +261,7 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             1,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -196,12 +288,40 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             1,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
     assert_eq!(
         extract_transaction(&gap_tx, &adapters),
         Err(IndexerRejectReason::MemoWrongPosition)
+    );
+
+    // 2b. O-11: Memo NOT strictly the last top-level instruction (trailing ComputeBudget ix) -> MemoWrongPosition!
+    let trailing_cb_tx = FinalizedTx {
+        slot: 200_500,
+        signature: "bad-trailing-cb".into(),
+        meta_err: None,
+        instructions: vec![
+            cb_ix(),
+            escrow_ix(ESC_50),
+            memo_ix(good_memo.as_bytes(), vec![]),
+            cb_ix(),
+        ],
+        inner_instructions: vec![],
+        log_messages: vec![],
+        decoded_escrow: Some((
+            ESC_50.into(),
+            1,
+            EscrowTxEvent::Claim {
+                state_pda_b58: PDA_1.into(),
+                signer_b58: None,
+            },
+        )),
+    };
+    assert_eq!(
+        extract_transaction(&trailing_cb_tx, &adapters),
+        Err(IndexerRejectReason::MemoNotLastInstruction)
     );
 
     // 3. Non-zero accounts on Memo v2 -> NonZeroMemoAccounts
@@ -221,6 +341,7 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             1,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -246,6 +367,7 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             0,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -271,6 +393,7 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             0,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -301,6 +424,7 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             1,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -325,6 +449,7 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
             1,
             EscrowTxEvent::Claim {
                 state_pda_b58: PDA_1.into(),
+                signer_b58: None,
             },
         )),
     };
@@ -359,34 +484,75 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
         Err(IndexerRejectReason::MemoOnForbiddenEscrowIx)
     );
 
-    // 9. SwapTermsV3 realized-ratio out-of-band and wrong STATE_PDA rejected by index_window
-    let out_of_band = make_bilateral_swap_txs(
+    // 9. O-11: Claim carrying a malformed PNQ1 memo STILL counts in eligible_swaps denominator
+    // for memo_coverage_bps (preventing inflated coverage metrics)!
+    let mut bad_memo_swap = make_bilateral_swap_txs(
         ESC_50,
         PDA_1,
         200_000,
         200_300,
         LAMPORTS_PER_SOL,
-        50_000_000_000_000, // realized ~49.875 ZPH/SOL
-        100_000_000,        // memo claims 1.0 ZPH/SOL -> wildly out of band!
-        100_000_000,
+        50_000_000_000_000,
+        4_991_055_603,
+        5_041_090_935,
         true,
         true,
     );
-    let idx = index_window(
-        &out_of_band,
+    bad_memo_swap[2].instructions[2] = memo_ix(b"PNQ1:CORRUPTED:GARBAGE", vec![]);
+    let idx_bad_memo = index_window(
+        &bad_memo_swap,
         &adapters,
         &BTreeMap::new(),
         200_000,
         210_000,
         500_000_000,
     );
-    assert!(idx.bilateral_claims.is_empty());
+    assert!(idx_bad_memo.bilateral_claims.is_empty());
     assert_eq!(
-        idx.eligible_swaps_by_adapter[&(ESC_50.into(), "ZPH".into())],
-        1
+        idx_bad_memo.eligible_swaps_by_adapter[&(ESC_50.into(), "ZPH".into())],
+        1,
+        "malformed-memo claim MUST still count in eligible_swaps denominator"
     );
 
-    // 10. Deterministic fuzz smoke on malformed memo inputs (0 panics)
+    // 10. O-15: Reserved assets (ZSD, XMR) ignored by default unless explicitly enabled!
+    let xmr_swap = make_bilateral_swap_txs_with_tag(
+        ESC_50,
+        "monero:XMR",
+        "XMR",
+        PDA_2,
+        200_000,
+        200_300,
+        LAMPORTS_PER_SOL,
+        50_000_000_000_000,
+        4_991_055_603,
+        5_041_090_935,
+        true,
+        true,
+    );
+    let idx_default = index_window(
+        &xmr_swap,
+        &adapters,
+        &BTreeMap::new(),
+        200_000,
+        210_000,
+        500_000_000,
+    );
+    assert!(
+        idx_default.bilateral_claims.is_empty(),
+        "reserved asset XMR MUST be gated off by default"
+    );
+    let idx_enabled = index_window_with_assets(
+        &xmr_swap,
+        &adapters,
+        &BTreeMap::new(),
+        200_000,
+        210_000,
+        500_000_000,
+        &BTreeSet::from(["ZPH".into(), "XMR".into()]),
+    );
+    assert_eq!(idx_enabled.bilateral_claims.len(), 1);
+
+    // 11. Deterministic fuzz smoke on malformed memo inputs (0 panics)
     let mut seed: u64 = 0xCAFE_BABE_1234_5678;
     for i in 0..500 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -399,7 +565,10 @@ fn or_02_strict_indexer_rejection_corpus_and_fuzz_smoke() {
 }
 
 #[test]
-fn or_03_flip_flop_upgrade_within_one_cycle_retroactive_quarantine_and_persistence() {
+fn or_03_o04_o05_intra_cycle_flip_flop_cutoff_and_transient_vs_sticky_quarantine() {
+    let dir = temp_dir("monitor");
+    let state_path = dir.join("monitor.state.json");
+
     let elf = b"audited-escrow-ed25519-50bps-v3";
     let elf_sha = hex::encode(Sha256::digest(elf));
 
@@ -413,41 +582,74 @@ fn or_03_flip_flop_upgrade_within_one_cycle_retroactive_quarantine_and_persisten
         pinned_deploy_slot: 1_000,
         tier: AdapterTier::Established,
     };
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![adapter.clone()],
+    };
+    let reg_sha1 = adapters_file.registry_sha256().unwrap();
 
-    let mut monitor = AdapterMonitor::new();
+    let mut monitor = AdapterMonitor::open_persistent(state_path.clone()).unwrap();
 
-    // Cycle 1: clean match -> ACTIVE
+    // Cycle 1 (finalized_slot = 200_350): clean match -> ACTIVE, clean_slot persisted as 200_350!
     let clean_obs = ObservedProgramData {
         deploy_slot: 1_000,
         upgrade_authority: adapter.upgrade_authority.clone(),
         elf_with_slack: [elf.as_slice(), &[0u8; 16]].concat(),
     };
-    let h1 = monitor.evaluate(&adapter, &[clean_obs.clone(), clean_obs.clone()]);
+    let h1 = monitor.evaluate_at(
+        &adapter,
+        &reg_sha1,
+        &[clean_obs.clone(), clean_obs.clone()],
+        200_350,
+    );
     assert_eq!(h1.status, AdapterRuntimeStatus::Active);
+    assert_eq!(h1.last_verified_clean_slot, Some(200_350));
 
-    // Cycle 2: attacker upgrades to malicious ELF at slot 200_400 and restores exact audited ELF at slot 200_450!
-    // ELF SHA-256 STILL matches, upgrade_authority STILL matches, ONLY ProgramData.slot bumped (1_000 -> 200_450)!
+    // O-05: Transient < 2 RPC failure -> UNVERIFIED (weight 0 current cycle ONLY, NOT sticky, NO cutoff)!
+    let h_transient = monitor.evaluate_at(
+        &adapter,
+        &reg_sha1,
+        std::slice::from_ref(&clean_obs),
+        200_360,
+    );
+    assert_eq!(h_transient.status, AdapterRuntimeStatus::Unverified);
+    assert!(h_transient.quarantine_since_slot.is_none());
+    assert!(!h_transient.newly_quarantined);
+    // Immediately recovers on next cycle WITHOUT changing oracle-adapters.json!
+    let h_rec = monitor.evaluate_at(
+        &adapter,
+        &reg_sha1,
+        &[clean_obs.clone(), clean_obs.clone()],
+        200_370,
+    );
+    assert_eq!(h_rec.status, AdapterRuntimeStatus::Active);
+    assert_eq!(h_rec.last_verified_clean_slot, Some(200_370));
+
+    // O-04 / OR-03: Intra-cycle flip-flop upgrade!
+    // Attacker upgrades to malicious ELF at slot X = 200_400, executes malicious swap at slot 200_420,
+    // and restores exact audited ELF at slot Y = 200_450!
+    // Cutoff MUST be min(200_450, last_verified_clean_slot + 1) = min(200_450, 200_371) = 200_371,
+    // EXCLUDING swap at 200_420 (which fell inside [X, Y)) while preserving clean swap at 200_300!
     let flip_flop_obs = ObservedProgramData {
         deploy_slot: 200_450,
         upgrade_authority: adapter.upgrade_authority.clone(),
         elf_with_slack: [elf.as_slice(), &[0u8; 16]].concat(),
     };
-    let h2 = monitor.evaluate(&adapter, &[flip_flop_obs.clone(), flip_flop_obs.clone()]);
+    let h2 = monitor.evaluate_at(
+        &adapter,
+        &reg_sha1,
+        &[flip_flop_obs.clone(), flip_flop_obs.clone()],
+        200_500,
+    );
     assert_eq!(h2.status, AdapterRuntimeStatus::Quarantined);
-    assert_eq!(h2.quarantine_since_slot, Some(200_450));
-    assert!(
-        h2.quarantine_reason
-            .as_deref()
-            .unwrap()
-            .contains("ProgramData.slot")
+    assert!(h2.newly_quarantined);
+    assert_eq!(
+        h2.quarantine_since_slot,
+        Some(200_371),
+        "intra-cycle flip-flop cutoff MUST be min(observed_slot, last_verified_clean_slot + 1)"
     );
 
-    // Cycle 3: stays QUARANTINED persistently even if queried again before oracle-adapters.json updates!
-    let h3 = monitor.evaluate(&adapter, &[flip_flop_obs.clone(), flip_flop_obs.clone()]);
-    assert_eq!(h3.status, AdapterRuntimeStatus::Quarantined);
-
-    // Retroactive exclusion: swap claimed at slot 200_300 (< 200_450) survives in window,
-    // swap claimed at slot 200_600 (>= 200_450) is RETROACTIVELY EXCLUDED!
+    // Verify swap at 200_300 survives while malicious swap at 200_420 (in [X, Y)) is EXCLUDED!
     let mut reg_map = BTreeMap::new();
     reg_map.insert(ESC_50.to_string(), 50u16);
     let mut cutoffs = BTreeMap::new();
@@ -468,8 +670,8 @@ fn or_03_flip_flop_upgrade_within_one_cycle_retroactive_quarantine_and_persisten
     txs.extend(make_bilateral_swap_txs(
         ESC_50,
         PDA_2,
-        200_460,
-        200_650,
+        200_200,
+        200_420, // Executed on malicious ELF inside [X=200_400, Y=200_450)!
         LAMPORTS_PER_SOL,
         50_000_000_000_000,
         4_991_055_603,
@@ -481,14 +683,56 @@ fn or_03_flip_flop_upgrade_within_one_cycle_retroactive_quarantine_and_persisten
     assert_eq!(indexed.bilateral_claims.len(), 1);
     assert_eq!(indexed.bilateral_claims[0].state_pda_b58, PDA_1);
 
-    // And in aggregator, quarantined adapter receives weight_applied_bps == 0!
-    let adapters_file = CuratedAdaptersFile {
-        version: 1,
-        adapters: vec![adapter.clone()],
+    // Verify DIVERGENT raised on transition cycle for affected asset ZPH (while a clean second
+    // adapter keeps ZPH active), NOT unrelated asset XMR, and clears back to OK on subsequent cycle!
+    let clean_pid = bs58::encode([0x77u8; 32]).into_string();
+    let clean_adapter = CuratedAdapter {
+        adapter_id: "parnote-escrow-clean".into(),
+        program_id: clean_pid.clone(),
+        deployer_fee_bps: 50,
+        upgrade_authority: None,
+        elf_sha256: elf_sha.clone(),
+        elf_len: elf.len(),
+        pinned_deploy_slot: 1_000,
+        tier: AdapterTier::Established,
     };
+    let dual_adapters = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![adapter.clone(), clean_adapter.clone()],
+    };
+    let clean_obs_2 = ObservedProgramData {
+        deploy_slot: 1_000,
+        upgrade_authority: None,
+        elf_with_slack: elf.to_vec(),
+    };
+    let h_clean = monitor.evaluate_at(
+        &clean_adapter,
+        &dual_adapters.registry_sha256().unwrap(),
+        &[clean_obs_2.clone(), clean_obs_2],
+        200_500,
+    );
+    reg_map.insert(clean_pid.clone(), 50u16);
+    txs.extend(make_bilateral_swap_txs(
+        &clean_pid,
+        PDA_1,
+        200_050,
+        200_350,
+        2 * LAMPORTS_PER_SOL,
+        100_000_000_000_000,
+        4_991_055_603,
+        5_041_090_935,
+        true,
+        true,
+    ));
+    let indexed_dual = index_window(&txs, &reg_map, &cutoffs, 200_000, 210_000, 500_000_000);
     let mut health_map = BTreeMap::new();
     health_map.insert(ESC_50.to_string(), h2);
-    let payload = build_snapshot_payload(&SnapshotBuildInput {
+    health_map.insert(clean_pid.clone(), h_clean.clone());
+    let avg_7d = BTreeMap::from([
+        (ESC_50.into(), 10 * LAMPORTS_PER_SOL),
+        (clean_pid.clone(), 10 * LAMPORTS_PER_SOL),
+    ]);
+    let payload_transition = build_snapshot_payload(&SnapshotBuildInput {
         env: OracleEnv::Dev,
         cluster_genesis_hash: GENESIS,
         finalized_slot: 210_000,
@@ -499,127 +743,360 @@ fn or_03_flip_flop_upgrade_within_one_cycle_retroactive_quarantine_and_persisten
         sequence: 1,
         prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
         min_payout_lamports: 500_000_000,
-        adapters_file: &adapters_file,
+        adapters_file: &dual_adapters,
         adapter_health: &health_map,
-        avg_7d_daily_volume_lamports: &BTreeMap::new(),
-        tracked_assets: &["ZPH".into()],
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &["ZPH".into(), "XMR".into()],
         ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
-        indexed: &indexed,
-        sol_usd: &SolUsdInput {
-            feeds: vec![
-                SolUsdSample {
-                    source: "coinbase".into(),
-                    price_e8: 15_000_000_000,
-                    timestamp: 1_799_999_990,
-                },
-                SolUsdSample {
-                    source: "pyth".into(),
-                    price_e8: 15_000_000_000,
-                    timestamp: 1_799_999_995,
-                },
-            ],
-            pyth_cluster: "devnet".into(),
-            pyth_price_e8: Some(15_000_000_000),
-            pyth_slot: Some(209_999),
-            sol_usd_at_last_swap_e8: Some(15_000_000_000),
-            max_feed_age_s: 60,
-        },
+        indexed: &indexed_dual,
+        sol_usd: &sol_usd_3_feeds(15_000_000_000, 1_800_000_000, 209_995),
     })
     .unwrap();
-    let src = &payload["assets"][0]["sources"][0];
-    assert_eq!(src["status"], json!("QUARANTINED"));
-    assert_eq!(src["weight_applied_bps"], json!(0));
-    assert_eq!(src["quarantine_since_slot"], json!(200_450));
+    let assets_arr = payload_transition["assets"].as_array().unwrap();
+    let zph = assets_arr.iter().find(|a| a["asset"] == "ZPH").unwrap();
+    let xmr = assets_arr.iter().find(|a| a["asset"] == "XMR").unwrap();
+    assert_eq!(zph["status"], json!("DIVERGENT"));
+    assert_eq!(xmr["status"], json!("UNINITIALIZED"));
 
-    // Cycle 4: once oracle-adapters.json explicitly updates pinned_deploy_slot to newly audited 200_450 -> recovers!
+    // O-05: Reload AdapterMonitor from disk across restart -> stays QUARANTINED (sticky!) with newly_quarantined == false!
+    let mut restarted = AdapterMonitor::open_persistent(state_path).unwrap();
+    let h3 = restarted.evaluate_at(
+        &adapter,
+        &reg_sha1,
+        &[flip_flop_obs.clone(), flip_flop_obs.clone()],
+        200_600,
+    );
+    assert_eq!(h3.status, AdapterRuntimeStatus::Quarantined);
+    assert!(!h3.newly_quarantined);
+    assert_eq!(h3.quarantine_since_slot, Some(200_371));
+
+    // On subsequent cycle (newly_quarantined == false), ZPH is NO LONGER DIVERGENT (returns to OK)!
+    let mut health_map_next = BTreeMap::new();
+    health_map_next.insert(ESC_50.to_string(), h3);
+    health_map_next.insert(clean_pid, h_clean);
+    let payload_next = build_snapshot_payload(&SnapshotBuildInput {
+        env: OracleEnv::Dev,
+        cluster_genesis_hash: GENESIS,
+        finalized_slot: 210_000,
+        finalized_blockhash: "11111111111111111111111111111111",
+        window_start_slot: 200_000,
+        timestamp: 1_800_000_000,
+        ttl_s: 240,
+        sequence: 2,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &dual_adapters,
+        adapter_health: &health_map_next,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &["ZPH".into()],
+        ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
+        indexed: &indexed_dual,
+        sol_usd: &sol_usd_3_feeds(15_000_000_000, 1_800_000_000, 209_995),
+    })
+    .unwrap();
+    assert_eq!(payload_next["assets"][0]["status"], json!("OK"));
+
+    // Only when oracle-adapters.json explicitly updates its pin / registry_sha256 does quarantine clear!
     adapter.pinned_deploy_slot = 200_450;
-    let h4 = monitor.evaluate(&adapter, &[flip_flop_obs.clone(), flip_flop_obs]);
+    let updated_adapters = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![adapter.clone()],
+    };
+    let reg_sha2 = updated_adapters.registry_sha256().unwrap();
+    let h4 = restarted.evaluate_at(
+        &adapter,
+        &reg_sha2,
+        &[flip_flop_obs.clone(), flip_flop_obs],
+        200_700,
+    );
     assert_eq!(h4.status, AdapterRuntimeStatus::Active);
-}
 
-struct MockReplayRpc {
-    id: String,
-    claims: Vec<ClaimRecord>,
-}
-
-impl FinalizedReplayRpc for MockReplayRpc {
-    fn endpoint_id(&self) -> &str {
-        &self.id
-    }
-    fn fetch_finalized_claims(&self, _: u64, _: u64) -> Result<Vec<ClaimRecord>, String> {
-        Ok(self.claims.clone())
-    }
-    fn fetch_genesis_hash(&self) -> Result<String, String> {
-        Ok(GENESIS.into())
-    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn or_04_end_to_end_pipeline_signer_api_replay_and_status_state_machine() {
-    let elf50 = b"escrow-50bps-elf";
-    let elf0 = b"escrow-0bps-elf";
-    let elf_prob = b"escrow-prob-elf";
+fn o06_cohort_probation_cap_six_adapters_and_bucket_capped_vol_24h() {
+    // 1 established adapter + 6 probation adapters (each with huge volume).
+    // Combined weight across ALL 6 probation adapters MUST be <= 2_000 bps TOTAL,
+    // and total across all adapters MUST be <= 10_000!
+    let elf = b"escrow-v3-elf";
+    let elf_sha = hex::encode(Sha256::digest(elf));
+
+    let prob_pids: Vec<String> = (1..=6)
+        .map(|i| bs58::encode([0xA0 + i as u8; 32]).into_string())
+        .collect();
+    let mut adapters = vec![CuratedAdapter {
+        adapter_id: "established-main".into(),
+        program_id: ESC_50.into(),
+        deployer_fee_bps: 50,
+        upgrade_authority: None,
+        elf_sha256: elf_sha.clone(),
+        elf_len: elf.len(),
+        pinned_deploy_slot: 1_000,
+        tier: AdapterTier::Established,
+    }];
+    for (idx, pid) in prob_pids.iter().enumerate() {
+        adapters.push(CuratedAdapter {
+            adapter_id: format!("probation-{}", idx + 1),
+            program_id: pid.clone(),
+            deployer_fee_bps: 50,
+            upgrade_authority: None,
+            elf_sha256: elf_sha.clone(),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            // First 5 explicitly Probation; 6th declared Established with avg_7d == 0 -> MUST force PROBATION!
+            tier: if idx == 5 {
+                AdapterTier::Established
+            } else {
+                AdapterTier::Probation
+            },
+        });
+    }
     let adapters_file = CuratedAdaptersFile {
         version: 1,
-        adapters: vec![
-            CuratedAdapter {
-                adapter_id: "parnote-escrow-50bps".into(),
-                program_id: ESC_50.into(),
-                deployer_fee_bps: 50,
-                upgrade_authority: None,
-                elf_sha256: hex::encode(Sha256::digest(elf50)),
-                elf_len: elf50.len(),
-                pinned_deploy_slot: 1_000,
-                tier: AdapterTier::Established,
-            },
-            CuratedAdapter {
-                adapter_id: "community-0bps".into(),
-                program_id: ESC_0.into(),
-                deployer_fee_bps: 0,
-                upgrade_authority: None,
-                elf_sha256: hex::encode(Sha256::digest(elf0)),
-                elf_len: elf0.len(),
-                pinned_deploy_slot: 1_000,
-                tier: AdapterTier::Informational,
-            },
-            CuratedAdapter {
-                adapter_id: "probation-25bps".into(),
-                program_id: ESC_PROB.into(),
-                deployer_fee_bps: 25,
-                upgrade_authority: None,
-                elf_sha256: hex::encode(Sha256::digest(elf_prob)),
-                elf_len: elf_prob.len(),
-                pinned_deploy_slot: 1_000,
-                tier: AdapterTier::Probation,
-            },
-        ],
+        adapters: adapters.clone(),
     };
 
+    let obs = ObservedProgramData {
+        deploy_slot: 1_000,
+        upgrade_authority: None,
+        elf_with_slack: elf.to_vec(),
+    };
     let mut monitor = AdapterMonitor::new();
+    let reg_sha = adapters_file.registry_sha256().unwrap();
     let mut health_map = BTreeMap::new();
-    for (ad, elf) in [
-        (&adapters_file.adapters[0], elf50.as_slice()),
-        (&adapters_file.adapters[1], elf0.as_slice()),
-        (&adapters_file.adapters[2], elf_prob.as_slice()),
-    ] {
-        let obs = ObservedProgramData {
-            deploy_slot: 1_000,
-            upgrade_authority: None,
-            elf_with_slack: elf.to_vec(),
-        };
+    let mut reg_map = BTreeMap::new();
+    for ad in &adapters {
         health_map.insert(
             ad.program_id.clone(),
-            monitor.evaluate(ad, &[obs.clone(), obs]),
+            monitor.evaluate_at(ad, &reg_sha, &[obs.clone(), obs.clone()], 250_000),
         );
-    }
-
-    let mut reg_map = BTreeMap::new();
-    for ad in &adapters_file.adapters {
         reg_map.insert(ad.program_id.clone(), ad.deployer_fee_bps);
     }
 
-    // Populate bilateral swaps on 50bps, 0bps (INFORMATIONAL), and PROBATION (huge vol capped <= 2000 bps)
+    // Main adapter: 2 SOL in 1 bucket.
+    // Probation adapters: spam 20 swaps of 15 SOL each (= 300 SOL raw) inside ONE 15-min bucket
+    // (capped to 30 SOL bucket-capped vol_24h)!
     let mut txs = make_bilateral_swap_txs(
+        ESC_50,
+        PDA_1,
+        240_000,
+        240_300,
+        2 * LAMPORTS_PER_SOL,
+        100_000_000_000_000,
+        4_991_055_603,
+        5_041_090_935,
+        true,
+        true,
+    );
+    for (i, pid) in prob_pids.iter().enumerate() {
+        for j in 0..20u8 {
+            let pda = bs58::encode([
+                0x40 + i as u8,
+                j,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+            ])
+            .into_string();
+            txs.extend(make_bilateral_swap_txs(
+                pid,
+                &pda,
+                240_000 + j as u64,
+                240_300 + j as u64, // All within ONE 2,250-slot 15-min bucket!
+                15 * LAMPORTS_PER_SOL,
+                750_000_000_000_000,
+                4_991_055_603,
+                5_041_090_935,
+                true,
+                true,
+            ));
+        }
+    }
+
+    let indexed = index_window(
+        &txs,
+        &reg_map,
+        &BTreeMap::new(),
+        200_000,
+        250_000,
+        500_000_000,
+    );
+    // Main adapter has non-zero 7d average; probation-6 has avg_7d == 0 -> forced PROBATION!
+    let mut avg_7d = BTreeMap::new();
+    avg_7d.insert(ESC_50.to_string(), 2 * LAMPORTS_PER_SOL);
+    for pid in &prob_pids[..5] {
+        avg_7d.insert(pid.clone(), 50 * LAMPORTS_PER_SOL);
+    }
+
+    let payload = build_snapshot_payload(&SnapshotBuildInput {
+        env: OracleEnv::Dev,
+        cluster_genesis_hash: GENESIS,
+        finalized_slot: 250_000,
+        finalized_blockhash: "11111111111111111111111111111111",
+        window_start_slot: 200_000,
+        timestamp: 1_800_000_000,
+        ttl_s: 240,
+        sequence: 1,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        adapter_health: &health_map,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &["ZPH".into()],
+        ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
+        indexed: &indexed,
+        sol_usd: &sol_usd_3_feeds(15_000_000_000, 1_800_000_000, 249_995),
+    })
+    .unwrap();
+
+    let srcs = payload["assets"][0]["sources"].as_array().unwrap();
+    let mut total_w = 0u64;
+    let mut prob_cohort_w = 0u64;
+    for s in srcs {
+        let w = s["weight_applied_bps"].as_u64().unwrap();
+        total_w += w;
+        if s["adapter_id"].as_str().unwrap().starts_with("probation-") {
+            assert_eq!(
+                s["status"],
+                json!("PROBATION"),
+                "{} must be PROBATION (including avg_7d==0 adapter)",
+                s["adapter_id"]
+            );
+            prob_cohort_w += w;
+        }
+    }
+    assert!(
+        prob_cohort_w <= 2_000,
+        "cohort-level PROBATION weight across 6 adapters MUST be <= 2_000 bps, got {prob_cohort_w}"
+    );
+    assert_eq!(total_w, 10_000);
+    let main_w = srcs
+        .iter()
+        .find(|s| s["adapter_id"] == "established-main")
+        .unwrap()["weight_applied_bps"]
+        .as_u64()
+        .unwrap();
+    assert!(main_w >= 8_000);
+}
+
+#[test]
+fn o09_o10_trade_time_sol_usd_three_distinct_sources_and_overflow_null() {
+    // 1. combine_sol_usd deduplicates duplicate source names and requires >= 3 distinct fresh sources incl. Pyth!
+    let now = 1_800_000_000;
+    let dup_input = SolUsdInput {
+        feeds: vec![
+            SolUsdSample {
+                source: "coinbase".into(),
+                price_e8: 15_000_000_000,
+                timestamp: now - 5,
+            },
+            SolUsdSample {
+                source: "coinbase".into(),
+                price_e8: 15_000_000_000,
+                timestamp: now - 4,
+            },
+            SolUsdSample {
+                source: "pyth".into(),
+                price_e8: 15_000_000_000,
+                timestamp: now - 3,
+            },
+        ],
+        pyth_cluster: "devnet".into(),
+        pyth_price_e8: Some(15_000_000_000),
+        pyth_slot: Some(209_995),
+        sol_usd_at_last_swap_e8: None,
+        max_feed_age_s: 60,
+        trade_time_sol_usd_by_slot: BTreeMap::new(),
+    };
+    let (_price_dup, status_dup, block_dup) = combine_sol_usd(&dup_input, now, 210_000);
+    assert_eq!(
+        status_dup, "DEGRADED",
+        "2x duplicate coinbase + 1x pyth = only 2 distinct sources -> MUST NOT be OK"
+    );
+    assert_eq!(block_dup["feeds_used"].as_array().unwrap().len(), 2);
+
+    // 2. Stale Pyth slot or > 5s future skew MUST NOT reach OK (filtered down to < 3 / missing Pyth)!
+    let mut stale_pyth = sol_usd_3_feeds(15_000_000_000, now, 209_995);
+    stale_pyth.pyth_slot = Some(100_000); // far behind finalized_slot 210_000
+    let (_price_stale_pyth, status_stale_pyth, _) = combine_sol_usd(&stale_pyth, now, 210_000);
+    assert_eq!(status_stale_pyth, "DEGRADED");
+
+    let mut future_skew = sol_usd_3_feeds(15_000_000_000, now, 209_995);
+    future_skew.feeds[0].timestamp = now + 20; // > 5s future skew
+    let (_price_fut, status_fut, _) = combine_sol_usd(&future_skew, now, 210_000);
+    assert_eq!(status_fut, "DEGRADED");
+
+    // 2b. 3 distinct fresh sources including fresh Pyth -> OK!
+    let valid_3 = sol_usd_3_feeds(15_000_000_000, now, 209_995);
+    let (price_ok, status_ok, _) = combine_sol_usd(&valid_3, now, 210_000);
+    assert_eq!(price_ok, Some(15_000_000_000));
+    assert_eq!(status_ok, "OK");
+
+    // 3. Overflow in asset_usd_e8 returns None (published as null, never truncates via `as u64`)!
+    assert_eq!(asset_usd_e8(1, u64::MAX), None);
+
+    // 4. Trade-time SOL/USD per swap diverges cleanly from snapshot-time SOL/USD!
+    let elf = b"escrow-50bps-elf";
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "parnote-escrow-50bps".into(),
+            program_id: ESC_50.into(),
+            deployer_fee_bps: 50,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf)),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Established,
+        }],
+    };
+    let mut monitor = AdapterMonitor::new();
+    let obs = ObservedProgramData {
+        deploy_slot: 1_000,
+        upgrade_authority: None,
+        elf_with_slack: elf.to_vec(),
+    };
+    let mut health_map = BTreeMap::new();
+    health_map.insert(
+        ESC_50.into(),
+        monitor.evaluate_at(
+            &adapters_file.adapters[0],
+            &adapters_file.registry_sha256().unwrap(),
+            &[obs.clone(), obs],
+            210_000,
+        ),
+    );
+    let mut reg_map = BTreeMap::new();
+    reg_map.insert(ESC_50.into(), 50u16);
+    let txs = make_bilateral_swap_txs(
         ESC_50,
         PDA_1,
         200_000,
@@ -631,31 +1108,6 @@ fn or_04_end_to_end_pipeline_signer_api_replay_and_status_state_machine() {
         true,
         true,
     );
-    txs.extend(make_bilateral_swap_txs(
-        ESC_0,
-        PDA_2,
-        200_050,
-        200_350,
-        10 * LAMPORTS_PER_SOL,
-        500_000_000_000_000,
-        4_991_055_603,
-        5_041_090_935,
-        true,
-        true,
-    ));
-    txs.extend(make_bilateral_swap_txs(
-        ESC_PROB,
-        PDA_1,
-        200_100,
-        200_400,
-        10 * LAMPORTS_PER_SOL,
-        500_000_000_000_000,
-        4_991_055_603,
-        5_041_090_935,
-        true,
-        true,
-    ));
-
     let indexed = index_window(
         &txs,
         &reg_map,
@@ -664,149 +1116,800 @@ fn or_04_end_to_end_pipeline_signer_api_replay_and_status_state_machine() {
         210_000,
         500_000_000,
     );
-    assert_eq!(indexed.bilateral_claims.len(), 3);
 
-    // Issue two-tier delegation and sign snapshot with isolated oracle-signer
-    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
-    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
-    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
-    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
-    let cert = issue_delegation_certificate(
-        &dev_root,
-        &del_pk,
-        OracleEnv::Dev,
-        GENESIS,
-        "dev-2026-12",
-        1_799_990_000,
-        1_800_090_000,
-    )
-    .unwrap();
-    let mut signer =
-        IsolatedOracleSigner::new(del_sk, cert, OracleEnv::Dev, GENESIS.into()).unwrap();
-
-    // Include an UNINITIALIZED asset ("XMR") alongside active "ZPH" to verify null prices!
-    let payload1 = build_snapshot_payload(&SnapshotBuildInput {
+    // Snapshot-time SOL/USD = $200, but trade-time SOL/USD at slot 200_300 was $100!
+    let mut sol_usd = sol_usd_3_feeds(20_000_000_000, now, 209_995);
+    sol_usd
+        .trade_time_sol_usd_by_slot
+        .insert(200_300, 10_000_000_000);
+    let payload = build_snapshot_payload(&SnapshotBuildInput {
         env: OracleEnv::Dev,
         cluster_genesis_hash: GENESIS,
         finalized_slot: 210_000,
         finalized_blockhash: "11111111111111111111111111111111",
         window_start_slot: 200_000,
-        timestamp: 1_800_000_000,
+        timestamp: now,
         ttl_s: 240,
-        sequence: signer.next_sequence(),
-        prev_snapshot_sha256: signer.prev_snapshot_sha256(),
+        sequence: 1,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
         min_payout_lamports: 500_000_000,
         adapters_file: &adapters_file,
         adapter_health: &health_map,
-        avg_7d_daily_volume_lamports: &BTreeMap::new(),
-        tracked_assets: &["ZPH".into(), "XMR".into()],
+        avg_7d_daily_volume_lamports: &BTreeMap::from([(ESC_50.into(), 2 * LAMPORTS_PER_SOL)]),
+        tracked_assets: &["ZPH".into()],
         ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
         indexed: &indexed,
-        sol_usd: &SolUsdInput {
-            feeds: vec![
-                SolUsdSample {
-                    source: "coinbase".into(),
-                    price_e8: 15_000_000_000,
-                    timestamp: 1_799_999_990,
-                },
-                SolUsdSample {
-                    source: "kraken".into(),
-                    price_e8: 15_005_000_000,
-                    timestamp: 1_799_999_992,
-                },
-                SolUsdSample {
-                    source: "pyth".into(),
-                    price_e8: 14_998_000_000,
-                    timestamp: 1_799_999_995,
-                },
-            ],
-            pyth_cluster: "devnet".into(),
-            pyth_price_e8: Some(14_998_000_000),
-            pyth_slot: Some(209_995),
-            sol_usd_at_last_swap_e8: Some(15_000_000_000),
-            max_feed_age_s: 60,
-        },
+        sol_usd: &sol_usd,
     })
     .unwrap();
+    let zph = &payload["assets"][0];
+    let spot_sol: u64 = zph["spot_sol_e8"].as_str().unwrap().parse().unwrap();
+    let spot_usd: u64 = zph["spot_usd_e8"].as_str().unwrap().parse().unwrap();
+    let expected_usd_at_100 = asset_usd_e8(spot_sol, 10_000_000_000).unwrap();
+    let would_be_at_200 = asset_usd_e8(spot_sol, 20_000_000_000).unwrap();
+    assert_eq!(spot_usd, expected_usd_at_100);
+    assert_ne!(spot_usd, would_be_at_200);
+}
 
-    // Check asset statuses & cross-adapter weight rules
-    let assets = payload1["assets"].as_array().unwrap();
-    let xmr = assets.iter().find(|a| a["asset"] == "XMR").unwrap();
-    assert_eq!(xmr["status"], json!("UNINITIALIZED"));
-    assert!(xmr["spot_sol_e8"].is_null());
-    assert!(xmr["ma_24h_sol_e8"].is_null());
+struct MockRawSolanaRpc {
+    url: String,
+    genesis: String,
+    blockhashes: BTreeMap<u64, String>,
+    accounts: BTreeMap<String, (String, Vec<u8>)>,
+    sigs_by_addr: BTreeMap<String, Vec<RpcSignatureInfo>>,
+    txs_by_sig: BTreeMap<String, Value>,
+}
 
-    let zph = assets.iter().find(|a| a["asset"] == "ZPH").unwrap();
-    assert_eq!(zph["status"], json!("OK"));
-    let srcs = zph["sources"].as_array().unwrap();
-    let src0 = srcs
-        .iter()
-        .find(|s| s["adapter_id"] == "community-0bps")
-        .unwrap();
-    assert_eq!(src0["status"], json!("INFORMATIONAL"));
-    assert_eq!(src0["weight_applied_bps"], json!(0));
-    let src_prob = srcs
-        .iter()
-        .find(|s| s["adapter_id"] == "probation-25bps")
-        .unwrap();
-    assert_eq!(src_prob["status"], json!("PROBATION"));
-    assert!(src_prob["weight_applied_bps"].as_u64().unwrap() <= 2_000);
-    let src50 = srcs
-        .iter()
-        .find(|s| s["adapter_id"] == "parnote-escrow-50bps")
-        .unwrap();
-    assert!(src50["weight_applied_bps"].as_u64().unwrap() >= 8_000);
+impl StandardSolanaRpc for MockRawSolanaRpc {
+    fn endpoint_url(&self) -> &str {
+        &self.url
+    }
+    fn get_genesis_hash(&self) -> Result<String, String> {
+        Ok(self.genesis.clone())
+    }
+    fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
+        self.blockhashes
+            .get(&slot)
+            .cloned()
+            .ok_or_else(|| format!("missing blockhash for slot {slot}"))
+    }
+    fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        Ok(self.accounts.get(pubkey_b58).cloned())
+    }
+    fn get_signatures_for_address(
+        &self,
+        address_b58: &str,
+        before: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<RpcSignatureInfo>, String> {
+        if before.is_some() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .sigs_by_addr
+            .get(address_b58)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn get_transaction_raw(&self, signature: &str) -> Result<Option<Value>, String> {
+        Ok(self.txs_by_sig.get(signature).cloned())
+    }
+}
 
-    let (sha1, signed1) = signer.sign_snapshot(&payload1).unwrap();
-    let signed1_str = serde_json::to_string(&signed1).unwrap();
+fn make_raw_tx_json(
+    slot: u64,
+    account_keys: Vec<&str>,
+    num_required_signatures: u64,
+    ixs: Vec<(usize, Vec<usize>, Vec<u8>)>,
+) -> Value {
+    let instructions: Vec<Value> = ixs
+        .into_iter()
+        .map(|(prog_idx, accs, data)| {
+            json!({
+                "programIdIndex": prog_idx,
+                "accounts": accs,
+                "data": bs58::encode(&data).into_string(),
+            })
+        })
+        .collect();
+    json!({
+        "slot": slot,
+        "meta": {
+            "err": null,
+            "innerInstructions": [],
+            "logMessages": []
+        },
+        "transaction": {
+            "message": {
+                "header": { "numRequiredSignatures": num_required_signatures },
+                "accountKeys": account_keys,
+                "instructions": instructions,
+            }
+        }
+    })
+}
 
-    // Publish to keyless read-only oracle-api & fetch over HTTP with CORS!
-    let store = Arc::new(RwLock::new(SnapshotStore::new()));
-    store.write().unwrap().publish_signed(1, signed1_str);
-    let mut server = OracleApiServer::start("127.0.0.1:0", Arc::clone(&store)).unwrap();
-    let base = server.base_url();
+#[test]
+fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
+    let dir = temp_dir("collector_e2e");
+    let monitor_state = dir.join("monitor.state.json");
+    let signer_state = dir.join("signer.state.json");
+    let out_dir = dir.join("snapshots");
 
-    let health_resp: Value = ureq::get(&format!("{base}/health"))
-        .call()
-        .unwrap()
-        .into_json()
-        .unwrap();
-    assert_eq!(health_resp["keyless"], json!(true));
+    let esc_bytes = [0x42u8; 32];
+    let esc_pid = bs58::encode(esc_bytes).into_string();
+    let pd_bytes = [0x43u8; 32];
+    let pd_pubkey = bs58::encode(pd_bytes).into_string();
+    let alice = bs58::encode([0x51u8; 32]).into_string();
+    let bob = bs58::encode([0x52u8; 32]).into_string();
 
-    let latest_resp = ureq::get(&format!("{base}/latest")).call().unwrap();
-    assert_eq!(latest_resp.header("Access-Control-Allow-Origin"), Some("*"));
-    let fetched_raw = latest_resp.into_string().unwrap();
+    let elf = b"parnote-escrow-ed25519-live-raw-v3";
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "parnote-escrow-50bps".into(),
+            program_id: esc_pid.clone(),
+            deployer_fee_bps: 50,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf)),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Established,
+        }],
+    };
 
-    let seq1_raw = ureq::get(&format!("{base}/snapshot/1"))
-        .call()
-        .unwrap()
-        .into_string()
-        .unwrap();
-    assert_eq!(fetched_raw, seq1_raw);
+    // Build real 304-byte SwapTermsV3 + derived off-curve Ed25519 PDA!
+    let terms_raw = encode_swap_terms_v3_minimal(
+        "zephyr:ZPH",
+        &alice,
+        &bob,
+        2 * LAMPORTS_PER_SOL,
+        5_000_000,
+        100_000_000_000_000,
+        1,
+    )
+    .unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(TERMS_TAG);
+    hasher.update(esc_bytes);
+    hasher.update(terms_raw);
+    let terms_hash: [u8; 32] = hasher.finalize().into();
+    let (state_pda_bytes, _bump) =
+        find_program_address(&[ESCROW_STATE_SEED, &terms_hash], &esc_bytes).unwrap();
+    let state_pda = bs58::encode(state_pda_bytes).into_string();
 
-    // Verify with parnote-oracle-verify + 2-RPC deterministic replay!
+    // Build Program & ProgramData accounts
+    let mut prog_data_ptr = Vec::with_capacity(36);
+    prog_data_ptr.extend_from_slice(&2u32.to_le_bytes());
+    prog_data_ptr.extend_from_slice(&pd_bytes);
+    let mut pd_raw = Vec::with_capacity(45 + elf.len());
+    pd_raw.extend_from_slice(&3u32.to_le_bytes());
+    pd_raw.extend_from_slice(&1_000u64.to_le_bytes());
+    pd_raw.push(0u8); // upgrade_authority = None
+    pd_raw.extend_from_slice(&[0u8; 32]);
+    pd_raw.extend_from_slice(elf);
+
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        esc_pid.clone(),
+        (BPF_LOADER_UPGRADEABLE_ID.into(), prog_data_ptr),
+    );
+    accounts.insert(pd_pubkey, (BPF_LOADER_UPGRADEABLE_ID.into(), pd_raw));
+
+    // Build raw finalized Solana getTransaction JSON for init, set_ready, claim
+    let memo_str = format!("PNQ1:ZPH:{state_pda}:4991055603:5041090935");
+    let mut init_data = vec![0x00u8];
+    init_data.extend_from_slice(&terms_raw);
+    let tx_init = make_raw_tx_json(
+        200_000,
+        vec![&alice, &state_pda, &esc_pid],
+        1,
+        vec![(2, vec![0, 1], init_data)],
+    );
+    let tx_sr = make_raw_tx_json(
+        200_050,
+        vec![&alice, &state_pda, &esc_pid, SPL_MEMO_V2_PROGRAM_ID],
+        1,
+        vec![
+            (2, vec![1, 0], vec![0x01]),
+            (3, vec![], memo_str.as_bytes().to_vec()),
+        ],
+    );
+    let mut claim_data = vec![0x02u8];
+    claim_data.extend_from_slice(&[0x99u8; 32]);
+    let tx_claim = make_raw_tx_json(
+        200_300,
+        vec![&bob, &state_pda, &esc_pid, SPL_MEMO_V2_PROGRAM_ID],
+        1,
+        vec![
+            (2, vec![1, 0], claim_data),
+            (3, vec![], memo_str.as_bytes().to_vec()),
+        ],
+    );
+
+    let sigs = vec![
+        RpcSignatureInfo {
+            signature: "sig-claim".into(),
+            slot: 200_300,
+            err: None,
+        },
+        RpcSignatureInfo {
+            signature: "sig-sr".into(),
+            slot: 200_050,
+            err: None,
+        },
+        RpcSignatureInfo {
+            signature: "sig-init".into(),
+            slot: 200_000,
+            err: None,
+        },
+    ];
+    let mut sigs_by_addr = BTreeMap::new();
+    sigs_by_addr.insert(esc_pid.clone(), sigs);
+    let mut txs_by_sig = BTreeMap::new();
+    txs_by_sig.insert("sig-init".into(), tx_init);
+    txs_by_sig.insert("sig-sr".into(), tx_sr);
+    txs_by_sig.insert("sig-claim".into(), tx_claim);
+    let mut blockhashes = BTreeMap::new();
+    blockhashes.insert(
+        210_000,
+        "FinalizedBlockhash1111111111111111111111111".into(),
+    );
+
+    let rpc1 = MockRawSolanaRpc {
+        url: "https://rpc-one.provider-a.example".into(),
+        genesis: GENESIS.into(),
+        blockhashes: blockhashes.clone(),
+        accounts: accounts.clone(),
+        sigs_by_addr: sigs_by_addr.clone(),
+        txs_by_sig: txs_by_sig.clone(),
+    };
+    let rpc2 = MockRawSolanaRpc {
+        url: "https://rpc-two.provider-b.org".into(),
+        genesis: GENESIS.into(),
+        blockhashes,
+        accounts,
+        sigs_by_addr,
+        txs_by_sig,
+    };
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+    let now = 1_800_000_000i64;
+    let cert = issue_delegation_certificate(
+        &dev_root,
+        &del_pk,
+        OracleEnv::Dev,
+        GENESIS,
+        "dev-e2e-key",
+        now - 10_000,
+        now + 86_400,
+    )
+    .unwrap();
+
+    let mut monitor = AdapterMonitor::open_persistent(monitor_state).unwrap();
+    let mut signer = IsolatedOracleSigner::open_persistent(
+        del_sk,
+        cert,
+        OracleEnv::Dev,
+        GENESIS.into(),
+        signer_state,
+        true,
+    )
+    .unwrap();
+
+    let sol_usd = sol_usd_3_feeds(15_000_000_000, now, 209_995);
+    let avg_7d = BTreeMap::from([(esc_pid, 2 * LAMPORTS_PER_SOL)]);
+    let enabled = BTreeSet::from(["ZPH".into()]);
+    let tracked = vec!["ZPH".into()];
+
+    let cfg = CollectorCycleConfig {
+        env: OracleEnv::Dev,
+        expected_genesis_hash: GENESIS,
+        window_start_slot: 200_000,
+        finalized_slot: 210_000,
+        timestamp: now,
+        ttl_s: 240,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &tracked,
+        enabled_assets: &enabled,
+        ever_observed_assets: &enabled,
+        sol_usd: &sol_usd,
+    };
+
+    let out = run_collector_cycle(
+        &[&rpc1, &rpc2],
+        &mut monitor,
+        &mut signer,
+        &cfg,
+        Some(&out_dir),
+    )
+    .unwrap();
+    assert_eq!(out.sequence, 1);
+    assert_eq!(out.bilateral_claims_count, 1);
+    assert!(out_dir.join("snapshot_1.json").exists());
+
+    // Independent verify + real standard Solana JSON-RPC 2-endpoint replay!
     let policy = VerificationPolicy {
         env: OracleEnv::Dev,
         dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
         prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
         expected_cluster_genesis_hash: GENESIS.into(),
     };
-    let verified = verify_snapshot_raw(&fetched_raw, &policy, None, 1_800_000_060).unwrap();
-    assert_eq!(verified.payload_sha256_hex, sha1);
+    let verified = verify_snapshot_raw(&out.signed_json, &policy, None, now + 30).unwrap();
+    assert_eq!(verified.payload_sha256_hex, out.payload_sha256);
 
-    let rpc1 = MockReplayRpc {
-        id: "rpc1".into(),
-        claims: indexed.bilateral_claims.clone(),
+    let replay_ctx = ReplayContext {
+        enabled_assets: Some(enabled),
+        sol_usd_at_last_swap_e8: sol_usd.sol_usd_at_last_swap_e8,
+        max_feed_age_s: Some(sol_usd.max_feed_age_s),
+        ..ReplayContext::default()
     };
-    let rpc2 = MockReplayRpc {
-        id: "rpc2".into(),
-        claims: indexed.bilateral_claims.clone(),
-    };
-    let rep = replay_verify_snapshot(&verified, &[&rpc1, &rpc2], GENESIS).unwrap();
-    assert!(rep.exact_match);
-    assert_eq!(rep.claims_count, 3);
+    let replay_ok = replay_verify_snapshot(
+        &verified,
+        &adapters_file,
+        &[&rpc1, &rpc2],
+        GENESIS,
+        &replay_ctx,
+    )
+    .unwrap();
+    assert!(replay_ok.exact_payload_match);
+    assert_eq!(replay_ok.claims_count, 1);
 
-    // Verify STALE emits null prices and chains cleanly as sequence 2!
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn o03_o12_signer_persistence_across_restarts_and_hardening() {
+    let dir = temp_dir("signer_persist");
+    let state_path = dir.join("signer.state.json");
+    let key_path = dir.join("delegated.key");
+    let cert_path = dir.join("delegation.json");
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+    let now = 1_800_000_000i64;
+    let cert = issue_delegation_certificate(
+        &dev_root,
+        &del_pk,
+        OracleEnv::Dev,
+        GENESIS,
+        "key-persist-v1",
+        now - 3600,
+        now + 86_400,
+    )
+    .unwrap();
+
+    // 1. O-12: Mode 0644 key file MUST be rejected!
+    fs::write(&key_path, hex::encode(del_sk.to_bytes())).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        read_delegated_key_file_strict(&key_path).is_err(),
+        "mode 0644 delegated key file MUST be rejected"
+    );
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(read_delegated_key_file_strict(&key_path).is_ok());
+    fs::write(&cert_path, serde_json::to_string_pretty(&cert).unwrap()).unwrap();
+
+    // 2. Missing state without allow_genesis_init MUST be rejected!
+    assert!(
+        IsolatedOracleSigner::open_persistent(
+            del_sk.clone(),
+            cert.clone(),
+            OracleEnv::Dev,
+            GENESIS.into(),
+            state_path.clone(),
+            false,
+        )
+        .is_err()
+    );
+
+    let make_payload = |seq: u64, prev: &str, ts: i64, exp: i64| {
+        json!({
+            "domain": "parnote-oracle-v1",
+            "version": 1,
+            "env": "dev",
+            "cluster_genesis_hash": GENESIS,
+            "sequence": seq,
+            "prev_snapshot_sha256": prev,
+            "timestamp": ts,
+            "expires_at": exp,
+            "window_start_slot": 200_000,
+            "finalized_slot": 210_000,
+            "claims_root_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+            "assets": []
+        })
+    };
+
+    // 3. Sign sequence 1 via actual oracle-signer binary (--init-genesis)
+    let p1 = make_payload(1, GENESIS_PREV_SNAPSHOT_SHA256, now, now + 240);
+    let mut child1 = Command::new(env!("CARGO_BIN_EXE_oracle-signer"))
+        .args([
+            "dev",
+            GENESIS,
+            key_path.to_str().unwrap(),
+            cert_path.to_str().unwrap(),
+            state_path.to_str().unwrap(),
+            "--init-genesis",
+            "--now-utc",
+            &now.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child1
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(serde_json::to_string(&p1).unwrap().as_bytes())
+        .unwrap();
+    let out1 = child1.wait_with_output().unwrap();
+    assert!(
+        out1.status.success(),
+        "oracle-signer seq 1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let env1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let jcs1 = parnote_oracle_verify::jcs::canonical_json(&env1["payload"]).unwrap();
+    let sha1 = hex::encode(Sha256::digest(jcs1.as_bytes()));
+
+    // 4. Restart oracle-signer -> MUST refuse equivocating sequence 1!
+    let mut equiv_child = Command::new(env!("CARGO_BIN_EXE_oracle-signer"))
+        .args([
+            "dev",
+            GENESIS,
+            key_path.to_str().unwrap(),
+            cert_path.to_str().unwrap(),
+            state_path.to_str().unwrap(),
+            "--now-utc",
+            &now.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    equiv_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(serde_json::to_string(&p1).unwrap().as_bytes())
+        .unwrap();
+    let out_equiv = equiv_child.wait_with_output().unwrap();
+    assert!(
+        !out_equiv.status.success(),
+        "restarted oracle-signer MUST refuse sequence 1 equivocation"
+    );
+
+    // 5. Restart oracle-signer -> signs sequence 2 cleanly!
+    let p2 = make_payload(2, &sha1, now + 10, now + 250);
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_oracle-signer"))
+        .args([
+            "dev",
+            GENESIS,
+            key_path.to_str().unwrap(),
+            cert_path.to_str().unwrap(),
+            state_path.to_str().unwrap(),
+            "--now-utc",
+            &(now + 10).to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(serde_json::to_string(&p2).unwrap().as_bytes())
+        .unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(
+        out2.status.success(),
+        "oracle-signer seq 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 6. Reopen in-process and sign sequence 3 -> verifies full 1 -> 2 -> 3 persistence!
+    let mut signer3 = IsolatedOracleSigner::open_persistent(
+        del_sk,
+        cert,
+        OracleEnv::Dev,
+        GENESIS.into(),
+        state_path,
+        false,
+    )
+    .unwrap();
+    assert_eq!(signer3.next_sequence(), 3);
+    let sha2 = signer3.prev_snapshot_sha256().to_string();
+
+    // Reject |timestamp - now_utc| > 30s!
+    let skewed = make_payload(3, &sha2, now + 100, now + 340);
+    assert!(
+        signer3.sign_snapshot_at(&skewed, now + 20).is_err(),
+        "clock skew > 30s MUST be rejected"
+    );
+    // Reject checked_sub overflow!
+    let overflow_ttl = make_payload(3, &sha2, i64::MIN, 10);
+    assert!(signer3.sign_snapshot_at(&overflow_ttl, i64::MIN).is_err());
+
+    let p3 = make_payload(3, &sha2, now + 20, now + 260);
+    let (_sha3, _env3) = signer3.sign_snapshot_at(&p3, now + 20).unwrap();
+    assert_eq!(signer3.next_sequence(), 4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn o14_oracle_api_live_reloader_verifies_signatures_and_rejects_tampered() {
+    let dir = temp_dir("api_reload");
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+    let now = 1_800_000_000i64;
+    let cert = issue_delegation_certificate(
+        &dev_root,
+        &del_pk,
+        OracleEnv::Dev,
+        GENESIS,
+        "api-reload-key",
+        now - 3600,
+        now + 86_400,
+    )
+    .unwrap();
+    let mut signer =
+        IsolatedOracleSigner::new(del_sk, cert, OracleEnv::Dev, GENESIS.into()).unwrap();
+
+    let policy = VerificationPolicy {
+        env: OracleEnv::Dev,
+        dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
+        prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
+        expected_cluster_genesis_hash: GENESIS.into(),
+    };
+
+    let store = Arc::new(RwLock::new(SnapshotStore::new()));
+    let clock = Arc::new(move || now + 30);
+    let mut server = OracleApiServer::start_with_reloader(
+        "127.0.0.1:0",
+        Arc::clone(&store),
+        dir.clone(),
+        policy,
+        Duration::from_millis(50),
+        Some(clock),
+    )
+    .unwrap();
+    let base = server.base_url();
+
+    // Write valid snapshot 1 dynamically AFTER server startup!
+    let p1 = json!({
+        "domain": "parnote-oracle-v1",
+        "version": 1,
+        "env": "dev",
+        "cluster_genesis_hash": GENESIS,
+        "sequence": 1,
+        "prev_snapshot_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "timestamp": now,
+        "expires_at": now + 240,
+        "window_start_slot": 200_000,
+        "finalized_slot": 210_000,
+        "finalized_blockhash": "11111111111111111111111111111111",
+        "claims_root_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "registry_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "assets": []
+    });
+    let (sha1, env1) = signer.sign_snapshot_at(&p1, now).unwrap();
+    fs::write(
+        dir.join("snapshot_1.json"),
+        serde_json::to_string(&env1).unwrap(),
+    )
+    .unwrap();
+
+    // Poll until reloader picks up snapshot 1
+    let mut loaded_seq1 = false;
+    for _ in 0..40 {
+        if let Ok(resp) = ureq::get(&format!("{base}/latest")).call() {
+            assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
+            assert_eq!(resp.header("Access-Control-Allow-Origin"), Some("*"));
+            let body: Value = resp.into_json().unwrap();
+            if body["payload"]["sequence"] == json!(1) {
+                loaded_seq1 = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        loaded_seq1,
+        "oracle-api reloader MUST pick up verified snapshot_1.json"
+    );
+
+    // Drop a TAMPERED snapshot_2.json -> reloader MUST reject it!
+    let p2 = json!({
+        "domain": "parnote-oracle-v1",
+        "version": 1,
+        "env": "dev",
+        "cluster_genesis_hash": GENESIS,
+        "sequence": 2,
+        "prev_snapshot_sha256": sha1,
+        "timestamp": now + 10,
+        "expires_at": now + 250,
+        "window_start_slot": 200_000,
+        "finalized_slot": 210_100,
+        "finalized_blockhash": "11111111111111111111111111111111",
+        "claims_root_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "registry_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+        "assets": []
+    });
+    let (_sha2, env2) = signer.sign_snapshot_at(&p2, now + 10).unwrap();
+    let mut tampered2 = env2.clone();
+    tampered2["payload"]["finalized_slot"] = json!(999_999);
+    fs::write(
+        dir.join("snapshot_2.json"),
+        serde_json::to_string(&tampered2).unwrap(),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let latest_after_tamper: Value = ureq::get(&format!("{base}/latest"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        latest_after_tamper["payload"]["sequence"],
+        json!(1),
+        "oracle-api MUST NEVER publish a tampered snapshot"
+    );
+
+    // Replace with authentic snapshot_2.json -> reloader picks up sequence 2 dynamically!
+    fs::write(
+        dir.join("snapshot_2.json"),
+        serde_json::to_string(&env2).unwrap(),
+    )
+    .unwrap();
+    let mut loaded_seq2 = false;
+    for _ in 0..40 {
+        if let Ok(resp) = ureq::get(&format!("{base}/latest")).call() {
+            let body: Value = resp.into_json().unwrap();
+            if body["payload"]["sequence"] == json!(2) {
+                loaded_seq2 = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        loaded_seq2,
+        "oracle-api reloader MUST pick up authentic snapshot_2.json"
+    );
+
+    server.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn o07_o13_ui_csp_static_dev_banner_and_cli_injection_hardening() {
+    let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui");
+    let html = fs::read_to_string(ui_dir.join("index.html")).unwrap();
+    let js = fs::read_to_string(ui_dir.join("app.js")).unwrap();
+
+    // 1. Static HTML checks: strict CSP, static robots meta, visible dev banner, UNVERIFIED badge!
+    assert!(html.contains(
+        r#"<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' https://oracle-api-dev.parnote.org https://oracle-api.parnote.org">"#
+    ));
+    assert!(html.contains(r#"<meta name="robots" content="noindex, nofollow">"#));
+    assert!(
+        !html.contains("robots-meta"),
+        "robots meta MUST be static and never toggled by JS"
+    );
+    assert!(
+        !html.contains(r#"id="dev-banner" class="dev-banner" hidden"#),
+        "DEV banner MUST be visible by default even on fetch error"
+    );
+    assert!(html.contains("UNVERIFIED - run oracle-verify"));
+
+    // 2. Static JS checks on executable code lines: never interpolates untrusted
+    // del.root_pubkey, p.cluster_genesis_hash, or p.timestamp!
+    let js_code: String = js
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!js_code.contains("del.root_pubkey"));
+    assert!(!js_code.contains("p.cluster_genesis_hash"));
+    assert!(!js_code.contains("--now-utc ${p.timestamp}"));
+    assert!(!js_code.contains("devBanner.hidden"));
+    assert!(!js_code.contains("robotsMeta"));
+    assert!(js_code.contains("--now-utc \"$(date +%s)\""));
+
+    // 3. Dynamic execution test via node if installed on PATH
+    if let Ok(status) = Command::new("node").arg("--version").output()
+        && status.status.success()
+    {
+        let script = format!(
+            r#"
+const assert = require("assert");
+const ui = require({:?});
+
+// Reject shell-injection sequence
+assert.throws(() => ui.buildVerifyCliCommand({{ payload: {{ sequence: "1; rm -rf /" }} }}, "https://oracle-api-dev.parnote.org"));
+
+// Reject unsafe API origin (non-https non-loopback or javascript:)
+assert.throws(() => ui.buildVerifyCliCommand({{ payload: {{ sequence: 42 }} }}, "http://evil.example.com"));
+assert.throws(() => ui.buildVerifyCliCommand({{ payload: {{ sequence: 42 }} }}, "javascript:alert(1)"));
+
+// Poisoned untrusted API JSON fields MUST NOT appear in generated CLI command!
+const cmd = ui.buildVerifyCliCommand({{
+  delegation: {{ payload: {{ root_pubkey: "$(id); EVIL_ROOT" }} }},
+  payload: {{
+    sequence: 42,
+    env: "prod",
+    cluster_genesis_hash: "$(whoami); EVIL_GENESIS",
+    timestamp: "0; EVIL_TS"
+  }}
+}}, "https://oracle-api-dev.parnote.org/evil/path?x=1#y");
+
+assert(cmd.includes("https://oracle-api-dev.parnote.org/snapshot/42"));
+assert(cmd.includes("--env 'dev'"));
+assert(cmd.includes('--now-utc "$(date +%s)"'));
+assert(!cmd.includes("EVIL_ROOT"));
+assert(!cmd.includes("EVIL_GENESIS"));
+assert(!cmd.includes("EVIL_TS"));
+assert(!cmd.includes("/evil/path"));
+"#,
+            ui_dir.join("app.js").to_str().unwrap()
+        );
+        let out = Command::new("node").args(["-e", &script]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node UI hardening test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn or_04_stale_informational_and_sol_drift_state_machine() {
+    let elf0 = b"escrow-0bps-elf";
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "community-0bps".into(),
+            program_id: ESC_0.into(),
+            deployer_fee_bps: 0,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf0)),
+            elf_len: elf0.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Informational,
+        }],
+    };
+    let mut monitor = AdapterMonitor::new();
+    let obs = ObservedProgramData {
+        deploy_slot: 1_000,
+        upgrade_authority: None,
+        elf_with_slack: elf0.to_vec(),
+    };
+    let mut health_map = BTreeMap::new();
+    health_map.insert(
+        ESC_0.into(),
+        monitor.evaluate_at(
+            &adapters_file.adapters[0],
+            &adapters_file.registry_sha256().unwrap(),
+            &[obs.clone(), obs],
+            510_000,
+        ),
+    );
+    let reg_map = BTreeMap::from([(ESC_0.into(), 0u16)]);
     let empty_indexed = index_window(
         &[],
         &reg_map,
@@ -815,7 +1918,10 @@ fn or_04_end_to_end_pipeline_signer_api_replay_and_status_state_machine() {
         510_000,
         500_000_000,
     );
-    let payload2 = build_snapshot_payload(&SnapshotBuildInput {
+    let mut sol_usd = sol_usd_3_feeds(16_000_000_000, 1_800_000_120, 509_995);
+    sol_usd.sol_usd_at_last_swap_e8 = Some(15_000_000_000); // > 300 bps SOL drift!
+
+    let payload = build_snapshot_payload(&SnapshotBuildInput {
         env: OracleEnv::Dev,
         cluster_genesis_hash: GENESIS,
         finalized_slot: 510_000,
@@ -823,8 +1929,8 @@ fn or_04_end_to_end_pipeline_signer_api_replay_and_status_state_machine() {
         window_start_slot: 500_000,
         timestamp: 1_800_000_120,
         ttl_s: 240,
-        sequence: signer.next_sequence(),
-        prev_snapshot_sha256: signer.prev_snapshot_sha256(),
+        sequence: 1,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
         min_payout_lamports: 500_000_000,
         adapters_file: &adapters_file,
         adapter_health: &health_map,
@@ -832,48 +1938,14 @@ fn or_04_end_to_end_pipeline_signer_api_replay_and_status_state_machine() {
         tracked_assets: &["ZPH".into()],
         ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
         indexed: &empty_indexed,
-        sol_usd: &SolUsdInput {
-            feeds: vec![
-                SolUsdSample {
-                    source: "coinbase".into(),
-                    price_e8: 16_000_000_000,
-                    timestamp: 1_800_000_115,
-                },
-                SolUsdSample {
-                    source: "pyth".into(),
-                    price_e8: 16_000_000_000,
-                    timestamp: 1_800_000_115,
-                },
-            ],
-            pyth_cluster: "devnet".into(),
-            pyth_price_e8: Some(16_000_000_000),
-            pyth_slot: Some(509_999),
-            sol_usd_at_last_swap_e8: Some(15_000_000_000), // > 300 bps SOL drift!
-            max_feed_age_s: 60,
-        },
+        sol_usd: &sol_usd,
     })
     .unwrap();
-    assert_eq!(payload2["assets"][0]["status"], json!("STALE"));
-    assert!(payload2["assets"][0]["spot_sol_e8"].is_null());
-    assert!(payload2["assets"][0]["ma_24h_sol_e8"].is_null());
-    assert_eq!(
-        payload2["assets"][0]["sol_drift_since_last_swap"],
-        json!(true)
-    );
-
-    let (_sha2, signed2) = signer.sign_snapshot(&payload2).unwrap();
-    let prev1 = PrevSnapshotState {
-        sequence: 1,
-        payload_sha256_hex: sha1,
-    };
-    let v2 = verify_snapshot_raw(
-        &serde_json::to_string(&signed2).unwrap(),
-        &policy,
-        Some(&prev1),
-        1_800_000_180,
-    )
-    .unwrap();
-    assert_eq!(v2.sequence, 2);
-
-    server.stop();
+    let zph = &payload["assets"][0];
+    assert_eq!(zph["status"], json!("STALE"));
+    assert!(zph["spot_sol_e8"].is_null());
+    assert!(zph["ma_24h_sol_e8"].is_null());
+    assert_eq!(zph["sol_drift_since_last_swap"], json!(true));
+    assert_eq!(zph["sources"][0]["status"], json!("INFORMATIONAL"));
+    assert_eq!(zph["sources"][0]["weight_applied_bps"], json!(0));
 }
