@@ -4967,3 +4967,176 @@ fn w3_cors_preflight_and_indicative_quote_headers() {
     }
     server.stop();
 }
+
+/// A worker whose ephemeral lock check takes `check_ms` (a live view-wallet
+/// restore and refresh) and whose daemon tip query takes `tip_ms`.
+struct SlowEphemeralWallet {
+    inner: Arc<SimTargetWallet>,
+    check_ms: u64,
+    tip_ms: u64,
+}
+
+impl HostWalletCallback for SlowEphemeralWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        thread::sleep(Duration::from_millis(self.tip_ms));
+        self.inner.get_chain_tip()
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        self.inner.is_chain_paused()
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        self.inner.get_receive_address()
+    }
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
+        self.inner.estimate_fee(amount)
+    }
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        self.inner.send_to_split_address(split, amount)
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        thread::sleep(Duration::from_millis(self.check_ms));
+        self.inner.check_lock_output(req)
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.inner.sweep_split_output(req)
+    }
+}
+
+impl HostWalletTwoPhaseCallback for SlowEphemeralWallet {
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        self.inner.build_split_lock(split, amount)
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        self.inner.relay_lock(built)
+    }
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        self.inner.own_outgoing_to_split(split)
+    }
+    fn sweep_confirmed(
+        &self,
+        tx_hashes: Vec<String>,
+        min_conf: u32,
+    ) -> CommonResult<Option<String>> {
+        self.inner.sweep_confirmed(tx_hashes, min_conf)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        tx_hash: String,
+        amount: u64,
+    ) -> CommonResult<Vec<u64>> {
+        self.inner
+            .incoming_amounts_for_split(split, tx_hash, amount)
+    }
+}
+
+/// G3-F19 (worker bottleneck): a live ephemeral lock check (restore +
+/// refresh, 7.7 s to 24.6 s on Devnet) outlasted the 15 s pool timeout, so the
+/// pool flagged the only worker hung (`WalletWorkerHung`) and Bob had no target
+/// view. Scaled down 100x here: with the ephemeral timeout the slow check
+/// succeeds and the worker stays healthy; hot-wallet methods keep the short
+/// timeout; the control (one timeout for everything, the pre-fix pool) times
+/// out and marks the worker unhealthy.
+#[test]
+fn g3_f19_slow_ephemeral_lock_check_is_not_a_hung_worker() {
+    let _serial = serial_test();
+    let clk = Arc::new(SimClock::new(START_TS, 5_555));
+    let req = CommonLockCheckRequest {
+        split: CommonSplitAddress {
+            prefix: 1,
+            spend_hex: "aa".repeat(32),
+            view_hex: "bb".repeat(32),
+            address: "ZEPHYR_SPLIT".into(),
+        },
+        view_key_hex: "bb".repeat(32),
+        asset_type: "ZPH".into(),
+        target_amount: 1,
+        target_min_conf: 10,
+        zeph_height_hint: 5_555,
+        bound_tx_hash: None,
+        bound_output_key: None,
+    };
+    let mk_pool = |eph: Option<Duration>| {
+        let w = Arc::new(SlowEphemeralWallet {
+            inner: Arc::new(SimTargetWallet::new(Arc::clone(&clk))),
+            check_ms: 250,
+            tip_ms: 250,
+        });
+        let p = WalletRpcPool::try_new(
+            vec![Arc::new(WalletWorker {
+                id: 0,
+                wallet: w.clone(),
+                two_phase: Some(w),
+                healthy: AtomicBool::new(true),
+            })],
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        match eph {
+            Some(d) => p.with_ephemeral_call_timeout(d),
+            None => p,
+        }
+    };
+
+    let fixed = mk_pool(Some(Duration::from_secs(2)));
+    assert_eq!(
+        fixed.timeout_for("check_lock_output"),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        fixed.timeout_for("sweep_split_output"),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        fixed.timeout_for("get_chain_tip"),
+        Duration::from_millis(80)
+    );
+    assert_eq!(
+        fixed.timeout_for("send_to_split_address"),
+        Duration::from_millis(80)
+    );
+    for i in 0..3 {
+        let v = fixed
+            .check_lock_output(req.clone())
+            .unwrap_or_else(|e| panic!("slow ephemeral check {i}: {e}"));
+        assert!(matches!(v, CommonLockVerdict::NotFound), "{v:?}");
+    }
+    assert!(
+        fixed.take_alerts().is_empty(),
+        "no WalletWorkerHung for a slow but live check"
+    );
+    // Hot-wallet / daemon calls keep the short timeout and still detect hangs.
+    assert!(fixed.get_chain_tip().is_err());
+    assert!(fixed.take_alerts().iter().any(
+        |a| matches!(a, OperatorAlert::WalletWorkerHung { method, .. } if method == "get_chain_tip")
+    ));
+
+    let control = mk_pool(None);
+    let e = control
+        .check_lock_output(req.clone())
+        .expect_err("pre-fix pool times out");
+    assert!(
+        e.to_string().contains("timed out on check_lock_output"),
+        "{e}"
+    );
+    assert!(
+        control
+            .take_alerts()
+            .iter()
+            .any(|a| matches!(a, OperatorAlert::WalletWorkerHung { method, .. } if method == "check_lock_output"))
+    );
+    // A shorter ephemeral timeout is never below the general one.
+    let floor = mk_pool(Some(Duration::from_millis(1)));
+    assert_eq!(
+        floor.timeout_for("check_lock_output"),
+        Duration::from_millis(80)
+    );
+}

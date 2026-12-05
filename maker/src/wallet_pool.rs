@@ -25,6 +25,15 @@ use parnote_ffi_common::{
 
 use crate::error::{MakerError, OperatorAlert, Result};
 
+/// Pool methods served by the ephemeral `zephyr-wallet-rpc` (a fresh
+/// view or sweep wallet restored and refreshed per call), which get
+/// `WalletRpcPool::with_ephemeral_call_timeout` (`G3-F19`).
+pub const EPHEMERAL_METHODS: [&str; 3] = [
+    "check_lock_output",
+    "sweep_split_output",
+    "incoming_amounts_for_split",
+];
+
 /// A single worker slot in the wallet-RPC pool.
 /// Every worker MUST support two-phase locking (`M2-P1-08`).
 pub struct WalletWorker {
@@ -95,6 +104,11 @@ pub struct WalletRpcPool {
     slots: Vec<WorkerSlot>,
     next_idx: AtomicUsize,
     call_timeout: Duration,
+    /// Timeout of the calls served by the ephemeral `zephyr-wallet-rpc`
+    /// (`EPHEMERAL_METHODS`): a fresh view-wallet restore plus `refresh` took
+    /// 7.7 s to 24.6 s live, so the 15 s hot-wallet timeout flagged healthy
+    /// workers as hung and left Bob without a target view (`G3-F19`).
+    ephemeral_call_timeout: Duration,
     recovery_probe_backoff: Duration,
     /// Split address -> pinned slot index.
     pinned_by_split: Mutex<BTreeMap<String, usize>>,
@@ -127,12 +141,29 @@ impl WalletRpcPool {
             slots,
             next_idx: AtomicUsize::new(0),
             call_timeout,
+            ephemeral_call_timeout: call_timeout,
             recovery_probe_backoff: Duration::from_secs(15),
             pinned_by_split: Mutex::new(BTreeMap::new()),
             pinned_by_tx_hash: Mutex::new(BTreeMap::new()),
             tx_hashes_by_split: Mutex::new(BTreeMap::new()),
             alerts: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Sets the timeout of the ephemeral-wallet calls (`EPHEMERAL_METHODS`,
+    /// `G3-F19`); never below the general call timeout.
+    pub fn with_ephemeral_call_timeout(mut self, timeout: Duration) -> Self {
+        self.ephemeral_call_timeout = timeout.max(self.call_timeout);
+        self
+    }
+
+    /// The timeout that applies to `method`.
+    pub fn timeout_for(&self, method: &str) -> Duration {
+        if EPHEMERAL_METHODS.contains(&method) {
+            self.ephemeral_call_timeout
+        } else {
+            self.call_timeout
+        }
     }
 
     pub fn with_recovery_backoff(mut self, backoff: Duration) -> Self {
@@ -299,7 +330,7 @@ impl WalletRpcPool {
                 ),
             });
         }
-        match slot.execute(self.call_timeout, op) {
+        match slot.execute(self.timeout_for(method), op) {
             Ok(Ok(val)) => {
                 if allow_unhealthy_reconcile {
                     slot.worker.healthy.store(true, Ordering::SeqCst);
@@ -352,7 +383,7 @@ impl WalletRpcPool {
                 continue;
             }
             let op_clone = Arc::clone(&op);
-            match slot.execute(self.call_timeout, move |w| op_clone(w)) {
+            match slot.execute(self.timeout_for(method), move |w| op_clone(w)) {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => {
                     last_err = e;

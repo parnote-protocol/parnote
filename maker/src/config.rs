@@ -59,6 +59,14 @@ fn default_jito_tip_lamports() -> u64 {
 fn default_maker_bob_lock_margin_s() -> i64 {
     DEFAULT_MAKER_BOB_LOCK_MARGIN_S
 }
+fn default_ephemeral_call_timeout_s() -> u64 {
+    DEFAULT_EPHEMERAL_CALL_TIMEOUT_S
+}
+
+/// Default timeout of one ephemeral-wallet call (`check_lock_output`,
+/// `sweep_split_output`): restore + `refresh` + queries took up to 24.6 s live
+/// for a fresh hint and longer for an old one (`G3-F19`).
+pub const DEFAULT_EPHEMERAL_CALL_TIMEOUT_S: u64 = 180;
 
 /// Default extra seconds the maker adds to `t0` when it is Bob for a
 /// `SOL -> ZPH` taker (`G3-F19`). Bob may lock only while
@@ -226,6 +234,10 @@ pub struct MakerConfig {
     /// taker, widening the lock window (`G3-F19`, `0..=1_800`, default `600`).
     #[serde(default = "default_maker_bob_lock_margin_s")]
     pub maker_bob_lock_margin_s: i64,
+    /// Timeout in seconds of one ephemeral-wallet call (`G3-F19`,
+    /// `15..=900`, default `180`); hot-wallet calls keep 15 s.
+    #[serde(default = "default_ephemeral_call_timeout_s")]
+    pub ephemeral_call_timeout_s: u64,
     /// Exact browser origins allowed by CORS on the public HTTP API (`W-3`).
     /// `None` means `["https://wallet-dev.parnote.org"]` when `env == "dev"`
     /// and no origin when `env == "prod"`; `*` is never accepted and
@@ -312,6 +324,7 @@ impl MakerConfig {
             devnet_pins: None,
             tick_interval_ms: default_tick_interval_ms(),
             maker_bob_lock_margin_s: DEFAULT_MAKER_BOB_LOCK_MARGIN_S,
+            ephemeral_call_timeout_s: DEFAULT_EPHEMERAL_CALL_TIMEOUT_S,
             cors_allowed_origins: None,
         }
     }
@@ -372,6 +385,11 @@ impl MakerConfig {
             return Err(MakerError::Config(format!(
                 "maker_bob_lock_margin_s must be in 0..={MAX_MAKER_BOB_LOCK_MARGIN_S} seconds"
             )));
+        }
+        if !(15..=900).contains(&self.ephemeral_call_timeout_s) {
+            return Err(MakerError::Config(
+                "ephemeral_call_timeout_s must be in 15..=900 seconds".into(),
+            ));
         }
         for origin in self.effective_cors_origins() {
             if !valid_cors_origin(&origin, self.env == "dev") {
@@ -808,7 +826,26 @@ mod cors_and_margin_tests {
         v.as_object_mut()
             .expect("obj")
             .remove("cors_allowed_origins");
+        v.as_object_mut()
+            .expect("obj")
+            .remove("ephemeral_call_timeout_s");
         let back: MakerConfig = serde_json::from_value(v).expect("de");
+        assert_eq!(
+            back.ephemeral_call_timeout_s,
+            DEFAULT_EPHEMERAL_CALL_TIMEOUT_S
+        );
+        let mut c = base("dev");
+        for (t, ok) in [(15, true), (900, true), (14, false), (901, false)] {
+            c.ephemeral_call_timeout_s = t;
+            let r = c.validate();
+            assert_eq!(
+                r.as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("ephemeral_call_timeout_s")),
+                !ok,
+                "{t}: {r:?}"
+            );
+        }
         assert_eq!(
             back.maker_bob_lock_margin_s,
             DEFAULT_MAKER_BOB_LOCK_MARGIN_S

@@ -229,6 +229,7 @@ impl LiveWallet2Worker {
         wallet_rpc_url: String,
         ephemeral_wallet_rpc_url: String,
         daemon_urls: Vec<String>,
+        rpc_timeout: Duration,
     ) -> Result<Self, String> {
         let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
         if norm(&wallet_rpc_url) == norm(&ephemeral_wallet_rpc_url) {
@@ -249,13 +250,16 @@ impl LiveWallet2Worker {
             allow_non_loopback_ephemeral_rpc: false,
             asset_type: "ZPH".into(),
         };
-        let timeout = Duration::from_secs(15);
-        let wallet = Wallet2::new(UreqTransport::new(timeout), cfg, &mut OsRng)
+        // One HTTP request may be a whole ephemeral `refresh` (G3-F19), so the
+        // transport allows the ephemeral call timeout; the pool still bounds
+        // hot-wallet calls at 15 s.
+        let wallet = Wallet2::new(UreqTransport::new(rpc_timeout), cfg, &mut OsRng)
             .map_err(|e| format!("Wallet2 config validation: {e}"))?;
+        let balance_timeout = Duration::from_secs(15);
         let http = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(5))
-            .timeout_read(timeout)
-            .timeout(timeout)
+            .timeout_read(balance_timeout)
+            .timeout(balance_timeout)
             .build();
         Ok(Self {
             wallet_rpc_url,
@@ -903,6 +907,7 @@ fn main() -> ExitCode {
             wurl.clone(),
             eph_url.clone(),
             cfg.target_daemon_urls.clone(),
+            Duration::from_secs(cfg.ephemeral_call_timeout_s),
         ) {
             Ok(w) => {
                 let w_arc = Arc::new(w);
@@ -921,9 +926,36 @@ fn main() -> ExitCode {
         }
     }
     let wallet_pool = match WalletRpcPool::try_new(workers, Duration::from_secs(15)) {
-        Ok(p) => Arc::new(p),
+        Ok(p) => Arc::new(
+            p.with_ephemeral_call_timeout(Duration::from_secs(cfg.ephemeral_call_timeout_s)),
+        ),
         Err(e) => {
             eprintln!("error creating WalletRpcPool: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    // G3-F19: the tip refresher reads the daemon through its own Wallet2
+    // instance, never through the worker queue: queued behind a long
+    // ephemeral lock check, its 15 s call timed out and marked the only
+    // worker unhealthy.
+    let tip_reader = match (
+        cfg.wallet_rpc_urls.first(),
+        cfg.ephemeral_wallet_rpc_urls.first(),
+    ) {
+        (Some(w), Some(e)) => match LiveWallet2Worker::new(
+            w.clone(),
+            e.clone(),
+            cfg.target_daemon_urls.clone(),
+            Duration::from_secs(15),
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                eprintln!("error initializing target tip reader: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        _ => {
+            eprintln!("error: no wallet-rpc URLs for the target tip reader");
             return ExitCode::from(1);
         }
     };
@@ -1086,7 +1118,7 @@ fn main() -> ExitCode {
         }
     }
     {
-        let tip_pool = wallet_pool.clone();
+        let tip_pool = tip_reader;
         let tip_cache = cached_tip.clone();
         match parnote_maker::background::spawn_periodic(
             "maker-tip-refresh",
