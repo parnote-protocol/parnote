@@ -12,7 +12,7 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="preload" href="fonts/ibm-plex-sans-latin-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/ibm-plex-sans-latin-600.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=33eb9776">
+  <link rel="stylesheet" href="styles.css?v=9fdf4eab">
   <script src="theme.js?v=f710e9c1"></script>
 </head>
 <body>
@@ -24,29 +24,37 @@
 
   <header class="site-header">
     <div class="wrap header-inner">
-      <a class="brand" href="https://parnote.org/" aria-label="Parnote">
-        <svg class="lockup" viewBox="13 11 235 42" width="157" height="28" aria-hidden="true" focusable="false">
-          <path d="M13 11 H41 A14 14 0 0 1 55 25 H47 A6 6 0 0 0 41 19 H21 V53 H13 Z"/>
-          <rect class="bar" x="27" y="31" width="28" height="8"/>
-          <rect class="bar" x="27" y="45" width="28" height="8"/>
-          <g transform="translate(0 3.5)">
-            <path fill-rule="evenodd" d="M76 14 H89.5 A8.5 8.5 0 0 1 89.5 31 H80 V43 H76 Z M80 18 H89.5 A4.5 4.5 0 0 1 89.5 27 H80 Z"/>
-            <path fill-rule="evenodd" d="M115 21 A11 11 0 1 0 115 43 A11 11 0 1 0 115 21 Z M115 25 A7 7 0 1 1 115 39 A7 7 0 1 1 115 25 Z"/>
-            <rect x="122" y="21" width="4" height="22"/>
-            <rect x="133" y="21" width="4" height="22"/>
-            <path d="M133 33 A12 12 0 0 1 145 21 H147 V25 H145 A8 8 0 0 0 137 33 Z"/>
-            <rect x="152" y="21" width="4" height="22"/>
-            <path d="M152 31 A10 10 0 0 1 172 31 V43 H168 V31 A6 6 0 0 0 156 31 Z"/>
-            <path fill-rule="evenodd" d="M189 21 A11 11 0 1 0 189 43 A11 11 0 1 0 189 21 Z M189 25 A7 7 0 1 1 189 39 A7 7 0 1 1 189 25 Z"/>
-            <rect x="205" y="21" width="14" height="4"/>
-            <path d="M209 14 H213 V35 A4 4 0 0 0 217 39 H220 V43 H217 A8 8 0 0 1 209 35 Z"/>
-            <path fill-rule="evenodd" d="M246.82 34 A11 11 0 1 0 244.43 39.07 L241.36 36.5 A7 7 0 0 1 229.29 34 H246.82 Z M229.29 30 A7 7 0 0 1 242.71 30 Z"/>
-          </g>
-        </svg>
-      </a>
+      <div class="brand-group">
+        <a class="brand" href="https://parnote.org/" aria-label="Parnote, home">
+          <svg class="lockup" viewBox="13 11 235 42" width="157" height="28" aria-hidden="true" focusable="false">
+            <path d="M13 11 H41 A14 14 0 0 1 55 25 H47 A6 6 0 0 0 41 19 H21 V53 H13 Z"/>
+            <rect class="bar" x="27" y="31" width="28" height="8"/>
+            <rect class="bar" x="27" y="45" width="28" height="8"/>
+            <g transform="translate(0 3.5)">
+              <path fill-rule="evenodd" d="M76 14 H89.5 A8.5 8.5 0 0 1 89.5 31 H80 V43 H76 Z M80 18 H89.5 A4.5 4.5 0 0 1 89.5 27 H80 Z"/>
+              <path fill-rule="evenodd" d="M115 21 A11 11 0 1 0 115 43 A11 11 0 1 0 115 21 Z M115 25 A7 7 0 1 1 115 39 A7 7 0 1 1 115 25 Z"/>
+              <rect x="122" y="21" width="4" height="22"/>
+              <rect x="133" y="21" width="4" height="22"/>
+              <path d="M133 33 A12 12 0 0 1 145 21 H147 V25 H145 A8 8 0 0 0 137 33 Z"/>
+              <rect x="152" y="21" width="4" height="22"/>
+              <path d="M152 31 A10 10 0 0 1 172 31 V43 H168 V31 A6 6 0 0 0 156 31 Z"/>
+              <path fill-rule="evenodd" d="M189 21 A11 11 0 1 0 189 43 A11 11 0 1 0 189 21 Z M189 25 A7 7 0 1 1 189 39 A7 7 0 1 1 189 25 Z"/>
+              <rect x="205" y="21" width="14" height="4"/>
+              <path d="M209 14 H213 V35 A4 4 0 0 0 217 39 H220 V43 H217 A8 8 0 0 1 209 35 Z"/>
+              <path fill-rule="evenodd" d="M246.82 34 A11 11 0 1 0 244.43 39.07 L241.36 36.5 A7 7 0 0 1 229.29 34 H246.82 Z M229.29 30 A7 7 0 0 1 242.71 30 Z"/>
+            </g>
+          </svg>
+        </a>
+        <span class="badge" title="Devnet: test networks, no real value">Devnet</span>
+      </div>
       <nav class="nav" aria-label="Primary">
         <ul>
           <li><a href="https://parnote.org/">Home</a></li>
+          <li><a href="https://parnote.org/docs/">Docs</a></li>
+          <li><a href="https://wallet-dev.parnote.org/">Wallet</a></li>
+          <li><a href="https://faucet.parnote.org/">Faucet</a></li>
+          <li><a href="https://oracle-dev.parnote.org/" aria-current="page">Oracle</a></li>
+          <li><a href="https://explorer-dev.parnote.org/">Explorer</a></li>
           <li><a href="https://github.com/parnote-protocol" rel="noopener">GitHub</a></li>
         </ul>
       </nav>
