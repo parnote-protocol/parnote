@@ -75,6 +75,11 @@ use crate::{
 
 const COSIGN_AUTH_DOMAIN: &[u8] = b"parnote-cosign-auth-v1";
 const MAX_COMPLETED_TOMBSTONES: usize = 4_096;
+/// A cached announcement is re-signed once fewer than this many seconds of its
+/// 3,600 s validity remain. 900 s keeps every served announcement valid past a
+/// directory registry TTL of 360 s plus its 120 s probe interval, so the
+/// maker never drops out of the Devnet registry before its re-sign (`G3-F14`).
+pub const ANNOUNCEMENT_RENEW_MARGIN_S: i64 = 900;
 /// Average Zephyr block time (120 s) used to track post-claim sub-60-conf maturation.
 const TARGET_BLOCK_TIME_S: i64 = 120;
 
@@ -1148,7 +1153,7 @@ impl MakerDaemon {
 
         if let Some(cached) = &g.cached_announcement
             && cached.content_hash_hex == content_hash_hex
-            && now_utc.saturating_add(300) < cached.expires_at
+            && now_utc.saturating_add(ANNOUNCEMENT_RENEW_MARGIN_S) < cached.expires_at
             && let Ok(wire) = hex::decode(&cached.wire_hex)
         {
             let body = json!({

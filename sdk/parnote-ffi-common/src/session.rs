@@ -466,11 +466,48 @@ impl CommonSwapSession {
         }
     }
 
+    /// Observes the world for one `decide` call.
+    ///
+    /// `G3-F16`: the target-chain observation runs FIRST. A remote
+    /// `check_lock_output` (ephemeral view-wallet restore) can take tens of
+    /// seconds, and `mark_signed` bounds `lastValidBlockHeight` by the quorum
+    /// height of this observation plus `150 + LVBH_SLACK_BLOCKS` blocks. The
+    /// Solana reads (device clocks, quorum height, escrow view, landed
+    /// signatures) therefore happen last, so the finalized blockhash that
+    /// `build_sign_and_send_escrow` fetches right after `decide` is never
+    /// older than the height it is checked against, however slow the
+    /// target chain is. The target observation depends only on the session
+    /// and its WAL (`lock_check_request`, `bound_lock`, `sweep_sent`), never
+    /// on the Solana view, so the order does not change any decision input.
     fn observe_world(inner: &mut SessionInner, wallet: &CommonWalletBridge) -> CommonResult<Observation> {
+        let bound = inner.bound_lock.clone();
+        let sweep_sent = inner.session.wal_state().sweep_sent.clone();
+        // P32-F-I-07: when `lock_check_request` cannot be built, report
+        // `target = None` rather than synthesizing `LockVerdict::NotFound`.
+        let target = match inner.session.lock_check_request(bound).ok() {
+            Some(req) => block_on(async {
+                let tip = wallet.get_chain_tip().await.ok()?;
+                let paused = wallet.is_chain_paused().await.ok()?;
+                let lock = wallet.check_lock_output(&req).await.ok()?;
+                let sweep_confirmed = if sweep_sent.is_empty() {
+                    None
+                } else {
+                    wallet.sweep_confirmed(&sweep_sent, SWEEP_MIN_CONF).await.ok().flatten()
+                };
+                Some(TargetObs { tip, paused, lock, sweep_confirmed })
+            }),
+            None => None,
+        };
+        if let Some(TargetObs { lock: LockVerdict::Confirmed { ref tx_hash, ref output_key, .. }, .. }) = target {
+            inner.bound_lock = Some((tx_hash.clone(), output_key.clone()));
+        }
+
         let state_addr = inner.session.addresses().state;
         let escrow_prog = inner.session.deployment().program_id;
         let in_flight_sigs: Vec<[u8; 64]> = inner.session.wal_state().in_flight.iter().map(|f| f.sig).collect();
         // P32-C-P0-1 / P32-F-P2-04: use persistent shared clock and propagate callback errors cleanly.
+        // Read after the target observation so the device clock is compared
+        // with quorum clocks taken at the same moment (`G3-F16`).
         let device_utc = inner.clock.checked_device_utc()?;
         let monotonic_ms = inner.clock.checked_monotonic_ms()?;
 
@@ -502,28 +539,6 @@ impl CommonSwapSession {
             };
             Ok((qh, qobs, landed))
         })?;
-
-        let bound = inner.bound_lock.clone();
-        let sweep_sent = inner.session.wal_state().sweep_sent.clone();
-        // P32-F-I-07: when `lock_check_request` cannot be built, report
-        // `target = None` rather than synthesizing `LockVerdict::NotFound`.
-        let target = match inner.session.lock_check_request(bound).ok() {
-            Some(req) => block_on(async {
-                let tip = wallet.get_chain_tip().await.ok()?;
-                let paused = wallet.is_chain_paused().await.ok()?;
-                let lock = wallet.check_lock_output(&req).await.ok()?;
-                let sweep_confirmed = if sweep_sent.is_empty() {
-                    None
-                } else {
-                    wallet.sweep_confirmed(&sweep_sent, SWEEP_MIN_CONF).await.ok().flatten()
-                };
-                Some(TargetObs { tip, paused, lock, sweep_confirmed })
-            }),
-            None => None,
-        };
-        if let Some(TargetObs { lock: LockVerdict::Confirmed { ref tx_hash, ref output_key, .. }, .. }) = target {
-            inner.bound_lock = Some((tx_hash.clone(), output_key.clone()));
-        }
 
         Ok(Observation { quorum: quorum_obs, quorum_height, landed, device_utc, monotonic_ms, target })
     }

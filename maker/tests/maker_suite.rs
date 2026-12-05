@@ -39,6 +39,7 @@ use parnote_ffi_common::{
     },
 };
 use parnote_maker::{
+    background::{feed_refresh_interval, spawn_periodic},
     config::MakerConfig,
     engine::{MakerDaemon, SwapConfirmRequest, SwapPoksWire, cosign_auth_preimage},
     error::{MakerError, OperatorAlert},
@@ -275,6 +276,14 @@ impl SimRpc {
 
     fn fund(&self, pk: Pubkey, lamports: u64) {
         self.state.lock().unwrap().balances.insert(pk, lamports);
+    }
+
+    /// Advances the simulated cluster without landing a transaction (time
+    /// passing while a client waits on another chain).
+    fn advance_blocks(&self, n: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.slot += n;
+        st.block_height += n;
     }
 
     fn apply_tx(&self, wire: &[u8]) {
@@ -4223,4 +4232,394 @@ fn r2_m2_p2_robustness_cached_tip_cosign_restart_auto_pause_admin_resume_and_cor
     );
     assert!(!data_dir.join("retention/retention_schedule.json").exists());
     assert!(!data_dir.join("sponsor/sponsor_leases.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// G3-F16 / G3-F17 regressions (Gate 3 Block 3A live findings)
+// ---------------------------------------------------------------------------
+
+/// Seconds one remote `check_lock_output` took live (ephemeral view-wallet restore).
+const SLOW_CHECK_SECS: i64 = 25;
+/// Solana Devnet blocks produced in `SLOW_CHECK_SECS` (about 4.1 blocks per second live).
+const BLOCKS_PER_SLOW_CHECK: u64 = 103;
+/// `parnote_sdk_core::swap::rules::LVBH_SLACK_BLOCKS`.
+const LVBH_SLACK_BLOCKS: u64 = 64;
+// The simulated target latency must exceed the signing slack, or the test proves nothing.
+const _: () = assert!(BLOCKS_PER_SLOW_CHECK > LVBH_SLACK_BLOCKS);
+
+/// A target-chain view whose lock check is as slow as a remote `zph-dev` view:
+/// every call advances the clock and the Solana cluster while it "waits".
+struct SlowTargetWallet {
+    inner: Arc<SimTargetWallet>,
+    rpc: Arc<SimRpc>,
+    clock: Arc<SimClock>,
+    slow_checks: AtomicUsize,
+}
+
+impl HostWalletCallback for SlowTargetWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        self.inner.get_chain_tip()
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        self.inner.is_chain_paused()
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        self.inner.get_receive_address()
+    }
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
+        self.inner.estimate_fee(amount)
+    }
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        self.inner.send_to_split_address(split, amount)
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        self.clock.advance(SLOW_CHECK_SECS);
+        self.rpc.advance_blocks(BLOCKS_PER_SLOW_CHECK);
+        self.slow_checks.fetch_add(1, Ordering::SeqCst);
+        self.inner.check_lock_output(req)
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.inner.sweep_split_output(req)
+    }
+}
+
+impl HostWalletTwoPhaseCallback for SlowTargetWallet {
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        self.inner.build_split_lock(split, amount)
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        self.inner.relay_lock(built)
+    }
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        self.inner.own_outgoing_to_split(split)
+    }
+    fn sweep_confirmed(
+        &self,
+        tx_hashes: Vec<String>,
+        min_conf: u32,
+    ) -> CommonResult<Option<String>> {
+        self.inner.sweep_confirmed(tx_hashes, min_conf)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        tx_hash: String,
+        amount: u64,
+    ) -> CommonResult<Vec<u64>> {
+        self.inner
+            .incoming_amounts_for_split(split, tx_hash, amount)
+    }
+}
+
+/// Negotiates a SOL to ZPH swap (taker Alice) and confirms it with the maker.
+fn open_sol_to_zph_taker_session(
+    env: &TestEnv,
+) -> (
+    String,
+    parnote_ffi_common::session::CommonSwapSession,
+    SwapTerms,
+) {
+    let (body, _) = build_solved_init_body(
+        env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    let init = env
+        .daemon
+        .handle_swap_init(&body, env.clock.now_utc(), env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let maker_poks = parnote_ffi_common::types::CommonPartyPoks {
+        spend_pok_hex: init.maker_poks.spend_pok_hex.clone(),
+        view_pok_hex: init.maker_poks.view_pok_hex.clone(),
+    };
+    let tok = env
+        .taker_client
+        .check_agreed_terms(
+            CommonRole::Alice,
+            ffi_terms.clone(),
+            maker_poks,
+            CommonT0Profile::Standard,
+            env.clock.target_tip(),
+        )
+        .unwrap();
+    let taker_poks = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms.clone())
+        .unwrap();
+    let sess = env
+        .taker_client
+        .open_swap_session(
+            CommonCreateSwapParams {
+                role: CommonRole::Alice,
+                terms: ffi_terms,
+                key_index: 0,
+                opening: Some(CommonOpeningKind::OpenSwapPublic),
+                t0_profile: CommonT0Profile::Standard,
+                target_destination: "TAKER_ZPH".into(),
+                settle_destination: env.taker_client.wallet_public_solana_address(),
+                wal_path: None,
+                head_path: None,
+                settle_shielded: false,
+                forbid_main_account_linkage: Some(false),
+                checked_terms_token: tok,
+                include_oracle_memo: init.include_oracle_memo,
+                oracle_memo: init.oracle_memo.clone(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token,
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: taker_poks.spend_pok_hex,
+                    view_pok_hex: taker_poks.view_pok_hex,
+                },
+            },
+            env.clock.now_utc(),
+        )
+        .unwrap();
+    (init.swap_id_hex, sess, terms)
+}
+
+/// G3-F16: a taker whose target-chain view needs 25 s (103 Devnet blocks) per
+/// lock check still signs `open_swap_public` and `set_ready` (non-secret
+/// transactions bounded by `lastValidBlockHeight <= height + 150 + 64`), and the
+/// swap completes. With the pre-fix order (quorum height read before the slow
+/// target observation) every one of those signatures was refused.
+#[test]
+fn g3_f16_slow_remote_target_view_still_signs_open_and_set_ready() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let slow = Arc::new(SlowTargetWallet {
+        inner: Arc::clone(&env.wallet),
+        rpc: Arc::clone(&env.rpc),
+        clock: Arc::clone(&env.clock),
+        slow_checks: AtomicUsize::new(0),
+    });
+    let (swap_id, taker_sess, terms) = open_sol_to_zph_taker_session(&env);
+    let mut taker_signed = Vec::new();
+    let mut done = (false, false);
+    let mut last = (String::new(), String::new());
+    for round in 0..200u64 {
+        let s_taker = taker_sess
+            .step(slow.clone(), Some(slow.clone()))
+            .unwrap_or_else(|e| panic!("taker step {round} failed with a slow target view: {e}"));
+        if let (CommonSwapAction::Escrow { kind }, Some(_)) =
+            (&s_taker.action, &s_taker.tx_signature_b58)
+        {
+            taker_signed.push(format!("{kind:?}"));
+        }
+        let s_maker = env
+            .daemon
+            .step_active_swap(
+                &swap_id,
+                env.wallet.clone(),
+                Some(env.wallet.clone()),
+                env.clock.now_utc(),
+            )
+            .unwrap();
+        let split_keys: Vec<String> = env.wallet.locked.lock().unwrap().keys().cloned().collect();
+        for sk in split_keys {
+            env.wallet.set_confs(&sk, 30);
+        }
+        env.clock.set_tip(1_000 + (round + 1) * 5);
+        env.clock.advance(10);
+        done = (
+            matches!(s_taker.action, CommonSwapAction::Done { .. }),
+            matches!(s_maker.action, CommonSwapAction::Done { .. }),
+        );
+        last = (
+            format!("{:?}", s_taker.action),
+            format!("{:?}", s_maker.action),
+        );
+        if done.0 && done.1 {
+            break;
+        }
+    }
+    assert!(
+        slow.slow_checks.load(Ordering::SeqCst) >= 3,
+        "the slow view was exercised"
+    );
+    assert!(
+        taker_signed.iter().any(|k| k.contains("OpenSwapPublic"))
+            && taker_signed.iter().any(|k| k.contains("SetReady")),
+        "taker signed open_swap_public and set_ready: {taker_signed:?}"
+    );
+    assert!(
+        done.0 && done.1,
+        "both parties reach Done, last actions {last:?}"
+    );
+    // The escrow really moved through set_ready and claim on the simulated chain.
+    let recorded = env.rpc.state.lock().unwrap().recorded_txs.clone();
+    let kinds: Vec<EscrowIxKind> = recorded
+        .iter()
+        .filter_map(|w| {
+            let dec = decode_transaction(w).ok()?;
+            dec.instructions.iter().find_map(|ix| {
+                (dec.static_keys[ix.program_id_index as usize] == env.esc_id && !ix.data.is_empty())
+                    .then(|| EscrowIxKind::from_disc(ix.data[0]))
+                    .flatten()
+            })
+        })
+        .collect();
+    assert!(kinds.contains(&EscrowIxKind::OpenSwapPublic), "{kinds:?}");
+    assert!(kinds.contains(&EscrowIxKind::SetReady), "{kinds:?}");
+    assert!(kinds.contains(&EscrowIxKind::Claim), "{kinds:?}");
+    let _ = terms;
+}
+
+/// A target wallet whose lock check blocks (a hung remote wallet RPC) until released.
+struct BlockingTargetWallet {
+    inner: Arc<SimTargetWallet>,
+    entered: AtomicBool,
+    release: AtomicBool,
+}
+
+impl HostWalletCallback for BlockingTargetWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        self.inner.get_chain_tip()
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        self.inner.is_chain_paused()
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        self.inner.get_receive_address()
+    }
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
+        self.inner.estimate_fee(amount)
+    }
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        self.inner.send_to_split_address(split, amount)
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.release.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.inner.check_lock_output(req)
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.inner.sweep_split_output(req)
+    }
+}
+
+/// G3-F17: while a swap step is blocked inside a hung `check_lock_output`, the
+/// independent feed refresher keeps the reference price fresh and
+/// `GET /quote/indicative` answers `200` over HTTP for 100 simulated seconds
+/// (more than three times `max_feed_age_s`). The negative control (feed only
+/// refreshed after the step returns, the pre-fix tick loop) fails closed with
+/// `PRICE_STALE` in the same window.
+#[test]
+fn g3_f17_blocked_swap_step_never_starves_feed_or_indicative_quote() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let (swap_id, _taker_sess, _terms) = open_sol_to_zph_taker_session(&env);
+    let blocking = Arc::new(BlockingTargetWallet {
+        inner: Arc::clone(&env.wallet),
+        entered: AtomicBool::new(false),
+        release: AtomicBool::new(false),
+    });
+
+    // Block one maker step in check_lock_output (exactly what the live maker hit).
+    let step_daemon = Arc::clone(&env.daemon);
+    let step_wallet = blocking.clone();
+    let step_now = env.clock.now_utc();
+    let stepper =
+        thread::spawn(move || step_daemon.step_active_swap(&swap_id, step_wallet, None, step_now));
+    for _ in 0..500 {
+        if blocking.entered.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        blocking.entered.load(Ordering::SeqCst),
+        "the step is blocked in check_lock_output"
+    );
+
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let url = format!("{}/quote/indicative?asset=zephyr:ZPH", server.base_url());
+    let status = |u: &str| match ureq::get(u).call() {
+        Ok(r) => (r.status(), String::new()),
+        Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+        Err(e) => (0, e.to_string()),
+    };
+
+    // Negative control: nothing refreshes the feed while the step is blocked.
+    let neg_start = env.clock.now_utc();
+    env.clock.advance(40);
+    let (code, body) = status(&url);
+    assert_eq!(code, 503, "control: stale feed must fail closed");
+    assert!(body.contains("PRICE_STALE"), "{body}");
+
+    // Fixed design: the independent refresher (production interval derived from
+    // max_feed_age_s; 20 ms here) publishes fresh samples on its own thread.
+    assert_eq!(feed_refresh_interval(30), Duration::from_secs(10));
+    let stop = Arc::new(AtomicBool::new(false));
+    let feed_daemon = Arc::clone(&env.daemon);
+    let feed_clock = Arc::clone(&env.clock);
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let r = Arc::clone(&refreshes);
+    let refresher = spawn_periodic(
+        "t-feed",
+        Duration::from_millis(20),
+        Arc::clone(&stop),
+        move || {
+            if feed_daemon
+                .update_reference_feed(5_000_000_000, feed_clock.now_utc())
+                .is_ok()
+            {
+                r.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    for i in 0..20 {
+        env.clock.advance(5);
+        thread::sleep(Duration::from_millis(60));
+        let (code, body) = status(&url);
+        assert_eq!(
+            code, 200,
+            "probe {i}: /quote/indicative must stay 200, got {code} {body}"
+        );
+        assert!(
+            !blocking.release.load(Ordering::SeqCst) && !stepper.is_finished(),
+            "the swap step is still blocked"
+        );
+    }
+    assert!(env.clock.now_utc() - neg_start >= 100);
+    assert!(
+        refreshes.load(Ordering::SeqCst) >= 20,
+        "the refresher kept running"
+    );
+
+    blocking.release.store(true, Ordering::SeqCst);
+    let _ = stepper.join().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    refresher.join().unwrap();
+    server.stop();
 }

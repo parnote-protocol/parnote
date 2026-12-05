@@ -948,6 +948,7 @@ fn main() -> ExitCode {
     let admin_sock = cfg.effective_admin_socket_path();
     let tick_ms = cfg.tick_interval_ms.max(100);
     let ref_feed_url = cfg.reference_feed_url.clone();
+    let feed_interval = parnote_maker::background::feed_refresh_interval(cfg.max_feed_age_s);
     let sol_rpcs = cfg.solana_rpc_urls.clone();
     let jito_url = cfg.jito_bundle_url.clone();
     let jito_tip_lamports = cfg.jito_tip_lamports;
@@ -1056,6 +1057,57 @@ fn main() -> ExitCode {
         daemon.pending_recovery_count()
     );
 
+    // G3-F17: the reference feed and the cached target tip refresh on their own
+    // threads, so a slow or hung swap step can never starve them (a stale feed
+    // turns every quote into `503 PRICE_STALE`; a stale tip pauses `/swap/init`).
+    let background_stop = Arc::new(AtomicBool::new(false));
+    let mut background_jobs = Vec::new();
+    if let Some(url) = ref_feed_url.clone() {
+        let feed_daemon = Arc::clone(&daemon);
+        match parnote_maker::background::spawn_periodic(
+            "maker-feed-refresh",
+            feed_interval,
+            Arc::clone(&background_stop),
+            move || {
+                if let Some(mid) = fetch_reference_mid_e8(&url)
+                    && let Err(e) = feed_daemon.update_reference_feed(mid, now_unix_s())
+                {
+                    eprintln!("warning: reference feed update rejected: {e}");
+                }
+            },
+        ) {
+            Ok(h) => background_jobs.push(h),
+            Err(e) => {
+                eprintln!("error starting reference feed refresher: {e}");
+                http_server.stop();
+                admin_server.stop();
+                return ExitCode::from(1);
+            }
+        }
+    }
+    {
+        let tip_pool = wallet_pool.clone();
+        let tip_cache = cached_tip.clone();
+        match parnote_maker::background::spawn_periodic(
+            "maker-tip-refresh",
+            Duration::from_secs(20),
+            Arc::clone(&background_stop),
+            move || {
+                if let Ok(tip) = tip_pool.get_chain_tip() {
+                    tip_cache.update_tip(tip, now_unix_s());
+                }
+            },
+        ) {
+            Ok(h) => background_jobs.push(h),
+            Err(e) => {
+                eprintln!("error starting target tip refresher: {e}");
+                http_server.stop();
+                admin_server.stop();
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     // Supervised background tick loop (`M2-P1-01`, `R2-M2-P1-01`, `R2-M2-P2-01/02/05`).
     let mut tick_count: u64 = 0;
     let mut fatal_exit = false;
@@ -1067,17 +1119,9 @@ fn main() -> ExitCode {
         daemon.prune_expired_sponsor_leases(now);
         daemon.retry_pending_recoveries(now);
 
-        // 2. Refresh cached target tip, reference price feed, chain pause, and real SOL + unlocked ZPH balances
+        // 2. Refresh chain pause and real SOL + unlocked ZPH balances (the target tip
+        //    and the reference feed run on their own threads, G3-F17).
         if tick_count.is_multiple_of(10) {
-            if let Ok(tip) = wallet_pool.get_chain_tip() {
-                cached_tip.update_tip(tip, now);
-            }
-            if let Some(ref url) = ref_feed_url
-                && let Some(mid) = fetch_reference_mid_e8(url)
-                && let Err(e) = daemon.update_reference_feed(mid, now)
-            {
-                eprintln!("warning: reference feed update rejected: {e}");
-            }
             if let Ok(paused) = wallet_pool.is_chain_paused() {
                 daemon.set_chain_paused(paused);
             }
@@ -1141,6 +1185,10 @@ fn main() -> ExitCode {
     }
 
     eprintln!("parnote-maker shutting down...");
+    background_stop.store(true, Ordering::SeqCst);
+    for h in background_jobs {
+        let _ = h.join();
+    }
     http_server.stop();
     admin_server.stop();
     if fatal_exit {
