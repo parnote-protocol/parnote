@@ -76,13 +76,60 @@ pub struct ReferenceFeed {
     pub updated_at_utc: i64,
 }
 
-/// Validates a new reference price sample against bounds and jump guards (`M2-P2-09`).
-pub fn validate_reference_feed_update(
+/// Consecutive, mutually consistent over-cap samples that confirm a genuine
+/// reference price regime shift (`W-20`).
+pub const FEED_REGIME_CONFIRM_SAMPLES: u8 = 3;
+/// Maximum distance of a sample from the pending regime-shift candidate, in
+/// `bps` of the candidate, for the sample to count as consistent (`W-20`).
+pub const FEED_REGIME_CONSISTENCY_BPS: u64 = 200;
+
+/// A pending regime-shift candidate: an in-band sample that exceeded the
+/// single-sample jump cap, plus the number of consecutive consistent samples
+/// seen so far (`W-20`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRegimeShift {
+    pub candidate_e8: u64,
+    pub count: u8,
+    pub first_seen_utc: i64,
+}
+
+/// How an accepted reference sample was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedUpdate {
+    /// Within the single-sample jump cap (or the previous sample is old).
+    Accepted,
+    /// Over the jump cap, but confirmed by `samples` consecutive consistent
+    /// samples (`W-20`).
+    RegimeShiftConfirmed {
+        from_e8: u64,
+        to_e8: u64,
+        samples: u8,
+        first_seen_utc: i64,
+    },
+}
+
+/// Result of [`apply_reference_feed_sample`]: the accepted feed (or the
+/// rejection) and the regime-shift candidate to carry into the next sample.
+#[derive(Debug)]
+pub struct FeedStep {
+    pub result: Result<(ReferenceFeed, FeedUpdate)>,
+    pub pending: Option<PendingRegimeShift>,
+}
+
+/// Outcome of the bounds and jump checks on one sample.
+enum SampleCheck {
+    /// Passes every check.
+    Within,
+    /// Passes the hard checks but exceeds the single-sample jump cap.
+    Jump { from_e8: u64, msg: String },
+}
+
+fn check_reference_sample(
     cfg: &MakerConfig,
     prev: Option<ReferenceFeed>,
     mid_price_e8: u64,
     updated_at_utc: i64,
-) -> Result<ReferenceFeed> {
+) -> Result<SampleCheck> {
     if mid_price_e8 == 0
         || mid_price_e8 < cfg.min_reference_price_e8
         || mid_price_e8 > cfg.max_reference_price_e8
@@ -118,20 +165,122 @@ pub fn validate_reference_feed_update(
                 .checked_mul(cfg.max_feed_jump_bps as u128)
                 .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "jump cap overflow"))?;
             if jump_num > max_num {
-                return Err(MakerError::http(
-                    HttpErrorCode::PriceStale,
-                    format!(
+                return Ok(SampleCheck::Jump {
+                    from_e8: p.mid_price_e8,
+                    msg: format!(
                         "reference feed single-sample jump from {} to {} exceeds {} bps",
                         p.mid_price_e8, mid_price_e8, cfg.max_feed_jump_bps
                     ),
-                ));
+                });
             }
         }
     }
-    Ok(ReferenceFeed {
+    Ok(SampleCheck::Within)
+}
+
+/// Validates a new reference price sample against bounds and jump guards (`M2-P2-09`).
+///
+/// Stateless: every over-cap sample is rejected. The live daemon uses
+/// [`apply_reference_feed_sample`], which also confirms sustained regime shifts.
+pub fn validate_reference_feed_update(
+    cfg: &MakerConfig,
+    prev: Option<ReferenceFeed>,
+    mid_price_e8: u64,
+    updated_at_utc: i64,
+) -> Result<ReferenceFeed> {
+    match check_reference_sample(cfg, prev, mid_price_e8, updated_at_utc)? {
+        SampleCheck::Within => Ok(ReferenceFeed {
+            mid_price_e8,
+            updated_at_utc,
+        }),
+        SampleCheck::Jump { msg, .. } => Err(MakerError::http(HttpErrorCode::PriceStale, msg)),
+    }
+}
+
+/// `true` when `x` lies within `bps` of `anchor` (`|x - anchor| <= anchor * bps / 10_000`).
+fn within_bps(x: u64, anchor: u64, bps: u64) -> bool {
+    (x.abs_diff(anchor) as u128) * 10_000 <= (anchor as u128) * (bps as u128)
+}
+
+/// Applies one reference sample with single-sample spike protection and
+/// consecutive-sample regime-shift confirmation (`M2-P2-09`, `W-20`).
+///
+/// - A sample that fails the sanity band or timestamp checks is rejected and
+///   clears any pending candidate.
+/// - A sample within the jump cap of the last accepted price is accepted and
+///   clears any pending candidate.
+/// - A sample over the jump cap is rejected and becomes (or extends) the
+///   pending candidate. It extends the candidate only when it lies within
+///   [`FEED_REGIME_CONSISTENCY_BPS`] of it; otherwise it replaces it with a
+///   fresh count of 1. The [`FEED_REGIME_CONFIRM_SAMPLES`]-th consecutive
+///   consistent sample is accepted as the new price.
+///
+/// One or two outlier samples therefore never move the price, and an
+/// oscillating or wildly noisy feed never confirms, but a genuine sustained
+/// move larger than the cap can no longer latch the maker in `PRICE_STALE`.
+pub fn apply_reference_feed_sample(
+    cfg: &MakerConfig,
+    prev: Option<ReferenceFeed>,
+    pending: Option<PendingRegimeShift>,
+    mid_price_e8: u64,
+    updated_at_utc: i64,
+) -> FeedStep {
+    let feed = ReferenceFeed {
         mid_price_e8,
         updated_at_utc,
-    })
+    };
+    match check_reference_sample(cfg, prev, mid_price_e8, updated_at_utc) {
+        Err(e) => FeedStep {
+            result: Err(e),
+            pending: None,
+        },
+        Ok(SampleCheck::Within) => FeedStep {
+            result: Ok((feed, FeedUpdate::Accepted)),
+            pending: None,
+        },
+        Ok(SampleCheck::Jump { from_e8, msg }) => {
+            let next = match pending {
+                Some(p)
+                    if within_bps(mid_price_e8, p.candidate_e8, FEED_REGIME_CONSISTENCY_BPS) =>
+                {
+                    PendingRegimeShift {
+                        count: p.count.saturating_add(1),
+                        ..p
+                    }
+                }
+                _ => PendingRegimeShift {
+                    candidate_e8: mid_price_e8,
+                    count: 1,
+                    first_seen_utc: updated_at_utc,
+                },
+            };
+            if next.count >= FEED_REGIME_CONFIRM_SAMPLES {
+                FeedStep {
+                    result: Ok((
+                        feed,
+                        FeedUpdate::RegimeShiftConfirmed {
+                            from_e8,
+                            to_e8: mid_price_e8,
+                            samples: next.count,
+                            first_seen_utc: next.first_seen_utc,
+                        },
+                    )),
+                    pending: None,
+                }
+            } else {
+                FeedStep {
+                    result: Err(MakerError::http(
+                        HttpErrorCode::PriceStale,
+                        format!(
+                            "{msg} (regime-shift candidate {} sample {}/{})",
+                            next.candidate_e8, next.count, FEED_REGIME_CONFIRM_SAMPLES
+                        ),
+                    )),
+                    pending: Some(next),
+                }
+            }
+        }
+    }
 }
 
 /// Computed two-sided tick-snapped quote.

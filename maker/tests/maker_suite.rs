@@ -47,7 +47,7 @@ use parnote_maker::{
     jcs::to_jcs_string,
     lease::SingleWriterLease,
     pow::solve_pow,
-    pricing::{INDICATIVE_QUOTE_DOMAIN, SwapDirection},
+    pricing::{FEED_REGIME_CONFIRM_SAMPLES, FeedUpdate, INDICATIVE_QUOTE_DOMAIN, SwapDirection},
     retention::RetentionSchedule,
     risk::{
         GLOBAL_SIGUSR1_KILL_SWITCH, InventorySnapshot, RiskController, reset_sigusr1_kill_switch,
@@ -5139,4 +5139,197 @@ fn g3_f19_slow_ephemeral_lock_check_is_not_a_hung_worker() {
         floor.timeout_for("check_lock_output"),
         Duration::from_millis(80)
     );
+}
+
+/// Reads `GET /quote/indicative?asset=zephyr:ZPH` over HTTP (`W-20` tests).
+fn w20_indicative(base: &str) -> (u16, Value) {
+    let url = format!("{base}/quote/indicative?asset=zephyr:ZPH");
+    match ureq::get(&url).call() {
+        Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(c, r)) => (c, Value::String(r.into_string().unwrap_or_default())),
+        Err(e) => (0, Value::String(e.to_string())),
+    }
+}
+
+fn w20_bid_ask(v: &Value) -> (u64, u64) {
+    (
+        v["payload"]["bid_e8"].as_str().unwrap().parse().unwrap(),
+        v["payload"]["ask_e8"].as_str().unwrap().parse().unwrap(),
+    )
+}
+
+fn w20_assert_rejected(env: &TestEnv, mid: u64, what: &str) {
+    let err = env
+        .daemon
+        .update_reference_feed(mid, env.clock.now_utc())
+        .expect_err(what);
+    assert_eq!(err.http_status_and_code().1, "PRICE_STALE", "{what}");
+}
+
+/// `W-20` Test 1: a single-sample (and a two-sample) +15% spike is still
+/// rejected, the normal price stays active, and a spike interrupted by a normal
+/// sample never accumulates toward a regime-shift confirmation.
+#[test]
+fn w20_single_sample_spike_rejected_normal_price_stays_active() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let base = server.base_url();
+    let (code, v) = w20_indicative(&base);
+    assert_eq!(code, 200, "{v}");
+    let baseline = w20_bid_ask(&v);
+    let normal = 5_000_000_000u64; // 50 ZPH/SOL (setup_env baseline)
+    let spike = 5_750_000_000u64; // +15%
+
+    // One-sample spike, then the normal price.
+    env.clock.advance(10);
+    w20_assert_rejected(&env, spike, "single +15% spike must be rejected");
+    env.clock.advance(10);
+    assert_eq!(
+        env.daemon
+            .update_reference_feed(normal, env.clock.now_utc())
+            .unwrap(),
+        FeedUpdate::Accepted
+    );
+    let (code, v) = w20_indicative(&base);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(w20_bid_ask(&v), baseline, "normal price stays active");
+
+    // Two-sample spike, then the normal price: still rejected, never confirmed.
+    for i in 0..2 {
+        env.clock.advance(10);
+        w20_assert_rejected(&env, spike, &format!("two-sample spike sample {i}"));
+    }
+    env.clock.advance(10);
+    assert_eq!(
+        env.daemon
+            .update_reference_feed(normal, env.clock.now_utc())
+            .unwrap(),
+        FeedUpdate::Accepted
+    );
+    // The normal sample cleared the candidate: two more spikes stay rejected.
+    for i in 0..2 {
+        env.clock.advance(10);
+        w20_assert_rejected(&env, spike, &format!("post-reset spike sample {i}"));
+    }
+    let (code, v) = w20_indicative(&base);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(w20_bid_ask(&v), baseline, "spike never became the price");
+    server.stop();
+}
+
+/// `W-20` Test 2: an oscillating noisy feed (+15% / +35% / +15% ...) and a
+/// feed that wanders more than 200 bps between over-cap samples never confirm.
+#[test]
+fn w20_oscillating_noisy_feed_never_confirms() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    for (i, mid) in [
+        5_750_000_000u64, // +15%
+        6_750_000_000,    // +35%
+        5_750_000_000,
+        6_750_000_000,
+        5_750_000_000,
+        6_750_000_000,
+        5_750_000_000,
+        6_750_000_000,
+        5_750_000_000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        env.clock.advance(10);
+        w20_assert_rejected(&env, mid, &format!("oscillating sample {i}"));
+    }
+    // Steady 300 bps steps (each beyond the 200 bps consistency band of the
+    // pending candidate) also never confirm.
+    for (i, mid) in [
+        5_750_000_000u64,
+        5_922_500_000, // +300 bps of 5.75e9
+        6_100_175_000, // +300 bps again
+        5_750_000_000,
+        6_100_175_000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        env.clock.advance(10);
+        w20_assert_rejected(&env, mid, &format!("wandering sample {i}"));
+    }
+    // The last accepted price is still the baseline: the baseline price is
+    // accepted as an ordinary in-cap sample (a confirmed +15% or +35% price
+    // would have rejected it as a > 10% jump).
+    env.clock.advance(10);
+    assert_eq!(
+        env.daemon
+            .update_reference_feed(5_000_000_000, env.clock.now_utc())
+            .unwrap(),
+        FeedUpdate::Accepted
+    );
+}
+
+/// `W-20` Test 3: a genuine +12% move sustained for 3 consecutive consistent
+/// samples (within 200 bps) is confirmed on the third sample, and
+/// `/quote/indicative` answers `200` at the new market level (never latched in
+/// `503 PRICE_STALE`).
+#[test]
+fn w20_sustained_regime_shift_confirms_after_three_samples() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let base = server.base_url();
+    let (code, v) = w20_indicative(&base);
+    assert_eq!(code, 200, "{v}");
+    let (old_bid, old_ask) = w20_bid_ask(&v);
+
+    // Samples 1 and 2 (+12%, +13%, both within 200 bps of the candidate) are rejected.
+    env.clock.advance(10);
+    w20_assert_rejected(&env, 5_600_000_000, "sample 1 rejected");
+    env.clock.advance(10);
+    w20_assert_rejected(&env, 5_650_000_000, "sample 2 rejected");
+    // Sample 3 (within 200 bps of the 5.6e9 candidate) confirms the shift.
+    env.clock.advance(10);
+    let confirmed = env
+        .daemon
+        .update_reference_feed(5_610_000_000, env.clock.now_utc())
+        .unwrap();
+    assert_eq!(
+        confirmed,
+        FeedUpdate::RegimeShiftConfirmed {
+            from_e8: 5_000_000_000,
+            to_e8: 5_610_000_000,
+            samples: FEED_REGIME_CONFIRM_SAMPLES,
+            first_seen_utc: START_TS + 10,
+        }
+    );
+    let (code, v) = w20_indicative(&base);
+    assert_eq!(code, 200, "{v}");
+    let (bid, ask) = w20_bid_ask(&v);
+    assert!(
+        bid > old_bid && ask > old_ask,
+        "quote moved to the new level"
+    );
+    assert!(
+        bid > 5_400_000_000 && bid <= 5_610_000_000 && ask >= 5_610_000_000,
+        "bid {bid} ask {ask} bracket the new 56.1 ZPH/SOL mid"
+    );
+
+    // The maker keeps quoting at the new level well past max_feed_age_s.
+    for i in 0..10 {
+        env.clock.advance(10);
+        assert_eq!(
+            env.daemon
+                .update_reference_feed(5_605_000_000, env.clock.now_utc())
+                .unwrap(),
+            FeedUpdate::Accepted,
+            "sample {i} at the new level"
+        );
+        let (code, v) = w20_indicative(&base);
+        assert_eq!(code, 200, "probe {i}: {v}");
+    }
+    server.stop();
 }

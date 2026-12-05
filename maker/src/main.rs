@@ -51,6 +51,7 @@ use parnote_maker::{
     engine::MakerDaemon,
     error::{HttpErrorCode, MakerError},
     http_api::{ApiClockAndTip, CachedApiClockTip, MakerAdminServer, MakerHttpServer},
+    pricing::FeedUpdate,
     risk::GLOBAL_SIGUSR1_KILL_SWITCH,
     sponsor::{ArkGroth16Verifier, HttpJitoBundleSubmitter, SponsorChainContext},
     wallet_pool::{WalletRpcPool, WalletWorker},
@@ -1101,10 +1102,19 @@ fn main() -> ExitCode {
             feed_interval,
             Arc::clone(&background_stop),
             move || {
-                if let Some(mid) = fetch_reference_mid_e8(&url)
-                    && let Err(e) = feed_daemon.update_reference_feed(mid, now_unix_s())
-                {
-                    eprintln!("warning: reference feed update rejected: {e}");
+                if let Some(mid) = fetch_reference_mid_e8(&url) {
+                    match feed_daemon.update_reference_feed(mid, now_unix_s()) {
+                        Ok(FeedUpdate::Accepted) => {}
+                        Ok(FeedUpdate::RegimeShiftConfirmed {
+                            from_e8,
+                            to_e8,
+                            samples,
+                            first_seen_utc,
+                        }) => eprintln!(
+                            "info: reference feed regime shift confirmed after {samples} consistent samples from_e8={from_e8} to_e8={to_e8} first_seen_utc={first_seen_utc}"
+                        ),
+                        Err(e) => eprintln!("warning: reference feed update rejected: {e}"),
+                    }
                 }
             },
         ) {

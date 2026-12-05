@@ -60,9 +60,9 @@ use crate::{
     lease::SingleWriterLease,
     pow::{PowChallenge, PowGate, PowSolution},
     pricing::{
-        ReferenceFeed, SignedQuoteEcho, SwapDirection, build_signed_announcement,
-        build_signed_indicative_quote, check_quote_tolerance, price_swap, sign_quote,
-        validate_reference_feed_update, verify_signed_quote,
+        FeedUpdate, PendingRegimeShift, ReferenceFeed, SignedQuoteEcho, SwapDirection,
+        apply_reference_feed_sample, build_signed_announcement, build_signed_indicative_quote,
+        check_quote_tolerance, price_swap, sign_quote, verify_signed_quote,
     },
     retention::RetentionSchedule,
     risk::{GLOBAL_SIGUSR1_KILL_SWITCH, InventorySnapshot, RiskController},
@@ -525,6 +525,8 @@ pub struct MakerState {
     sponsor_ctx_provider: Option<Arc<dyn Fn() -> Result<SponsorChainContext> + Send + Sync>>,
     on_split_unpin: Option<SplitUnpinCallback>,
     pub feed: Option<ReferenceFeed>,
+    /// Pending reference regime-shift candidate (`W-20`).
+    feed_shift: Option<PendingRegimeShift>,
     pub inventory: InventorySnapshot,
     pub announcement_seq: u64,
     cached_announcement: Option<PersistedAnnouncement>,
@@ -647,6 +649,7 @@ impl MakerDaemon {
             sponsor_ctx_provider: None,
             on_split_unpin: None,
             feed: None,
+            feed_shift: None,
             inventory: InventorySnapshot::default(),
             announcement_seq,
             cached_announcement,
@@ -1012,13 +1015,22 @@ impl MakerDaemon {
     }
 
     /// Updates reference price feed with strict bounds and single-sample jump
-    /// sanity checks (`M2-P2-09`).
-    pub fn update_reference_feed(&self, mid_price_e8: u64, updated_at_utc: i64) -> Result<()> {
+    /// sanity checks (`M2-P2-09`). A move larger than the jump cap is accepted
+    /// only after `FEED_REGIME_CONFIRM_SAMPLES` consecutive consistent samples
+    /// (`W-20`), so a genuine regime shift cannot latch `PRICE_STALE`.
+    pub fn update_reference_feed(
+        &self,
+        mid_price_e8: u64,
+        updated_at_utc: i64,
+    ) -> Result<FeedUpdate> {
         let mut g = self.lock_state();
-        let validated =
-            validate_reference_feed_update(&g.cfg, g.feed, mid_price_e8, updated_at_utc)?;
-        g.feed = Some(validated);
-        Ok(())
+        let pending = g.feed_shift.take();
+        let step =
+            apply_reference_feed_sample(&g.cfg, g.feed, pending, mid_price_e8, updated_at_utc);
+        g.feed_shift = step.pending;
+        let (feed, update) = step.result?;
+        g.feed = Some(feed);
+        Ok(update)
     }
 
     pub fn update_inventory(&self, sol_available_lamports: u64, zph_available_atomic: u64) {
