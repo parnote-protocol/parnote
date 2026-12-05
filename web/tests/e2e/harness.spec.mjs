@@ -92,3 +92,116 @@ test("service overrides are loopback-only even in the e2e-local build", async ({
     expect(await callErr(page, "quotes", { api })).toContain("loopback-only");
   }
 });
+
+// ------------------------------------- same-origin /rpc/a leg (Checkpoint 3)
+
+const ORIGIN = E2E.replace(/\/$/, "");
+
+async function rpcLog(request, reset = false) {
+  const r = await request.fetch(`${E2E}__test/rpc-a-log`, { method: reset ? "DELETE" : "GET" });
+  return r.json();
+}
+
+test("default legs: the same-origin /rpc/a proxy plus an independent operator; the proxy never takes a user token", async ({ page }) => {
+  await booted(page, E2E);
+  const s = await call(page, "status");
+  expect(s.endpoints.map((e) => [e.url, e.operator_id, e.same_origin, e.has_token])).toEqual([
+    [`${ORIGIN}/rpc/a`, "parnote-devnet", true, false],
+    ["http://localhost:8413/rpc-b", "solana-public", false, false],
+  ]);
+  expect(s.profile.default_legs.map((l) => l.url)).toEqual(["/rpc/a", "http://localhost:8413/rpc-b"]);
+  await call(page, "create", { password: PASSWORD });
+  for (const url of [`${ORIGIN}/rpc/a#bearer=pasted-token`, `${ORIGIN}/other#bearer=pasted-token`]) {
+    expect(await callErr(page, "add-endpoint", { url, operator_id: "mine" })).toContain("same-origin RPC proxy takes no token");
+  }
+  expect((await call(page, "status")).endpoints.every((e) => !e.has_token)).toBe(true);
+});
+
+test("the Worker's same-origin /rpc/a requests (fetch probe and synchronous XHR) carry the exact Origin under Referrer-Policy: no-referrer", async ({ page, request }) => {
+  const resp = await page.goto(E2E);
+  expect(resp.headers()["referrer-policy"]).toBe("no-referrer");
+  await page.waitForFunction(() => /Build verified/.test(document.getElementById("pill-integrity").textContent), null, { timeout: 60000 });
+  expect(await page.evaluate(() => document.querySelector('meta[name="referrer"]').content)).toBe("no-referrer");
+  await rpcLog(request, true);
+  await call(page, "create", { password: PASSWORD });
+  await call(page, "probe");
+  // `connect` builds the Rust client, whose pin verification reaches every
+  // configured leg through the Worker's synchronous XMLHttpRequest (it may
+  // then fail closed without a local validator; the requests are what count).
+  await page.evaluate(() => window.__pwCall("connect").catch(() => null));
+  const log = await rpcLog(request);
+  const probes = log.filter((e) => e.probe);
+  const xhr = log.filter((e) => !e.probe);
+  expect(probes.length).toBeGreaterThan(0);
+  expect(xhr.length, JSON.stringify(log)).toBeGreaterThan(0);
+  expect(xhr.flatMap((e) => e.methods).some((m) => ["getMultipleAccounts", "getAccountInfo"].includes(m))).toBe(true);
+  for (const e of log) {
+    expect(e.origin).toBe(ORIGIN);
+    expect(e.sec_fetch_site === null || e.sec_fetch_site === "same-origin").toBe(true);
+    expect(e.referer).toBe(null);
+    expect(e.authorization).toBe(false);
+    expect(e.cookie).toBe(false);
+  }
+});
+
+test("a lock aborts in-flight network requests at once", async ({ page }) => {
+  await booted(page, E2E);
+  await call(page, "create", { password: PASSWORD });
+  // Adding a leg re-probes every leg; the slow one answers only after 20 s.
+  const started = Date.now();
+  const probe = page.evaluate(() =>
+    window.__pwCall("add-endpoint", { url: "http://localhost:8413/slow-rpc", operator_id: "slow-leg" }).then(() => "resolved", (e) => e.message),
+  );
+  await page.waitForTimeout(500);
+  await call(page, "lock");
+  const outcome = await probe;
+  expect(outcome).toMatch(/ABORTED/);
+  expect(Date.now() - started).toBeLessThan(10_000);
+  expect((await call(page, "status")).unlocked).toBe(false);
+});
+
+test("auto-connect on unlock never blocks the unlocked view, is not user activity, and a failed import leaves WAL and OPFS slots byte-identical", async ({ page }) => {
+  await booted(page, `${E2E}?autolock=5`);
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  // The background connection reports to the sync strip (connected with a
+  // local validator, else below the quorum), never over the status line.
+  await expect(page.locator("#b-sync")).toHaveText(/connected: pins verified|not connected: /, { timeout: 60_000 });
+  await expect(page.locator("#status-line")).toContainText("Wallet created.");
+  // Background work never keeps the wallet unlocked: idle 5 s locks it
+  // (watched through the page's message tap: a Worker call would count as
+  // activity).
+  await expect.poll(async () => (await lockedMessages(page)).join(), { timeout: 30_000, intervals: [500] }).toContain("inactivity");
+  expect((await call(page, "status")).unlocked).toBe(false);
+  // A failed import changes nothing: the probe WAL log, the OPFS names and
+  // the IndexedDB vault are byte-identical afterwards.
+  await call(page, "unlock", { password: PASSWORD });
+  await call(page, "set-autolock", { seconds: 3600 });
+  const id = "00cd".repeat(16);
+  await call(page, "wal-probe", { swapId: id, write: "NEGOTIATED|" });
+  const snap = async () => ({
+    wal: (await call(page, "wal-probe", { swapId: id })).contents,
+    names: (await call(page, "test-opfs-names")).names,
+    vault: await page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const rq = indexedDB.open("parnote-wallet");
+          rq.onsuccess = () => {
+            const g = rq.result.transaction("vault").objectStore("vault").get("main");
+            g.onsuccess = () => resolve([...new Uint8Array(g.result.ct)].join(","));
+          };
+        }),
+    ),
+  });
+  const before = await snap();
+  const file = await page.evaluate((pw) => window.__pwCall("export-file", { password: pw }).then((r) => Array.from(r.file)), PASSWORD);
+  for (const [bytes, pw] of [
+    [file, "correct horse battery stapler"],
+    [file.map((b, i) => (i === file.length - 40 ? b ^ 1 : b)), PASSWORD],
+  ]) {
+    const err = await page.evaluate(([b, p]) => window.__pwCall("import-file", { file: new Uint8Array(b), password: p, confirmOverwrite: true }).then(() => null, (e) => e.message), [bytes, pw]);
+    expect(err).toMatch(/^FILE_(DECRYPT|FORMAT): /);
+    expect(await snap()).toEqual(before);
+  }
+});

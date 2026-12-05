@@ -821,3 +821,73 @@ fn profile_matches_live_devnet() {
     let pool = Pubkey::from_base58(profile::POOL_PROGRAM_ID).unwrap();
     assert_eq!(parnote_sdk_core::pool::pool_state_pda(&pool).0.to_base58(), profile::POOL_STATE_PDA);
 }
+
+// ---------------------------------------------- default legs, wallet file --
+
+#[test]
+fn default_legs_meet_the_quorum_with_zero_manual_entry() {
+    let legs = profile::default_legs();
+    let legs = legs.as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0]["url"], "/rpc/a", "Leg 1 is the same-origin proxy path");
+    assert_eq!(legs[0]["same_origin"], true);
+    assert_eq!(legs[1]["operator_id"], "solana-public");
+    assert_ne!(legs[0]["operator_id"], legs[1]["operator_id"]);
+    // The Worker resolves the path against its own origin.
+    let origin = if cfg!(feature = "e2e-local") { "http://127.0.0.1:8412" } else { "https://wallet-dev.parnote.org" };
+    if !cfg!(feature = "e2e-local") {
+        assert_eq!(legs[1]["url"], "https://api.devnet.solana.com");
+    }
+    let resolved = json!([
+        { "operator_id": legs[0]["operator_id"], "url": format!("{origin}/rpc/a") },
+        { "operator_id": legs[1]["operator_id"], "url": legs[1]["url"] },
+    ]);
+    let g = pure::quorum_gate(&resolved.to_string()).unwrap();
+    assert_eq!(g["diverse_legs"], 2, "{g}");
+    assert_eq!(g["shielded_spends_allowed"], true);
+    // Either leg alone stays below the quorum (never downgraded to 1 leg).
+    for one in resolved.as_array().unwrap() {
+        let g = pure::quorum_gate(&json!([one]).to_string()).unwrap();
+        assert_eq!(g["shielded_spends_allowed"], false);
+    }
+    // A published build refuses a plain-HTTP or loopback proxy origin.
+    if !cfg!(feature = "e2e-local") {
+        assert!(
+            pure::quorum_gate(
+                &json!([{ "operator_id": "parnote-devnet", "url": "http://127.0.0.1:8411/rpc/a" }]).to_string()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn wallet_file_refuses_external_wallets_both_ways() {
+    use parnote_sdk_wasm::{vault, wallet_file};
+    let password = "correct horse battery staple";
+    // Export: an external-wallet vault has no local phrase to put in a file.
+    assert_eq!(
+        wallet_file::export_allowed(vault::SecretKind::ExternalRoot, password).unwrap_err().code(),
+        "NO_FILE_EXPORT"
+    );
+    // Import: a file (validly encrypted under the password) whose inner
+    // record is an external-wallet vault is refused with the single
+    // post-decryption error.
+    let root = [5u8; 64];
+    let inner = vault::seal(&mut rand_core::OsRng, password, vault::SecretKind::ExternalRoot, "", &root).unwrap();
+    let file = wallet_file::seal(&mut rand_core::OsRng, password, &inner, &wallet_file::address_of(&root)).unwrap();
+    let e = wallet_file::import(&file, password).unwrap_err();
+    assert_eq!(e.code(), "FILE_DECRYPT");
+    assert_eq!(e.message(), wallet_file::DECRYPT_ERROR);
+    // A local phrase vault round-trips and keeps its recovery phrase.
+    let phrase = parnote_sdk_core::keys::generate_mnemonic(&mut rand_core::OsRng);
+    let root = parnote_sdk_core::keys::WalletRoot::from_mnemonic(&phrase, "").unwrap();
+    let inner =
+        vault::seal(&mut rand_core::OsRng, password, vault::SecretKind::Mnemonic, &phrase, root.as_bytes()).unwrap();
+    let address = wallet_file::address_of(root.as_bytes());
+    let file = wallet_file::seal(&mut rand_core::OsRng, password, &inner, &address).unwrap();
+    let im = wallet_file::import(&file, password).unwrap();
+    assert_eq!(im.address, address);
+    assert_eq!(im.opened.phrase.as_str(), phrase.as_str());
+    assert!(file.len() <= wallet_file::MAX_FILE_BYTES);
+}

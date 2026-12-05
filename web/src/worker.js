@@ -6,12 +6,15 @@
 // the vault's WebCrypto device key is non-extractable; RPC tokens are kept in
 // the vault store, wrapped by the same device key. The page receives public
 // data and signatures only, plus the recovery phrase on an explicit export
-// after password re-authentication (never copied to the clipboard).
+// after password re-authentication (never copied to the clipboard), and,
+// for the encrypted wallet file export only, authenticated ciphertext bytes.
 //
 // The Worker is single-threaded. Jobs run one at a time in two priority
 // lanes (lib/jobs.js): user operations (shield, transfer, unshield, swap
-// steps) always run before cooperative wallet-sync slices. The inactivity
-// auto-lock is itself a queued job, never a timer callback beside a job.
+// steps) always run before cooperative wallet-sync slices and faucet
+// proof-of-work chunks. The inactivity auto-lock is itself a queued job,
+// never a timer callback beside a job, and background work never holds it
+// off. A lock request aborts every in-flight asynchronous request at once.
 
 import init, * as sdk from "./pkg/parnote_sdk_wasm.js";
 import { TransactWitness } from "./lib/witness.js";
@@ -38,6 +41,9 @@ const DEFAULT_AUTOLOCK_S = 300;
 const HTTP_TIMEOUT_MS = 20000;
 const STATE_KEYS = ["burned-keys", "key-allocator"];
 const DEAD_STATUSES = new Set([401, 403, 410]);
+// Transient: backed off and retried, never a permanent leg revocation.
+const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
+const MAX_WALLET_FILE_BYTES = 65536;
 const LOOPBACK_SERVICE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//;
 
 const state = {
@@ -65,7 +71,12 @@ const state = {
   autoLockS: DEFAULT_AUTOLOCK_S,
   lastActivity: Date.now(),
   secretInFlight: false,
+  // Wallet file export / import holds (auto-lock never fires mid-scrypt).
+  secretHolds: 0,
   syncing: false,
+  // Aborts every in-flight asynchronous request on lock.
+  net: new AbortController(),
+  lockEpoch: 0,
   opfsHandles: new Map(),
   slotFiles: new Map(),
   memState: new Map(),
@@ -107,6 +118,10 @@ self.onmessage = (ev) => {
     state.lastActivity = Date.now();
     return;
   }
+  // A lock request cancels in-flight asynchronous requests (probes, balance
+  // reads, oracle, maker, faucet) at once; the lock itself still runs as a
+  // queued job, right after the job in progress.
+  if (op === "lock") abortNetwork();
   const handler = Object.prototype.hasOwnProperty.call(HANDLERS, op) ? HANDLERS[op] : null;
   const reply = (ok, data) => post("reply", { id, ok, ...data });
   if (!handler) {
@@ -122,8 +137,52 @@ self.onmessage = (ev) => {
       reply(false, { code: errCode(e), message: errText(e) });
     }
   };
-  schedule(run, handler.priority || "high");
+  // A detached handler only orchestrates: every step it awaits is its own
+  // queued job (`step()`), so it never holds the queue.
+  if (handler.detached) run();
+  else {
+    const priority = handler.priority || "high";
+    // User operations count as activity; background ("low") jobs and the
+    // handlers marked `activity: false` (auto-connect) never do.
+    jobs.schedule(run, priority, { activity: handler.activity === undefined ? priority === "high" : !!handler.activity });
+  }
 };
+
+/** Runs `fn` as its own queued job and resolves with its result. */
+function step(fn, priority = "low") {
+  return new Promise((resolve, reject) => {
+    jobs.schedule(
+      async () => {
+        try {
+          resolve(await fn());
+        } catch (e) {
+          reject(e);
+        }
+      },
+      priority,
+      { activity: false },
+    );
+  });
+}
+
+function netSignal() {
+  return state.net.signal;
+}
+
+function abortNetwork() {
+  state.net.abort();
+  state.net = new AbortController();
+}
+
+/** Holds the auto-lock off while a password-derived key is being computed. */
+async function withSecretHold(fn) {
+  state.secretHolds++;
+  try {
+    return await fn();
+  } finally {
+    state.secretHolds--;
+  }
+}
 
 // -------------------------------------------------------------- integrity --
 
@@ -573,13 +632,28 @@ function wipeWitnessBuffers() {
 
 // ------------------------------------------------------------- endpoints --
 
+/** `true` for a leg on this wallet's own origin (the `/rpc/a` proxy, whose
+ *  server adds its own token): it never carries a user token. */
+function isSameOrigin(url) {
+  try {
+    return new URL(url).origin === self.location.origin;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** The bearer token sent to a leg: never one for the same-origin proxy. */
+function legToken(e) {
+  return e.bearer_token && !isSameOrigin(e.url) ? e.bearer_token : null;
+}
+
 function endpointConfig() {
   return state.endpoints.map((e) => ({
     url: e.url,
     operator_id: e.operator_id,
     caps: ["quorum", "bulk"],
     rps_cap: e.rps_cap || 25,
-    bearer_token: e.bearer_token || undefined,
+    bearer_token: legToken(e) || undefined,
   }));
 }
 
@@ -587,37 +661,91 @@ function publicEndpoints() {
   return state.endpoints.map((e) => ({
     url: e.url,
     operator_id: e.operator_id,
-    has_token: !!e.bearer_token,
+    has_token: !!legToken(e),
+    same_origin: isSameOrigin(e.url),
     live: state.liveEndpoints.some((l) => l.url === e.url),
     status: e.status || "unprobed",
   }));
 }
 
-async function probeEndpoint(e) {
+function waitAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("ABORTED: the wallet was locked"));
+      return;
+    }
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        reject(new Error("ABORTED: the wallet was locked"));
+      },
+      { once: true },
+    );
+  });
+}
+
+/** One leg check. `401` / `403` / `410` are final (dead leg); `429` and
+ *  `5xx` are transient: up to two retries with backoff (honouring a short
+ *  `Retry-After`), and a leg still failing is only "not live" until the
+ *  next check, never revoked. */
+async function probeEndpoint(e, signal = netSignal()) {
   const headers = { "content-type": "application/json" };
-  if (e.bearer_token) headers.authorization = `Bearer ${e.bearer_token}`;
+  const tok = legToken(e);
+  if (tok) headers.authorization = `Bearer ${tok}`;
+  for (let attempt = 0; ; attempt++) {
+    // Each attempt is bounded (HTTP_TIMEOUT_MS) and also aborted by a lock.
+    const ctl = new AbortController();
+    const onAbort = () => ctl.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => ctl.abort(), HTTP_TIMEOUT_MS);
+    try {
+      const r = await fetch(e.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getEpochInfo", params: [{ commitment: "finalized" }] }),
+        credentials: "omit",
+        cache: "no-store",
+        signal: ctl.signal,
+      });
+      if (DEAD_STATUSES.has(r.status)) return { status: deadText(r.status), code: r.status };
+      if (TRANSIENT_STATUSES.has(r.status) && attempt < 2) {
+        const ra = Number((r.headers.get("retry-after") || "").trim());
+        await waitAbortable(Number.isInteger(ra) && ra > 0 ? Math.min(ra, 3) * 1000 : 500 * 3 ** attempt, signal);
+        continue;
+      }
+      if (!r.ok) return { status: `HTTP ${r.status}${TRANSIENT_STATUSES.has(r.status) ? " (transient, re-check later)" : ""}`, code: r.status };
+      const j = await r.json();
+      if (!j || !j.result || typeof j.result.blockHeight !== "number") return { status: "not a Solana RPC answer", code: r.status };
+      return { status: "live", code: r.status };
+    } catch (err) {
+      if (signal.aborted) throw new Error("ABORTED: the wallet was locked");
+      return { status: ctl.signal.aborted ? `unreachable: no answer within ${HTTP_TIMEOUT_MS / 1000} s` : `unreachable: ${errText(err)}`, code: 0 };
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+/** The URL policy of the compiled profile for one leg (`https:` to a public
+ *  host in published builds): `null` when allowed, else the reason. */
+function legPolicyError(e) {
   try {
-    const r = await fetch(e.url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getEpochInfo", params: [{ commitment: "finalized" }] }),
-      credentials: "omit",
-      cache: "no-store",
-    });
-    if (DEAD_STATUSES.has(r.status)) return { status: deadText(r.status), code: r.status };
-    if (!r.ok) return { status: `HTTP ${r.status}`, code: r.status };
-    const j = await r.json();
-    if (!j || !j.result || typeof j.result.blockHeight !== "number") return { status: "not a Solana RPC answer", code: r.status };
-    return { status: "live", code: r.status };
+    sdk.quorumGate(JSON.stringify([{ operator_id: e.operator_id, url: e.url }]));
+    return null;
   } catch (err) {
-    return { status: `unreachable: ${errText(err)}`, code: 0 };
+    return errText(err);
   }
 }
 
 async function probeAll() {
   const live = [];
+  const signal = netSignal();
   for (const e of state.endpoints) {
-    e.status = (await probeEndpoint(e)).status;
+    const policy = legPolicyError(e);
+    e.status = policy ? `refused by the URL policy: ${policy}` : (await probeEndpoint(e, signal)).status;
     if (e.status === "live") live.push({ operator_id: e.operator_id, url: e.url });
   }
   state.liveEndpoints = live;
@@ -678,6 +806,8 @@ function dropClient() {
 }
 
 function lockWallet(reason) {
+  state.lockEpoch++;
+  abortNetwork();
   dropClient();
   if (state.wallet) {
     try {
@@ -699,7 +829,7 @@ function lockWallet(reason) {
 const autoLock = createAutoLock({
   scheduler: jobs,
   isUnlocked: () => !!state.wallet,
-  secretInFlight: () => state.secretInFlight,
+  secretInFlight: () => state.secretInFlight || state.secretHolds > 0,
   idleMs: () => Date.now() - state.lastActivity,
   timeoutMs: () => state.autoLockS * 1000,
   lock: () => lockWallet(`locked after ${state.autoLockS} s of inactivity`),
@@ -709,7 +839,7 @@ setInterval(() => autoLock.tick(), 1000);
 async function guardOverwrite(msg) {
   if ((await vaultExists()) && msg.confirmOverwrite !== true) {
     throw new Error(
-      "VAULT_EXISTS: a wallet is already stored in this browser; replacing it needs the explicit confirmation under Replace wallet (back up its recovery phrase first)",
+      "VAULT_EXISTS: a wallet is already stored in this browser; replacing it needs the explicit confirmation under Replace or import another wallet (back up its recovery phrase or wallet file first)",
     );
   }
 }
@@ -725,9 +855,20 @@ async function installWallet(w, persistVault) {
   return walletInfo();
 }
 
+/** Throws once the wallet was locked (or replaced) since `epoch`. */
+function sameEpoch(epoch) {
+  if (state.lockEpoch !== epoch || !state.wallet) {
+    dropClient();
+    throw new Error("LOCKED: the wallet was locked during the operation");
+  }
+}
+
 async function connect() {
-  const w = requireWallet();
+  requireWallet();
+  const epoch = state.lockEpoch;
   if (!state.gate || !state.gate.shielded_spends_allowed) await probeAll();
+  sameEpoch(epoch);
+  const w = requireWallet();
   dropClient();
   state.walletAddr = w.solanaAddress();
   if (state.writer && state.opfs) {
@@ -748,9 +889,10 @@ async function connect() {
       if (picked.exists) state.memState.set(name, picked.payload);
     }
   }
+  sameEpoch(epoch);
   // A new client starts with full router buckets: so does the mirror.
   legBuckets.clear();
-  state.client = new sdk.WasmClient(w, makeHost(), JSON.stringify(endpointConfig()));
+  state.client = new sdk.WasmClient(requireWallet(), makeHost(), JSON.stringify(endpointConfig()));
   state.client.setLiveEndpoints(JSON.stringify(state.liveEndpoints));
   return { main_address: state.client.mainAddress(), gate: JSON.parse(state.client.quorumGate()) };
 }
@@ -1004,6 +1146,9 @@ const HANDLERS = {
   async "add-endpoint"(msg) {
     requireWriter();
     const parsed = JSON.parse(sdk.splitBearerUrl(String(msg.url || "").trim()));
+    if (parsed.bearer_token && isSameOrigin(parsed.url)) {
+      throw new Error("CONFIG: the same-origin RPC proxy takes no token (its server adds its own); remove the #bearer= part");
+    }
     const op = String(msg.operator_id || "").trim();
     if (!/^[a-z0-9][a-z0-9._-]{1,62}$/i.test(op)) throw new Error("CONFIG: operator label: 2 to 63 letters, digits, dot, dash");
     state.endpoints = state.endpoints.filter((e) => e.url !== parsed.url);
@@ -1037,11 +1182,13 @@ const HANDLERS = {
       // Viewing stays usable with one leg: an unverified single-RPC read.
       const leg = state.endpoints.find((e) => e.url === state.liveEndpoints[0].url);
       const headers = { "content-type": "application/json" };
-      if (leg && leg.bearer_token) headers.authorization = `Bearer ${leg.bearer_token}`;
+      const tok = leg ? legToken(leg) : null;
+      if (tok) headers.authorization = `Bearer ${tok}`;
       const r = await fetch(state.liveEndpoints[0].url, {
         method: "POST",
         headers,
         credentials: "omit",
+        signal: netSignal(),
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [w.solanaAddress(), { commitment: "finalized" }] }),
       });
       if (DEAD_STATUSES.has(r.status)) legDied(state.liveEndpoints[0].url, r.status);
@@ -1099,7 +1246,7 @@ const HANDLERS = {
 
   async oracle(msg) {
     const url = `${serviceBase("oracle_api", msg.api)}/latest`;
-    const r = await fetch(url, { credentials: "omit", cache: "no-store" });
+    const r = await fetch(url, { credentials: "omit", cache: "no-store", signal: netSignal() });
     if (!r.ok) throw new Error(`ORACLE: ${r.status}`);
     const raw = await r.text();
     const prev = state.oraclePrev;
@@ -1166,39 +1313,137 @@ const HANDLERS = {
 
   async quotes(msg) {
     const base = serviceBase("maker_api", msg.api);
-    const r = await fetch(`${base}/quote/indicative?asset=zephyr:ZPH`, { credentials: "omit", cache: "no-store" });
+    const r = await fetch(`${base}/quote/indicative?asset=zephyr:ZPH`, { credentials: "omit", cache: "no-store", signal: netSignal() });
     if (!r.ok) throw new Error(`MAKER: ${r.status}`);
     return r.json();
   },
 
   async "faucet-info"(msg) {
     const base = serviceBase("faucet", msg.api);
-    const r = await fetch(`${base}/api/info`, { credentials: "omit", cache: "no-store" });
+    const r = await fetch(`${base}/api/info`, { credentials: "omit", cache: "no-store", signal: netSignal() });
     if (!r.ok) throw new Error(`FAUCET: ${r.status}`);
     return r.json();
   },
 
-  async "faucet-drip"(msg) {
-    requireWriter();
-    const base = serviceBase("faucet", msg.api);
-    const ch = await (await fetch(`${base}/api/challenge`, { credentials: "omit", cache: "no-store" })).json();
-    const solution = await solvePow(ch.nonce, ch.difficulty_bits);
-    const body =
-      msg.kind === "redeem"
-        ? { code: msg.code, zephyr_address: msg.zephyr_address, pow_nonce: ch.nonce, pow_solution: solution }
-        : msg.kind === "zph"
-          ? { zephyr_address: msg.zephyr_address, pow_nonce: ch.nonce, pow_solution: solution }
-          : { solana_address: msg.address || requireWallet().solanaAddress(), pow_nonce: ch.nonce, pow_solution: solution };
-    const path = msg.kind === "redeem" ? "/api/redeem/zephyr" : msg.kind === "zph" ? "/api/drip/zph" : "/api/drip/sol";
-    const r = await fetch(`${base}${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      credentials: "omit",
-      body: JSON.stringify(body),
+  // Detached: the challenge, every proof-of-work chunk and the final request
+  // are separate queued jobs (the chunks low priority, not user activity),
+  // so a queued auto-lock and user operations run between them. Keyless: no
+  // secret is touched. A lock aborts the flow. The redeem code is sent only
+  // in the request body and never posted back or logged.
+  "faucet-drip": Object.assign(
+    async (msg) => {
+      requireWriter();
+      const epoch = state.lockEpoch;
+      const signal = netSignal();
+      const alive = () => {
+        if (state.lockEpoch !== epoch || signal.aborted) throw new Error("ABORTED: the wallet was locked; the faucet request was cancelled");
+      };
+      const base = serviceBase("faucet", msg.api);
+      const kind = msg.kind === "redeem" || msg.kind === "zph" ? msg.kind : "sol";
+      const target = await step(() => {
+        if (kind !== "sol") return null;
+        const a = String(msg.address || "").trim() || (state.wallet ? state.wallet.solanaAddress() : "");
+        if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)) throw new Error("FAUCET: enter a Solana address (or press Use my address)");
+        return a;
+      }, "high");
+      const ch = await step(async () => {
+        alive();
+        const r = await fetch(`${base}/api/challenge`, { credentials: "omit", cache: "no-store", signal });
+        if (!r.ok) throw new Error(`FAUCET: challenge ${r.status}`);
+        return r.json();
+      }, "high");
+      const solution = await solvePow(ch.nonce, ch.difficulty_bits, alive);
+      return step(async () => {
+        alive();
+        const pow = { pow_nonce: ch.nonce, pow_solution: solution };
+        const body =
+          kind === "redeem"
+            ? { code: msg.code, zephyr_address: msg.zephyr_address, ...pow }
+            : kind === "zph"
+              ? { zephyr_address: msg.zephyr_address, ...pow }
+              : { solana_address: target, ...pow };
+        const path = kind === "redeem" ? "/api/redeem/zephyr" : kind === "zph" ? "/api/drip/zph" : "/api/drip/sol";
+        const r = await fetch(`${base}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "omit",
+          body: JSON.stringify(body),
+          signal,
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(`FAUCET: ${j.error || r.status}`);
+        return { ...j, pow_bits: ch.difficulty_bits };
+      }, "high");
+    },
+    { detached: true },
+  ),
+
+  // Network connection on unlock (and the Connect button): the same pin
+  // verification `connect()` and background sync. Not user activity (it
+  // never stretches the auto-lock); a lock aborts its requests and drops the
+  // client. Below the quorum it connects nothing and reports why: spends
+  // stay blocked. It never involves an external wallet (no popup).
+  "auto-connect": Object.assign(
+    async () => {
+      requireWallet();
+      const epoch = state.lockEpoch;
+      if (!state.gate || !state.gate.shielded_spends_allowed) await probeAll();
+      sameEpoch(epoch);
+      if (!state.gate || !state.gate.shielded_spends_allowed) {
+        return { connected: false, gate: state.gate, endpoints: publicEndpoints() };
+      }
+      const r = await connect();
+      const c = requireClient();
+      const shielded = c.shieldedAddress(0);
+      const syncStarted = startSync(c, 25);
+      return { connected: true, ...r, shielded_address: shielded, sync_started: syncStarted, endpoints: publicEndpoints() };
+    },
+    { activity: false },
+  ),
+
+  // `parnote-wallet-v1` export (local phrase wallets only): password
+  // re-authentication by opening the stored vault, then a fresh-salt scrypt;
+  // returns ciphertext bytes only. The auto-lock is held off throughout.
+  async "export-file"(msg) {
+    const w = requireWallet();
+    return withSecretHold(async () => {
+      const bytes = w.exportFile(String(msg.password || ""));
+      return { file: bytes, address: w.solanaAddress(), bytes: bytes.length };
     });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`FAUCET: ${j.error || r.status}`);
-    return { ...j, pow_bits: ch.difficulty_bits };
+  },
+
+  // `parnote-wallet-v1` import. The whole parse, decryption and address
+  // verification completes before the overwrite guard and before any
+  // storage write: a failed import leaves the stored vault, WAL and OPFS
+  // slots untouched. With a stored vault and no confirmation, it reports the
+  // verified address (for the confirmation dialog) and stores nothing.
+  async "import-file"(msg) {
+    requireWriter();
+    const buf = msg.file instanceof ArrayBuffer ? new Uint8Array(msg.file) : msg.file instanceof Uint8Array ? msg.file : null;
+    if (!buf) throw new Error("FILE_FORMAT: no wallet file was given");
+    if (buf.byteLength > MAX_WALLET_FILE_BYTES) throw new Error("FILE_TOO_LARGE: the wallet file is larger than 64 KiB");
+    return withSecretHold(async () => {
+      const w = sdk.WasmWallet.importFile(buf, String(msg.password || ""));
+      let keep = false;
+      try {
+        const address = w.solanaAddress();
+        if ((await vaultExists()) && msg.confirmOverwrite !== true) {
+          return { needs_confirmation: true, address };
+        }
+        await guardOverwrite(msg);
+        keep = true;
+        return { ...(await installWallet(w, true)), imported: true };
+      } finally {
+        if (!keep) {
+          try {
+            w.lock();
+            w.free();
+          } catch (_) {
+            /* already freed */
+          }
+        }
+      }
+    });
   },
 };
 
@@ -1289,26 +1534,33 @@ function serviceBase(kind, override) {
   return state.profile.endpoints[kind];
 }
 
+/** The pinned default legs (profile.rs `default_legs`): the same-origin
+ *  `/rpc/a` proxy, resolved against this Worker's own origin, plus the
+ *  independent public Devnet operator. A fresh wallet meets the quorum with
+ *  zero manual entry. */
 function defaultEndpoints() {
-  const p = state.profile;
-  return [
-    { url: p.endpoints.sol_gateway_a, operator_id: "parnote-devnet", bearer_token: null },
-    { url: p.endpoints.sol_public, operator_id: "solana-foundation-devnet", bearer_token: null },
-  ];
+  return state.profile.default_legs.map((l) => ({
+    url: l.same_origin ? new URL(l.url, self.location.origin).href : l.url,
+    operator_id: l.operator_id,
+    rps_cap: l.rps_cap,
+    bearer_token: null,
+  }));
 }
 
-async function solvePow(nonce, bits) {
-  let start = 0;
+/** Keyless proof of work in chunks, each its own low-priority queued job
+ *  (not user activity): user operations and the queued auto-lock run
+ *  between chunks. `alive()` throws once the flow was cancelled. */
+async function solvePow(nonce, bits, alive = () => {}) {
   const chunk = 50000;
-  for (;;) {
-    const s = sdk.solvePow(nonce, bits, start, chunk);
+  for (let start = 0; start <= 1e9; start += chunk) {
+    const s = await step(() => {
+      alive();
+      return sdk.solvePow(nonce, bits, start, chunk);
+    }, "low");
     if (s !== undefined && s !== null) return s;
-    start += chunk;
-    post("progress", { what: "pow", message: `proof of work: ${start} hashes` });
-    // Yield to the event loop so incoming messages are queued promptly.
-    await new Promise((r) => setTimeout(r, 0));
-    if (start > 1e9) throw new Error("FAUCET: proof of work exceeded its budget");
+    post("progress", { what: "pow", message: `proof of work: ${start + chunk} hashes` });
   }
+  throw new Error("FAUCET: proof of work exceeded its budget");
 }
 
 function status() {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Every test gets a fresh persistent browser profile (WebKit grants OPFS
 // only to persistent contexts; ephemeral contexts are tested on purpose).
+// Unless PARNOTE_LIVE=1, every non-loopback request (page or Worker: the
+// default Leg 2 api.devnet.solana.com, the Devnet services) is aborted in
+// the browser and recorded, so the suite never reaches a live endpoint.
 import { test as base, chromium, firefox, webkit } from "@playwright/test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,11 +11,46 @@ import { join } from "node:path";
 import { tapWorker } from "./helpers.mjs";
 
 const engines = { chromium, firefox, webkit };
+const LIVE = process.env.PARNOTE_LIVE === "1";
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/** Aborts (and records in `ctx.blockedHosts`) every request to a
+ *  non-loopback host, page and Worker alike; a no-op with PARNOTE_LIVE=1. */
+export async function guardNetwork(ctx) {
+  ctx.blockedHosts = [];
+  if (LIVE) return;
+  await ctx.route(
+    (u) => /^(https?|wss?):$/.test(u.protocol) && !LOOPBACK.has(u.hostname),
+    (route) => {
+      ctx.blockedHosts.push(new URL(route.request().url()).hostname);
+      return route.abort("blockedbyclient");
+    },
+  );
+}
+
+/** A second, fresh persistent profile of the same engine (its own
+ *  IndexedDB, OPFS and WebCrypto device key), network-guarded and tapped. */
+export async function freshProfile(browserName) {
+  const dir = mkdtempSync(join(tmpdir(), `parnote-pw-${browserName}-b-`));
+  const ctx = await engines[browserName].launchPersistentContext(dir, { acceptDownloads: true });
+  await guardNetwork(ctx);
+  const page = ctx.pages()[0] || (await ctx.newPage());
+  await tapWorker(page);
+  return {
+    ctx,
+    page,
+    close: async () => {
+      await ctx.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
 
 export const test = base.extend({
   context: async ({ browserName }, use) => {
     const dir = mkdtempSync(join(tmpdir(), `parnote-pw-${browserName}-`));
-    const ctx = await engines[browserName].launchPersistentContext(dir, {});
+    const ctx = await engines[browserName].launchPersistentContext(dir, { acceptDownloads: true });
+    await guardNetwork(ctx);
     await use(ctx);
     await ctx.close();
     rmSync(dir, { recursive: true, force: true });

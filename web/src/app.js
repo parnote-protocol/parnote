@@ -2,8 +2,11 @@
 // Parnote web wallet: page (UI thread). Holds no secret: every key, proof
 // and log lives in the wallet Worker. The page sends what the user types
 // (passwords, a recovery phrase on restore) to the Worker and clears the
-// field; it receives public data and signatures, and the recovery phrase
-// only on an explicit, password re-authenticated export.
+// field; it receives public data and signatures, the recovery phrase only
+// on an explicit, password re-authenticated export, and encrypted wallet
+// file bytes (ciphertext) only on an explicit export, which it hands
+// straight to a download. Views switch with the `hidden` attribute and ARIA
+// state only (strict CSP: no style attribute anywhere).
 
 // Replaced by the build (scripts/build.mjs).
 const BUILD = {
@@ -95,11 +98,11 @@ let worker = null;
 let nextId = 1;
 const pending = new Map();
 
-function call(op, args = {}) {
+function call(op, args = {}, transfer = []) {
   return new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
-    worker.postMessage({ id, op, ...args });
+    worker.postMessage({ id, op, ...args }, transfer);
   });
 }
 
@@ -135,7 +138,7 @@ async function startWorker() {
   };
 }
 
-const view = { status: null, quote: null, plan: null, vaultExists: false, address: null };
+const view = { status: null, quote: null, plan: null, vaultExists: false, address: null, kind: null, swapLoaded: false };
 
 function onWorkerMessage(m) {
   if (m.type === "reply") {
@@ -163,13 +166,15 @@ function onWorkerMessage(m) {
   } else if (m.type === "secret") {
     $("secret-banner").hidden = !m.in_flight;
   } else if (m.type === "progress") {
-    say(m.message);
+    // Background progress goes to its own strip, never over the status line.
+    if (m.what === "sync") $("b-sync").textContent = "syncing notes in the background";
+    else if (m.what === "pow") $("faucet-out").textContent = `Solving the proof of work in the Worker (${m.message.replace(/^proof of work: /, "")}).`;
+    else say(m.message);
   } else if (m.type === "synced") {
     renderShielded(m.balance);
-    $("b-sync").textContent = `${m.summary.records_applied} records, leaf ${m.summary.next_leaf_index}, verified ${m.summary.verified}`;
-    say("Shielded notes synced.");
+    $("b-sync").textContent = `synced: ${m.summary.records_applied} records, leaf ${m.summary.next_leaf_index}, verified ${m.summary.verified}`;
   } else if (m.type === "sync-error") {
-    say(`Sync failed: ${m.message}`);
+    $("b-sync").textContent = `sync failed: ${m.message}`;
   } else if (m.type === "integrity") {
     say(`Discarded a cached artifact that failed verification: ${m.path}`);
   } else if (m.type === "error") {
@@ -205,7 +210,7 @@ function renderStatus(s) {
   renderEndpoints(s.endpoints, s.gate);
   renderIntegrity(s);
   if (!s.writer) {
-    for (const id of ["create-btn", "restore-btn", "ext-btn", "ep-add", "fund-btn", "faucet-sol", "faucet-redeem"]) $(id).disabled = true;
+    for (const id of ["create-btn", "restore-btn", "import-btn", "ext-btn", "ep-add", "fund-btn", "faucet-sol", "faucet-zph", "faucet-redeem"]) $(id).disabled = true;
     say("Another tab holds this wallet. This tab is read-only: you can view, but not change anything.");
   }
   if (s.unlocked) renderOpen(s.wallet, s.auto_lock_s, s.connected);
@@ -216,11 +221,51 @@ function renderStatus(s) {
  *  hidden behind "Replace wallet..." plus an explicit acknowledgement. */
 function renderVault(exists) {
   view.vaultExists = !!exists;
+  $("unlock-card").hidden = !exists;
   $("replace-frame").hidden = !exists;
   $("wallet-new").hidden = !!exists;
+  $("replace-warn").hidden = true;
   $("replace-ack-row").hidden = true;
   $("replace-ack").checked = false;
   $("replace-toggle").setAttribute("aria-expanded", "false");
+  $("onboard-title").textContent = exists ? "Replace or import another wallet" : "Get started";
+}
+
+/** Onboarding mode: create, restore, import (a wallet file) or external
+ *  (a Solana wallet, Section 8.1). Only the chosen panel is shown. */
+function showMode(mode) {
+  for (const m of ["create", "restore", "import", "external"]) $(`ob-${m}`).hidden = m !== mode;
+  for (const b of document.querySelectorAll(".segmented .seg")) b.setAttribute("aria-selected", String(b.dataset.mode === mode));
+  $("ob-tab-external").setAttribute("aria-expanded", String(mode === "external"));
+  // The import password is the file's own; every other mode sets a new one.
+  $("new-pass-row").hidden = mode === "import";
+}
+
+/** Unlocked app tabs. Opening a tab never sends a network request, except
+ *  Swap, whose first opening asks the Worker for the indicative quote and
+ *  the verified oracle snapshot. */
+function showTab(name) {
+  for (const b of document.querySelectorAll(".tabs .tab")) {
+    const on = b.dataset.tab === name;
+    b.setAttribute("aria-selected", String(on));
+    $(b.getAttribute("aria-controls")).hidden = !on;
+  }
+  if (name === "swap" && !view.swapLoaded) {
+    view.swapLoaded = true;
+    act(async () => {
+      await Promise.allSettled([fetchQuotes(), refreshOracle()]);
+      await renderPlan();
+    });
+  }
+}
+
+/** One inline action panel at a time under the Wallet tab. */
+function toggleAction(id) {
+  for (const [btn, panel] of [["receive-btn", "receive-panel"], ["act-shield", "panel-shield"], ["act-send", "panel-send"], ["act-unshield", "panel-unshield"]]) {
+    const open = panel === id ? $(panel).hidden : false;
+    $(panel).hidden = !open;
+    $(btn).setAttribute("aria-expanded", String(open));
+  }
 }
 
 function confirmOverwrite() {
@@ -254,7 +299,7 @@ function renderEndpoints(eps, gate) {
         { class: e.live ? "" : "row-dead" },
         el("td", {}, e.url),
         el("td", {}, e.operator_id),
-        el("td", {}, e.has_token ? "header" : "none"),
+        el("td", {}, e.same_origin ? "server-side" : e.has_token ? "header" : "none"),
         el("td", {}, e.status),
         el("td", {}, rm),
       );
@@ -264,9 +309,11 @@ function renderEndpoints(eps, gate) {
 }
 
 function renderGate(gate) {
-  const ok = !!(gate && gate.shielded_spends_allowed);
+  // Driven only by the Worker's gate: green only with >= 2 diverse live legs.
+  const ok = !!(gate && gate.shielded_spends_allowed && gate.diverse_legs >= 2);
   setPill("pill-quorum", gate ? `RPC quorum ${gate.diverse_legs}/2` : "RPC quorum unchecked", ok ? "ok" : "bad");
-  alertBox("quorum-alert", gate && !ok ? `${gate.reason} Add a second RPC endpoint from another operator below.` : "");
+  $("pill-quorum").classList.add("quorum-pill");
+  alertBox("quorum-alert", gate && !ok ? `${gate.reason}. Add a second RPC endpoint from another operator below.` : "");
   alertBox("spend-blocked", gate && !ok ? `Shielded spends are blocked: ${gate.reason}` : "");
   for (const b of document.querySelectorAll("button.spend")) b.disabled = !ok;
 }
@@ -281,20 +328,37 @@ function resetConnected() {
 function renderLocked() {
   $("wallet-locked").hidden = false;
   $("wallet-open").hidden = true;
+  $("lock-btn").hidden = true;
   $("export-out").hidden = true;
   $("export-out").textContent = "";
   resetConnected();
   view.address = null;
+  view.kind = null;
+  view.swapLoaded = false;
 }
 
 function renderOpen(w, autoLockS, connected) {
   if (view.address !== w.solana_address || !connected) resetConnected();
+  const switched = view.address !== w.solana_address;
   view.address = w.solana_address;
+  view.kind = w.kind;
   $("wallet-locked").hidden = true;
   $("wallet-open").hidden = false;
-  $("w-kind").textContent = w.kind === "external" ? "derived from a Solana wallet (Section 8.1)" : "recovery phrase (24 words)";
+  $("lock-btn").hidden = false;
+  if (switched) {
+    showTab("wallet");
+    toggleAction(null);
+  }
+  const external = w.kind === "external";
+  $("w-kind").textContent = external ? "derived from a Solana wallet (Section 8.1)" : "recovery phrase (24 words)";
+  // An external-wallet vault has no local phrase: no phrase, no wallet file.
+  $("backup-local").hidden = external;
+  $("backup-file-warn").hidden = external;
+  $("backup-external").hidden = !external;
   $("w-address").textContent = w.solana_address;
   $("w-autolock").textContent = `${autoLockS} s of inactivity`;
+  const sel = $("autolock-sel");
+  if ([...sel.options].some((o) => o.value === String(autoLockS))) sel.value = String(autoLockS);
 }
 
 function renderShielded(b) {
@@ -339,15 +403,166 @@ async function afterUnlock(info) {
   say("Wallet unlocked.");
   renderVault((await call("vault-status")).exists);
   await refreshStatus();
+  // Not awaited: the unlocked view never waits for the network.
+  autoConnect(info.solana_address);
+}
+
+/** The Connect path, started on unlock in the background: the Worker probes
+ *  the legs, verifies the program pins over the quorum and starts a
+ *  background sync. Below the quorum nothing connects and spends stay
+ *  blocked. Results go to the quorum pill, the balance card and the sync
+ *  strip, never over the status line. */
+async function autoConnect(address) {
+  $("b-sync").textContent = "connecting to the RPC quorum in the background";
+  try {
+    const r = await call("auto-connect");
+    if (view.address !== address) return;
+    if (r.endpoints) renderEndpoints(r.endpoints, r.gate);
+    if (!r.connected) {
+      $("b-sync").textContent = "not connected: fewer than 2 diverse RPC legs are live (Settings, Network)";
+      return;
+    }
+    renderGate(r.gate);
+    $("w-shielded").textContent = r.shielded_address;
+    $("b-sync").textContent = r.sync_started ? "connected: pins verified, syncing notes in the background" : "connected: pins verified";
+    const b = await call("balances");
+    if (view.address === address) renderBalances(b);
+  } catch (e) {
+    if (view.address === address && !/^(LOCKED|ABORTED)$/.test(e.code || "")) $("b-sync").textContent = `not connected: ${e.message}`;
+  }
+}
+
+function short(a) {
+  return `${a.slice(0, 4)}${a.slice(-4)}`;
+}
+
+function download(bytes, name, type) {
+  const a = el("a", { download: name });
+  a.href = URL.createObjectURL(new Blob([bytes], { type }));
+  document.body.append(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(a.href);
+    a.remove();
+  }, 1500);
+}
+
+/** The replacement confirmation: resolves `true` only on the explicit
+ *  "Replace stored wallet" button. */
+function confirmReplace(text, address) {
+  const d = $("confirm-dialog");
+  $("confirm-text").textContent = text;
+  $("confirm-address").textContent = address;
+  return new Promise((resolve) => {
+    const done = (v) => {
+      $("confirm-yes").removeEventListener("click", yes);
+      $("confirm-no").removeEventListener("click", no);
+      d.removeEventListener("cancel", no);
+      d.close();
+      resolve(v);
+    };
+    const yes = () => done(true);
+    const no = () => done(false);
+    $("confirm-yes").addEventListener("click", yes);
+    $("confirm-no").addEventListener("click", no);
+    d.addEventListener("cancel", no);
+    d.showModal();
+  });
+}
+
+/** Imports a `parnote-wallet-v1` file. The size is checked before reading;
+ *  the bytes are transferred to the Worker, which decrypts and verifies the
+ *  address before any overwrite check or storage write. With a stored
+ *  vault, the explicit replacement acknowledgement is needed first, and the
+ *  verified address is confirmed in a dialog before anything is written. */
+async function importWalletFile() {
+  const f = $("import-file").files && $("import-file").files[0];
+  if (!f) throw new Error("FILE_FORMAT: choose a wallet file first");
+  if (f.size > 65536) throw new Error("FILE_TOO_LARGE: the wallet file is larger than 64 KiB");
+  if (view.vaultExists && !$("replace-ack").checked) {
+    throw new Error("VAULT_EXISTS: a wallet is already stored in this browser; confirm the replacement under Replace or import another wallet first");
+  }
+  const password = $("import-pass").value;
+  let confirmOverwrite = false;
+  for (;;) {
+    const buf = await f.arrayBuffer();
+    say("Decrypting and verifying the wallet file in the Worker.");
+    const r = await call("import-file", { file: buf, password, confirmOverwrite }, [buf]);
+    if (!r.needs_confirmation) {
+      $("import-pass").value = "";
+      $("import-file").value = "";
+      await afterUnlock(r);
+      say("Wallet imported from the encrypted file. Balance and notes reappear after chain sync.");
+      return;
+    }
+    const ok = await confirmReplace(
+      "The file decrypted and its wallet was verified. Importing it replaces the wallet stored in this browser: without that wallet's recovery phrase or wallet file, its funds are lost.",
+      r.address,
+    );
+    if (!ok) {
+      say("Import cancelled: the stored wallet was not changed.");
+      return;
+    }
+    confirmOverwrite = true;
+  }
 }
 
 function wire() {
+  for (const b of document.querySelectorAll(".segmented .seg")) b.addEventListener("click", () => showMode(b.dataset.mode));
+  $("ob-tab-external").addEventListener("click", () => showMode("external"));
+  for (const b of document.querySelectorAll(".tabs .tab")) b.addEventListener("click", () => showTab(b.dataset.tab));
+  $("pill-quorum").addEventListener("click", () => {
+    if ($("wallet-open").hidden) return;
+    showTab("settings");
+    $("network").scrollIntoView({ block: "start" });
+  });
+  $("receive-btn").addEventListener("click", () => toggleAction("receive-panel"));
+  $("act-shield").addEventListener("click", () => toggleAction("panel-shield"));
+  $("act-send").addEventListener("click", () => toggleAction("panel-send"));
+  $("act-unshield").addEventListener("click", () => toggleAction("panel-unshield"));
+  $("act-swap").addEventListener("click", () => showTab("swap"));
+  // Explicit per-address copy only (never on open; never a secret).
+  for (const [btn, src] of [["copy-public", "w-address"], ["copy-shielded", "w-shielded"]]) {
+    $(btn).addEventListener("click", () =>
+      act(async () => {
+        const v = $(src).textContent.trim();
+        if (!/^[1-9A-HJ-NP-Za-km-z]{32,}$/.test(v)) throw new Error("no address to copy yet");
+        await navigator.clipboard.writeText(v);
+        say("Address copied.");
+      }),
+    );
+  }
+  $("import-btn").addEventListener("click", () => act(importWalletFile));
+  $("export-file-btn").addEventListener("click", () =>
+    act(async () => {
+      say("Encrypting the wallet file in the Worker.");
+      const r = await call("export-file", { password: takeValue("export-pass") });
+      download(r.file, `parnote-wallet-devnet-${short(r.address)}.json`, "application/octet-stream");
+      say("Encrypted wallet file downloaded. It is protected only by your wallet password; keep the file and the password apart.");
+    }),
+  );
+  $("autolock-sel").addEventListener("change", () =>
+    act(async () => {
+      const r = await call("set-autolock", { seconds: Number($("autolock-sel").value) });
+      $("w-autolock").textContent = `${r.seconds} s of inactivity`;
+    }),
+  );
+  $("faucet-use-mine").addEventListener("click", () => {
+    if (view.address) $("faucet-addr").value = view.address;
+  });
+  $("faucet-zph").addEventListener("click", () =>
+    act(async () => {
+      $("faucet-out").textContent = "Solving the proof of work in the Worker.";
+      const r = await call("faucet-drip", { kind: "zph", api: svc("/faucet"), zephyr_address: $("faucet-zaddr").value.trim() });
+      $("faucet-out").textContent = `ZPH drip: ${r.message || "sent"}`;
+    }),
+  );
   $("unlock-btn").addEventListener("click", () => act(async () => afterUnlock(await call("unlock", { password: takeValue("unlock-pass") }))));
   $("create-btn").addEventListener("click", () =>
     act(async () => {
       const info = await call("create", { password: takeValue("new-pass"), confirmOverwrite: confirmOverwrite() });
       await afterUnlock(info);
-      say("Wallet created. Back up the recovery phrase now: enter your password under Backup and export.");
+      say("Wallet created. Back it up now: Settings, Backup and export (recovery phrase or encrypted wallet file).");
     }),
   );
   $("restore-btn").addEventListener("click", () =>
@@ -358,6 +573,7 @@ function wire() {
   $("replace-toggle").addEventListener("click", () => {
     const open = $("wallet-new").hidden;
     $("wallet-new").hidden = !open;
+    $("replace-warn").hidden = !open;
     $("replace-ack-row").hidden = !open;
     $("replace-ack").checked = false;
     $("replace-toggle").setAttribute("aria-expanded", String(open));
@@ -445,7 +661,7 @@ function wire() {
   $("faucet-sol").addEventListener("click", () =>
     act(async () => {
       $("faucet-out").textContent = "Solving the proof of work in the Worker.";
-      const r = await call("faucet-drip", { kind: "sol", api: svc("/faucet") });
+      const r = await call("faucet-drip", { kind: "sol", api: svc("/faucet"), address: $("faucet-addr").value.trim() });
       $("faucet-out").textContent = `Faucet: ${r.message || "sent"}${r.signature ? ` (${r.signature})` : ""}`;
     }),
   );
@@ -458,10 +674,13 @@ function wire() {
   );
 }
 
-async function refreshBalances() {
-  const b = await call("balances");
+function renderBalances(b) {
   $("b-public").textContent = `${sol(b.public_lamports)}${b.view_only ? " (unverified single-RPC view)" : ""}`;
   if (b.shielded) renderShielded(b.shielded);
+}
+
+async function refreshBalances() {
+  renderBalances(await call("balances"));
 }
 
 // ------------------------------------------------------- Wallet Standard ---
@@ -582,7 +801,7 @@ async function fetchQuotes() {
   const profiles = (ann.timelock_profiles || q.timelock_profiles || []).slice();
   profiles.sort((a, b) => b.t2_offset - a.t2_offset);
   view.profile = profiles[0] || null;
-  $("q-best").textContent = q.bid_e8 && q.ask_e8 ? `bid ${q.bid_e8} / ask ${q.ask_e8} (ZPH per SOL x 1e8)` : JSON.stringify(q).slice(0, 120);
+  $("q-best").textContent = q.bid_e8 && q.ask_e8 ? `bid ${q.bid_e8} / ask ${q.ask_e8} (ZPH per SOL x 1e8, indicative)` : JSON.stringify(q).slice(0, 120);
   await renderPlan();
   await renderMemoOutcome();
 }
@@ -656,14 +875,23 @@ function downloadIcs() {
 // --------------------------------------------------------------- oracle ---
 
 async function refreshOracle() {
-  const v = await call("oracle", { api: svc("/oracle") });
+  let v;
+  try {
+    v = await call("oracle", { api: svc("/oracle") });
+  } catch (e) {
+    $("swap-oracle").textContent = `unavailable: ${e.message}`;
+    throw e;
+  }
   const box = $("oracle-meta");
   if (!v.verified) {
     alertBox("oracle-alert", `Snapshot rejected by the Worker: ${v.error}`);
+    $("swap-oracle").textContent = `rejected by the Worker: ${v.error}`;
     box.replaceChildren();
     return;
   }
   alertBox("oracle-alert", v.alerts.length ? `Non-OK status: ${v.alerts.join("; ")}` : "");
+  const zph = v.assets.find((a) => /ZPH/.test(a.asset));
+  $("swap-oracle").textContent = `sequence ${v.sequence}, ${zph ? `ZPH ${zph.status}${zph.spot_sol_e8 ? `, spot ${zph.spot_sol_e8} per SOL x 1e8` : ""}` : "no ZPH entry"}${v.alerts.length ? ` (non-OK: ${v.alerts.length})` : ""}`;
   box.replaceChildren(
     metaRow("Sequence", String(v.sequence)),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, "Signed at"), el("span", { class: "meta-val" }, timeVal(v.timestamp))),
@@ -684,6 +912,7 @@ async function refreshOracle() {
 
 async function main() {
   wire();
+  showMode("create");
   renderWallets();
   try {
     await startWorker();

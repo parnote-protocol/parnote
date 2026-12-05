@@ -7,8 +7,9 @@
 // leg revoked mid-session (410, no manual re-check), local wipe and
 // seed-only recovery, and the swap planning UX. One fresh wallet per browser.
 import { generateKeyPairSync } from "node:crypto";
-import { test, expect, injectWallet } from "./fixtures.mjs";
-import { E2E, PASSWORD, SVC, booted, call, callErr } from "./helpers.mjs";
+import { readFileSync } from "node:fs";
+import { test, expect, freshProfile, injectWallet } from "./fixtures.mjs";
+import { E2E, PASSWORD, SVC, action, booted, call, callErr, mode, tab } from "./helpers.mjs";
 import { b58encode, rpc } from "../localnet.mjs";
 
 const ENABLED = process.env.PARNOTE_E2E_LOCALNET === "1";
@@ -26,6 +27,7 @@ async function waitFinal(page, signature) {
 async function syncNow(page) {
   const count = () => page.evaluate(() => window.__pwMessages.filter((m) => m.includes('"type":"synced"') || m.includes('"type":"sync-error"')).length);
   const before = await count();
+  await tab(page, "wallet");
   await page.click("#sync-btn");
   await expect.poll(count, { timeout: 120_000, intervals: [500] }).toBeGreaterThan(before);
   const last = JSON.parse(await page.evaluate(() => window.__pwMessages.filter((m) => m.includes('"type":"synced"') || m.includes('"type":"sync-error"')).at(-1)));
@@ -34,6 +36,7 @@ async function syncNow(page) {
 }
 
 async function addLocalLegs(page) {
+  await tab(page, "settings");
   for (const u of ["https://sol-dev.parnote.org/a", "https://api.devnet.solana.com"]) {
     const row = page.locator("#ep-body tr", { hasText: u });
     if (await row.count()) await row.getByRole("button", { name: "Remove" }).click();
@@ -48,6 +51,7 @@ async function addLocalLegs(page) {
 }
 
 async function connect(page) {
+  await tab(page, "settings");
   await page.click("#connect-btn");
   await expect(page.locator("#status-line")).toHaveText(/Connected\. Program pins verified\.|failed|CONNECT/, { timeout: 120_000 });
   await expect(page.locator("#status-line")).toHaveText("Connected. Program pins verified.");
@@ -81,6 +85,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
   const mainAddress = (await page.locator("#w-address").textContent()).trim();
 
   await test.step("faucet: proof of work in the Worker, SOL drip", async () => {
+    await tab(page, "faucet");
     await page.click("#faucet-sol");
     await expect(page.locator("#faucet-out")).toContainText("2 SOL sent", { timeout: 120_000 });
     await expect.poll(async () => Number((await call(page, "balances")).public_lamports), { timeout: 120_000, intervals: [2000] }).toBeGreaterThanOrEqual(2 * SOL);
@@ -95,6 +100,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     // destination from the page is ignored.
     const m = await call(page, "funding-message", { from: wallet, to: freshAddress(), lamports: "1000" });
     expect(m.to).toBe(mainAddress);
+    await action(page, "receive");
     await page.fill("#fund-amt", "0.1");
     await page.click("#fund-btn");
     await expect(page.locator("#status-line")).toContainText("Funding transfer broadcast by the SDK", { timeout: 120_000 });
@@ -105,6 +111,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
   });
 
   await test.step("shield 0.05 SOL", async () => {
+    await action(page, "shield");
     await page.fill("#shield-amt", "0.05");
     await page.click("#shield-btn");
     const sig = await sentSignature(page, "Shield");
@@ -117,6 +124,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
 
   await test.step("private transfer 0.01 SOL to a fresh shielded address", async () => {
     const { address } = await call(page, "shielded-address", { index: 3 });
+    await action(page, "send");
     await page.fill("#xfer-to", address);
     await page.fill("#xfer-amt", "0.01");
     await page.click("#xfer-btn");
@@ -129,6 +137,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
 
   const recipient = freshAddress();
   await test.step("unshield 0.01 SOL to a public address", async () => {
+    await action(page, "unshield");
     await page.fill("#unshield-to", recipient);
     await page.fill("#unshield-amt", "0.01");
     await page.click("#unshield-btn");
@@ -147,6 +156,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     expect(r.reconnected).toBe(true);
     expect((await call(page, "status")).connected).toBe(true);
     // Removing a leg below the quorum disconnects cleanly.
+    await tab(page, "settings");
     await page.locator("#ep-body tr", { hasText: "http://localhost:8413/rpc-b" }).getByRole("button", { name: "Remove" }).click();
     await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 1/2");
     await expect.poll(async () => (await call(page, "status")).connected).toBe(false);
@@ -183,6 +193,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     } finally {
       await fetch(`${SVC}/control/leg?leg=b&mode=live`, { method: "POST" });
     }
+    await tab(page, "settings");
     await page.click("#probe-btn");
     await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
   });
@@ -202,6 +213,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     } finally {
       await fetch(`${SVC}/control/leg?leg=b&mode=live`, { method: "POST" });
     }
+    await tab(page, "settings");
     await page.click("#probe-btn");
     await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
   });
@@ -209,7 +221,8 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
   await test.step("fail closed: a revoked leg (410) blocks every shielded spend", async () => {
     await fetch(`${SVC}/control/leg?leg=b&mode=gone`, { method: "POST" });
     try {
-      await page.click("#probe-btn");
+      await tab(page, "settings");
+    await page.click("#probe-btn");
       await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 1/2");
       await expect(page.locator("#quorum-alert")).toContainText("second RPC endpoint");
       await expect(page.locator("#shield-btn")).toBeDisabled();
@@ -223,11 +236,13 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     } finally {
       await fetch(`${SVC}/control/leg?leg=b&mode=live`, { method: "POST" });
     }
+    await tab(page, "settings");
     await page.click("#probe-btn");
     await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
   });
 
   await test.step("swap planning UX with a maker quote and the ADR-005 memo", async () => {
+    await tab(page, "swap");
     await page.click("#quotes-btn");
     await expect(page.locator("#q-best")).toContainText("bid 76008493934");
     await expect(page.locator("#q-profile")).toContainText("t2 +604800 s");
@@ -248,6 +263,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
   });
 
   await test.step("Starter Pack redeem code (proof of work in the Worker)", async () => {
+    await tab(page, "faucet");
     await page.fill("#faucet-code", "PF-ZPH-AB12-CD34");
     await page.fill("#faucet-zaddr", "ZEPHYR3test");
     await page.click("#faucet-redeem");
@@ -260,6 +276,7 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     await page.reload();
     await page.waitForFunction(() => /Build verified/.test(document.getElementById("pill-integrity").textContent));
     expect((await call(page, "vault-status")).exists).toBe(false);
+    await mode(page, "restore");
     await page.fill("#restore-phrase", phrase);
     await page.fill("#new-pass", PASSWORD);
     await page.click("#restore-btn");
@@ -271,6 +288,58 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     expect(s.balance.unspent_note_count).toBe(2);
   });
 
+  expect(errors).toEqual([]);
+  expect(await page.evaluate(() => window.__pwCsp)).toEqual([]);
+});
+
+test("zero manual RPC entry: the default legs connect on unlock, and an encrypted wallet file restores identical Public and Shielded addresses in a fresh profile", async ({ page, browserName, request }) => {
+  test.skip(!ENABLED, "start tests/localnet.mjs and set PARNOTE_E2E_LOCALNET=1");
+  test.setTimeout(600_000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await request.fetch(`${E2E}__test/rpc-a-log`, { method: "DELETE" });
+  await booted(page, `${E2E}?services=${encodeURIComponent(SVC)}`);
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  // No endpoint was added by hand: /rpc/a (same origin) plus Leg 2.
+  await expect(page.locator("#b-sync")).toContainText("connected: pins verified", { timeout: 180_000 });
+  await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
+  await expect(page.locator("#pill-quorum")).toHaveClass(/pill-ok/);
+  const eps = (await call(page, "status")).endpoints;
+  expect(eps.map((e) => [e.operator_id, e.live, e.same_origin])).toEqual([
+    ["parnote-devnet", true, true],
+    ["solana-public", true, false],
+  ]);
+  const address = (await page.locator("#w-address").textContent()).trim();
+  await expect(page.locator("#w-shielded")).toHaveText(/^[1-9A-HJ-NP-Za-km-z]{60,}$/);
+  const shielded = (await page.locator("#w-shielded").textContent()).trim();
+  // Real synchronous XHRs of the Rust client reached /rpc/a, all with the
+  // exact Origin, no Referer and no Authorization from the browser.
+  const log = await (await request.fetch(`${E2E}__test/rpc-a-log`)).json();
+  expect(log.some((e) => !e.probe && e.methods.some((m) => m !== "getEpochInfo"))).toBe(true);
+  for (const e of log) {
+    expect([e.origin, e.referer, e.authorization]).toEqual([E2E.replace(/\/$/, ""), null, false]);
+  }
+  await tab(page, "settings");
+  await page.fill("#export-pass", PASSWORD);
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#export-file-btn")]);
+  const bytes = readFileSync(await dl.path());
+
+  const b = await freshProfile(browserName);
+  try {
+    await booted(b.page, `${E2E}?services=${encodeURIComponent(SVC)}`);
+    await mode(b.page, "import");
+    await b.page.setInputFiles("#import-file", { name: dl.suggestedFilename(), mimeType: "application/json", buffer: bytes });
+    await b.page.fill("#import-pass", PASSWORD);
+    await b.page.click("#import-btn");
+    await expect(b.page.locator("#wallet-open")).toBeVisible();
+    await expect(b.page.locator("#w-address")).toHaveText(address);
+    await expect(b.page.locator("#b-sync")).toContainText("connected: pins verified", { timeout: 180_000 });
+    await expect(b.page.locator("#w-shielded")).toHaveText(shielded);
+  } finally {
+    await b.close();
+  }
   expect(errors).toEqual([]);
   expect(await page.evaluate(() => window.__pwCsp)).toEqual([]);
 });

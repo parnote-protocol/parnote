@@ -41,6 +41,8 @@ scrypt = { version = "0.11.0", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
 bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

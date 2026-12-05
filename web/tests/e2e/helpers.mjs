@@ -54,3 +54,22 @@ export async function callErr(page, op, args = {}) {
 }
 
 export const PASSWORD = "correct horse battery staple";
+
+// Navigation of the tabbed layout (selectors and navigation only).
+/** Opens an unlocked-app tab: wallet, swap, faucet or settings. */
+export async function tab(page, name) {
+  await page.click(`#tab-${name}`);
+}
+
+/** Picks an onboarding mode: create, restore, import or external. */
+export async function mode(page, name) {
+  await page.click(`#ob-tab-${name}`);
+}
+
+/** Opens one inline action panel of the Wallet tab (receive, shield, send,
+ *  unshield) if it is not open yet. */
+export async function action(page, name) {
+  await tab(page, "wallet");
+  const btn = name === "receive" ? "#receive-btn" : `#act-${name}`;
+  if ((await page.getAttribute(btn, "aria-expanded")) !== "true") await page.click(btn);
+}

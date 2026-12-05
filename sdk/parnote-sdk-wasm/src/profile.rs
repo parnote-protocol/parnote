@@ -9,7 +9,7 @@
 //! pin. Values match the live Devnet (`GATE3_CHAOS_REPORT.md` Sections 13 to
 //! 17); a production profile passes the `ADR-001` Phase 5 review gate first.
 
-use parnote_ffi_common::types::{CommonDevnetPinsConfig, CommonEndpointConfig};
+use parnote_ffi_common::types::CommonDevnetPinsConfig;
 use serde_json::{Value, json};
 
 /// Cluster name used in the Section 8.1 derivation message.
@@ -66,9 +66,33 @@ pub mod endpoints {
     /// The Parnote Solana gateway legs (Bearer token delivered in a header).
     pub const SOL_GATEWAY_A: &str = "https://sol-dev.parnote.org/a";
     pub const SOL_GATEWAY_B: &str = "https://sol-dev.parnote.org/b";
-    /// The independent second operator on another registrable domain.
+    /// Default Leg 1: the wallet origin's own same-origin proxy to the Parnote
+    /// gateway group A (the server adds its token; the browser never holds
+    /// one). A path, resolved by the Worker against its own origin
+    /// (`https://wallet-dev.parnote.org/rpc/a` in production, the loopback
+    /// test origin in the `e2e-local` harness), so both exercise the same
+    /// same-origin request.
+    pub const SOL_PROXY_PATH: &str = "/rpc/a";
+    /// Default Leg 2: the independent second operator on another registrable
+    /// domain.
+    #[cfg(not(feature = "e2e-local"))]
     pub const SOL_PUBLIC: &str = "https://api.devnet.solana.com";
+    /// The `e2e-local` harness replaces Leg 2 with a loopback mock (distinct
+    /// host key `localhost`), so the test suite never reaches the live public
+    /// Devnet RPC.
+    #[cfg(feature = "e2e-local")]
+    pub const SOL_PUBLIC: &str = "http://localhost:8413/rpc-b";
 }
+
+/// Default Leg 1 operator label (`/rpc/a`, gateway group A: Helius with
+/// Alchemy failover).
+pub const SOL_PROXY_OPERATOR: &str = "parnote-devnet";
+/// Default Leg 2 operator label.
+pub const SOL_PUBLIC_OPERATOR: &str = "solana-public";
+/// Per-leg client request caps. Leg 1 stays under the proxy's per-IP limit
+/// (15 r/s); Leg 2 under the public Devnet RPC's per-IP limit.
+pub const SOL_PROXY_RPS: u32 = 12;
+pub const SOL_PUBLIC_RPS: u32 = 8;
 
 /// `true` in the local end-to-end build only (loopback RPC legs allowed).
 pub const ALLOW_PRIVATE_URLS: bool = cfg!(feature = "e2e-local");
@@ -86,24 +110,16 @@ pub fn devnet_pins() -> CommonDevnetPinsConfig {
     }
 }
 
-/// The default RPC legs: the Parnote gateway (one operator, one host key, two
-/// URLs) plus the independent public Devnet operator. Tokens are added by the
-/// user; the gateway never sees a query-string token.
-pub fn default_endpoints() -> Vec<CommonEndpointConfig> {
-    let ep = |url: &str, op: &str, caps: &[&str], rps: u32| CommonEndpointConfig {
-        url: url.into(),
-        wss_url: None,
-        operator_id: op.into(),
-        caps: caps.iter().map(|c| (*c).to_string()).collect(),
-        rps_cap: rps,
-        daily_budget: None,
-        monthly_budget: None,
-        bearer_token: None,
-    };
-    vec![
-        ep(endpoints::SOL_GATEWAY_A, "parnote-devnet", &["quorum", "bulk"], 20),
-        ep(endpoints::SOL_PUBLIC, "solana-foundation-devnet", &["quorum", "bulk"], 4),
-    ]
+/// The default RPC legs: the same-origin proxy (a path the Worker resolves
+/// against its origin) plus the independent public Devnet operator. Distinct
+/// operators on distinct registrable domains, so a fresh wallet meets the
+/// `>= 2` quorum with zero manual entry; the page can add legs, never a token
+/// for the proxy.
+pub fn default_legs() -> Value {
+    json!([
+        { "url": endpoints::SOL_PROXY_PATH, "operator_id": SOL_PROXY_OPERATOR, "rps_cap": SOL_PROXY_RPS, "same_origin": true },
+        { "url": endpoints::SOL_PUBLIC, "operator_id": SOL_PUBLIC_OPERATOR, "rps_cap": SOL_PUBLIC_RPS, "same_origin": false },
+    ])
 }
 
 /// The profile as JSON for the UI (public data only).
@@ -143,7 +159,9 @@ pub fn profile_json() -> Value {
             "sol_gateway_a": endpoints::SOL_GATEWAY_A,
             "sol_gateway_b": endpoints::SOL_GATEWAY_B,
             "sol_public": endpoints::SOL_PUBLIC,
+            "sol_proxy_path": endpoints::SOL_PROXY_PATH,
         },
+        "default_legs": default_legs(),
         "asset_tags": {
             "adr004_chain_tag": crate::pure::ADR004_CHAIN_TAG_ZPH,
             "escrow_asset_tag": parnote_sdk_core::escrow::AssetChainTag::ZEPHYR_ZPH,

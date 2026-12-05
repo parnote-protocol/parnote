@@ -16,6 +16,15 @@
 // - POST /__test/tamper on :8411 / :8412 serves a corrupted manifest or
 //   app.js until reset (integrity tests); `target=foreign-manifest` serves
 //   the other build's validly signed manifest (cross-build replay test).
+// - POST /rpc/a on :8411 / :8412 emulates the same-origin RPC proxy of
+//   services/wallet-dev/nginx.conf (POST only, then `Origin` must be this
+//   server's own origin and a present `Sec-Fetch-Site` must be
+//   `same-origin`), forwarding to the local validator (or answering the
+//   leg probe when none runs). It records the browser-sent `Origin`,
+//   `Sec-Fetch-Site`, `Referer` and whether an `Authorization` header was
+//   present (GET /__test/rpc-a-log, DELETE to reset): the cross-browser
+//   proof that the Worker's same-origin requests carry the exact `Origin`
+//   under `Referrer-Policy: no-referrer`.
 
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -27,13 +36,52 @@ import { COMMON_HEADERS, contentType, routeHeaders } from "../scripts/csp.mjs";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const VALIDATOR = process.env.PARNOTE_LOCAL_RPC || "http://127.0.0.1:8899";
 const SVC_ORIGINS = ["http://127.0.0.1:8413", "http://localhost:8413"];
+const PROBE_BODY = { jsonrpc: "2.0", id: 1, result: { absoluteSlot: 1, blockHeight: 1, epoch: 0, slotIndex: 1, slotsInEpoch: 432000, transactionCount: 1 } };
+
+async function rpcProxy(port, req, res, log) {
+  const origin = `http://127.0.0.1:${port}`;
+  const send = (status, obj) => {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+    res.end(JSON.stringify(obj));
+  };
+  if (req.method !== "POST") return send(405, { error: "method not allowed" });
+  const raw = await body(req);
+  let methods = [];
+  try {
+    const j = JSON.parse(raw.toString() || "null");
+    methods = (Array.isArray(j) ? j : [j]).map((c) => (c && c.method) || "?");
+  } catch (_) {
+    methods = ["(not JSON)"];
+  }
+  const h = req.headers;
+  log.push({ methods, probe: raw.toString() === JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getEpochInfo", params: [{ commitment: "finalized" }] }), origin: h.origin ?? null, sec_fetch_site: h["sec-fetch-site"] ?? null, referer: h.referer ?? null, authorization: "authorization" in h, cookie: "cookie" in h });
+  if (h.origin !== origin) return send(403, { error: "foreign origin" });
+  if (h["sec-fetch-site"] !== undefined && h["sec-fetch-site"] !== "same-origin") return send(403, { error: "cross-site request" });
+  const up = httpRequest(VALIDATOR, { method: "POST", headers: { "content-type": "application/json" } }, (u) => {
+    res.writeHead(u.statusCode, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+    u.pipe(res);
+  });
+  up.on("error", () => (methods.length === 1 && methods[0] === "getEpochInfo" ? send(200, PROBE_BODY) : send(503, { error: "no local validator" })));
+  up.end(raw);
+}
+
 function staticServer(port, dir, extraConnect, otherDir) {
   const tamper = { target: null };
+  const rpcLog = [];
   createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${port}`);
     if (url.pathname === "/__test/tamper" && req.method === "POST") {
       tamper.target = url.searchParams.get("target") || null;
       res.writeHead(204).end();
+      return;
+    }
+    if (url.pathname === "/__test/rpc-a-log") {
+      if (req.method === "DELETE") rpcLog.length = 0;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(rpcLog));
+      return;
+    }
+    if (url.pathname === "/rpc/a") {
+      rpcProxy(port, req, res, rpcLog).catch(() => res.writeHead(500).end());
       return;
     }
     let path = url.pathname === "/" ? "/index.html" : url.pathname;
@@ -145,6 +193,10 @@ const services = createServer(async (req, res) => {
       });
       r.on("error", (e) => json(res, 502, { error: String(e) }));
       r.end(raw);
+    } else if (p === "/slow-rpc") {
+      // A leg that answers only after 20 s (the lock-aborts-requests test).
+      const t = setTimeout(() => json(res, 200, { jsonrpc: "2.0", id: 1, result: { blockHeight: 1 } }), 20_000);
+      req.on("close", () => clearTimeout(t));
     } else if (p === "/faucet/api/info") {
       json(res, 200, { ok: true, pow: { difficulty_bits: POW_BITS }, network: "localnet-test" });
     } else if (p === "/faucet/api/challenge") {

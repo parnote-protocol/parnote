@@ -9,8 +9,10 @@
 //
 // The auto-lock never runs beside a job: its timer only enqueues a lock
 // check through the same queue (as an internal job that does not count as
-// activity), and only while nothing is pumping and no swap secret is in
-// flight. The check re-reads every condition when it finally runs, so a
+// activity), and only while no user job is running or queued and no swap
+// secret is in flight. Background work (wallet-sync slices, faucet
+// proof-of-work chunks: "low" jobs) never holds it off: the check is queued
+// ahead of the next background slice. The check re-reads every condition when it finally runs, so a
 // user job that started meanwhile, or a secret broadcast that began, keeps
 // the wallet unlocked. A user job counts as activity when it starts and
 // when it completes, so a long proof never locks the wallet the moment it
@@ -20,10 +22,12 @@ export function createScheduler({ onError, onActivity, defer = (f) => setTimeout
   const high = [];
   const low = [];
   let pumping = false;
+  let running = null;
 
   async function pump() {
     const item = high.shift() || low.shift();
     if (item) {
+      running = item;
       if (item.activity && onActivity) onActivity();
       try {
         await item.job();
@@ -31,6 +35,7 @@ export function createScheduler({ onError, onActivity, defer = (f) => setTimeout
         if (onError) onError(e);
       } finally {
         if (item.activity && onActivity) onActivity();
+        running = null;
       }
     }
     if (high.length || low.length) defer(pump);
@@ -40,7 +45,7 @@ export function createScheduler({ onError, onActivity, defer = (f) => setTimeout
   return {
     /** `activity` defaults to true for high-priority jobs (user operations). */
     schedule(job, priority = "high", { activity = priority === "high" } = {}) {
-      (priority === "high" ? high : low).push({ job, activity });
+      (priority === "high" ? high : low).push({ job, activity, priority });
       if (!pumping) {
         pumping = true;
         defer(pump);
@@ -48,6 +53,11 @@ export function createScheduler({ onError, onActivity, defer = (f) => setTimeout
     },
     get pumping() {
       return pumping;
+    },
+    /** A user ("high") job is running or queued. Background ("low") jobs
+     *  alone never count. */
+    get userBusy() {
+      return high.length > 0 || (running !== null && running.priority === "high");
     },
     get queued() {
       return high.length + low.length;
@@ -61,7 +71,7 @@ export function createAutoLock({ scheduler, isUnlocked, secretInFlight, idleMs, 
   const due = () => isUnlocked() && !secretInFlight() && idleMs() > timeoutMs();
   return {
     tick() {
-      if (checkQueued || scheduler.pumping || !due()) return false;
+      if (checkQueued || scheduler.userBusy || !due()) return false;
       checkQueued = true;
       scheduler.schedule(
         () => {

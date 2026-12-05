@@ -141,3 +141,42 @@ test("the internal lock check does not count as activity, user jobs do", async (
   assert.equal(st.locks, 1);
   assert.equal(st.lastActivity, 1000);
 });
+
+test("background work (sync slices, proof-of-work chunks) never starves the auto-lock", async () => {
+  const { clock, st, scheduler, auto, drain } = harness();
+  // An endless chain of low-priority slices, each scheduling the next.
+  let slices = 0;
+  const slice = async () => {
+    slices++;
+    if (st.unlocked) scheduler.schedule(slice, "low");
+  };
+  scheduler.schedule(slice, "low");
+  await drain();
+  assert.equal(scheduler.pumping, true, "the background chain keeps the queue pumping");
+  assert.equal(scheduler.userBusy, false);
+  clock.t = 6000;
+  assert.equal(auto.tick(), true, "the lock check is queued beside background work");
+  const before = slices;
+  await drain();
+  assert.equal(st.locks, 1);
+  assert.ok(slices - before <= 2, "the check ran ahead of the next background slices");
+  assert.equal(st.lastActivity, 0, "background slices are not user activity");
+});
+
+test("a running or queued user job still holds the lock check off", async () => {
+  const { clock, scheduler, auto, drain } = harness();
+  let release;
+  scheduler.schedule(async () => {
+    await new Promise((r) => {
+      release = r;
+    });
+  }, "high");
+  await drain();
+  assert.equal(scheduler.userBusy, true);
+  clock.t = 60_000;
+  assert.equal(auto.tick(), false);
+  release();
+  await new Promise((r) => setImmediate(r));
+  await drain();
+  assert.equal(scheduler.userBusy, false);
+});

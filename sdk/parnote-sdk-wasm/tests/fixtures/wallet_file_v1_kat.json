@@ -1,0 +1,17 @@
+{
+  "comment": "parnote-wallet-v1 known-answer vector (test only: fixed salt 00..1f and nonce a0..ab are injectable only from the Rust unit test, never from the .wasm exports). The inner vault was sealed with a counter RNG starting at 0x40. Cross-checked independently with node:crypto in web/tests/unit/wallet_file.test.mjs.",
+  "password": "correct horse battery staple",
+  "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+  "address": "3Cy3YNTFywCmxoxt8n7UH6hg6dLo5uACowX3CFceaSnx",
+  "kdf": {
+    "name": "scrypt",
+    "n": 65536,
+    "r": 8,
+    "p": 1,
+    "salt_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "nonce_hex": "a0a1a2a3a4a5a6a7a8a9aaab",
+  "inner_vault_hex": "504e5641554c5431404142434445464748494a4b4c4d4e4f505152535455565758595a5b58c0d0f56c2545520eda996573f79a1ceb82d1d9652136e96ad9364c63f3dd187d6969e9ace018c2f8c9561a6836dec3ebd25b6686285123d13d2fb1c8a738f7143f399941176a09430e255e5e4bb45784f0eb21924f216f716be01a36cbe5fca6d3b51af8c6eedfe97277cfda8e9b698422a08aa4df2e45d5e70093fcbe441bcbcd3884469ef4a0a23171d349550693cf7db49b060bf940532852ed49325ceb4058d1017bbc9aea8d0909e7bb65f11c3da96c8eaa8e8069862fd7cb77290d23520a62f1297b8fc171466ca2bee684706987bb9dc79f9270e1d676459573f6ae33501bb53c307d14f7c097bafd7c17c222e0c9ed9951dd162377f6c4ee6388324311f23d41aed6c2929db37e1c39",
+  "file": "{\"header_b64\":\"eyJhZGRyZXNzIjoiM0N5M1lOVEZ5d0NteG94dDhuN1VINmhnNmRMbzV1QUNvd1gzQ0ZjZWFTbngiLCJmb3JtYXQiOiJwYXJub3RlLXdhbGxldC12MSIsImtkZiI6eyJuIjo2NTUzNiwibmFtZSI6InNjcnlwdCIsInAiOjEsInIiOjgsInNhbHRfYjY0IjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOD0ifSwia2luZCI6ImxvY2FsIiwibmV0d29yayI6ImRldm5ldCIsIm5vbmNlX2I2NCI6Im9LR2lvNlNscHFlb3FhcXIiLCJ2ZXJzaW9uIjoxfQ==\",\"ciphertext_b64\":\"gT3gQ7QsoRgM6QsEhLO8dxmcbG0xOPS1aGYFiwE0rdGm7LXL1w/mfuxNoDM1YhC5O46vMaM86lOx0heJiZ+Zbo05eiiDsif1TPbWLNlqR9QDRbfrOuHNBEjvOVOvhJLr8gzch/qVRXd8/sUwIq2RlbzklwdZc99p2sHSHYfs5j6NQR9PnUuJJuDCEyIHipaTYJeiAKcvv1gsHRMKu5gYgi8T+tdc+76istggVtV7dlWepQzl/darXngfi0MJsvbdBADbEmGFUUbgZUbkiqBI9fDi+2VDN2wZiqC2dBptITju3Fw1iCW03uI7VBamaQ/0Z4WZkV8MvjhOQ+R7+TBCWGCtvVCw40heIh2k5LiY6A7rjxqYVQOVfAKzn11U02ERCKwEmgbE5lGC6NIHrQl7XC6H7QLkbU9BXFQiXo71Z8wLXw==\"}\n",
+  "file_sha256": "755645c6b715e122564c6e9b04d26f8f81c70153c6ed89e1ef20fd0b46978228"
+}

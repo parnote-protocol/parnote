@@ -12,12 +12,13 @@
 //! **Worker confinement.** The module is instantiated only inside one
 //! dedicated Worker. [`WasmWallet`] keeps the 64-byte root, the recovery
 //! phrase and every derived key in Rust memory; JavaScript holds an opaque
-//! handle. The Worker posts public data and signatures to the page, and the
-//! recovery phrase only on an explicit, password re-authenticated export.
+//! handle. The Worker posts public data and signatures to the page, the
+//! recovery phrase only on an explicit, password re-authenticated export,
+//! and (encrypted wallet file export only) authenticated ciphertext bytes.
 //!
 //! | Export | Forwards to |
 //! | :--- | :--- |
-//! | [`WasmWallet`] | `keys` (BIP-39, Section 8.1 external root, `ADR-004`), [`vault`] |
+//! | [`WasmWallet`] | `keys` (BIP-39, Section 8.1 external root, `ADR-004`), [`vault`], [`wallet_file`] (`parnote-wallet-v1`) |
 //! | [`WasmClient`] | `parnote_ffi_common::client::CommonClient` |
 //! | `derivation_message`, `classify_wallet_signature` | `keys::external` (Section 8.1) |
 //! | `quorum_gate`, `split_bearer_url` | `rpc::{max_diverse_legs, host_key, validate_endpoint_url}` |
@@ -32,6 +33,7 @@ pub mod host;
 pub mod profile;
 pub mod pure;
 pub mod vault;
+pub mod wallet_file;
 
 use std::sync::Arc;
 
@@ -53,6 +55,10 @@ fn err(msg: impl core::fmt::Display) -> JsError {
 
 fn coded(code: &str, msg: impl core::fmt::Display) -> JsError {
     JsError::new(&format!("{code}: {msg}"))
+}
+
+fn file_err(e: wallet_file::FileError) -> JsError {
+    coded(e.code(), e.message())
 }
 
 /// Crate version and pinned profile (public data only).
@@ -252,6 +258,42 @@ impl WasmWallet {
         self.reauth(&password)?;
         let k = self.root()?.derive_cryptonote_spend_key(pure::ADR004_CHAIN_TAG_ZPH).map_err(err)?;
         Ok(parnote_sdk_core::hex::encode(k.as_ref()))
+    }
+
+    /// `parnote-wallet-v1` export ([`wallet_file`]): a local phrase wallet
+    /// only (`NO_FILE_EXPORT` for a wallet derived from a Solana wallet).
+    /// Re-authenticates by actually opening the stored vault (its derived key
+    /// is wiped and freed when that returns, and the opened secrets right
+    /// after), then derives the file key with a fresh salt and seals the
+    /// inner vault record. Returns ciphertext only.
+    #[wasm_bindgen(js_name = exportFile)]
+    pub fn export_file(&self, password: String) -> Result<Uint8Array, JsError> {
+        let password = Zeroizing::new(password);
+        let u = self.unlocked()?;
+        wallet_file::export_allowed(u.kind, &password).map_err(file_err)?;
+        drop(self.reauth(&password)?);
+        let address = self.solana_address()?;
+        let file = wallet_file::seal(&mut rand_core::OsRng, &password, &u.sealed, &address).map_err(file_err)?;
+        Ok(Uint8Array::from(file.as_slice()))
+    }
+
+    /// `parnote-wallet-v1` import: every check of [`wallet_file::import`]
+    /// (strict schema and bounds, AEAD, inner vault, the derived address
+    /// equal to the authenticated header address) before a wallet exists.
+    /// Nothing is persisted here: the Worker applies its overwrite guard and
+    /// stores the returned wallet's vault record.
+    #[wasm_bindgen(js_name = importFile)]
+    pub fn import_file(file: &[u8], password: String) -> Result<WasmWallet, JsError> {
+        let password = Zeroizing::new(password);
+        let im = wallet_file::import(file, &password).map_err(file_err)?;
+        Ok(WasmWallet {
+            inner: Some(UnlockedWallet {
+                kind: im.opened.kind,
+                root: Zeroizing::new(*im.opened.root),
+                phrase: im.opened.phrase.clone(),
+                sealed: im.sealed.to_vec(),
+            }),
+        })
     }
 
     /// Wipes the secrets now (also done on drop); afterwards every call fails

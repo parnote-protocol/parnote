@@ -5,8 +5,8 @@
 // gates, swap UX. Tests that need the harness-only Worker operations run
 // against the e2e-local build (harness.spec.mjs).
 import { readFileSync } from "node:fs";
-import { test, expect, injectWallet } from "./fixtures.mjs";
-import { PASSWORD, PROD, booted, call, callErr, tapWorker } from "./helpers.mjs";
+import { test, expect, freshProfile, guardNetwork, injectWallet } from "./fixtures.mjs";
+import { PASSWORD, PROD, booted, call, callErr, mode, tab, tapWorker } from "./helpers.mjs";
 
 const NONDET = JSON.parse(readFileSync(new URL("../../../sdk/parnote-sdk-wasm/tests/fixtures/s81_nondeterministic_signer.json", import.meta.url), "utf8"));
 
@@ -84,6 +84,7 @@ test("vault: secrets stay in the Worker, exports need the password, nothing in w
   // Inputs are cleared after hand-off.
   expect(await page.inputValue("#new-pass")).toBe("");
   // Wrong password: no export.
+  await tab(page, "settings");
   await page.fill("#export-pass", "wrong password!!");
   await page.click("#export-phrase-btn");
   await expect(page.locator("#status-line")).toContainText("REAUTH_FAILED");
@@ -216,6 +217,7 @@ test("vault overwrite: refused without explicit confirmation, behind Replace wal
   await page.click("#create-btn");
   await expect(page.locator("#status-line")).toContainText("VAULT_EXISTS");
   // Deriving from a wallet is refused before any signature is requested.
+  await mode(page, "external");
   await page.fill("#new-pass", PASSWORD);
   await page.fill("#ext-pass", "my derivation passphrase");
   await page.fill("#ext-pass2", "my derivation passphrase");
@@ -224,6 +226,7 @@ test("vault overwrite: refused without explicit confirmation, behind Replace wal
   expect((await page.evaluate(() => window.__mockWallet)).signMessageCalls).toBe(0);
   // With the acknowledgement, the replacement goes through.
   await page.check("#replace-ack");
+  await mode(page, "create");
   await page.fill("#new-pass", PASSWORD);
   await page.click("#create-btn");
   await expect(page.locator("#wallet-open")).toBeVisible();
@@ -324,6 +327,7 @@ test("integrity: a tampered page script is blocked by SRI", async ({ page, reque
 test("Section 8.1: deterministic wallet + passphrase derives a root; passphrase is enforced", async ({ page }) => {
   await injectWallet(page, "ok");
   await booted(page);
+  await mode(page, "external");
   await expect(page.locator("#ext-wallets option")).toHaveText("Test Wallet");
   // Every local check runs before the wallet is asked to sign anything.
   await page.fill("#new-pass", PASSWORD);
@@ -360,6 +364,7 @@ test("Section 8.1: deterministic wallet + passphrase derives a root; passphrase 
 test("Section 8.1: a tampered second signature is refused as BAD_SIGNATURE", async ({ page }) => {
   await injectWallet(page, "random");
   await booted(page);
+  await mode(page, "external");
   await page.fill("#new-pass", PASSWORD);
   await page.fill("#ext-pass", "my derivation passphrase");
   await page.fill("#ext-pass2", "my derivation passphrase");
@@ -371,6 +376,7 @@ test("Section 8.1: a tampered second signature is refused as BAD_SIGNATURE", asy
 test("Section 8.1: two individually valid but distinct signatures are refused as exactly NON_DETERMINISTIC", async ({ page }) => {
   await injectWallet(page, "fixture", NONDET);
   await booted(page);
+  await mode(page, "external");
   await page.fill("#new-pass", PASSWORD);
   await page.fill("#ext-pass", "my derivation passphrase");
   await page.fill("#ext-pass2", "my derivation passphrase");
@@ -402,6 +408,7 @@ test("Section 8.1: two individually valid but distinct signatures are refused as
 test("Section 8.1: an account without Solana chains is refused before signing", async ({ page }) => {
   await injectWallet(page, "nochain");
   await booted(page);
+  await mode(page, "external");
   await page.fill("#new-pass", PASSWORD);
   await page.fill("#ext-pass", "my derivation passphrase");
   await page.fill("#ext-pass2", "my derivation passphrase");
@@ -413,6 +420,7 @@ test("Section 8.1: an account without Solana chains is refused before signing", 
 test("Section 8.1: an off-chain envelope signer falls back to a local seed", async ({ page }) => {
   await injectWallet(page, "envelope");
   await booted(page);
+  await mode(page, "external");
   await page.fill("#new-pass", PASSWORD);
   await page.fill("#ext-pass", "my derivation passphrase");
   await page.fill("#ext-pass2", "my derivation passphrase");
@@ -424,6 +432,10 @@ test("Section 8.1: an off-chain envelope signer falls back to a local seed", asy
 
 test("swap UX: memo default on, non-ZPH assets disabled, closed-tab warning, swaps blocked with reasons", async ({ page }) => {
   await booted(page);
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await tab(page, "swap");
+  await expect(page.locator("#swap")).toBeVisible();
   await expect(page.locator("#memo-toggle")).toBeChecked();
   expect((await call(page, "memo-default")).include_oracle_memo).toBe(true);
   for (const v of ["ZSD", "ZRS", "ZYS"]) await expect(page.locator(`#swap-asset option[value=${v}]`)).toBeDisabled();
@@ -442,6 +454,7 @@ test("swap UX: memo default on, non-ZPH assets disabled, closed-tab warning, swa
 
 test("an ephemeral (private) context blocks swaps with an explanation", async ({ browser }) => {
   const ctx = await browser.newContext();
+  await guardNetwork(ctx);
   const page = await ctx.newPage();
   await tapWorker(page);
   await booted(page);
@@ -461,7 +474,7 @@ test("fail closed with the default Devnet legs when the gateway has no token (li
   await booted(page);
   await call(page, "create", { password: PASSWORD });
   const r = await call(page, "probe");
-  const gw = r.endpoints.find((e) => e.url.startsWith("https://sol-dev.parnote.org"));
+  const gw = r.endpoints.find((e) => e.operator_id === "parnote-devnet");
   expect(gw.live).toBe(false);
   expect(r.gate.swaps_allowed).toBe(false);
   expect(r.gate.shielded_spends_allowed).toBe(false);
@@ -478,6 +491,9 @@ test("fail closed with the default Devnet legs when the gateway has no token (li
 test("oracle: the live Devnet snapshot verifies in the Worker and non-OK statuses are prominent (live)", async ({ page }) => {
   test.skip(!LIVE, "set PARNOTE_LIVE=1 for checks against the public Devnet endpoints");
   await booted(page);
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await tab(page, "settings");
   await page.click("#oracle-btn");
   await expect(page.locator("#oracle-meta")).toContainText("Sequence");
   const v = await call(page, "oracle");
@@ -487,4 +503,266 @@ test("oracle: the live Devnet snapshot verifies in the Worker and non-OK statuse
     await expect(page.locator("#oracle-alert")).toContainText("Non-OK status");
   }
   expect((await cspViolations(page)).length).toBe(0);
+});
+
+// --------------------------------------- encrypted wallet file (Checkpoint 1)
+
+const KAT = JSON.parse(readFileSync(new URL("../../../sdk/parnote-sdk-wasm/tests/fixtures/wallet_file_v1_kat.json", import.meta.url), "utf8"));
+const WORDS_RE = /(\b[a-z]{3,8}\b ){23}\b[a-z]{3,8}\b/;
+
+/** The stored wallet, byte for byte: the IndexedDB vault record, the device
+ *  key's presence and kind, the endpoint record, and the OPFS file names. */
+async function storageSnapshot(page) {
+  return page.evaluate(async () => {
+    const hex = (b) => (b ? [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("") : null);
+    const db = await new Promise((resolve, reject) => {
+      const rq = indexedDB.open("parnote-wallet");
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => reject(rq.error);
+    });
+    const out = await new Promise((resolve) => {
+      const tx = db.transaction(["vault", "meta"]);
+      const v = tx.objectStore("vault").get("main");
+      const e = tx.objectStore("vault").get("endpoints");
+      const k = tx.objectStore("meta").get("device-key");
+      tx.oncomplete = () =>
+        resolve({
+          vault: v.result ? { iv: hex(v.result.iv), ct: hex(v.result.ct) } : null,
+          endpoints: e.result ? hex(e.result.ct) : null,
+          key: k.result ? { extractable: k.result.extractable, algo: k.result.algorithm.name } : null,
+        });
+    });
+    db.close();
+    const names = [];
+    for await (const n of (await navigator.storage.getDirectory()).keys()) names.push(n);
+    return { ...out, opfs: names.sort() };
+  });
+}
+
+/** Calls import-file with bytes given as base64 (built inside the page). */
+async function importBytes(page, b64, password, confirmOverwrite) {
+  return page.evaluate(
+    ([b, pw, c]) => {
+      const bytes = Uint8Array.from(atob(b), (ch) => ch.charCodeAt(0));
+      return window.__pwCall("import-file", { file: bytes.buffer, password: pw, confirmOverwrite: c }).then(
+        (r) => ({ ok: r }),
+        (e) => ({ err: e.message }),
+      );
+    },
+    [b64, password, confirmOverwrite],
+  );
+}
+
+function withHeader(fileText, edit) {
+  const f = JSON.parse(fileText);
+  const h = edit(Buffer.from(f.header_b64, "base64").toString("utf8"));
+  return JSON.stringify({ header_b64: Buffer.from(h, "utf8").toString("base64"), ciphertext_b64: f.ciphertext_b64 });
+}
+
+test("wallet file: encrypted export (ciphertext only), then import into a fresh browser profile restores the same wallet", async ({ page, browserName }) => {
+  await booted(page);
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  const address = (await page.locator("#w-address").textContent()).trim();
+  await tab(page, "settings");
+  await expect(page.locator("#export-file-btn")).toBeVisible();
+  await expect(page.locator("#backup-file-warn")).toContainText("protected only by this password");
+  // A wrong password downloads nothing.
+  let downloads = 0;
+  page.on("download", () => downloads++);
+  await page.fill("#export-pass", "wrong password!!");
+  await page.click("#export-file-btn");
+  await expect(page.locator("#status-line")).toContainText("REAUTH_FAILED");
+  expect(downloads).toBe(0);
+  await page.fill("#export-pass", PASSWORD);
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#export-file-btn")]);
+  expect(await page.inputValue("#export-pass")).toBe("");
+  expect(dl.suggestedFilename()).toBe(`parnote-wallet-devnet-${address.slice(0, 4)}${address.slice(-4)}.json`);
+  const bytes = readFileSync(await dl.path());
+  expect(bytes.length).toBeLessThan(65536);
+  const file = JSON.parse(bytes.toString("utf8"));
+  expect(Object.keys(file).sort()).toEqual(["ciphertext_b64", "header_b64"]);
+  const header = JSON.parse(Buffer.from(file.header_b64, "base64").toString("utf8"));
+  expect(header).toEqual({
+    address,
+    format: "parnote-wallet-v1",
+    kdf: { n: 65536, name: "scrypt", p: 1, r: 8, salt_b64: header.kdf.salt_b64 },
+    kind: "local",
+    network: "devnet",
+    nonce_b64: header.nonce_b64,
+    version: 1,
+  });
+  expect(Buffer.from(header.kdf.salt_b64, "base64").length).toBe(32);
+  expect(Buffer.from(header.nonce_b64, "base64").length).toBe(12);
+  // Only ciphertext crossed the Worker boundary: no 24-word sequence in any
+  // Worker message, and nothing in web storage.
+  expect(WORDS_RE.test(await page.evaluate(() => window.__pwMessages.join("\n")))).toBe(false);
+  const storage = await page.evaluate(() => ({ local: Object.keys(localStorage), session: Object.keys(sessionStorage) }));
+  expect(storage.session).toEqual([]);
+  expect(storage.local.every((k) => k === "parnote-theme")).toBe(true);
+  const { phrase } = await call(page, "export-phrase", { password: PASSWORD });
+  expect(bytes.toString("utf8")).not.toContain(phrase.split(" ").slice(0, 2).join(" "));
+  const firstVault = (await storageSnapshot(page)).vault;
+
+  // A fresh profile of the same engine: its own WebCrypto device key.
+  const b = await freshProfile(browserName);
+  try {
+    await booted(b.page);
+    expect((await call(b.page, "vault-status")).exists).toBe(false);
+    await mode(b.page, "import");
+    await expect(b.page.locator("#new-pass")).toBeHidden();
+    await b.page.setInputFiles("#import-file", { name: dl.suggestedFilename(), mimeType: "application/json", buffer: bytes });
+    await b.page.fill("#import-pass", "wrong password!!");
+    await b.page.click("#import-btn");
+    await expect(b.page.locator("#status-line")).toHaveText("FILE_DECRYPT: Wrong password or damaged file");
+    expect((await call(b.page, "vault-status")).exists).toBe(false);
+    await b.page.fill("#import-pass", PASSWORD);
+    await b.page.click("#import-btn");
+    await expect(b.page.locator("#wallet-open")).toBeVisible();
+    await expect(b.page.locator("#w-address")).toHaveText(address);
+    await expect(b.page.locator("#status-line")).toContainText("Balance and notes reappear after chain sync");
+    expect(await b.page.inputValue("#import-pass")).toBe("");
+    // The phrase survives (the file carries the inner vault record), and
+    // the file password is now this browser's wallet password.
+    expect((await call(b.page, "export-phrase", { password: PASSWORD })).phrase).toBe(phrase);
+    // Re-wrapped under the new profile's own device key.
+    const second = await storageSnapshot(b.page);
+    expect(second.key).toEqual({ extractable: false, algo: "AES-GCM" });
+    expect(second.vault.ct).not.toBe(firstVault.ct);
+    await call(b.page, "lock");
+    expect((await call(b.page, "unlock", { password: PASSWORD })).solana_address).toBe(address);
+  } finally {
+    await b.close();
+  }
+});
+
+test("wallet file: refused files never touch the stored wallet; replacing it needs the acknowledgement and the verified-address dialog", async ({ page }) => {
+  await booted(page);
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  const address = (await page.locator("#w-address").textContent()).trim();
+  const own = await page.evaluate((pw) => window.__pwCall("export-file", { password: pw }).then((r) => btoa(String.fromCharCode(...r.file))), PASSWORD);
+  const ownText = Buffer.from(own, "base64").toString("utf8");
+  const before = await storageSnapshot(page);
+  expect(before.vault).not.toBe(null);
+  const b64 = (t) => Buffer.from(t, "utf8").toString("base64");
+  const f = JSON.parse(ownText);
+  const ct = Buffer.from(f.ciphertext_b64, "base64");
+  ct[ct.length >> 1] ^= 0x01;
+  const cases = [
+    ["wrong password", own, "correct horse battery stapler", /^FILE_DECRYPT: FILE_DECRYPT: Wrong password or damaged file$/],
+    ["ciphertext bit flip", b64(JSON.stringify({ header_b64: f.header_b64, ciphertext_b64: ct.toString("base64") })), PASSWORD, /^FILE_DECRYPT: FILE_DECRYPT: Wrong password or damaged file$/],
+    ["header address substituted", b64(withHeader(ownText, (h) => h.replace(address, KAT.address))), PASSWORD, /^FILE_DECRYPT: FILE_DECRYPT: Wrong password or damaged file$/],
+    ["kdf n = 2^30", b64(withHeader(ownText, (h) => h.replace('"n":65536', '"n":1073741824'))), PASSWORD, /^FILE_KDF: FILE_KDF: /],
+    ["kdf r = 16", b64(withHeader(ownText, (h) => h.replace('"r":8', '"r":16'))), PASSWORD, /^FILE_KDF: FILE_KDF: /],
+    ["version 2", b64(withHeader(ownText, (h) => h.replace('"version":1', '"version":2'))), PASSWORD, /^FILE_UNSUPPORTED: FILE_UNSUPPORTED: /],
+    ["external kind", b64(withHeader(ownText, (h) => h.replace('"kind":"local"', '"kind":"external"'))), PASSWORD, /^FILE_UNSUPPORTED: FILE_UNSUPPORTED: /],
+    ["unknown header field", b64(withHeader(ownText, (h) => h.replace("{", '{"x":1,'))), PASSWORD, /^FILE_FORMAT: FILE_FORMAT: /],
+    ["not JSON", b64("parnote"), PASSWORD, /^FILE_FORMAT: FILE_FORMAT: /],
+    ["larger than 64 KiB", b64(ownText.replace("{", `{"pad":"${"x".repeat(66000)}",`)), PASSWORD, /^FILE_TOO_LARGE: FILE_TOO_LARGE: /],
+  ];
+  for (const [what, bytes, pw, re] of cases) {
+    // Confirmed overwrite on purpose: a refused file writes nothing even then.
+    const r = await importBytes(page, bytes, pw, true);
+    expect(r.err, what).toMatch(re);
+    expect(await storageSnapshot(page), what).toEqual(before);
+  }
+  expect((await call(page, "status")).wallet.solana_address).toBe(address);
+  // A valid file of another wallet, unconfirmed: verified address, no write.
+  const kat = b64(KAT.file);
+  const pending = await importBytes(page, kat, KAT.password, false);
+  expect(pending.ok).toEqual({ needs_confirmation: true, address: KAT.address });
+  expect(await storageSnapshot(page)).toEqual(before);
+  // UI: an oversized file is refused before it is read.
+  await page.click("#lock-btn");
+  await expect(page.locator("#wallet-locked")).toBeVisible();
+  await page.click("#replace-toggle");
+  await mode(page, "import");
+  await page.setInputFiles("#import-file", { name: "big.json", mimeType: "application/json", buffer: Buffer.alloc(70_000, 0x20) });
+  await page.fill("#import-pass", PASSWORD);
+  await page.click("#replace-ack");
+  await page.click("#import-btn");
+  await expect(page.locator("#status-line")).toContainText("FILE_TOO_LARGE");
+  // Without the acknowledgement nothing is even sent to the Worker.
+  await page.click("#replace-ack");
+  await page.setInputFiles("#import-file", { name: "kat.json", mimeType: "application/json", buffer: Buffer.from(KAT.file, "utf8") });
+  await page.click("#import-btn");
+  await expect(page.locator("#status-line")).toContainText("VAULT_EXISTS");
+  // With it: the dialog names the verified address; Cancel keeps the vault.
+  await page.check("#replace-ack");
+  await page.click("#import-btn");
+  await expect(page.locator("#confirm-dialog")).toBeVisible();
+  await expect(page.locator("#confirm-address")).toHaveText(KAT.address);
+  await page.click("#confirm-no");
+  await expect(page.locator("#status-line")).toHaveText("Import cancelled: the stored wallet was not changed.");
+  expect(await storageSnapshot(page)).toEqual(before);
+  // Confirm: replaced by the file's wallet.
+  await page.click("#import-btn");
+  await expect(page.locator("#confirm-address")).toHaveText(KAT.address);
+  await page.click("#confirm-yes");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  await expect(page.locator("#w-address")).toHaveText(KAT.address);
+  expect((await call(page, "export-phrase", { password: KAT.password })).phrase).toBe(KAT.phrase);
+});
+
+test("wallet file: a wallet derived from a Solana wallet offers no phrase and no wallet file", async ({ page }) => {
+  await injectWallet(page, "ok");
+  await booted(page);
+  await mode(page, "external");
+  await page.fill("#new-pass", PASSWORD);
+  await page.fill("#ext-pass", "my derivation passphrase");
+  await page.fill("#ext-pass2", "my derivation passphrase");
+  await page.click("#ext-btn");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  await tab(page, "settings");
+  await expect(page.locator("#export-file-btn")).toBeHidden();
+  await expect(page.locator("#export-phrase-btn")).toBeHidden();
+  await expect(page.locator("#backup-external")).toBeVisible();
+  await expect(page.locator("#export-zph-btn")).toBeVisible();
+  expect(await callErr(page, "export-file", { password: PASSWORD })).toMatch(/^NO_FILE_EXPORT: /);
+  expect(await callErr(page, "export-phrase", { password: PASSWORD })).toContain("NO_PHRASE");
+  expect((await page.evaluate(() => window.__mockWallet)).signMessageCalls).toBe(2);
+});
+
+// ------------------------------------------------ consumer UX (Checkpoint 2)
+
+test("app shell: compact tabs, quorum pill opens Settings, Faucet tab sends no request until a click", async ({ page, context }) => {
+  const requests = [];
+  context.on("request", (r) => requests.push(r.url()));
+  await booted(page);
+  await expect(page.locator("#pill-quorum")).toBeVisible();
+  await expect(page.locator("#lock-btn")).toBeHidden();
+  await page.fill("#new-pass", PASSWORD);
+  await page.click("#create-btn");
+  await expect(page.locator("#wallet-open")).toBeVisible();
+  await expect(page.locator("#lock-btn")).toBeVisible();
+  const address = (await page.locator("#w-address").textContent()).trim();
+  // The balance card and the four tabs; nothing copied on open.
+  await expect(page.locator("#b-shielded")).toBeVisible();
+  for (const t of ["wallet", "swap", "faucet", "settings"]) await expect(page.locator(`#tab-${t}`)).toBeVisible();
+  await page.click("#receive-btn");
+  await expect(page.locator("#receive-panel")).toBeVisible();
+  await expect(page.locator("#receive-panel button")).toHaveCount(3);
+  for (const id of ["copy-public", "copy-shielded"]) await expect(page.locator(`#${id}`)).toHaveText("Copy");
+  // Copy buttons exist for the two addresses only (never a phrase, key or file).
+  await expect(page.locator("button", { hasText: /^Copy$/ })).toHaveCount(2);
+  // Below the quorum the pill is red; it opens Settings, Network.
+  await expect(page.locator("#pill-quorum")).toHaveClass(/pill-bad/);
+  await page.click("#pill-quorum");
+  await expect(page.locator("#network")).toBeVisible();
+  await expect(page.locator("#tab-settings")).toHaveAttribute("aria-selected", "true");
+  // Opening the Faucet tab and filling the address send nothing.
+  await page.waitForTimeout(1500);
+  const blockedBefore = context.blockedHosts.length;
+  const n = requests.length;
+  await tab(page, "faucet");
+  await page.click("#faucet-use-mine");
+  await expect(page.locator("#faucet-addr")).toHaveValue(address);
+  await page.waitForTimeout(1500);
+  expect(requests.slice(n)).toEqual([]);
+  expect(context.blockedHosts.length).toBe(blockedBefore);
+  expect(await page.evaluate(() => document.querySelectorAll("[style]").length)).toBe(0);
+  expect(await cspViolations(page)).toEqual([]);
 });
