@@ -40,7 +40,7 @@ use parnote_ffi_common::{
 };
 use parnote_maker::{
     background::{feed_refresh_interval, spawn_periodic},
-    config::MakerConfig,
+    config::{DEFAULT_MAKER_BOB_LOCK_MARGIN_S, MakerConfig},
     engine::{MakerDaemon, SwapConfirmRequest, SwapPoksWire, cosign_auth_preimage},
     error::{MakerError, OperatorAlert},
     http_api::{ApiClockAndTip, MakerAdminServer, MakerHttpServer},
@@ -765,6 +765,14 @@ fn serial_test() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn setup_env(deployer_fee_bps: u16, maker_memo_opt_in: bool) -> TestEnv {
+    setup_env_with(deployer_fee_bps, maker_memo_opt_in, |_| {})
+}
+
+fn setup_env_with(
+    deployer_fee_bps: u16,
+    maker_memo_opt_in: bool,
+    tweak: impl FnOnce(&mut MakerConfig),
+) -> TestEnv {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(SimClock::new(START_TS, 1_000));
     let pool_id = Pubkey([0x11; 32]);
@@ -888,6 +896,7 @@ fn setup_env(deployer_fee_bps: u16, maker_memo_opt_in: bool) -> TestEnv {
     );
     cfg.include_oracle_memo = maker_memo_opt_in;
     cfg.pow_bits = 4; // fast deterministic PoW in tests
+    tweak(&mut cfg);
 
     let daemon = Arc::new(
         MakerDaemon::new(
@@ -4621,5 +4630,340 @@ fn g3_f17_blocked_swap_step_never_starves_feed_or_indicative_quote() {
     let _ = stepper.join().unwrap();
     stop.store(true, Ordering::SeqCst);
     refresher.join().unwrap();
+    server.stop();
+}
+
+/// A target view that fails like the live ephemeral `zephyr-wallet-rpc` with a
+/// full `--wallet-dir` tmpfs (`G3-F19`) while `fail` is set.
+struct FullDirTargetWallet {
+    inner: Arc<SimTargetWallet>,
+    fail: AtomicBool,
+    failed_checks: AtomicUsize,
+}
+
+impl HostWalletCallback for FullDirTargetWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        self.inner.get_chain_tip()
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        self.inner.is_chain_paused()
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        self.inner.get_receive_address()
+    }
+    fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
+        self.inner.estimate_fee(amount)
+    }
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        self.inner.send_to_split_address(split, amount)
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        if self.fail.load(Ordering::SeqCst) {
+            self.failed_checks.fetch_add(1, Ordering::SeqCst);
+            return Err(CommonError::Wallet {
+                message: format!(
+                    "generate_from_keys: {{\"code\":-1,\"message\":\"Failed to generate wallet: std::exception\"}} viewkey {}",
+                    "ab".repeat(32)
+                ),
+            });
+        }
+        self.inner.check_lock_output(req)
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.inner.sweep_split_output(req)
+    }
+}
+
+impl HostWalletTwoPhaseCallback for FullDirTargetWallet {
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        self.inner.build_split_lock(split, amount)
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        self.inner.relay_lock(built)
+    }
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        self.inner.own_outgoing_to_split(split)
+    }
+    fn sweep_confirmed(
+        &self,
+        tx_hashes: Vec<String>,
+        min_conf: u32,
+    ) -> CommonResult<Option<String>> {
+        self.inner.sweep_confirmed(tx_hashes, min_conf)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        tx_hash: String,
+        amount: u64,
+    ) -> CommonResult<Vec<u64>> {
+        self.inner
+            .incoming_amounts_for_split(split, tx_hash, amount)
+    }
+}
+
+struct G3F19Run {
+    t0_offset: i64,
+    locked: bool,
+    done: (bool, bool),
+    escrow_kinds: Vec<EscrowIxKind>,
+    step_log: Vec<String>,
+    failed_checks: usize,
+}
+
+/// A SOL to ZPH swap whose maker target view fails for the first
+/// `fail_secs` simulated seconds after the taker opens (the live Drill 6.2
+/// condition), then recovers.
+fn g3_f19_run(lock_margin_s: i64, fail_secs: i64) -> G3F19Run {
+    let env = setup_env_with(50, true, |c| c.maker_bob_lock_margin_s = lock_margin_s);
+    let negotiated_at = env.clock.now_utc();
+    let (swap_id, taker_sess, terms) = open_sol_to_zph_taker_session(&env);
+    let maker_wallet = Arc::new(FullDirTargetWallet {
+        inner: Arc::clone(&env.wallet),
+        fail: AtomicBool::new(true),
+        failed_checks: AtomicUsize::new(0),
+    });
+    let mut step_log = Vec::new();
+    let mut done = (false, false);
+    let mut fail_started: Option<i64> = None;
+    for round in 0..240u64 {
+        let s_taker = taker_sess
+            .step(env.wallet.clone(), Some(env.wallet.clone()))
+            .unwrap_or_else(|e| panic!("taker step {round}: {e}"));
+        if matches!(
+            (&s_taker.action, &s_taker.tx_signature_b58),
+            (CommonSwapAction::Escrow { .. }, Some(_))
+        ) && fail_started.is_none()
+        {
+            fail_started = Some(env.clock.now_utc());
+        }
+        if let Some(t) = fail_started
+            && env.clock.now_utc() - t >= fail_secs
+        {
+            maker_wallet.fail.store(false, Ordering::SeqCst);
+        }
+        let s_maker = env
+            .daemon
+            .step_active_swap(
+                &swap_id,
+                maker_wallet.clone(),
+                Some(maker_wallet.clone()),
+                env.clock.now_utc(),
+            )
+            .unwrap_or_else(|e| panic!("maker step {round}: {e}"));
+        step_log.extend(env.daemon.drain_step_log());
+        let split_keys: Vec<String> = env.wallet.locked.lock().unwrap().keys().cloned().collect();
+        for sk in split_keys {
+            env.wallet.set_confs(&sk, 30);
+        }
+        // Zephyr Devnet mines about one block per 30 s (measured live).
+        env.clock.set_tip(1_000 + (round + 1) / 3);
+        env.clock.advance(10);
+        done = (
+            matches!(s_taker.action, CommonSwapAction::Done { .. }),
+            matches!(s_maker.action, CommonSwapAction::Done { .. }),
+        );
+        if done.0 && done.1 {
+            break;
+        }
+    }
+    let recorded = env.rpc.state.lock().unwrap().recorded_txs.clone();
+    let escrow_kinds: Vec<EscrowIxKind> = recorded
+        .iter()
+        .filter_map(|w| {
+            let dec = decode_transaction(w).ok()?;
+            dec.instructions.iter().find_map(|ix| {
+                (dec.static_keys[ix.program_id_index as usize] == env.esc_id && !ix.data.is_empty())
+                    .then(|| EscrowIxKind::from_disc(ix.data[0]))
+                    .flatten()
+            })
+        })
+        .collect();
+    G3F19Run {
+        t0_offset: terms.t0 - negotiated_at,
+        locked: !env.wallet.locked.lock().unwrap().is_empty(),
+        done,
+        escrow_kinds,
+        step_log,
+        failed_checks: maker_wallet.failed_checks.load(Ordering::SeqCst),
+    }
+}
+
+/// G3-F19: with a target view that fails for 300 s after the open (longer
+/// than the old 165 s lock window), the maker logs a structured `wait` line
+/// naming the failing `check_lock_output` (without key material), and, with
+/// the default 600 s `maker_bob_lock_margin_s`, still locks ZPH once the view
+/// recovers; the swap completes on the claim path. The negative control
+/// (margin 0, the pre-fix `t0`) never locks and logs the closed lock window.
+#[test]
+fn g3_f19_failing_target_view_is_logged_and_lock_margin_keeps_maker_locking() {
+    let _serial = serial_test();
+    let fixed = g3_f19_run(DEFAULT_MAKER_BOB_LOCK_MARGIN_S, 300);
+    assert_eq!(
+        fixed.t0_offset,
+        3_600 + 45 + 120 + 600,
+        "t0 carries the lock margin"
+    );
+    assert!(fixed.failed_checks >= 3, "the failing view was exercised");
+    let wait_line = fixed
+        .step_log
+        .iter()
+        .find(|l| l.contains("decision=wait") && l.contains("wallet=error"))
+        .unwrap_or_else(|| panic!("no wait line with a wallet error: {:#?}", fixed.step_log));
+    assert!(wait_line.starts_with("swap_step swap="), "{wait_line}");
+    assert!(wait_line.contains(" role=bob "), "{wait_line}");
+    assert!(
+        wait_line.contains("wallet_errors=\"check_lock_output: ")
+            && wait_line.contains("generate_from_keys"),
+        "{wait_line}"
+    );
+    assert!(
+        fixed.step_log.iter().all(|l| !l.contains(&"ab".repeat(32))),
+        "no key material in the step log"
+    );
+    assert!(
+        fixed.step_log.iter().any(|l| l.contains("decision=lock")),
+        "lock decision logged: {:#?}",
+        fixed.step_log
+    );
+    assert!(
+        fixed.locked,
+        "the maker locked ZPH after the view recovered"
+    );
+    assert!(fixed.done.0 && fixed.done.1, "both parties reach Done");
+    for k in [
+        EscrowIxKind::OpenSwapPublic,
+        EscrowIxKind::SetReady,
+        EscrowIxKind::Claim,
+    ] {
+        assert!(
+            fixed.escrow_kinds.contains(&k),
+            "{k:?} in {:?}",
+            fixed.escrow_kinds
+        );
+    }
+    // De-duplication: far fewer lines than maker steps.
+    assert!(fixed.step_log.len() < 60, "{} lines", fixed.step_log.len());
+
+    let control = g3_f19_run(0, 300);
+    assert_eq!(control.t0_offset, 3_600 + 45 + 120, "pre-fix t0");
+    assert!(
+        !control.locked,
+        "control: the 165 s window closed before the view recovered"
+    );
+    assert!(
+        control
+            .step_log
+            .iter()
+            .any(|l| l.contains("reason=\"lock window closed; waiting for refund or t2\"")),
+        "control logs the closed lock window: {:#?}",
+        control.step_log
+    );
+    assert!(!control.escrow_kinds.contains(&EscrowIxKind::Claim));
+}
+
+/// W-3: the public API answers CORS preflights and grants the Devnet wallet
+/// origin (`dev` default) on `OPTIONS` and `GET /quote/indicative`; other
+/// origins get no grant; the admin surface never answers preflights.
+#[test]
+fn w3_cors_preflight_and_indicative_quote_headers() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let base = server.base_url();
+    let call = |method: &str, path: &str, origin: Option<&str>| {
+        let mut r = ureq::request(method, &format!("{base}{path}"));
+        if let Some(o) = origin {
+            r = r
+                .set("Origin", o)
+                .set("Access-Control-Request-Method", "POST")
+                .set("Access-Control-Request-Headers", "content-type");
+        }
+        match r.call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(_, resp)) => resp,
+            Err(e) => panic!("{method} {path}: {e}"),
+        }
+    };
+    let wallet = "https://wallet-dev.parnote.org";
+    let q = "/quote/indicative?asset=zephyr:ZPH";
+
+    let pre = call("OPTIONS", q, Some(wallet));
+    assert_eq!(pre.status(), 204);
+    assert_eq!(pre.header("Access-Control-Allow-Origin"), Some(wallet));
+    assert_eq!(
+        pre.header("Access-Control-Allow-Methods"),
+        Some("GET, POST, OPTIONS")
+    );
+    assert_eq!(
+        pre.header("Access-Control-Allow-Headers"),
+        Some("Content-Type")
+    );
+    assert_eq!(pre.header("Access-Control-Max-Age"), Some("86400"));
+    assert_eq!(pre.header("Vary"), Some("Origin"));
+    assert_eq!(pre.header("Access-Control-Allow-Credentials"), None);
+    assert_eq!(pre.header("Content-Length"), Some("0"));
+
+    let get = call("GET", q, Some(wallet));
+    assert_eq!(get.status(), 200);
+    assert_eq!(get.header("Access-Control-Allow-Origin"), Some(wallet));
+    assert_eq!(get.header("Vary"), Some("Origin"));
+    assert_eq!(get.header("Access-Control-Max-Age"), None);
+    let body: Value = get.into_json().unwrap();
+    assert!(body.get("bid_e8").is_some() || body.get("mid_e8").is_some() || body.is_object());
+
+    for path in [
+        "/announcement",
+        "/quote",
+        "/swap/init",
+        "/swap/confirm",
+        "/swap/cosign",
+        "/swap/sponsor",
+    ] {
+        let pre = call("OPTIONS", path, Some(wallet));
+        assert_eq!(pre.status(), 204, "{path}");
+        assert_eq!(
+            pre.header("Access-Control-Allow-Origin"),
+            Some(wallet),
+            "{path}"
+        );
+    }
+    // A JSON error still carries the grant, so the browser can read it.
+    let err = call("POST", "/swap/confirm", Some(wallet));
+    assert_eq!(err.status(), 400);
+    assert_eq!(err.header("Access-Control-Allow-Origin"), Some(wallet));
+
+    for bad in [
+        "https://evil.example",
+        "http://wallet-dev.parnote.org",
+        "https://wallet-dev.parnote.org.evil.example",
+        "null",
+    ] {
+        let pre = call("OPTIONS", q, Some(bad));
+        assert_eq!(pre.status(), 204, "{bad}");
+        assert_eq!(pre.header("Access-Control-Allow-Origin"), None, "{bad}");
+        assert_eq!(pre.header("Access-Control-Allow-Methods"), None, "{bad}");
+        assert_eq!(pre.header("Vary"), Some("Origin"), "{bad}");
+        let get = call("GET", q, Some(bad));
+        assert_eq!(get.status(), 200, "{bad}");
+        assert_eq!(get.header("Access-Control-Allow-Origin"), None, "{bad}");
+    }
+    let plain = call("GET", q, None);
+    assert_eq!(plain.header("Access-Control-Allow-Origin"), None);
+    for path in ["/admin/status", "/admin/kill-switch", "/nope"] {
+        let pre = call("OPTIONS", path, Some(wallet));
+        assert_eq!(pre.status(), 404, "{path}");
+        assert_eq!(pre.header("Access-Control-Allow-Origin"), None, "{path}");
+    }
     server.stop();
 }

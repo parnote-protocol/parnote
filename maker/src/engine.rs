@@ -71,7 +71,11 @@ use crate::{
         SponsorController, SponsorRequest, SponsorSubmission, UnavailableSponsorSubmitter,
         cosign_and_build_atomic_bundle,
     },
+    step_log::{StepDiag, StepRecord, push_wallet_error},
 };
+
+/// Maximum buffered step decision lines between two `drain_step_log` calls.
+const MAX_STEP_LOG_LINES: usize = 256;
 
 const COSIGN_AUTH_DOMAIN: &[u8] = b"parnote-cosign-auth-v1";
 const MAX_COMPLETED_TOMBSTONES: usize = 4_096;
@@ -301,14 +305,20 @@ struct ActiveSwapEntry {
     halted_for_rollback: AtomicBool,
     recovered_mode: AtomicBool,
     needs_manual_confirmation: AtomicBool,
+    /// Step decision log de-duplication (`G3-F19`).
+    diag: Mutex<StepDiag>,
 }
 
 /// Transparent callback wrapper capturing the swap's `split.address` for clean
 /// `WalletRpcPool::unpin_split` when the swap leaves `active`.
+/// It also records every failing wallet call of the step for the step
+/// decision log (`G3-F19`: a failing `check_lock_output` leaves the engine
+/// without a target view, so Bob waits instead of locking).
 struct SplitCaptureWallet {
     inner: Arc<dyn HostWalletCallback>,
     two_phase: Option<Arc<dyn HostWalletTwoPhaseCallback>>,
     captured: Arc<Mutex<Option<String>>>,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl SplitCaptureWallet {
@@ -319,20 +329,32 @@ impl SplitCaptureWallet {
             *g = Some(addr.to_string());
         }
     }
+
+    fn note<T>(
+        &self,
+        method: &str,
+        r: parnote_ffi_common::error::CommonResult<T>,
+    ) -> parnote_ffi_common::error::CommonResult<T> {
+        if let Err(ref e) = r {
+            let mut g = self.errors.lock().unwrap_or_else(|p| p.into_inner());
+            push_wallet_error(&mut g, method, &e.to_string());
+        }
+        r
+    }
 }
 
 impl HostWalletCallback for SplitCaptureWallet {
     fn get_chain_tip(&self) -> parnote_ffi_common::error::CommonResult<u64> {
-        self.inner.get_chain_tip()
+        self.note("get_chain_tip", self.inner.get_chain_tip())
     }
     fn is_chain_paused(&self) -> parnote_ffi_common::error::CommonResult<bool> {
-        self.inner.is_chain_paused()
+        self.note("is_chain_paused", self.inner.is_chain_paused())
     }
     fn get_receive_address(&self) -> parnote_ffi_common::error::CommonResult<String> {
         self.inner.get_receive_address()
     }
     fn estimate_fee(&self, amount: u64) -> parnote_ffi_common::error::CommonResult<u64> {
-        self.inner.estimate_fee(amount)
+        self.note("estimate_fee", self.inner.estimate_fee(amount))
     }
     fn send_to_split_address(
         &self,
@@ -340,14 +362,17 @@ impl HostWalletCallback for SplitCaptureWallet {
         amount: u64,
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonLockReceipt> {
         self.record(&split.address);
-        self.inner.send_to_split_address(split, amount)
+        self.note(
+            "send_to_split_address",
+            self.inner.send_to_split_address(split, amount),
+        )
     }
     fn check_lock_output(
         &self,
         req: parnote_ffi_common::types::CommonLockCheckRequest,
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonLockVerdict> {
         self.record(&req.split.address);
-        self.inner.check_lock_output(req)
+        self.note("check_lock_output", self.inner.check_lock_output(req))
     }
     fn sweep_split_output(
         &self,
@@ -355,7 +380,7 @@ impl HostWalletCallback for SplitCaptureWallet {
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonSweepReceipt>
     {
         self.record(&req.split.address);
-        self.inner.sweep_split_output(req)
+        self.note("sweep_split_output", self.inner.sweep_split_output(req))
     }
 }
 
@@ -370,7 +395,7 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        tp.build_split_lock(split, amount)
+        self.note("build_split_lock", tp.build_split_lock(split, amount))
     }
     fn relay_lock(
         &self,
@@ -379,7 +404,7 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        tp.relay_lock(built)
+        self.note("relay_lock", tp.relay_lock(built))
     }
     fn own_outgoing_to_split(
         &self,
@@ -389,7 +414,7 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        tp.own_outgoing_to_split(split)
+        self.note("own_outgoing_to_split", tp.own_outgoing_to_split(split))
     }
     fn sweep_confirmed(
         &self,
@@ -399,7 +424,7 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        tp.sweep_confirmed(tx_hashes, min_conf)
+        self.note("sweep_confirmed", tp.sweep_confirmed(tx_hashes, min_conf))
     }
     fn incoming_amounts_for_split(
         &self,
@@ -411,7 +436,10 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        tp.incoming_amounts_for_split(split, view_key_hex, restore_height)
+        self.note(
+            "incoming_amounts_for_split",
+            tp.incoming_amounts_for_split(split, view_key_hex, restore_height),
+        )
     }
 }
 
@@ -505,6 +533,8 @@ pub struct MakerState {
     pending_recovery: BTreeMap<String, PendingRecoveryEntry>,
     completed_tombstones: BTreeMap<String, CommonSwapOutcome>,
     recent_sub_60_claims: BTreeMap<String, Sub60ClaimExposure>,
+    /// Step decision lines waiting for `drain_step_log` (`G3-F19`).
+    step_log: Vec<String>,
     _data_lease: SingleWriterLease,
     _head_lease: SingleWriterLease,
 }
@@ -625,6 +655,7 @@ impl MakerDaemon {
             pending_recovery: BTreeMap::new(),
             completed_tombstones: BTreeMap::new(),
             recent_sub_60_claims: BTreeMap::new(),
+            step_log: Vec::new(),
             _data_lease: data_lease,
             _head_lease: head_lease,
         };
@@ -748,6 +779,7 @@ impl MakerDaemon {
                     halted_for_rollback: AtomicBool::new(false),
                     recovered_mode: AtomicBool::new(false),
                     needs_manual_confirmation: AtomicBool::new(false),
+                    diag: Mutex::new(StepDiag::default()),
                 }),
                 false,
             )),
@@ -805,6 +837,7 @@ impl MakerDaemon {
                                 halted_for_rollback: AtomicBool::new(false),
                                 recovered_mode: AtomicBool::new(true),
                                 needs_manual_confirmation: AtomicBool::new(false),
+                                diag: Mutex::new(StepDiag::default()),
                             }),
                             true,
                         ));
@@ -912,6 +945,18 @@ impl MakerDaemon {
 
     pub fn trust_cloudflare_headers(&self) -> bool {
         self.lock_state().cfg.trust_cloudflare_headers
+    }
+
+    /// `W-3`: whether a browser `Origin` is on the exact CORS allowlist.
+    pub fn cors_origin_allowed(&self, origin: &str) -> bool {
+        let origin = origin.trim();
+        !origin.is_empty()
+            && self
+                .lock_state()
+                .cfg
+                .effective_cors_origins()
+                .iter()
+                .any(|o| o == origin)
     }
 
     pub fn engage_kill_switch(&self, reason: &str) {
@@ -1025,6 +1070,13 @@ impl MakerDaemon {
 
     pub fn drain_alerts(&self) -> Vec<OperatorAlert> {
         self.lock_state().risk.drain_alerts()
+    }
+
+    /// Drains the structured step decision lines (`G3-F19`): one line per
+    /// swap whenever its decision or failing wallet calls change, and once a
+    /// minute while they stay the same. Lines carry no secrets.
+    pub fn drain_step_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock_state().step_log)
     }
 
     pub fn pending_count(&self) -> usize {
@@ -1495,11 +1547,19 @@ impl MakerDaemon {
             .checked_device_utc()
             .map(|c| c.max(now_utc))
             .unwrap_or(now_utc);
-        // M2-P2-07: t0 = clocks.now_hi + floor + negotiation_ttl_s + 120
+        // M2-P2-07: t0 = clocks.now_hi + floor + negotiation_ttl_s + 120, plus
+        // `maker_bob_lock_margin_s` when the maker is Bob (`G3-F19`): Bob may
+        // lock only while `t0 >= now_hi + floor`, so without the margin the
+        // lock window closes `negotiation_ttl_s + 120` s after negotiation.
+        let lock_margin = match maker_role {
+            CommonRole::Bob => g.cfg.maker_bob_lock_margin_s,
+            CommonRole::Alice => 0,
+        };
         let t0 = clock_hi
             .saturating_add(floor)
             .saturating_add(g.cfg.negotiation_ttl_s)
-            .saturating_add(120);
+            .saturating_add(120)
+            .saturating_add(lock_margin);
         let ready_span =
             (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S) + 60;
         let t_ready_deadline = t0.saturating_add(ready_span);
@@ -1833,6 +1893,7 @@ impl MakerDaemon {
                 halted_for_rollback: AtomicBool::new(false),
                 recovered_mode: AtomicBool::new(false),
                 needs_manual_confirmation: AtomicBool::new(false),
+                diag: Mutex::new(StepDiag::default()),
             }),
         );
         Ok(())
@@ -1963,18 +2024,22 @@ impl MakerDaemon {
         }
 
         // 2. Run blocking RPC + wallet step strictly under the PER-SWAP mutex!
+        let step_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let step_started = std::time::Instant::now();
         let step_res = {
             let has_tp = two_phase.is_some();
             let wrapped = Arc::new(SplitCaptureWallet {
                 inner: wallet,
                 two_phase,
                 captured: Arc::clone(&entry.split_address),
+                errors: Arc::clone(&step_errors),
             });
             let tp_arg: Option<Arc<dyn HostWalletTwoPhaseCallback>> =
                 if has_tp { Some(wrapped.clone()) } else { None };
             let sess = entry.session.lock().unwrap_or_else(|p| p.into_inner());
             sess.step(wrapped, tp_arg)
         };
+        let step_ms = step_started.elapsed().as_millis();
 
         // 3. Process result & typed errors under global mutex briefly.
         let res = match step_res {
@@ -2031,6 +2096,25 @@ impl MakerDaemon {
         };
 
         let mut g = self.lock_state();
+        // G3-F19: structured decision log (why the maker waits, locks, signs or is done).
+        {
+            let errs = step_errors
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let mut diag = entry.diag.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(line) = diag.observe(&StepRecord {
+                swap_id_hex,
+                role: entry.sidecar.role.as_str(),
+                action: &res.action,
+                wallet_errors: &errs,
+                step_ms,
+                now_utc,
+            }) && g.step_log.len() < MAX_STEP_LOG_LINES
+            {
+                g.step_log.push(line);
+            }
+        }
         if let CommonSwapAction::NeedsUser { ref reason } = res.action {
             entry
                 .needs_manual_confirmation

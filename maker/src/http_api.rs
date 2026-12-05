@@ -11,6 +11,17 @@
 //! - `POST /swap/confirm`
 //! - `POST /swap/cosign` (session token + strict counterparty auth signature)
 //! - `POST /swap/sponsor` (PoW + session token, wire-decoded Groth16 + atomic)
+//! - `OPTIONS` on each of these paths: CORS preflight (`W-3`)
+//!
+//! CORS (`W-3`): an exact origin allowlist (`MakerConfig::effective_cors_origins`,
+//! `https://wallet-dev.parnote.org` by default in `dev`). Preflights answer
+//! `204` with `Access-Control-Allow-Origin` (the request origin),
+//! `Access-Control-Allow-Methods: GET, POST, OPTIONS`,
+//! `Access-Control-Allow-Headers: Content-Type` and
+//! `Access-Control-Max-Age: 86400`; other responses carry
+//! `Access-Control-Allow-Origin`. Every public response carries
+//! `Vary: Origin`; a disallowed origin gets no CORS grant, and credentials are
+//! never allowed.
 //!
 //! Operator Admin UDS (`MakerAdminServer`, mode `0600`, NEVER exposed on public HTTP):
 //! - `POST /admin/kill-switch`
@@ -55,6 +66,63 @@ const HTTP_WORKER_THREADS: usize = 32;
 const HTTP_QUEUE_CAPACITY: usize = 64;
 
 static CORRELATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Public paths that answer CORS preflights (`W-3`).
+const PUBLIC_PATHS: [&str; 7] = [
+    "/announcement",
+    "/quote",
+    "/quote/indicative",
+    "/swap/init",
+    "/swap/confirm",
+    "/swap/cosign",
+    "/swap/sponsor",
+];
+const CORS_PREFLIGHT_HEADERS: &str = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\n";
+
+/// Extra response header lines for one public request (`W-3`): `Vary: Origin`
+/// always, plus the CORS grant for an allowlisted origin (and the preflight
+/// headers on `OPTIONS`).
+fn cors_header_lines(allowed_origin: Option<&str>, preflight: bool) -> String {
+    let mut h = String::from("Vary: Origin\r\n");
+    if let Some(o) = allowed_origin {
+        h.push_str("Access-Control-Allow-Origin: ");
+        h.push_str(o);
+        h.push_str("\r\n");
+        if preflight {
+            h.push_str(CORS_PREFLIGHT_HEADERS);
+        }
+    }
+    h
+}
+
+/// A public response writer that adds the request's CORS header lines.
+struct PublicOut<'a> {
+    stream: &'a mut TcpStream,
+    cors: String,
+}
+
+impl PublicOut<'_> {
+    fn respond(
+        &mut self,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+        retry_after: Option<u64>,
+    ) -> std::io::Result<()> {
+        write_response_with(
+            self.stream,
+            status,
+            content_type,
+            body,
+            retry_after,
+            &self.cors,
+        )
+    }
+
+    fn error(&mut self, err: &MakerError) -> std::io::Result<()> {
+        write_error_with(self.stream, err, &self.cors)
+    }
+}
 
 fn next_correlation_id() -> String {
     let n = CORRELATION_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -480,8 +548,21 @@ fn write_response<W: Write>(
     body: &[u8],
     retry_after: Option<u64>,
 ) -> std::io::Result<()> {
+    write_response_with(stream, status, content_type, body, retry_after, "")
+}
+
+/// [`write_response`] with extra pre-formatted header lines (each ending in `\r\n`).
+fn write_response_with<W: Write>(
+    stream: &mut W,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    retry_after: Option<u64>,
+    extra_headers: &str,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -501,6 +582,7 @@ fn write_response<W: Write>(
     if let Some(ra) = retry_after {
         head.push_str(&format!("Retry-After: {ra}\r\n"));
     }
+    head.push_str(extra_headers);
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
@@ -510,6 +592,15 @@ fn write_response<W: Write>(
 /// Redacts internal error details from HTTP JSON responses (`M2-P2-08`) and
 /// emits a correlation ID while logging internal diagnostics to `stderr`.
 fn write_error<W: Write>(stream: &mut W, err: &MakerError) -> std::io::Result<()> {
+    write_error_with(stream, err, "")
+}
+
+/// [`write_error`] with extra pre-formatted header lines.
+fn write_error_with<W: Write>(
+    stream: &mut W,
+    err: &MakerError,
+    extra_headers: &str,
+) -> std::io::Result<()> {
     let (status, code, retry) = err.http_status_and_code();
     let cid = next_correlation_id();
     if status >= 500 {
@@ -523,7 +614,14 @@ fn write_error<W: Write>(stream: &mut W, err: &MakerError) -> std::io::Result<()
         }
     }))
     .unwrap_or_default();
-    write_response(stream, status, "application/json", &body, retry)
+    write_response_with(
+        stream,
+        status,
+        "application/json",
+        &body,
+        retry,
+        extra_headers,
+    )
 }
 
 fn handle_public_connection(
@@ -584,6 +682,34 @@ fn handle_public_connection(
         None
     };
 
+    // W-3: CORS for an allowlisted browser origin (exact match only).
+    let allowed_origin = req
+        .headers
+        .get("origin")
+        .map(String::as_str)
+        .filter(|o| daemon.cors_origin_allowed(o));
+    if req.method == "OPTIONS" {
+        if !PUBLIC_PATHS.contains(&req.path.as_str()) {
+            return write_error_with(
+                &mut stream,
+                &MakerError::http(HttpErrorCode::NotFound, "unknown endpoint"),
+                &cors_header_lines(None, false),
+            );
+        }
+        return write_response_with(
+            &mut stream,
+            204,
+            "text/plain",
+            b"",
+            None,
+            &cors_header_lines(allowed_origin, true),
+        );
+    }
+    let mut out = PublicOut {
+        cors: cors_header_lines(allowed_origin, false),
+        stream: &mut stream,
+    };
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/announcement") => match daemon.handle_announcement(now_utc) {
             Ok((json_body, raw_wire)) => {
@@ -592,28 +718,22 @@ fn handle_public_connection(
                     .get("accept")
                     .is_some_and(|a| a.contains("application/octet-stream"))
                 {
-                    write_response(
-                        &mut stream,
-                        200,
-                        "application/octet-stream",
-                        &raw_wire,
-                        None,
-                    )
+                    out.respond(200, "application/octet-stream", &raw_wire, None)
                 } else {
                     let bytes = serde_json::to_vec(&json_body).unwrap_or_default();
-                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                    out.respond(200, "application/json", &bytes, None)
                 }
             }
-            Err(e) => write_error(&mut stream, &e),
+            Err(e) => out.error(&e),
         },
         ("GET", "/quote/indicative") => {
             let asset = req.query.get("asset").map(String::as_str);
             match daemon.handle_indicative_quote(asset, now_utc) {
                 Ok(val) => {
                     let bytes = serde_json::to_vec(&val).unwrap_or_default();
-                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                    out.respond(200, "application/json", &bytes, None)
                 }
-                Err(e) => write_error(&mut stream, &e),
+                Err(e) => out.error(&e),
             }
         }
         ("GET", "/quote") => {
@@ -634,9 +754,9 @@ fn handle_public_connection(
             match daemon.handle_quote(dir, asset, payout, target_amt, now_utc) {
                 Ok(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                    out.respond(200, "application/json", &bytes, None)
                 }
-                Err(e) => write_error(&mut stream, &e),
+                Err(e) => out.error(&e),
             }
         }
         ("POST", "/swap/init") => {
@@ -644,35 +764,32 @@ fn handle_public_connection(
                 match daemon.handle_init_probe() {
                     Ok(resp) => {
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                        write_response(&mut stream, 200, "application/json", &bytes, None)
+                        out.respond(200, "application/json", &bytes, None)
                     }
-                    Err(e) => write_error(&mut stream, &e),
+                    Err(e) => out.error(&e),
                 }
             } else {
                 let parsed: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(_) => {
-                        return write_error(
-                            &mut stream,
-                            &MakerError::http(HttpErrorCode::InvalidRequest, "invalid JSON body"),
-                        );
+                        return out.error(&MakerError::http(
+                            HttpErrorCode::InvalidRequest,
+                            "invalid JSON body",
+                        ));
                     }
                 };
                 let Some(target_tip) = clock_tip.target_tip_checked() else {
-                    return write_error(
-                        &mut stream,
-                        &MakerError::http(
-                            HttpErrorCode::Paused,
-                            "target chain tip unavailable or stale",
-                        ),
-                    );
+                    return out.error(&MakerError::http(
+                        HttpErrorCode::Paused,
+                        "target chain tip unavailable or stale",
+                    ));
                 };
                 match daemon.handle_swap_init(&parsed, now_utc, target_tip, cf_ip) {
                     Ok(resp) => {
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                        write_response(&mut stream, 200, "application/json", &bytes, None)
+                        out.respond(200, "application/json", &bytes, None)
                     }
-                    Err(e) => write_error(&mut stream, &e),
+                    Err(e) => out.error(&e),
                 }
             }
         }
@@ -680,21 +797,15 @@ fn handle_public_connection(
             let parsed: SwapConfirmRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(_) => {
-                    return write_error(
-                        &mut stream,
-                        &MakerError::http(HttpErrorCode::InvalidRequest, "invalid confirm JSON"),
-                    );
+                    return out.error(&MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "invalid confirm JSON",
+                    ));
                 }
             };
             match daemon.handle_swap_confirm(parsed, now_utc) {
-                Ok(()) => write_response(
-                    &mut stream,
-                    200,
-                    "application/json",
-                    b"{\"status\":\"active\"}",
-                    None,
-                ),
-                Err(e) => write_error(&mut stream, &e),
+                Ok(()) => out.respond(200, "application/json", b"{\"status\":\"active\"}", None),
+                Err(e) => out.error(&e),
             }
         }
         // M2-P2-01: Authenticated POST /swap/cosign
@@ -702,10 +813,10 @@ fn handle_public_connection(
             let parsed: HttpCosignRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(_) => {
-                    return write_error(
-                        &mut stream,
-                        &MakerError::http(HttpErrorCode::InvalidRequest, "invalid cosign JSON"),
-                    );
+                    return out.error(&MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "invalid cosign JSON",
+                    ));
                 }
             };
             match daemon.handle_cosign_http(parsed, now_utc) {
@@ -715,9 +826,9 @@ fn handle_public_connection(
                         "signer_pubkey": res.signer_pubkey,
                     }))
                     .unwrap_or_default();
-                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                    out.respond(200, "application/json", &bytes, None)
                 }
-                Err(e) => write_error(&mut stream, &e),
+                Err(e) => out.error(&e),
             }
         }
         // M2-P2-01: PoW + session-token gated POST /swap/sponsor
@@ -725,25 +836,25 @@ fn handle_public_connection(
             let parsed: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(_) => {
-                    return write_error(
-                        &mut stream,
-                        &MakerError::http(HttpErrorCode::InvalidRequest, "invalid sponsor JSON"),
-                    );
+                    return out.error(&MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "invalid sponsor JSON",
+                    ));
                 }
             };
             match daemon.handle_sponsor_http(&parsed, now_utc, cf_ip) {
                 Ok(sub) => {
                     let bytes = serde_json::to_vec(&sub).unwrap_or_default();
-                    write_response(&mut stream, 200, "application/json", &bytes, None)
+                    out.respond(200, "application/json", &bytes, None)
                 }
-                Err(e) => write_error(&mut stream, &e),
+                Err(e) => out.error(&e),
             }
         }
         // M2-P1-05: `/admin/*` is STRICTLY REMOVED from public HTTP!
-        _ => write_error(
-            &mut stream,
-            &MakerError::http(HttpErrorCode::NotFound, "unknown endpoint"),
-        ),
+        _ => out.error(&MakerError::http(
+            HttpErrorCode::NotFound,
+            "unknown endpoint",
+        )),
     }
 }
 

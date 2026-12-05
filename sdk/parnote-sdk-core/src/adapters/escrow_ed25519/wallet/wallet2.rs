@@ -19,10 +19,12 @@
 //!   async mutex, and `get_address` must equal the split address before and
 //!   after transfers are read. Exactly one client may use one
 //!   `ephemeral_wallet_rpc_url`; run it with a dedicated, ephemeral
-//!   `--wallet-dir` (the RPC has no delete call, so leftover files are only
-//!   removed with that directory).
-//! - Ephemeral wallets get random 128-bit names and random passwords, so a
-//!   restart never collides with an earlier file and leftovers stay encrypted.
+//!   `--wallet-dir`.
+//! - Ephemeral wallets are in-memory only: `generate_from_keys` gets an empty
+//!   `filename`, so `zephyr-wallet-rpc` never writes a keys or cache file and
+//!   nothing accumulates in `--wallet-dir` (the RPC has no delete call; files
+//!   left behind once filled a 64 MiB tmpfs and blinded every later lock
+//!   check, `G3-F19`). Each wallet still gets a random password.
 //! - Daemon answers must carry `status == "OK"` and `untrusted != true`, and
 //!   every returned entry must be one of the requested hashes. An optional
 //!   second, independently operated daemon must agree on every transaction.
@@ -146,7 +148,7 @@ pub struct Wallet2<T> {
     http: T,
     cfg: Wallet2Config,
     seq: Cell<u64>,
-    /// Secret per-instance entropy for ephemeral wallet names and passwords.
+    /// Secret per-instance entropy for ephemeral wallet passwords.
     entropy: Zeroizing<[u8; 32]>,
     eph: EphLock,
 }
@@ -252,7 +254,6 @@ impl<T: HttpTransport> Wallet2<T> {
     async fn rpc_generate_from_keys(
         &self,
         eph: &str,
-        filename: &str,
         address: &str,
         spendkey: Option<&str>,
         viewkey: &str,
@@ -264,7 +265,7 @@ impl<T: HttpTransport> Wallet2<T> {
         let mut s = Zeroizing::new(String::with_capacity(1024));
         let _ = write!(
             s,
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"generate_from_keys","params":{{"filename":"{filename}","address":"{address}""#
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"generate_from_keys","params":{{"filename":"","address":"{address}""#
         );
         if let Some(sk) = spendkey {
             let _ = write!(s, r#","spendkey":"{sk}""#);
@@ -292,13 +293,13 @@ impl<T: HttpTransport> Wallet2<T> {
         self.rpc_raw(&self.cfg.wallet_rpc_url, "relay_tx", Zeroizing::new(s.as_bytes().to_vec())).await
     }
 
-    /// A random 128-bit name and a random password for one ephemeral wallet.
-    fn eph_credentials(&self, kind: &str) -> (String, Zeroizing<String>) {
+    /// A random password for one in-memory ephemeral wallet (`G3-F19`: no
+    /// filename, so nothing is written to `--wallet-dir`).
+    fn eph_password(&self) -> Zeroizing<String> {
         self.seq.set(self.seq.get() + 1);
         let h: [u8; 32] =
             Sha256::new().chain_update(*self.entropy).chain_update(self.seq.get().to_le_bytes()).finalize().into();
-        let name = alloc::format!("parnote-{kind}-{}", hex::encode(&h[..16]));
-        (name, Zeroizing::new(hex::encode(&h[16..])))
+        Zeroizing::new(hex::encode(&h[16..]))
     }
 
     async fn daemon_txs_at(&self, daemon: &str, hashes: &[String]) -> Result<Vec<Value>> {
@@ -422,11 +423,10 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
         req.split.check(&req.view_key, None)?;
         let _guard = Acquire(&self.eph).await;
         let eph = &self.cfg.ephemeral_wallet_rpc_url;
-        let (name, password) = self.eph_credentials("view");
+        let password = self.eph_password();
         let vk = le_hex(&req.view_key);
         self.rpc_generate_from_keys(
             eph,
-            &name,
             &req.split.address,
             None,
             vk.as_str(),
@@ -480,11 +480,10 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
         req.split.check(&req.view_key, Some(&req.spend_key))?;
         let _guard = Acquire(&self.eph).await;
         let eph = &self.cfg.ephemeral_wallet_rpc_url;
-        let (name, password) = self.eph_credentials("sweep");
+        let password = self.eph_password();
         let (sk, vk) = (le_hex(&req.spend_key), le_hex(&req.view_key));
         self.rpc_generate_from_keys(
             eph,
-            &name,
             &req.split.address,
             Some(sk.as_str()),
             vk.as_str(),

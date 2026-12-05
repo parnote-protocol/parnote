@@ -56,6 +56,20 @@ fn default_tick_interval_ms() -> u64 {
 fn default_jito_tip_lamports() -> u64 {
     10_000
 }
+fn default_maker_bob_lock_margin_s() -> i64 {
+    DEFAULT_MAKER_BOB_LOCK_MARGIN_S
+}
+
+/// Default extra seconds the maker adds to `t0` when it is Bob for a
+/// `SOL -> ZPH` taker (`G3-F19`). Bob may lock only while
+/// `t0 >= now_hi + 3_600` (`MakerBobForSolTaker` floor), so without a margin
+/// the lock window closes `negotiation_ttl_s + 120` seconds (165 s on Devnet)
+/// after negotiation; the margin widens it to about 13 minutes.
+pub const DEFAULT_MAKER_BOB_LOCK_MARGIN_S: i64 = 600;
+/// Upper bound of `maker_bob_lock_margin_s` (it delays Alice's refund by the same amount).
+pub const MAX_MAKER_BOB_LOCK_MARGIN_S: i64 = 1_800;
+/// Browser origin allowed by default on the public HTTP API when `env == "dev"` (`W-3`).
+pub const DEV_CORS_ORIGIN: &str = "https://wallet-dev.parnote.org";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfTierConfig {
@@ -208,6 +222,16 @@ pub struct MakerConfig {
     /// Background tick loop interval in milliseconds.
     #[serde(default = "default_tick_interval_ms")]
     pub tick_interval_ms: u64,
+    /// Extra seconds added to `t0` when the maker is Bob for a `SOL -> ZPH`
+    /// taker, widening the lock window (`G3-F19`, `0..=1_800`, default `600`).
+    #[serde(default = "default_maker_bob_lock_margin_s")]
+    pub maker_bob_lock_margin_s: i64,
+    /// Exact browser origins allowed by CORS on the public HTTP API (`W-3`).
+    /// `None` means `["https://wallet-dev.parnote.org"]` when `env == "dev"`
+    /// and no origin when `env == "prod"`; `*` is never accepted and
+    /// credentials are never allowed.
+    #[serde(default)]
+    pub cors_allowed_origins: Option<Vec<String>>,
 }
 
 impl MakerConfig {
@@ -287,6 +311,21 @@ impl MakerConfig {
             sponsor_vk_sha256_hex: None,
             devnet_pins: None,
             tick_interval_ms: default_tick_interval_ms(),
+            maker_bob_lock_margin_s: DEFAULT_MAKER_BOB_LOCK_MARGIN_S,
+            cors_allowed_origins: None,
+        }
+    }
+
+    /// Effective CORS origin allowlist (`W-3`): the configured list, else the
+    /// Devnet wallet origin for `env == "dev"`, else none.
+    pub fn effective_cors_origins(&self) -> Vec<String> {
+        match &self.cors_allowed_origins {
+            Some(list) => list
+                .iter()
+                .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
+                .collect(),
+            None if self.env == "dev" => vec![DEV_CORS_ORIGIN.to_string()],
+            None => Vec::new(),
         }
     }
 
@@ -328,6 +367,18 @@ impl MakerConfig {
                 "env must be 'dev' or 'prod', got {:?}",
                 self.env
             )));
+        }
+        if !(0..=MAX_MAKER_BOB_LOCK_MARGIN_S).contains(&self.maker_bob_lock_margin_s) {
+            return Err(MakerError::Config(format!(
+                "maker_bob_lock_margin_s must be in 0..={MAX_MAKER_BOB_LOCK_MARGIN_S} seconds"
+            )));
+        }
+        for origin in self.effective_cors_origins() {
+            if !valid_cors_origin(&origin, self.env == "dev") {
+                return Err(MakerError::Config(format!(
+                    "cors_allowed_origins entry {origin:?} must be an exact https://host[:port] origin (no path, no '*'; http://localhost only in dev)"
+                )));
+            }
         }
         if self.env == "prod" {
             if cfg!(feature = "devnet") {
@@ -626,6 +677,144 @@ fn normalize_daemon_url(raw: &str) -> Option<String> {
 fn redacted_url_error(field: &str, url: &str, err: &str) -> String {
     let shown = crate::rpc_auth::redact_url(url);
     format!("invalid {field} {shown}: {}", err.replace(url, &shown))
+}
+
+/// An exact browser origin: `https://host[:port]` (lowercase, no path, query,
+/// userinfo or wildcard), or `http://localhost[:port]` / `http://127.0.0.1[:port]`
+/// in dev.
+fn valid_cors_origin(origin: &str, dev: bool) -> bool {
+    let rest = if let Some(r) = origin.strip_prefix("https://") {
+        r
+    } else if dev && let Some(r) = origin.strip_prefix("http://") {
+        let host = r.split(':').next().unwrap_or("");
+        if host != "localhost" && host != "127.0.0.1" {
+            return false;
+        }
+        r
+    } else {
+        return false;
+    };
+    let (host, port) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !host.starts_with('.')
+        && !host.ends_with('.');
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty()
+            && p.len() <= 5
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    host_ok && port_ok
+}
+
+#[cfg(test)]
+mod cors_and_margin_tests {
+    use super::*;
+
+    fn base(env: &str) -> MakerConfig {
+        let root = std::env::temp_dir().join(format!("parnote-maker-corst-{}", std::process::id()));
+        let mut c = MakerConfig::dev_default(
+            root.join("data"),
+            root.join("head"),
+            "11111111111111111111111111111112".into(),
+            10,
+        );
+        c.env = env.into();
+        c
+    }
+
+    #[test]
+    fn w3_cors_defaults_dev_wallet_origin_and_prod_none() {
+        assert_eq!(
+            base("dev").effective_cors_origins(),
+            vec![DEV_CORS_ORIGIN.to_string()]
+        );
+        assert!(base("prod").effective_cors_origins().is_empty());
+        let mut c = base("prod");
+        c.cors_allowed_origins = Some(vec!["https://Wallet.Example/".into()]);
+        assert_eq!(
+            c.effective_cors_origins(),
+            vec!["https://wallet.example".to_string()]
+        );
+    }
+
+    #[test]
+    fn w3_cors_origin_validation() {
+        for ok in ["https://wallet-dev.parnote.org", "https://a.example:8443"] {
+            assert!(valid_cors_origin(ok, false), "{ok}");
+        }
+        assert!(valid_cors_origin("http://localhost:5173", true));
+        assert!(valid_cors_origin("http://127.0.0.1:8080", true));
+        for bad in [
+            "*",
+            "null",
+            "http://localhost:5173",
+            "http://wallet-dev.parnote.org",
+            "https://wallet-dev.parnote.org/path",
+            "https://*.parnote.org",
+            "https://user@wallet.example",
+            "https://wallet.example:0",
+            "https://wallet.example:99999",
+            "https://",
+        ] {
+            assert!(!valid_cors_origin(bad, false), "{bad}");
+        }
+        assert!(!valid_cors_origin("http://evil.example", true));
+    }
+
+    #[test]
+    fn g3_f19_lock_margin_bounds() {
+        let mut c = base("dev");
+        assert_eq!(c.maker_bob_lock_margin_s, 600);
+        for (m, ok) in [(0, true), (1_800, true), (-1, false), (1_801, false)] {
+            c.maker_bob_lock_margin_s = m;
+            let r = c.validate();
+            if ok {
+                assert!(
+                    r.as_ref()
+                        .err()
+                        .is_none_or(|e| !e.to_string().contains("maker_bob_lock_margin_s")),
+                    "{m}: {r:?}"
+                );
+            } else {
+                assert!(
+                    r.expect_err("out of range")
+                        .to_string()
+                        .contains("maker_bob_lock_margin_s"),
+                    "{m}"
+                );
+            }
+        }
+        c.maker_bob_lock_margin_s = 600;
+        c.cors_allowed_origins = Some(vec!["*".into()]);
+        assert!(
+            c.validate()
+                .expect_err("wildcard")
+                .to_string()
+                .contains("cors_allowed_origins")
+        );
+        // Older config files without the new keys still parse with the defaults.
+        let mut v = serde_json::to_value(base("dev")).expect("ser");
+        v.as_object_mut()
+            .expect("obj")
+            .remove("maker_bob_lock_margin_s");
+        v.as_object_mut()
+            .expect("obj")
+            .remove("cors_allowed_origins");
+        let back: MakerConfig = serde_json::from_value(v).expect("de");
+        assert_eq!(
+            back.maker_bob_lock_margin_s,
+            DEFAULT_MAKER_BOB_LOCK_MARGIN_S
+        );
+        assert!(back.cors_allowed_origins.is_none());
+    }
 }
 
 #[cfg(test)]

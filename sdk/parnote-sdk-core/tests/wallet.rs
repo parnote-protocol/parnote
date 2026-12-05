@@ -402,8 +402,8 @@ fn wallet2_check_lock_output_uses_daemon_facts_and_closes_the_wallet() {
 
 /// C-P1-6 / F-P1-04: another wallet answering (concurrent use of the shared
 /// wallet-rpc) is detected; untrusted or non-OK daemon answers fail closed;
-/// ephemeral wallets get random names and passwords that never repeat
-/// across restarts.
+/// ephemeral wallets are in-memory (empty filename, `G3-F19`) and get random
+/// passwords that never repeat across restarts.
 #[test]
 fn wallet2_identity_trust_and_unique_names() {
     let (_, v, a) = split();
@@ -425,9 +425,80 @@ fn wallet2_identity_trust_and_unique_names() {
         block_on(w.check_lock_output(&req_for(&a, v))).unwrap();
     }
     let names = d.names.borrow().clone();
-    let set: std::collections::BTreeSet<_> = names.iter().map(|n| n.0.clone()).collect();
-    assert_eq!(set.len(), names.len(), "unique ephemeral wallet names: {names:?}");
-    assert!(names.iter().all(|(n, p)| n.len() >= 32 + 13 && p.len() == 32), "128-bit names, random passwords");
+    assert_eq!(names.len(), 4);
+    assert!(names.iter().all(|(n, _)| n.is_empty()), "in-memory ephemeral wallets only: {names:?}");
+    let set: std::collections::BTreeSet<_> = names.iter().map(|n| n.1.clone()).collect();
+    assert_eq!(set.len(), names.len(), "unique ephemeral wallet passwords");
+    assert!(names.iter().all(|(_, p)| p.len() == 32), "random 128-bit passwords");
+}
+
+/// `G3-F19`: `zephyr-wallet-rpc` has no delete call, so every named
+/// ephemeral wallet stays in `--wallet-dir`. On the live maker a 64 MiB
+/// tmpfs filled after about 160 lock checks; every later `generate_from_keys`
+/// failed with `file_save_error`, the target view became unavailable and Bob
+/// never locked. The mock models a wallet directory that holds 8 wallets
+/// (the 0-byte `.keys.new` a failed save leaves also counts) and fails like
+/// the live RPC once it is full; 200 lock checks and 50 sweeps must all
+/// succeed and must leave the directory empty.
+#[test]
+fn g3_f19_ephemeral_wallets_never_fill_the_wallet_dir() {
+    struct FullDir<'a> {
+        inner: &'a Daemon,
+        files: RefCell<usize>,
+        capacity: usize,
+    }
+    impl HttpTransport for &FullDir<'_> {
+        async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            if v["method"] == "generate_from_keys" && !v["params"]["filename"].as_str().unwrap().is_empty() {
+                let mut f = self.files.borrow_mut();
+                *f += 1;
+                if *f > self.capacity {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        retry_after_s: None,
+                        body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": v["id"], "error": {"code": -1, "message": "Failed to generate wallet: std::exception"}}))
+                            .unwrap(),
+                    });
+                }
+            }
+            if v["method"] == "sweep_all" {
+                return Ok(HttpResponse {
+                    status: 200,
+                    retry_after_s: None,
+                    body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": v["id"], "result": {"tx_hash_list": ["sw"], "amount_list": [6_900u64], "fee_list": [100u64]}})).unwrap(),
+                });
+            }
+            if v["method"] == "get_balance" {
+                return Ok(HttpResponse {
+                    status: 200,
+                    retry_after_s: None,
+                    body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": v["id"], "result": {"balances": [{"asset_type": "ZPH", "balance": 0u64, "unlocked_balance": 0u64}]}})).unwrap(),
+                });
+            }
+            self.inner.post(url, body).await
+        }
+    }
+    let (s, v, a) = split();
+    let d = daemon(false, &a);
+    let dir = FullDir { inner: &d, files: RefCell::new(0), capacity: 8 };
+    let w = Wallet2::new(&dir, cfg(), &mut TestRng::new("g3-f19")).unwrap();
+    for i in 0..200 {
+        let verdict = block_on(w.check_lock_output(&req_for(&a, v))).unwrap_or_else(|e| panic!("lock check {i}: {e}"));
+        assert!(matches!(verdict, LockVerdict::Confirmed { .. }), "lock check {i}: {verdict:?}");
+    }
+    for i in 0..50 {
+        let r = SweepRequest {
+            split: a.clone(),
+            spend_key: s,
+            view_key: v,
+            restore_height: 600_000,
+            destination: "ZEPHYRdest".into(),
+            asset_type: "ZPH".into(),
+        };
+        block_on(w.sweep_split_output(&r)).unwrap_or_else(|e| panic!("sweep {i}: {e}"));
+    }
+    assert_eq!(*dir.files.borrow(), 0, "no ephemeral wallet file was ever created");
 }
 
 /// F-P1-04: concurrent checks on one Wallet2 are serialized open-to-close.

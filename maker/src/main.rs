@@ -1172,7 +1172,10 @@ fn main() -> ExitCode {
             }
         }
 
-        // 5. Drain and log operator alerts
+        // 5. Drain and log step decisions (G3-F19) and operator alerts
+        for line in daemon.drain_step_log() {
+            eprintln!("{line}");
+        }
         for alert in daemon.drain_alerts() {
             eprintln!("OPERATOR_ALERT: {alert:?}");
         }

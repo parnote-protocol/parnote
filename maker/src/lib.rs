@@ -19,4 +19,5 @@ pub mod retention;
 pub mod risk;
 pub mod rpc_auth;
 pub mod sponsor;
+pub mod step_log;
 pub mod wallet_pool;
