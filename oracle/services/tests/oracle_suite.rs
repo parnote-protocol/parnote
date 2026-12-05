@@ -2292,3 +2292,272 @@ fn r2_m3_p1_01_and_p2_tls_pyth_prev_replay_and_key_rotation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Builds two distinct-host mock RPCs serving one upgradeable adapter whose
+/// `ProgramData` carries `elf` deployed at `deploy_slot`, with no transactions.
+fn g3_f15_rpcs(
+    esc_bytes: [u8; 32],
+    pd_bytes: [u8; 32],
+    elf: &[u8],
+    deploy_slot: u64,
+    blockhashes: &BTreeMap<u64, String>,
+) -> (MockRawSolanaRpc, MockRawSolanaRpc) {
+    let mut prog_data_ptr = Vec::with_capacity(36);
+    prog_data_ptr.extend_from_slice(&2u32.to_le_bytes());
+    prog_data_ptr.extend_from_slice(&pd_bytes);
+    let mut pd_raw = Vec::with_capacity(45 + elf.len());
+    pd_raw.extend_from_slice(&3u32.to_le_bytes());
+    pd_raw.extend_from_slice(&deploy_slot.to_le_bytes());
+    pd_raw.push(0u8); // upgrade_authority = None
+    pd_raw.extend_from_slice(&[0u8; 32]);
+    pd_raw.extend_from_slice(elf);
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        bs58::encode(esc_bytes).into_string(),
+        (BPF_LOADER_UPGRADEABLE_ID.into(), prog_data_ptr),
+    );
+    accounts.insert(
+        bs58::encode(pd_bytes).into_string(),
+        (BPF_LOADER_UPGRADEABLE_ID.into(), pd_raw),
+    );
+    let mk = |url: &str| MockRawSolanaRpc {
+        url: url.into(),
+        genesis: GENESIS.into(),
+        blockhashes: blockhashes.clone(),
+        accounts: accounts.clone(),
+        sigs_by_addr: BTreeMap::new(),
+        txs_by_sig: BTreeMap::new(),
+    };
+    (
+        mk("https://rpc-one.provider-a.example"),
+        mk("https://rpc-two.provider-b.org"),
+    )
+}
+
+/// `G3-F15`: the transition cycle in which an adapter is newly quarantined by a
+/// disguised intra-cycle flip-flop (pinned ELF restored, only `ProgramData.slot`
+/// moved) MUST replay byte-for-byte when chained to the preceding clean snapshot:
+/// the signer's cutoff is `last_verified_clean_slot + 1 = prev.finalized_slot + 1`,
+/// and `ReplayContext::from_prev_snapshot` must now derive that clean slot.
+#[test]
+fn g3_f15_transition_cycle_replay_reproduces_signer_cutoff() {
+    let dir = temp_dir("g3_f15_transition");
+    let esc_bytes = [0x61u8; 32];
+    let esc_pid = bs58::encode(esc_bytes).into_string();
+    let pd_bytes = [0x62u8; 32];
+    let elf = b"parnote-escrow-ed25519-g3-f15-v3";
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "g3-f15-or03".into(),
+            program_id: esc_pid.clone(),
+            deployer_fee_bps: 10,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf)),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Probation,
+        }],
+    };
+
+    const F1: u64 = 210_000; // clean cycle finalized slot (live: seq 47)
+    const F2: u64 = 210_512; // transition cycle finalized slot (live: seq 48)
+    const FLIP_RESTORE_SLOT: u64 = 210_027; // final ProgramData.slot after the flip-flop
+    let blockhashes = BTreeMap::from([
+        (
+            F1,
+            "FinalizedBlockhash1111111111111111111111111".to_string(),
+        ),
+        (
+            F2,
+            "FinalizedBlockhash2222222222222222222222222".to_string(),
+        ),
+    ]);
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+    let now = 1_800_000_000i64;
+    let cert = issue_delegation_certificate(
+        &dev_root,
+        &del_pk,
+        OracleEnv::Dev,
+        GENESIS,
+        "dev-g3-f15-key",
+        now - 10_000,
+        now + 86_400,
+    )
+    .unwrap();
+    let mut monitor = AdapterMonitor::open_persistent(dir.join("monitor.state.json")).unwrap();
+    let mut signer = IsolatedOracleSigner::open_persistent(
+        del_sk,
+        cert,
+        OracleEnv::Dev,
+        GENESIS.into(),
+        dir.join("signer.state.json"),
+        true,
+    )
+    .unwrap();
+    let policy = VerificationPolicy {
+        env: OracleEnv::Dev,
+        dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
+        prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
+        expected_cluster_genesis_hash: GENESIS.into(),
+    };
+    let avg_7d = BTreeMap::from([(esc_pid.clone(), 0u64)]);
+    let enabled = BTreeSet::from(["ZPH".into()]);
+    let tracked = vec!["ZPH".into()];
+
+    // Cycle 1 (sequence 1): adapter clean at the pinned slot.
+    let sol_usd_1 = sol_usd_3_feeds(15_000_000_000, now, F1 - 5);
+    let (a1, b1) = g3_f15_rpcs(esc_bytes, pd_bytes, elf, 1_000, &blockhashes);
+    let cfg1 = CollectorCycleConfig {
+        env: OracleEnv::Dev,
+        expected_genesis_hash: GENESIS,
+        window_start_slot: F1 - 10_000,
+        finalized_slot: F1,
+        timestamp: Some(now),
+        sign_now_utc: Some(now),
+        clock: None,
+        ttl_s: 240,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &tracked,
+        enabled_assets: &enabled,
+        ever_observed_assets: &enabled,
+        sol_usd: &sol_usd_1,
+        sol_usd_source: None,
+    };
+    let out1 = run_collector_cycle(&[&a1, &b1], &mut monitor, &mut signer, &cfg1, None).unwrap();
+    assert_eq!(out1.sequence, 1);
+    assert_eq!(monitor.last_verified_clean_slot(&esc_pid), Some(F1));
+
+    // Cycle 2 (sequence 2): ELF byte-identical to the pin, only ProgramData.slot moved.
+    let now2 = now + 60;
+    let sol_usd_2 = sol_usd_3_feeds(15_000_000_000, now2, F2 - 5);
+    let (a2, b2) = g3_f15_rpcs(esc_bytes, pd_bytes, elf, FLIP_RESTORE_SLOT, &blockhashes);
+    let cfg2 = CollectorCycleConfig {
+        window_start_slot: F2 - 10_000,
+        finalized_slot: F2,
+        timestamp: Some(now2),
+        sign_now_utc: Some(now2),
+        sol_usd: &sol_usd_2,
+        ..cfg1
+    };
+    let out2 = run_collector_cycle(&[&a2, &b2], &mut monitor, &mut signer, &cfg2, None).unwrap();
+    assert_eq!(out2.sequence, 2);
+    let src2 = &out2.signed_envelope["payload"]["assets"][0]["sources"][0];
+    assert_eq!(src2["status"], json!("QUARANTINED"));
+    assert_eq!(
+        src2["quarantine_since_slot"],
+        json!(F1 + 1),
+        "signer cutoff MUST be last_verified_clean_slot + 1 = prev.finalized_slot + 1"
+    );
+
+    let prev_verified = verify_snapshot_raw(&out1.signed_json, &policy, None, now + 5).unwrap();
+    let verified2 = verify_snapshot_raw(&out2.signed_json, &policy, None, now2 + 5).unwrap();
+
+    // The fix: the clean slot is derived from the immediately preceding snapshot.
+    let ctx = ReplayContext::from_prev_snapshot(&prev_verified, &adapters_file);
+    assert_eq!(ctx.last_verified_clean_slots.get(&esc_pid), Some(&F1));
+    assert!(ctx.previously_quarantined_adapters.is_empty());
+    let report = replay_verify_snapshot(&verified2, &adapters_file, &[&a2, &b2], GENESIS, &ctx)
+        .expect("transition cycle MUST replay byte-for-byte when chained to the clean predecessor");
+    assert!(report.exact_payload_match);
+    assert_eq!(report.payload_jcs_sha256, out2.payload_sha256);
+
+    // Negative control: the pre-fix context (no clean slot) computes the cutoff
+    // from the observed slot (210_027 != 210_001) and MUST diverge.
+    let pre_fix_ctx = ReplayContext {
+        last_verified_clean_slots: BTreeMap::new(),
+        ..ctx.clone()
+    };
+    let err = replay_verify_snapshot(
+        &verified2,
+        &adapters_file,
+        &[&a2, &b2],
+        GENESIS,
+        &pre_fix_ctx,
+    )
+    .expect_err("replay without the predecessor's clean slot MUST NOT reproduce the cutoff");
+    assert!(
+        err.contains("payload_jcs diverged"),
+        "unexpected error: {err}"
+    );
+
+    // The sticky cycle after it still replays via the quarantine carry-over and
+    // derives no clean slot for the quarantined adapter.
+    let ctx3 = ReplayContext::from_prev_snapshot(&verified2, &adapters_file);
+    assert_eq!(
+        ctx3.previously_quarantined_adapters.get(&esc_pid),
+        Some(&(F1 + 1))
+    );
+    assert!(ctx3.last_verified_clean_slots.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `G3-F15`: only `ACTIVE`/`PROBATION`/`INFORMATIONAL` listings (in every asset)
+/// yield a clean slot; `UNVERIFIED` and a `registry_sha256` mismatch yield none.
+#[test]
+fn g3_f15_from_prev_snapshot_clean_slot_rules() {
+    let now = 1_800_000_000i64;
+    let elf = b"escrow-v3-elf";
+    let mk_adapter = |id: &str, pid: &str| CuratedAdapter {
+        adapter_id: id.into(),
+        program_id: pid.into(),
+        deployer_fee_bps: 50,
+        upgrade_authority: None,
+        elf_sha256: hex::encode(Sha256::digest(elf)),
+        elf_len: elf.len(),
+        pinned_deploy_slot: 1_000,
+        tier: AdapterTier::Established,
+    };
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![mk_adapter("a", ESC_50), mk_adapter("b", ESC_0)],
+    };
+    let mk_prev = |registry_sha256: String, payload: Value| {
+        parnote_oracle_verify::snapshot::VerifiedSnapshot {
+            env: OracleEnv::Dev,
+            sequence: 7,
+            delegated_pubkey_b58: "11111111111111111111111111111111".into(),
+            timestamp: now,
+            expires_at: now + 240,
+            window_start_slot: 200_000,
+            finalized_slot: 210_000,
+            finalized_blockhash: "11111111111111111111111111111111".into(),
+            claims_root_sha256: GENESIS_PREV_SNAPSHOT_SHA256.into(),
+            registry_sha256,
+            prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256.into(),
+            payload_jcs: "{}".into(),
+            payload_sha256_hex: GENESIS_PREV_SNAPSHOT_SHA256.into(),
+            payload,
+        }
+    };
+    let reg_sha = adapters_file.registry_sha256().unwrap();
+    let payload = json!({
+        "assets": [
+            { "asset": "ZPH", "sources": [
+                { "program_id": ESC_50, "status": "ACTIVE" },
+                { "program_id": ESC_0, "status": "PROBATION" }
+            ]},
+            { "asset": "ZSD", "sources": [
+                { "program_id": ESC_50, "status": "ACTIVE" },
+                { "program_id": ESC_0, "status": "UNVERIFIED" }
+            ]}
+        ]
+    });
+    let ctx = ReplayContext::from_prev_snapshot(&mk_prev(reg_sha, payload.clone()), &adapters_file);
+    assert_eq!(
+        ctx.last_verified_clean_slots,
+        BTreeMap::from([(ESC_50.to_string(), 210_000)])
+    );
+
+    let other = mk_prev(GENESIS_PREV_SNAPSHOT_SHA256.into(), payload);
+    let ctx = ReplayContext::from_prev_snapshot(&other, &adapters_file);
+    assert!(ctx.last_verified_clean_slots.is_empty());
+    assert!(ctx.previously_quarantined_adapters.is_empty());
+}

@@ -81,9 +81,19 @@ pub struct ReplayContext {
 }
 
 impl ReplayContext {
-    /// Extracts sticky already-quarantined adapters from a verified preceding
-    /// snapshot so multi-cycle replay preserves `newly_quarantined = false`
-    /// and the original `quarantine_since_slot` whenever `registry_sha256` matches.
+    /// Extracts replay state from a verified immediately preceding snapshot
+    /// whenever `registry_sha256` matches:
+    ///
+    /// - sticky already-quarantined adapters, so multi-cycle replay preserves
+    ///   `newly_quarantined = false` and the original `quarantine_since_slot` (`N-O1`);
+    /// - `last_verified_clean_slots[program_id] = prev.finalized_slot` for every
+    ///   adapter the preceding snapshot verified clean (`ACTIVE`, `PROBATION` or
+    ///   `INFORMATIONAL`), mirroring `AdapterMonitor`, which advances the clean slot
+    ///   to the cycle's finalized slot exactly on those statuses. This lets the
+    ///   transition cycle in which an adapter is newly quarantined reproduce the
+    ///   signer's cutoff `min(observed_slot, last_verified_clean_slot + 1)` (`G3-F15`).
+    ///   `UNVERIFIED` (the signer keeps an older clean slot) and `QUARANTINED`
+    ///   adapters get no entry.
     pub fn from_prev_snapshot(
         prev: &VerifiedSnapshot,
         adapters_file: &CuratedAdaptersFile,
@@ -92,23 +102,41 @@ impl ReplayContext {
         if adapters_file.registry_sha256().ok().as_deref() != Some(prev.registry_sha256.as_str()) {
             return ctx;
         }
+        let mut clean: BTreeSet<String> = BTreeSet::new();
+        let mut not_clean: BTreeSet<String> = BTreeSet::new();
         if let Some(assets) = prev.payload.get("assets").and_then(Value::as_array) {
             for a in assets {
                 if let Some(srcs) = a.get("sources").and_then(Value::as_array) {
                     for src in srcs {
-                        if src.get("status").and_then(Value::as_str) == Some("QUARANTINED")
-                            && let (Some(pid), Some(since)) = (
-                                src.get("program_id").and_then(Value::as_str),
-                                src.get("quarantine_since_slot").and_then(Value::as_u64),
-                            )
-                        {
-                            ctx.previously_quarantined_adapters
-                                .entry(pid.to_string())
-                                .or_insert(since);
+                        let Some(pid) = src.get("program_id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        match src.get("status").and_then(Value::as_str) {
+                            Some("QUARANTINED") => {
+                                if let Some(since) =
+                                    src.get("quarantine_since_slot").and_then(Value::as_u64)
+                                {
+                                    ctx.previously_quarantined_adapters
+                                        .entry(pid.to_string())
+                                        .or_insert(since);
+                                }
+                                not_clean.insert(pid.to_string());
+                            }
+                            Some("ACTIVE" | "PROBATION" | "INFORMATIONAL") => {
+                                clean.insert(pid.to_string());
+                            }
+                            _ => {
+                                not_clean.insert(pid.to_string());
+                            }
                         }
                     }
                 }
             }
+        }
+        // An adapter listed under several assets must be clean in every listing.
+        for pid in clean.difference(&not_clean) {
+            ctx.last_verified_clean_slots
+                .insert(pid.clone(), prev.finalized_slot);
         }
         ctx
     }
