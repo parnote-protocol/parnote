@@ -21,9 +21,11 @@ pub const MAX_FUTURE_TIMESTAMP_SKEW_S: i64 = 60;
 pub const GENESIS_PREV_SNAPSHOT_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Pinned devnet offline root pubkey compiled into `parnote-oracle-verify` (`O-08`).
-/// Tests may override explicitly via `--override-root`.
-pub const DEV_ROOT_PUBKEY: &str = "5oNDL3swdJJF1g9DzJiZ4ynHXgszjAEpUkxVYejchzrY";
+/// Pinned devnet offline root pubkey compiled into `parnote-oracle-verify` (`O-08`):
+/// the live `oracle-api-dev.parnote.org` root chosen at the Gate 3 VPS rollout
+/// (`G3-F10`; the earlier `5oNDL3sw...` pin had no held private key). Tests may
+/// override explicitly via `--override-root`.
+pub const DEV_ROOT_PUBKEY: &str = "Dbwbot2XH6J9JDhvgBZT7iJsxxMupQj1Dq5g7qHiD1zp";
 /// Unpinned Phase-5 mainnet offline root pubkey placeholder (fails closed until
 /// Phase 5 deployment pins the real offline mainnet root key, `O-08`).
 pub const PROD_ROOT_PUBKEY: &str = "UNPINNED_PHASE5_PROD_ROOT_PUBKEY";

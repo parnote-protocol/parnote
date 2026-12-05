@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "parnote-sdk-wasm"
+description = "Thin wasm-bindgen wrapper over parnote-ffi-common, parnote-sdk-core and parnote-oracle-verify for the Parnote static browser wallet (dedicated Worker only)"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace (and lock file): this crate enables the `devnet`
+# features of `parnote-sdk-core` and `parnote-ffi-common`; inside `sdk/`'s
+# workspace, Cargo feature unification would compile them into the mobile
+# production crates (`parnote-ffi-uniffi`, `parnote-ffi-frb`).
+[workspace]
+resolver = "3"
+members = ["."]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Local end-to-end harness only: lets the client reach loopback RPC legs (a
+# local `solana-test-validator`). Never enabled in a published build; the
+# build manifest records which features a `.wasm` was built with.
+e2e-local = []
+
+[dependencies]
+parnote-sdk-core = { path = "../parnote-sdk-core", default-features = false, features = ["wasm", "devnet"] }
+parnote-ffi-common = { path = "../parnote-ffi-common", default-features = false, features = ["prover", "devnet"] }
+parnote-oracle-verify = { path = "../../oracle/parnote-oracle-verify", default-features = false }
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3.107"
+serde_json = "1.0.140"
+sha2 = { version = "0.10.9", default-features = false }
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+scrypt = { version = "0.11.0", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
+bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+sha3 = { version = "0.10.8", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.test]
+opt-level = 2
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 3
+
+[profile.release]
+overflow-checks = true

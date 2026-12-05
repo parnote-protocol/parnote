@@ -35,7 +35,6 @@ use parnote_sdk_core::{
     hex,
     keys::WalletRoot,
     pins::VerifiedPins,
-    platform::{block_on, native::OsRng},
     pool::{PoolAccounts, TransactArgs},
     solana::{
         build::{TxParams, unsigned, unsigned_memo_with_fallback},
@@ -63,6 +62,7 @@ use crate::{
     clock::SharedFfiClock,
     error::{CommonError, CommonResult},
     router_actor::RouterActor,
+    rt::{OsRng, block_on},
     types::{
         CommonCosignRequest, CommonCosignResult, CommonEscrowIxKind, CommonLockVerdict, CommonOwnOutgoing,
         CommonSignedTransaction, CommonStepResult, CommonSwapAction, CommonUserConfirmation, parse_hex_n, parse_pubkey,

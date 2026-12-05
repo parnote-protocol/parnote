@@ -1,0 +1,119 @@
+{
+  "delegation": {
+    "payload": {
+      "cluster_genesis_hash": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+      "delegated_pubkey": "3xcZx35RHwYoBiMmDRgSTtwXmqa6gPzMoMgiqwUnaDWD",
+      "domain": "parnote-oracle-delegation-v1",
+      "env": "dev",
+      "expires_at": 1799009556,
+      "key_id": "devnet-2026-12-04-a",
+      "not_before": 1796417256,
+      "root_pubkey": "Dbwbot2XH6J9JDhvgBZT7iJsxxMupQj1Dq5g7qHiD1zp"
+    },
+    "root_signature": "bc6494acce66e92707eba74d1b15ba0cc62b80e937f5110eea7618243f432aec99c3a4217e2d75ef0802536fa66bc983e9e4d260248896f24bb36606b3bb4207"
+  },
+  "payload": {
+    "assets": [
+      {
+        "adapter_divergence_bps": 0,
+        "asset": "ZPH",
+        "bilateral_memo_swap_count": 0,
+        "cost_to_move_sol_lamports": "5000000000",
+        "eligible_swap_count": 0,
+        "ma_24h_sol_e8": null,
+        "ma_24h_usd_e8": null,
+        "memo_coverage_bps": 0,
+        "one_sided_memo_count": 0,
+        "sol_drift_bps": 0,
+        "sol_drift_since_last_swap": false,
+        "sources": [
+          {
+            "adapter_id": "devnet-escrow-ed25519-fee50",
+            "avg_7d_daily_volume_lamports": "0",
+            "bilateral_memo_swaps": 0,
+            "capped_volume_lamports": "0",
+            "deployer_fee_bps": 50,
+            "elf_sha256": "11d32a7c43ef57ebd73ccff4230176d3a6eca29ae6985c33959a770a69ccd428",
+            "eligible_swaps": 0,
+            "ma_24h_sol_e8": null,
+            "program_data_slot": 529487902,
+            "program_id": "4fNuwwzj4g5uZeQYKbo3YhExmaJ9kGC9ts2rywifBj7Q",
+            "quarantine_reason": null,
+            "quarantine_since_slot": null,
+            "spot_sol_e8": null,
+            "status": "PROBATION",
+            "upgrade_authority": null,
+            "volume_24h_lamports": "0",
+            "weight_applied_bps": 0
+          },
+          {
+            "adapter_id": "devnet-escrow-ed25519-fee100",
+            "avg_7d_daily_volume_lamports": "0",
+            "bilateral_memo_swaps": 0,
+            "capped_volume_lamports": "0",
+            "deployer_fee_bps": 100,
+            "elf_sha256": "d310841ed7ff282a727036d7a9823d4015d26985e2ac39abc5610fa5a4e3208f",
+            "eligible_swaps": 0,
+            "ma_24h_sol_e8": null,
+            "program_data_slot": 529488007,
+            "program_id": "BfL8oCpXk7E32gDRv5LqU4DLuXCJRygwhCowcczvcUac",
+            "quarantine_reason": null,
+            "quarantine_since_slot": null,
+            "spot_sol_e8": null,
+            "status": "PROBATION",
+            "upgrade_authority": null,
+            "volume_24h_lamports": "0",
+            "weight_applied_bps": 0
+          },
+          {
+            "adapter_id": "devnet-dummy-upgradeable-partner-or03",
+            "avg_7d_daily_volume_lamports": "0",
+            "bilateral_memo_swaps": 0,
+            "capped_volume_lamports": "0",
+            "deployer_fee_bps": 10,
+            "elf_sha256": "db95510e9687f2622569c4af01f023e091a1eaaf37865d02b66a1df1e1966092",
+            "eligible_swaps": 0,
+            "ma_24h_sol_e8": null,
+            "program_data_slot": 529541872,
+            "program_id": "8p34SaxxrSYwmfTncUC41SURZmwfEkMVHyVCu3GaGHBn",
+            "quarantine_reason": "ProgramData.slot changed from pinned 529488106 to 529541872 (possible flip-flop upgrade)",
+            "quarantine_since_slot": 529541846,
+            "spot_sol_e8": null,
+            "status": "QUARANTINED",
+            "upgrade_authority": "6VWXwHJPVpJGW5QLMcYi9XXv4STRJzSRw3qSrBt7ejPE",
+            "volume_24h_lamports": "0",
+            "weight_applied_bps": 0
+          }
+        ],
+        "spot_sol_e8": null,
+        "spot_usd_e8": null,
+        "spot_vs_ma_divergence_bps": 0,
+        "status": "STALE"
+      }
+    ],
+    "claims_root_sha256": "805c94e26866bacc990be1e857246448528a6a0500226f27fd5776e203fd56b5",
+    "cluster_genesis_hash": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+    "cross_rates": [],
+    "domain": "parnote-oracle-v1",
+    "env": "dev",
+    "expires_at": 1796438145,
+    "finalized_blockhash": "HXnFeYwFHq2U4xYZtBASDK2y3YjsHpkaLxs1zVHgKzfz",
+    "finalized_slot": 529594483,
+    "min_payout_lamports": "100000000",
+    "prev_snapshot_sha256": "e1fa7027cbfe99eca0c02a6e4f60ed704da55d975d7024b8d87957c68a2065a0",
+    "registry_sha256": "a16c0537005383803859582e4b6b53beb6e359a81f61efa40e4625e991a88aed",
+    "sequence": 147,
+    "sol_usd": {
+      "feeds_used": [],
+      "price_e8": null,
+      "pyth_cluster": "devnet",
+      "pyth_price_e8": null,
+      "pyth_slot": null,
+      "status": "STALE"
+    },
+    "timestamp": 1796437905,
+    "version": 1,
+    "window_start_slot": 529378483
+  },
+  "signature": "cce103d9dcc0c2db6de6542e69d12868cad45a8a14a5fcb6a36c826a88d1d3e4d56a2a07069ff958e09d6112e8363e27472b5f1afb50f66c9937362664cb9401"
+}

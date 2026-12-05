@@ -2071,3 +2071,41 @@ fn bob_refunded_without_wal_evidence_waits_when_target_view_missing() {
         "Bob in Refunded without target view must Wait instead of Done(BobNeverLocked)"
     );
 }
+
+/// Phase 3.5: a browser cannot prove its WAL head against rollback, so a
+/// resumed browser session adopts the recovered-party rules durably
+/// (`ESCROW_ED25519.md` Section 6.4 item 5): Alice no longer signs
+/// `set_ready`, the flag survives a restart, and adopting twice is a no-op.
+#[test]
+fn unproven_wal_head_adopts_recovered_rules_durably() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("unproven-head");
+    let s = SwapSession::create(
+        MemWal::default(),
+        w.wal_key_a,
+        Role::Alice,
+        w.terms.clone(),
+        0,
+        Some(EscrowIxKind::OpenSwapPublic),
+        &w.alice.root.swap_seed(),
+        &w.params_a,
+        &mut rng,
+    )
+    .unwrap();
+    let id = w.terms.addresses(&w.dep.program_id).terms_hash;
+    let durable = MemWal { durable: s.wal().storage().durable.clone(), ..Default::default() };
+    let mut resumed =
+        SwapSession::resume(durable, w.wal_key_a, id, &w.alice.root.swap_seed(), &w.params_a, &mut rng).unwrap();
+    assert!(!resumed.is_recovered(), "an intact WAL alone is not recovered");
+    resumed.adopt_recovered_rules("browser WAL head is unproven", &mut rng).unwrap();
+    assert!(resumed.is_recovered());
+    let payer = Pubkey([0x50; 32]);
+    assert!(resumed.prepare(&Action::Escrow(EscrowIxKind::SetReady), &payer, &mut rng).is_err());
+    let n = resumed.wal().storage().durable.len();
+    resumed.adopt_recovered_rules("again", &mut rng).unwrap();
+    assert_eq!(resumed.wal().storage().durable.len(), n, "idempotent: no second record");
+    let durable = MemWal { durable: resumed.wal().storage().durable.clone(), ..Default::default() };
+    let again =
+        SwapSession::resume(durable, w.wal_key_a, id, &w.alice.root.swap_seed(), &w.params_a, &mut rng).unwrap();
+    assert!(again.is_recovered(), "the recovered rules survive a restart");
+}

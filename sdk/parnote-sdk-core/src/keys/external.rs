@@ -21,7 +21,9 @@
 //! and refuses a wallet whose two signatures differ (a non-deterministic
 //! signer would lose the user's shielded funds). Hardware wallets that wrap
 //! `signMessage` in the off-chain message envelope produce a different
-//! signature and cannot use this path.
+//! signature and cannot use this path: [`classify_derivation_signature`]
+//! recognises such a signature so a client can explain the refusal and fall
+//! back to a local seed instead of reporting a generic verification failure.
 
 use alloc::{string::String, vec::Vec};
 
@@ -159,4 +161,72 @@ pub fn root_from_signatures_checked(
         return Err(err!(Refused, "the wallet signs non-deterministically; it cannot hold a Parnote root"));
     }
     root_from_signature(wallet, first, network, pool_program, policy)
+}
+
+/// Signing domain of the Solana off-chain message envelope.
+pub const OFFCHAIN_SIGNING_DOMAIN: &[u8; 16] = b"\xffsolana offchain";
+
+/// What a signature returned by a wallet's `signMessage` covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DerivationSignatureKind {
+    /// It verifies strictly over the raw derivation message: usable.
+    Raw,
+    /// It verifies only over an off-chain message envelope of the derivation
+    /// message (hardware wallets, some Ledger flows): never usable for a root
+    /// (Section 8.1); the client falls back to a local seed.
+    OffchainEnvelope,
+    /// It verifies over neither (wrong wallet, weak key, tampered bytes).
+    Invalid,
+}
+
+/// Every envelope encoding a wallet may have signed instead of `message`:
+/// the version 0 header of `solana sign-offchain-message`
+/// (`domain || 0x00 || format || u16_le(len) || message`) and the extended
+/// version 0 header with a zero application domain and the signer list
+/// (`domain || 0x00 || app_domain[32] || format || 0x01 || signer || u16_le(len) || message`),
+/// each for the three message formats (restricted ASCII, limited UTF-8,
+/// extended UTF-8). Used only for detection.
+pub fn offchain_envelope_candidates(message: &[u8], signer: &Pubkey) -> Vec<Vec<u8>> {
+    let Ok(len) = u16::try_from(message.len()) else { return Vec::new() };
+    let mut out = Vec::with_capacity(6);
+    for format in 0u8..=2 {
+        let mut legacy = Vec::with_capacity(20 + message.len());
+        legacy.extend_from_slice(OFFCHAIN_SIGNING_DOMAIN);
+        legacy.push(0);
+        legacy.push(format);
+        legacy.extend_from_slice(&len.to_le_bytes());
+        legacy.extend_from_slice(message);
+        out.push(legacy);
+
+        let mut extended = Vec::with_capacity(86 + message.len());
+        extended.extend_from_slice(OFFCHAIN_SIGNING_DOMAIN);
+        extended.push(0);
+        extended.extend_from_slice(&[0u8; 32]);
+        extended.push(format);
+        extended.push(1);
+        extended.extend_from_slice(&signer.0);
+        extended.extend_from_slice(&len.to_le_bytes());
+        extended.extend_from_slice(message);
+        out.push(extended);
+    }
+    out
+}
+
+/// Classifies a `signMessage` result for [`derivation_message`]
+/// (Section 8.1 off-chain envelope detection).
+pub fn classify_derivation_signature(
+    wallet: &Pubkey,
+    sig: &[u8; 64],
+    network: Network,
+    pool_program: &Pubkey,
+) -> DerivationSignatureKind {
+    let msg = derivation_message(wallet, network, pool_program);
+    if verify_strict(wallet, &msg, sig) {
+        return DerivationSignatureKind::Raw;
+    }
+    if offchain_envelope_candidates(&msg, wallet).iter().any(|env| verify_strict(wallet, env, sig)) {
+        return DerivationSignatureKind::OffchainEnvelope;
+    }
+    DerivationSignatureKind::Invalid
 }

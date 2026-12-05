@@ -8,18 +8,20 @@
 //! suspend/Doze on Linux/Android via `/proc/uptime` (`boottime_ms()`), and
 //! enforces monotonic clamping (`fetch_max`) on both `System` and `Host` clocks.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
+#[cfg(feature = "native")]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use parnote_sdk_core::platform::Clock;
 
+#[cfg(not(feature = "native"))]
+use crate::error::CommonError;
 use crate::{callbacks::HostClockCallback, error::CommonResult};
 
+#[cfg(feature = "native")]
 fn boottime_ms() -> Option<u64> {
     if !cfg!(any(target_os = "linux", target_os = "android")) {
         return None;
@@ -33,8 +35,17 @@ fn boottime_ms() -> Option<u64> {
 }
 
 enum ClockKind {
-    System { origin: Instant, boot_origin_ms: Option<u64> },
+    #[cfg(feature = "native")]
+    System {
+        origin: Instant,
+        boot_origin_ms: Option<u64>,
+    },
     Host(Arc<dyn HostClockCallback>),
+    /// Builds without `native` have no system clock (`wasm32-unknown-unknown`
+    /// panics on `std::time`): every read fails, so `device_utc` reads epoch
+    /// `0` and trips the clock-skew veto (fail closed).
+    #[cfg(not(feature = "native"))]
+    Missing,
 }
 
 /// Process-lifetime persistent sleep-inclusive monotonic clock shared by all
@@ -48,7 +59,7 @@ impl core::fmt::Debug for SharedFfiClock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedFfiClock")
             .field("host_supplied", &matches!(self.kind, ClockKind::Host(_)))
-            .field("boottime_active", &matches!(self.kind, ClockKind::System { boot_origin_ms: Some(_), .. }))
+            .field("boottime_active", &self.has_boottime_source())
             .field("last_ms", &self.last_ms.load(Ordering::Relaxed))
             .finish()
     }
@@ -58,7 +69,10 @@ impl SharedFfiClock {
     pub fn new(host: Option<Arc<dyn HostClockCallback>>) -> Arc<Self> {
         let kind = match host {
             Some(cb) => ClockKind::Host(cb),
+            #[cfg(feature = "native")]
             None => ClockKind::System { origin: Instant::now(), boot_origin_ms: boottime_ms() },
+            #[cfg(not(feature = "native"))]
+            None => ClockKind::Missing,
         };
         Arc::new(SharedFfiClock { kind, last_ms: AtomicU64::new(0) })
     }
@@ -66,17 +80,28 @@ impl SharedFfiClock {
     /// Returns `true` if `ClockKind::System` is actively tracking Linux/Android
     /// `/proc/uptime` suspend-inclusive boot time.
     pub fn has_boottime_source(&self) -> bool {
-        matches!(self.kind, ClockKind::System { boot_origin_ms: Some(_), .. })
+        #[cfg(feature = "native")]
+        return matches!(self.kind, ClockKind::System { boot_origin_ms: Some(_), .. });
+        #[cfg(not(feature = "native"))]
+        return false;
+    }
+
+    /// `true` when the clock is backed by a host callback.
+    pub fn is_host_supplied(&self) -> bool {
+        matches!(self.kind, ClockKind::Host(_))
     }
 
     /// Fallible device UTC read propagating host callback errors cleanly
     /// without panicking (`P32-F-P2-04`).
     pub fn checked_device_utc(&self) -> CommonResult<i64> {
         match &self.kind {
+            #[cfg(feature = "native")]
             ClockKind::System { .. } => {
                 Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
             }
             ClockKind::Host(h) => h.device_utc(),
+            #[cfg(not(feature = "native"))]
+            ClockKind::Missing => Err(CommonError::Config { message: "no host clock configured".into() }),
         }
     }
 
@@ -85,12 +110,17 @@ impl SharedFfiClock {
     /// and clamping backwards jumps via `AtomicU64::fetch_max`.
     pub fn checked_monotonic_ms(&self) -> CommonResult<u64> {
         let v = match &self.kind {
+            #[cfg(feature = "native")]
             ClockKind::System { origin, boot_origin_ms } => {
                 let inst = origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let boot = boot_origin_ms.and_then(|o| boottime_ms().map(|n| n.saturating_sub(o))).unwrap_or(0);
                 inst.max(boot)
             }
             ClockKind::Host(h) => h.monotonic_ms()?,
+            #[cfg(not(feature = "native"))]
+            ClockKind::Missing => {
+                return Err(CommonError::Config { message: "no host clock configured".into() });
+            }
         };
         Ok(self.last_ms.fetch_max(v, Ordering::Relaxed).max(v))
     }

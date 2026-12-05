@@ -9,26 +9,35 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["prover"]
-prover = ["parnote-sdk-core/prover"]
-witnesscalc = ["prover", "parnote-sdk-core/witnesscalc"]
+default = ["prover", "native"]
+# Host targets (Android, iOS, desktop): blocking `ureq` HTTPS, `tungstenite`
+# WebSocket subscriptions, file WAL, system clock and OS randomness, plus the
+# dedicated router worker thread. Without it the crate builds for
+# `wasm32-unknown-unknown` (`parnote-sdk-wasm`): every I/O path then goes
+# through the host callbacks (`HostHttpTransportCallback`, `HostWalStorage`,
+# `HostClockCallback`, `HostWitnessCallback`) and the router runs inline on
+# the caller's thread (a dedicated browser Worker).
+native = ["parnote-sdk-core/native", "dep:ureq", "dep:tungstenite", "dep:rustls", "dep:webpki-roots"]
+prover = ["parnote-sdk-core/prover", "dep:ark-bn254"]
+witnesscalc = ["prover", "native", "parnote-sdk-core/witnesscalc"]
 devnet = ["parnote-sdk-core/devnet"]
 
 [dependencies]
-parnote-sdk-core = { path = "../parnote-sdk-core", default-features = false, features = ["native"] }
+parnote-sdk-core = { path = "../parnote-sdk-core", default-features = false }
 thiserror = "2.0"
-ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"] }
-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1"
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"], optional = true }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
 curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
-rand_core = { version = "0.6.4", default-features = false }
+rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
 url = "2.5.4"
 bs58 = "0.5.1"
+ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"], optional = true }
 
 [dev-dependencies]
 sha3 = { version = "0.10.8", default-features = false }
@@ -38,3 +47,8 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# `wasm32-unknown-unknown` has no OS random source: `getrandom` reads
+# `crypto.getRandomValues` (the Worker's Web Crypto) through its `js` backend.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

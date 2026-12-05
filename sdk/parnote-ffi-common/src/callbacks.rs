@@ -52,6 +52,35 @@ pub trait HostWalHeadStore: Send + Sync {
     fn delete_head(&self, swap_id_hex: String) -> CommonResult<()>;
 }
 
+/// Host-backed append-only WAL log storage, keyed by `swap_id_hex`, for
+/// builds without a file system (`wasm32-unknown-unknown`: an OPFS
+/// `FileSystemSyncAccessHandle` inside the dedicated browser Worker).
+///
+/// Contract (identical to `parnote_sdk_core::platform::WalStorage`): `append`
+/// buffers bytes, `sync` makes every appended byte durable **and reads them
+/// back** before returning (only then may the engine act on the record, for
+/// example broadcast a secret-carrying `claim` or `refund`), `read_all`
+/// returns the durable log, and `truncate` durably drops a torn final frame.
+/// The MAC-ed head commitment is kept apart in a [`HostWalHeadStore`].
+pub trait HostWalStorage: Send + Sync {
+    fn append(&self, swap_id_hex: String, bytes: Vec<u8>) -> CommonResult<()>;
+    fn sync(&self, swap_id_hex: String) -> CommonResult<()>;
+    fn read_all(&self, swap_id_hex: String) -> CommonResult<Vec<u8>>;
+    fn truncate(&self, swap_id_hex: String, len: u64) -> CommonResult<()>;
+}
+
+/// Host-supplied `transact.circom` witness generator for builds without the
+/// native `witnesscalc` graph (`wasm32`: circom's `transact.wasm` witness
+/// calculator running inside the same dedicated Worker as the prover).
+///
+/// `input_json` is the circom input of `TransactWitness::to_circom_json` and
+/// carries spending secrets: the host MUST keep it inside the process or
+/// Worker that holds the wallet keys. The callback returns the binary `.wtns`
+/// file (`parse_wtns`).
+pub trait HostWitnessCallback: Send + Sync {
+    fn generate_wtns(&self, input_json: String) -> CommonResult<Vec<u8>>;
+}
+
 /// Persistent storage callback for `BurnedKeys` (`P32-C-P1-2`, `MIRROR_AND_REGISTRY.md` Section 9.1).
 pub trait HostBurnedKeysStore: Send + Sync {
     fn load_burned_keys(&self) -> CommonResult<Option<Vec<u8>>>;

@@ -1031,6 +1031,19 @@ impl<W: WalStorage> SwapSession<W> {
         self.st.recovered
     }
 
+    /// Durably switches this session to the recovered-party rules of
+    /// Section 6.4 item 5 (idempotent). For embedders whose WAL head cannot be
+    /// proven against rollback, such as a browser, where the head commitment
+    /// and the log share one origin, quota and eviction policy: a restored
+    /// older copy of the log is then indistinguishable from the live one, so
+    /// the party must act as if its secret may already be public.
+    pub fn adopt_recovered_rules<R: RngCore + CryptoRng>(&mut self, reason: &str, rng: &mut R) -> Result<()> {
+        if self.st.recovered {
+            return Ok(());
+        }
+        self.record(WalRecord::Recovered { reason: reason.into() }, rng)
+    }
+
     pub fn destination(&self) -> &str {
         &self.destination
     }

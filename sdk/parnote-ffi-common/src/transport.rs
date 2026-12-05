@@ -5,16 +5,21 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, Read},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
-    sync::{Arc, Once},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::Duration,
 };
-
-use parnote_sdk_core::{
-    platform::{HttpResponse, HttpTransport, TransportError, WsConnector, WsSubscription},
-    rpc::validate_wss_url,
+#[cfg(feature = "native")]
+use std::{
+    io::{self, Read},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    sync::Once,
 };
+
+use parnote_sdk_core::platform::{HttpResponse, HttpTransport, TransportError, WsConnector, WsSubscription};
+#[cfg(feature = "native")]
+use parnote_sdk_core::rpc::validate_wss_url;
+#[cfg(feature = "native")]
 use tungstenite::{
     Connector, Message, WebSocket, client_tls_with_config,
     http::{HeaderValue, Request},
@@ -31,8 +36,10 @@ pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum WebSocket frame and message size (2 MiB).
 pub const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(feature = "native")]
 static INIT_RUSTLS: Once = Once::new();
 
+#[cfg(feature = "native")]
 pub fn ensure_rustls_ring_provider() {
     INIT_RUSTLS.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -140,10 +147,12 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 
 /// DNS resolver rejecting non-public resolved `IpAddr`s when `!allow_private`
 /// (prevents DNS-rebinding SSRF on both `ureq` and `tungstenite`).
+#[cfg(feature = "native")]
 struct PublicIpResolver {
     allow_private: bool,
 }
 
+#[cfg(feature = "native")]
 impl ureq::Resolver for PublicIpResolver {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
         let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
@@ -164,17 +173,20 @@ impl ureq::Resolver for PublicIpResolver {
 /// Blocking pure-Rust HTTPS transport (`ureq` + `rustls`, `.redirects(0)`,
 /// DNS-rebinding IP check, redacted `Debug`) attaching optional per-endpoint
 /// `Authorization: Bearer <token>` headers.
+#[cfg(feature = "native")]
 pub struct BearerUreqTransport {
     agent: ureq::Agent,
     bearer_by_url: BTreeMap<String, Zeroizing<String>>,
 }
 
+#[cfg(feature = "native")]
 impl core::fmt::Debug for BearerUreqTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BearerUreqTransport").field("bearer_endpoints", &self.bearer_by_url.len()).finish()
     }
 }
 
+#[cfg(feature = "native")]
 impl BearerUreqTransport {
     pub fn new(timeout: Duration, allow_private: bool, bearer_by_url: BTreeMap<String, Zeroizing<String>>) -> Self {
         ensure_rustls_ring_provider();
@@ -219,6 +231,7 @@ impl BearerUreqTransport {
     }
 }
 
+#[cfg(feature = "native")]
 impl HttpTransport for BearerUreqTransport {
     async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
         let mut req = self.agent.post(url).set("Content-Type", "application/json");
@@ -256,13 +269,18 @@ impl HttpTransport for BearerUreqTransport {
 /// host-supplied `HostHttpTransportCallback` (capping responses at 32 MiB and
 /// using HTTP `GET` for `fetch_get` and HTTP `POST` for `post`).
 pub enum FfiHttpTransport {
+    #[cfg(feature = "native")]
     Ureq(BearerUreqTransport),
-    Host { cb: Arc<dyn HostHttpTransportCallback>, bearer_by_url: BTreeMap<String, Zeroizing<String>> },
+    Host {
+        cb: Arc<dyn HostHttpTransportCallback>,
+        bearer_by_url: BTreeMap<String, Zeroizing<String>>,
+    },
 }
 
 impl core::fmt::Debug for FfiHttpTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(feature = "native")]
             FfiHttpTransport::Ureq(u) => f.debug_tuple("Ureq").field(u).finish(),
             FfiHttpTransport::Host { bearer_by_url, .. } => {
                 f.debug_struct("Host").field("bearer_endpoints", &bearer_by_url.len()).finish()
@@ -272,6 +290,7 @@ impl core::fmt::Debug for FfiHttpTransport {
 }
 
 impl FfiHttpTransport {
+    #[cfg(feature = "native")]
     pub fn new(
         timeout: Duration,
         allow_private: bool,
@@ -284,8 +303,22 @@ impl FfiHttpTransport {
         }
     }
 
+    /// Without `native` there is no built-in HTTP stack: a missing host
+    /// transport fails every call closed instead of silently degrading.
+    #[cfg(not(feature = "native"))]
+    pub fn new(
+        _timeout: Duration,
+        _allow_private: bool,
+        bearer_by_url: BTreeMap<String, Zeroizing<String>>,
+        host_cb: Option<Arc<dyn HostHttpTransportCallback>>,
+    ) -> Self {
+        let cb = host_cb.unwrap_or_else(|| Arc::new(MissingHostTransport));
+        FfiHttpTransport::Host { cb, bearer_by_url }
+    }
+
     pub fn fetch_get(&self, url: &str) -> Result<HttpResponse, TransportError> {
         match self {
+            #[cfg(feature = "native")]
             FfiHttpTransport::Ureq(u) => u.get(url),
             FfiHttpTransport::Host { cb, bearer_by_url } => {
                 let mut headers = Vec::new();
@@ -310,6 +343,7 @@ impl FfiHttpTransport {
 impl HttpTransport for FfiHttpTransport {
     async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
         match self {
+            #[cfg(feature = "native")]
             FfiHttpTransport::Ureq(u) => u.post(url, body).await,
             FfiHttpTransport::Host { cb, bearer_by_url } => {
                 let mut headers =
@@ -338,10 +372,12 @@ impl HttpTransport for FfiHttpTransport {
 }
 
 /// Pure-Rust WebSocket subscription backed by `tungstenite` + `rustls` (`ring`).
+#[cfg(feature = "native")]
 pub struct NativeWsSubscription {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
 }
 
+#[cfg(feature = "native")]
 impl WsSubscription for NativeWsSubscription {
     async fn next(&mut self) -> Option<Vec<u8>> {
         loop {
@@ -360,12 +396,14 @@ impl WsSubscription for NativeWsSubscription {
 
 /// Native pure-Rust `WsConnector` with DNS-rebinding IP check, bounded
 /// `TcpStream::connect_timeout`, and 2 MiB WebSocket message/frame caps.
+#[cfg(feature = "native")]
 pub struct NativeWsConnector {
     allow_private: bool,
     timeout: Duration,
     bearer_by_wss: BTreeMap<String, Zeroizing<String>>,
 }
 
+#[cfg(feature = "native")]
 impl core::fmt::Debug for NativeWsConnector {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NativeWsConnector")
@@ -376,6 +414,7 @@ impl core::fmt::Debug for NativeWsConnector {
     }
 }
 
+#[cfg(feature = "native")]
 impl NativeWsConnector {
     pub fn new(allow_private: bool, timeout: Duration, bearer_by_wss: BTreeMap<String, Zeroizing<String>>) -> Self {
         ensure_rustls_ring_provider();
@@ -394,6 +433,7 @@ impl NativeWsConnector {
     }
 }
 
+#[cfg(feature = "native")]
 impl WsConnector for NativeWsConnector {
     type Sub = NativeWsSubscription;
 
@@ -474,3 +514,63 @@ impl WsConnector for NativeWsConnector {
         Ok(NativeWsSubscription { socket })
     }
 }
+
+/// Host transport placeholder used when a build without `native` was given no
+/// [`HostHttpTransportCallback`]: every call fails closed.
+#[cfg(not(feature = "native"))]
+struct MissingHostTransport;
+
+#[cfg(not(feature = "native"))]
+impl HostHttpTransportCallback for MissingHostTransport {
+    fn post(
+        &self,
+        _url: String,
+        _headers: Vec<CommonHttpHeader>,
+        _body: Vec<u8>,
+    ) -> crate::error::CommonResult<crate::types::CommonHttpResponse> {
+        Err(crate::error::CommonError::Config { message: "no host HTTP transport configured".into() })
+    }
+
+    fn get(
+        &self,
+        _url: String,
+        _headers: Vec<CommonHttpHeader>,
+    ) -> crate::error::CommonResult<crate::types::CommonHttpResponse> {
+        Err(crate::error::CommonError::Config { message: "no host HTTP transport configured".into() })
+    }
+}
+
+/// WebSocket connector for builds without `native`. Subscriptions are never
+/// available, so the router always takes its HTTP polling path (the same path
+/// it takes for providers that accept WSS but serve no subscriptions).
+#[derive(Debug, Default)]
+#[cfg(not(feature = "native"))]
+pub struct PollingOnlyWsConnector;
+
+/// Subscription type of [`PollingOnlyWsConnector`]; it never yields.
+#[derive(Debug)]
+#[cfg(not(feature = "native"))]
+pub struct NoWsSubscription;
+
+#[cfg(not(feature = "native"))]
+impl WsSubscription for NoWsSubscription {
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[cfg(not(feature = "native"))]
+impl WsConnector for PollingOnlyWsConnector {
+    type Sub = NoWsSubscription;
+
+    async fn subscribe(&self, _url: &str, _request: &[u8]) -> Result<Self::Sub, TransportError> {
+        Err(TransportError::Connect("WebSocket subscriptions are not available in this build; polling".into()))
+    }
+}
+
+/// The WebSocket connector of this build.
+#[cfg(feature = "native")]
+pub type FfiWsConnector = NativeWsConnector;
+/// The WebSocket connector of this build.
+#[cfg(not(feature = "native"))]
+pub type FfiWsConnector = PollingOnlyWsConnector;

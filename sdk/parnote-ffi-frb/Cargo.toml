@@ -19,7 +19,7 @@ witnesscalc = ["prover", "parnote-ffi-common/witnesscalc"]
 devnet = ["parnote-ffi-common/devnet"]
 
 [dependencies]
-parnote-ffi-common = { path = "../parnote-ffi-common", default-features = false }
+parnote-ffi-common = { path = "../parnote-ffi-common", default-features = false, features = ["native"] }
 parnote-sdk-core = { path = "../parnote-sdk-core", default-features = false, features = ["native"] }
 flutter_rust_bridge = { version = "2.13.0", default-features = false, features = ["anyhow", "dart-opaque", "portable-atomic", "rust-async", "thread-pool"] }
 thiserror = "2.0"

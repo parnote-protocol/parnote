@@ -25,7 +25,7 @@ devnet = ["parnote-ffi-common/devnet"]
 cli = ["uniffi/cli"]
 
 [dependencies]
-parnote-ffi-common = { path = "../parnote-ffi-common", default-features = false }
+parnote-ffi-common = { path = "../parnote-ffi-common", default-features = false, features = ["native"] }
 uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 thiserror = "2.0"
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }

@@ -416,6 +416,9 @@ pub struct WalletState {
     pub prover: Option<Prover>,
     #[cfg(feature = "witnesscalc")]
     pub witness_calc: Option<CircomWitnessCalc>,
+    /// Host witness generator (`wasm32`: circom `transact.wasm` in the Worker).
+    #[cfg(feature = "prover")]
+    pub host_witness: Option<std::sync::Arc<dyn crate::callbacks::HostWitnessCallback>>,
 }
 
 impl WalletState {
@@ -449,6 +452,8 @@ impl WalletState {
             prover: None,
             #[cfg(feature = "witnesscalc")]
             witness_calc: None,
+            #[cfg(feature = "prover")]
+            host_witness: None,
         })
     }
 
@@ -641,5 +646,28 @@ impl WalletState {
         let _ = (wcd_bytes, wcd_sha256);
         self.prover = Some(prover);
         Ok(())
+    }
+
+    /// Generates the full `transact.circom` witness: the native
+    /// `circom-witnesscalc` graph when loaded, otherwise the host witness
+    /// callback (whose `.wtns` output is parsed and length-checked by the
+    /// prover against the proving key).
+    #[cfg(feature = "prover")]
+    pub fn generate_wires(
+        &self,
+        witness: &parnote_sdk_core::prover::TransactWitness,
+    ) -> CommonResult<Vec<ark_bn254::Fr>> {
+        #[cfg(feature = "witnesscalc")]
+        if let Some(calc) = self.witness_calc.as_ref() {
+            use parnote_sdk_core::prover::WitnessGenerator;
+            let input_json = witness.to_circom_json();
+            return calc.generate(&input_json).map_err(CommonError::from);
+        }
+        let cb = self.host_witness.as_ref().ok_or_else(|| CommonError::Prover {
+            message: "no witness generator: load the native witness graph or set a host witness generator".into(),
+        })?;
+        let input_json = witness.to_circom_json();
+        let wtns = cb.generate_wtns(input_json.as_str().to_owned())?;
+        parnote_sdk_core::prover::witness::parse_wtns(&wtns).map_err(CommonError::from)
     }
 }

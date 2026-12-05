@@ -14,14 +14,16 @@ use std::{
 
 use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar};
 use ed25519_dalek::{Signer, SigningKey};
+#[cfg(feature = "native")]
+use parnote_ffi_common::{callbacks::HostClockCallback, router_actor::RouterPriority};
 use parnote_ffi_common::{
-    callbacks::{HostClockCallback, HostHttpTransportCallback, HostWalHeadStore},
+    callbacks::{HostHttpTransportCallback, HostWalHeadStore},
     check_split_address,
     clock::SharedFfiClock,
     derive_external_signer_root_checked,
     error::{CommonError, CommonResult},
     evaluate_lock_verdict, evaluate_lock_verdict_dual, external_signer_derivation_message,
-    router_actor::{RouterActor, RouterPriority},
+    router_actor::RouterActor,
     transport::{FfiHttpTransport, is_public_ip, redact_url_for_error, scrub_url_in_err},
     types::{
         CommonBuiltLock, CommonClientConfig, CommonDisclosedDummyInput, CommonDisclosedNoteInput, CommonEndpointConfig,
@@ -306,6 +308,7 @@ fn p32_c_p2_2_redacted_debug_and_checked_external_signer() {
 }
 
 #[test]
+#[cfg(feature = "native")]
 fn p32_c_p0_1_shared_clock_advances_and_clamps_backwards() {
     let sys = SharedFfiClock::new(None);
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -717,6 +720,7 @@ fn p32_c_p1_1_wallet_state_prefix_zero_and_partial_prefix_cursor() {
 }
 
 #[test]
+#[cfg(feature = "native")]
 fn p32_f_p2_05_router_actor_high_priority_preempts_queued_background_jobs() {
     use std::sync::{Barrier, Mutex};
 
@@ -860,4 +864,61 @@ fn p32_f_p2_02_key_allocator_manager_persists_and_enforces_exclusivity() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Builds without `native` (the browser Worker): no system clock exists, so a
+/// client clock without a host callback fails closed (epoch 0 trips the skew
+/// veto), and the inline router refuses a re-entrant call instead of
+/// deadlocking the single Worker thread.
+#[test]
+#[cfg(not(feature = "native"))]
+fn inline_runtime_fails_closed_without_host_clock_and_refuses_reentrancy() {
+    let missing = SharedFfiClock::new(None);
+    assert!(missing.checked_device_utc().is_err());
+    assert!(missing.checked_monotonic_ms().is_err());
+    assert_eq!(missing.device_utc(), 0);
+    assert!(!missing.is_host_supplied());
+
+    let ep = |url: &str, op: &str| CommonEndpointConfig {
+        url: url.into(),
+        wss_url: None,
+        operator_id: op.into(),
+        caps: vec!["quorum".into()],
+        rps_cap: 100,
+        daily_budget: None,
+        monthly_budget: None,
+        bearer_token: None,
+    };
+    let cfg = CommonClientConfig {
+        endpoints: vec![ep("https://op1.example.com", "op1"), ep("https://op2.example.com", "op2")],
+        registry_url: None,
+        registry_signer_pubkey: None,
+        safety_allow_registry: false,
+        allow_private_urls: false,
+        http_timeout_ms: 5_000,
+        rent_ttl_ms: 60_000,
+        max_cache_entries: 128,
+        burned_keys_path: None,
+        key_allocator_path: None,
+    };
+    let actor = Arc::new(RouterActor::spawn(&cfg, SharedFfiClock::new(None), None).unwrap());
+    assert_eq!(actor.worker_thread_id(), std::thread::current().id());
+    assert_eq!(actor.pending_counts(), (0, 0));
+    let inner = Arc::clone(&actor);
+    let r = actor.exec_high(move |_, _, _| {
+        let nested = inner.exec(|_, _, _| Ok(1u8));
+        assert!(matches!(nested, Err(CommonError::Refused { .. })), "re-entrant call must be refused");
+        Ok(7u8)
+    });
+    assert_eq!(r.unwrap(), 7);
+    // Without a host transport every call fails closed (no built-in HTTP).
+    let r = actor.exec(|router, _, _| {
+        Ok(parnote_ffi_common::rt::block_on(router.call(
+            parnote_sdk_core::rpc::Route::Generic,
+            "getHealth",
+            serde_json::json!([]),
+        ))
+        .is_err())
+    });
+    assert!(r.unwrap());
 }

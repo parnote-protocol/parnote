@@ -9,10 +9,16 @@
 //! deadlocking.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Condvar, Mutex, mpsc},
-    thread::{self, JoinHandle, ThreadId},
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    thread::{self, ThreadId},
     time::Duration,
+};
+#[cfg(feature = "native")]
+use std::{
+    collections::VecDeque,
+    sync::{Condvar, mpsc},
+    thread::JoinHandle,
 };
 
 use parnote_sdk_core::rpc::{Endpoint, Router, RouterConfig};
@@ -22,7 +28,7 @@ use crate::{
     callbacks::HostHttpTransportCallback,
     clock::{SharedClockHandle, SharedFfiClock},
     error::{CommonError, CommonResult},
-    transport::{FfiHttpTransport, NativeWsConnector},
+    transport::{FfiHttpTransport, FfiWsConnector},
     types::CommonClientConfig,
 };
 
@@ -42,7 +48,7 @@ pub enum RouterPriority {
 
 pub struct WorkerCtx {
     pub router: CoreRouter,
-    pub ws: NativeWsConnector,
+    pub ws: FfiWsConnector,
     pub reg_http: FfiHttpTransport,
     endpoints: Vec<Endpoint>,
     router_cfg: RouterConfig,
@@ -85,8 +91,90 @@ impl WorkerCtx {
     }
 }
 
+/// Router inputs derived once from [`CommonClientConfig`].
+struct RouterInputs {
+    endpoints: Vec<Endpoint>,
+    bearer_by_url: BTreeMap<String, Zeroizing<String>>,
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    bearer_by_wss: BTreeMap<String, Zeroizing<String>>,
+    router_cfg: RouterConfig,
+    timeout: Duration,
+    allow_private: bool,
+}
+
+impl RouterInputs {
+    fn from_config(cfg: &CommonClientConfig) -> CommonResult<Self> {
+        let mut endpoints: Vec<Endpoint> = Vec::with_capacity(cfg.endpoints.len());
+        let mut bearer_by_url: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        let mut bearer_by_wss: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        for ep in &cfg.endpoints {
+            endpoints.push(ep.to_core_endpoint()?);
+            if let Some(tok) = &ep.bearer_token {
+                bearer_by_url.insert(ep.url.clone(), Zeroizing::new(tok.clone()));
+                if let Some(wss) = &ep.wss_url {
+                    bearer_by_wss.insert(wss.clone(), Zeroizing::new(tok.clone()));
+                }
+            }
+        }
+        let timeout_ms = if cfg.http_timeout_ms == 0 { 15_000 } else { cfg.http_timeout_ms };
+        Ok(RouterInputs {
+            endpoints,
+            bearer_by_url,
+            bearer_by_wss,
+            router_cfg: cfg.to_router_config(),
+            timeout: Duration::from_millis(timeout_ms),
+            allow_private: cfg.allow_private_urls,
+        })
+    }
+
+    #[cfg(feature = "native")]
+    fn ws(&self) -> FfiWsConnector {
+        FfiWsConnector::new(self.allow_private, self.timeout, self.bearer_by_wss.clone())
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn ws(&self) -> FfiWsConnector {
+        crate::transport::PollingOnlyWsConnector
+    }
+
+    /// Builds the worker context (router, registry transport, WebSocket
+    /// connector) on the thread that will own it.
+    fn into_ctx(
+        self,
+        clock: Arc<SharedFfiClock>,
+        http_cb: Option<Arc<dyn HostHttpTransportCallback>>,
+    ) -> CommonResult<WorkerCtx> {
+        let transport =
+            FfiHttpTransport::new(self.timeout, self.allow_private, self.bearer_by_url.clone(), http_cb.clone());
+        let reg_http =
+            FfiHttpTransport::new(self.timeout, self.allow_private, self.bearer_by_url.clone(), http_cb.clone());
+        let ws = self.ws();
+        let router = Router::new(
+            transport,
+            SharedClockHandle(Arc::clone(&clock)),
+            self.endpoints.clone(),
+            self.router_cfg.clone(),
+        )
+        .map_err(CommonError::from)?;
+        Ok(WorkerCtx {
+            router,
+            ws,
+            reg_http,
+            endpoints: self.endpoints,
+            router_cfg: self.router_cfg,
+            timeout: self.timeout,
+            allow_private: self.allow_private,
+            bearer_by_url: self.bearer_by_url,
+            clock,
+            http_cb,
+        })
+    }
+}
+
+#[cfg(feature = "native")]
 type Job = Box<dyn FnOnce(&mut WorkerCtx) + Send + 'static>;
 
+#[cfg(feature = "native")]
 struct PriorityJobQueue {
     high: VecDeque<Job>,
     background: VecDeque<Job>,
@@ -95,12 +183,14 @@ struct PriorityJobQueue {
 
 /// `Send + Sync` handle to a dedicated worker thread running `CoreRouter` with
 /// strict two-tier priority scheduling (`High` before `Background`).
+#[cfg(feature = "native")]
 pub struct RouterActor {
     worker_thread_id: ThreadId,
     queue: Arc<(Mutex<PriorityJobQueue>, Condvar)>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[cfg(feature = "native")]
 impl Drop for RouterActor {
     fn drop(&mut self) {
         if let Ok(mut q) = self.queue.0.lock() {
@@ -116,69 +206,33 @@ impl Drop for RouterActor {
     }
 }
 
+#[cfg(feature = "native")]
 impl RouterActor {
     pub fn spawn(
         cfg: &CommonClientConfig,
         clock: Arc<SharedFfiClock>,
         http_cb: Option<Arc<dyn HostHttpTransportCallback>>,
     ) -> CommonResult<Self> {
-        let mut endpoints: Vec<Endpoint> = Vec::with_capacity(cfg.endpoints.len());
-        let mut bearer_by_url: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-        let mut bearer_by_wss: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-        for ep in &cfg.endpoints {
-            endpoints.push(ep.to_core_endpoint()?);
-            if let Some(tok) = &ep.bearer_token {
-                bearer_by_url.insert(ep.url.clone(), Zeroizing::new(tok.clone()));
-                if let Some(wss) = &ep.wss_url {
-                    bearer_by_wss.insert(wss.clone(), Zeroizing::new(tok.clone()));
-                }
-            }
-        }
-        let router_cfg: RouterConfig = cfg.to_router_config();
-        let timeout_ms = if cfg.http_timeout_ms == 0 { 15_000 } else { cfg.http_timeout_ms };
-        let timeout = Duration::from_millis(timeout_ms);
-        let allow_private = cfg.allow_private_urls;
-
+        let inputs = RouterInputs::from_config(cfg)?;
         let queue = Arc::new((
             Mutex::new(PriorityJobQueue { high: VecDeque::new(), background: VecDeque::new(), closed: false }),
             Condvar::new(),
         ));
         let worker_queue = Arc::clone(&queue);
         let (init_tx, init_rx) = mpsc::sync_channel::<CommonResult<ThreadId>>(1);
-
         let handle = thread::Builder::new()
             .name("parnote-ffi-router".into())
             .spawn(move || {
                 let tid = thread::current().id();
-                let transport = FfiHttpTransport::new(timeout, allow_private, bearer_by_url.clone(), http_cb.clone());
-                let reg_http = FfiHttpTransport::new(timeout, allow_private, bearer_by_url.clone(), http_cb.clone());
-                let ws = NativeWsConnector::new(allow_private, timeout, bearer_by_wss);
-                let router = match Router::new(
-                    transport,
-                    SharedClockHandle(Arc::clone(&clock)),
-                    endpoints.clone(),
-                    router_cfg.clone(),
-                ) {
-                    Ok(r) => {
+                let mut ctx = match inputs.into_ctx(clock, http_cb) {
+                    Ok(ctx) => {
                         let _ = init_tx.send(Ok(tid));
-                        r
+                        ctx
                     }
                     Err(e) => {
-                        let _ = init_tx.send(Err(CommonError::from(e)));
+                        let _ = init_tx.send(Err(e));
                         return;
                     }
-                };
-                let mut ctx = WorkerCtx {
-                    router,
-                    ws,
-                    reg_http,
-                    endpoints,
-                    router_cfg,
-                    timeout,
-                    allow_private,
-                    bearer_by_url,
-                    clock,
-                    http_cb,
                 };
                 loop {
                     let next_job = {
@@ -203,7 +257,6 @@ impl RouterActor {
                 }
             })
             .map_err(|e| CommonError::Other { message: format!("spawn router worker: {e}") })?;
-
         match init_rx.recv() {
             Ok(Ok(worker_thread_id)) => Ok(RouterActor { worker_thread_id, queue, join: Mutex::new(Some(handle)) }),
             Ok(Err(e)) => {
@@ -230,14 +283,14 @@ impl RouterActor {
 
     pub fn exec<R: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut CoreRouter, &NativeWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+        f: impl FnOnce(&mut CoreRouter, &FfiWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
     ) -> CommonResult<R> {
         self.exec_with_priority(RouterPriority::Background, f)
     }
 
     pub fn exec_high<R: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut CoreRouter, &NativeWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+        f: impl FnOnce(&mut CoreRouter, &FfiWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
     ) -> CommonResult<R> {
         self.exec_with_priority(RouterPriority::High, f)
     }
@@ -245,7 +298,7 @@ impl RouterActor {
     pub fn exec_with_priority<R: Send + 'static>(
         &self,
         priority: RouterPriority,
-        f: impl FnOnce(&mut CoreRouter, &NativeWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+        f: impl FnOnce(&mut CoreRouter, &FfiWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
     ) -> CommonResult<R> {
         self.exec_ctx_with_priority(priority, move |ctx| f(&mut ctx.router, &ctx.ws, &ctx.reg_http))
     }
@@ -293,5 +346,90 @@ impl RouterActor {
             self.queue.1.notify_one();
         }
         res_rx.recv().map_err(|_| CommonError::Other { message: "router worker dropped response".into() })?
+    }
+}
+
+/// Inline router for builds without `native` (`wasm32-unknown-unknown`).
+///
+/// A browser has no threads to spare for the router: the whole client already
+/// runs inside one dedicated Worker, whose host loop schedules swap steps
+/// strictly ahead of cooperative wallet-sync slices (`RouterPriority` is
+/// enforced there). Jobs therefore run on the caller's thread. A job that
+/// re-enters the router from a host callback fails fast with
+/// [`CommonError::Refused`] (the same contract as the threaded actor) instead
+/// of deadlocking.
+#[cfg(not(feature = "native"))]
+pub struct RouterActor {
+    worker_thread_id: ThreadId,
+    ctx: Mutex<WorkerCtx>,
+}
+
+#[cfg(not(feature = "native"))]
+impl RouterActor {
+    pub fn spawn(
+        cfg: &CommonClientConfig,
+        clock: Arc<SharedFfiClock>,
+        http_cb: Option<Arc<dyn HostHttpTransportCallback>>,
+    ) -> CommonResult<Self> {
+        let ctx = RouterInputs::from_config(cfg)?.into_ctx(clock, http_cb)?;
+        Ok(RouterActor { worker_thread_id: thread::current().id(), ctx: Mutex::new(ctx) })
+    }
+
+    /// The thread that runs router jobs: the caller's own thread.
+    pub fn worker_thread_id(&self) -> ThreadId {
+        self.worker_thread_id
+    }
+
+    /// Jobs never queue inline.
+    pub fn pending_counts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    pub fn exec<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CoreRouter, &FfiWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_with_priority(RouterPriority::Background, f)
+    }
+
+    pub fn exec_high<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut CoreRouter, &FfiWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_with_priority(RouterPriority::High, f)
+    }
+
+    pub fn exec_with_priority<R: Send + 'static>(
+        &self,
+        priority: RouterPriority,
+        f: impl FnOnce(&mut CoreRouter, &FfiWsConnector, &FfiHttpTransport) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_ctx_with_priority(priority, move |ctx| f(&mut ctx.router, &ctx.ws, &ctx.reg_http))
+    }
+
+    pub fn exec_ctx<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut WorkerCtx) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        self.exec_ctx_with_priority(RouterPriority::Background, f)
+    }
+
+    pub fn exec_ctx_with_priority<R: Send + 'static>(
+        &self,
+        _priority: RouterPriority,
+        f: impl FnOnce(&mut WorkerCtx) -> CommonResult<R> + Send + 'static,
+    ) -> CommonResult<R> {
+        let mut ctx = match self.ctx.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(CommonError::Refused {
+                    message: "re-entrant router call from host callback is forbidden".into(),
+                });
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(CommonError::Other { message: "router mutex poisoned".into() });
+            }
+        };
+        f(&mut ctx)
     }
 }

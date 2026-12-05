@@ -1,0 +1,46 @@
+# `parnote-sdk-wasm`
+
+Thin `wasm-bindgen` binding of the Parnote v3 client for the static browser wallet (`web/`), `MIT OR Apache-2.0`, Rust `edition = "2024"`. It plays the role `parnote-ffi-uniffi` and `parnote-ffi-frb` play on mobile: every protocol decision lives in `parnote-ffi-common` (the shared mobile client), `parnote-sdk-core` and `parnote-oracle-verify`. This crate converts types and supplies the browser host.
+
+## Worker Confinement
+
+The module is instantiated only inside one dedicated Worker. `WasmWallet` keeps the 64-byte root, the recovery phrase and every derived key in Rust memory; JavaScript holds an opaque handle. The page receives public data and signatures; the recovery phrase leaves the Worker only on an explicit export after password re-authentication.
+
+## Host
+
+`WasmClient` wraps `parnote_ffi_common::client::CommonClient` built without its `native` feature. Every callback is synchronous and implemented by the Worker:
+
+| Callback (`ffi-common`) | Worker implementation |
+| :--- | :--- |
+| `HostHttpTransportCallback` | synchronous `XMLHttpRequest` (allowed in dedicated Workers), Bearer tokens as headers |
+| `HostClockCallback` | `Date.now()`, `performance.now()` |
+| `HostWalStorage`, `HostWalHeadStore` | OPFS `FileSystemSyncAccessHandle` (exclusive per file), flush and read-back on every sync |
+| `HostBurnedKeysStore`, `HostKeyAllocatorStore` | OPFS sync access handles |
+| `HostWitnessCallback` | circom `transact.wasm` through `web/src/lib/witness.js` (C7 parity with the Gate 1b reference witness) |
+
+The router runs inline on the Worker thread (`ffi-common` `RouterActor` without `native`); the Worker schedules swap steps ahead of cooperative wallet-sync slices (`CommonClient::sync_wallet_sliced_*`). A resumed swap session adopts the recovered-party rules of `ESCROW_ED25519.md` Section 6.4 item 5, because a browser has no trusted anti-rollback anchor for the WAL head.
+
+## Pinned Devnet Profile
+
+`src/profile.rs` compiles in the pool and escrow pins, the deployer fee recipient, the directory signer, the build-manifest signer and the default endpoints of the live Devnet. The oracle root comes from `parnote-oracle-verify` (`DEV_ROOT_PUBKEY`). The `e2e-local` feature only permits loopback RPC legs for the local end-to-end suite and is recorded in the signed build manifest.
+
+## Own Workspace
+
+This crate is its own Cargo workspace with its own `Cargo.lock` and `deny.toml`. It enables the `devnet` features of `parnote-sdk-core` and `parnote-ffi-common`; inside `sdk/`'s workspace, Cargo feature unification would compile them into the mobile production crates.
+
+## Checks
+
+```bash
+cd sdk/parnote-sdk-wasm
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -- -D warnings
+cargo test --locked
+cargo deny check
+```
+
+`tests/gates.rs` holds the Phase 3.5 gate tests: Section 8.1 (divergent signatures, passphrase, network binding, off-chain envelope), single-RPC fail closed, `ADR-005` negotiation and snapshot verification, adversarial Zephyr lock rejection, the funding message, proof of work and the manifest. The browser build is `web/scripts/build-wasm.sh`.
+
+## License
+
+Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE), at your option.

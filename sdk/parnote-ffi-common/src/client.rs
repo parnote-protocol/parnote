@@ -46,7 +46,6 @@ use parnote_sdk_core::{
         },
     },
     pins::{Pins, VerifiedPins},
-    platform::{block_on, native::OsRng},
     pool::{
         PayeeBalances, PoolAccounts, PoolState, TransactArgs, TransactKeys, check_plain_transact, pool_state_pda,
         transact_ix,
@@ -71,8 +70,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(feature = "devnet")]
 use parnote_sdk_core::pins::ProgramPin;
-#[cfg(feature = "witnesscalc")]
-use parnote_sdk_core::prover::WitnessGenerator;
 #[cfg(feature = "prover")]
 use parnote_sdk_core::{
     crypto::bn254::{fr_from_wide, fr_to_be},
@@ -87,11 +84,12 @@ use parnote_sdk_core::{
 use crate::{
     callbacks::{
         HostBurnedKeysStore, HostClockCallback, HostFeePayerCallback, HostHttpTransportCallback, HostKeyAllocatorStore,
-        HostWalHeadStore, HostWalletCallback, HostWalletTwoPhaseCallback,
+        HostWalHeadStore, HostWalStorage, HostWalletCallback, HostWalletTwoPhaseCallback,
     },
     clock::SharedFfiClock,
     error::{CommonError, CommonResult},
     router_actor::RouterActor,
+    rt::{OsRng, block_on},
     session::{CommonSwapSession, SessionInner},
     types::{
         CommonBroadcastResult, CommonCheckedTermsToken, CommonClientConfig, CommonCreateSwapParams,
@@ -105,6 +103,9 @@ use crate::{
     wal_storage::FfiWalStorage,
     wallet_state::{KeyAllocatorManager, WalletState},
 };
+
+#[cfg(feature = "prover")]
+use crate::callbacks::HostWitnessCallback;
 
 const CHECKED_TERMS_TOKEN_DOMAIN: &[u8] = b"parnote-checked-terms-v1";
 
@@ -136,6 +137,18 @@ pub struct CommonClient {
     wallet_state: Mutex<WalletState>,
     key_allocator: Arc<Mutex<KeyAllocatorManager>>,
     terms_token_key: SigningKey,
+    /// Host WAL log storage for builds without a file system (`wasm32`).
+    wal_store: Mutex<Option<Arc<dyn HostWalStorage>>>,
+    /// Cursor of a host-driven sliced sync.
+    pending_sync: Mutex<Option<PendingSync>>,
+}
+
+/// State of a host-driven sliced wallet sync.
+struct PendingSync {
+    start_head: ReplayHead,
+    state: TailSyncState,
+    view_accounts: Vec<u32>,
+    slice: usize,
 }
 
 impl CommonClient {
@@ -149,6 +162,12 @@ impl CommonClient {
         burned_keys_store: Option<Arc<dyn HostBurnedKeysStore>>,
         key_allocator_store: Option<Arc<dyn HostKeyAllocatorStore>>,
     ) -> CommonResult<Self> {
+        // Builds without `native` have no system clock: refuse to start
+        // instead of running every deadline check against epoch 0.
+        #[cfg(not(feature = "native"))]
+        if clock_cb.is_none() {
+            return Err(CommonError::Config { message: "a HostClockCallback is required in this build".into() });
+        }
         // P32-C-P0-1 / P32-F-P2-03: construct ONE persistent sleep-inclusive
         // SharedFfiClock for the client's entire lifetime.
         let clock = SharedFfiClock::new(clock_cb);
@@ -171,6 +190,8 @@ impl CommonClient {
             wallet_state: Mutex::new(wallet_state),
             key_allocator,
             terms_token_key,
+            wal_store: Mutex::new(None),
+            pending_sync: Mutex::new(None),
         })
     }
 
@@ -238,6 +259,41 @@ impl CommonClient {
             Err(CommonError::Config {
                 message: "devnet feature is disabled in production builds; use new_mainnet".into(),
             })
+        }
+    }
+
+    /// Routes every swap WAL opened by this client to `store` (keyed by
+    /// `swap_id_hex`) instead of `wal_path` files. A `HostWalHeadStore` is then
+    /// mandatory for every session (the head is never kept in the log store).
+    pub fn set_host_wal_storage(&self, store: Arc<dyn HostWalStorage>) -> CommonResult<()> {
+        *self.wal_store.lock().map_err(|_| CommonError::Other { message: "WAL store mutex poisoned".into() })? =
+            Some(store);
+        Ok(())
+    }
+
+    /// Installs the host witness generator used when no native witness graph
+    /// is loaded (`wasm32`: circom `transact.wasm` inside the Worker).
+    #[cfg(feature = "prover")]
+    pub fn set_host_witness_generator(&self, cb: Arc<dyn HostWitnessCallback>) -> CommonResult<()> {
+        self.wallet_state
+            .lock()
+            .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?
+            .host_witness = Some(cb);
+        Ok(())
+    }
+
+    fn open_wal(
+        &self,
+        wal_path: Option<&str>,
+        head_path: Option<&str>,
+        swap_id_hex: String,
+        head_store: Option<Arc<dyn HostWalHeadStore>>,
+    ) -> parnote_sdk_core::Result<FfiWalStorage> {
+        let host =
+            self.wal_store.lock().map_err(|_| parnote_sdk_core::Error::Wal("WAL store mutex poisoned".into()))?.clone();
+        match host {
+            Some(store) => FfiWalStorage::open_host(store, swap_id_hex, head_store),
+            None => FfiWalStorage::open(wal_path, head_path, swap_id_hex, head_store),
         }
     }
 
@@ -324,8 +380,6 @@ impl CommonClient {
             .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
         let local_root = ws.tree.root();
         let (root, root_index) = select_root(&local_root, &ps, Some(&rh_bytes)).map_err(CommonError::from)?;
-        #[cfg(not(feature = "witnesscalc"))]
-        let _ = root_index;
 
         let needed_from_notes = out0_amount.saturating_add(public_out).saturating_add(fee).saturating_sub(public_in);
         let selected = if needed_from_notes > 0 { ws.select_spendable_inputs(needed_from_notes)? } else { Vec::new() };
@@ -389,24 +443,12 @@ impl CommonClient {
         let witness = TransactWitness::build(root, inputs, outputs, false, public_in, public_out, fee, eh)
             .map_err(CommonError::from)?;
 
-        #[cfg(not(feature = "witnesscalc"))]
-        {
-            let _ = (&ws, &witness, &pool_accounts, &bh, &cu_limit, &unit_price, &payer, &recipient, &fee_recipient);
-            Err(CommonError::Prover {
-                message: "witnesscalc feature not enabled in this build; enable witnesscalc feature or use build_transact_from_args".into(),
-            })
-        }
-        #[cfg(feature = "witnesscalc")]
         {
             let prover = ws
                 .prover
                 .as_ref()
                 .ok_or_else(|| CommonError::Prover { message: "prover not loaded; call load_prover first".into() })?;
-            let calc = ws.witness_calc.as_ref().ok_or_else(|| CommonError::Prover {
-                message: "witness graph not loaded; pass wcd_bytes to load_prover".into(),
-            })?;
-            let input_json = witness.to_circom_json();
-            let mut wires = calc.generate(&input_json).map_err(CommonError::from)?;
+            let mut wires = ws.generate_wires(&witness)?;
             let proof = prover.prove_and_wipe(&mut wires, &witness.publics, &mut OsRng).map_err(CommonError::from)?;
             let args = TransactArgs {
                 proof,
@@ -557,6 +599,28 @@ impl CommonClient {
         if max_signatures_per_slice == 0 {
             return Err(CommonError::Refused { message: "max_signatures_per_slice must be >= 1".into() });
         }
+        let (start_head, mut sync_state) = self.sync_begin_state(until_signature)?;
+        // P32-R3-F-P2-01 / R3-P32-C-P2-1: cooperatively slice background tail
+        // replay across RouterActor::exec calls so queued High-priority swap
+        // jobs preempt between slices without ever truncating the tail before
+        // quorum accumulator verification.
+        loop {
+            let (next_state, step) = self.sync_one_slice(sync_state, max_signatures_per_slice)?;
+            sync_state = next_state;
+            match step {
+                TailSyncStep::InProgress { .. } => continue,
+                TailSyncStep::Done(new_head, recs, verified) => {
+                    let summary = self.sync_apply(start_head, new_head, &recs, verified, view_accounts)?;
+                    return Ok((summary, verified));
+                }
+                _ => {
+                    return Err(CommonError::Mirror { message: "unexpected cooperative tail sync step".into() });
+                }
+            }
+        }
+    }
+
+    fn sync_begin_state(&self, until_signature: Option<String>) -> CommonResult<(ReplayHead, TailSyncState)> {
         let pool_prog = self.verified_pins.pins().pool().program_id;
         let (ps_pda, _) = pool_state_pda(&pool_prog);
         let (start_head, effective_until): (ReplayHead, Option<String>) = {
@@ -568,34 +632,36 @@ impl CommonClient {
                 until_signature.or_else(|| ws.last_synced_signature.map(|sig| bs58::encode(sig).into_string()));
             (ws.head, cursor)
         };
-        // P32-R3-F-P2-01 / R3-P32-C-P2-1: cooperatively slice background tail
-        // replay across RouterActor::exec calls so queued High-priority swap
-        // jobs preempt between slices without ever truncating the tail before
-        // quorum accumulator verification.
-        let mut sync_state = TailSyncState::new(pool_prog, ps_pda, start_head, effective_until);
-        let (new_head, recs, verified) = loop {
-            let (next_state, step) = self.router.exec(move |router, _, _| {
-                let step = block_on(router.step_tail_sync(&mut sync_state, max_signatures_per_slice))
-                    .map_err(CommonError::from)?;
-                Ok((sync_state, step))
-            })?;
-            sync_state = next_state;
-            match step {
-                TailSyncStep::InProgress { .. } => continue,
-                TailSyncStep::Done(new_head, recs, verified) => break (new_head, recs, verified),
-                _ => {
-                    return Err(CommonError::Mirror { message: "unexpected cooperative tail sync step".into() });
-                }
-            }
-        };
+        Ok((start_head, TailSyncState::new(pool_prog, ps_pda, start_head, effective_until)))
+    }
 
+    fn sync_one_slice(
+        &self,
+        mut sync_state: TailSyncState,
+        max_signatures_per_slice: usize,
+    ) -> CommonResult<(TailSyncState, TailSyncStep)> {
+        self.router.exec(move |router, _, _| {
+            let step = block_on(router.step_tail_sync(&mut sync_state, max_signatures_per_slice))
+                .map_err(CommonError::from)?;
+            Ok((sync_state, step))
+        })
+    }
+
+    fn sync_apply(
+        &self,
+        start_head: ReplayHead,
+        new_head: ReplayHead,
+        recs: &[SyncRecord],
+        verified: Verified,
+        view_accounts: &[u32],
+    ) -> CommonResult<CommonSyncSummary> {
         let mut ws = self
             .wallet_state
             .lock()
             .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
         let (applied, new_notes, burned_found) =
-            ws.apply_authenticated_records(&self.root, start_head, new_head, &recs, verified, view_accounts)?;
-        let summary = CommonSyncSummary {
+            ws.apply_authenticated_records(&self.root, start_head, new_head, recs, verified, view_accounts)?;
+        Ok(CommonSyncSummary {
             records_applied: applied,
             new_notes_found: new_notes,
             burned_unsafe_found: burned_found,
@@ -604,8 +670,59 @@ impl CommonClient {
             accumulator_hex: hex::encode(&ws.head.acc),
             verified: CommonTailVerified::from(verified),
             last_signature_b58: ws.last_synced_signature.map(|s| bs58::encode(s).into_string()),
+        })
+    }
+
+    /// Starts a resumable wallet sync whose slices the host drives one call at
+    /// a time ([`Self::sync_wallet_sliced_step`]), so a single-threaded host
+    /// (the browser Worker) can run deadline-bound swap steps between slices.
+    /// Replaces any unfinished sliced sync. The tail is never truncated before
+    /// quorum accumulator verification: records apply only on the final step.
+    pub fn sync_wallet_sliced_begin(
+        &self,
+        until_signature: Option<String>,
+        view_accounts: Vec<u32>,
+        max_signatures_per_slice: Option<u32>,
+    ) -> CommonResult<()> {
+        let slice = match max_signatures_per_slice {
+            Some(0) => return Err(CommonError::Refused { message: "max_signatures_per_slice must be >= 1".into() }),
+            Some(n) => n as usize,
+            None => DEFAULT_SYNC_SLICE_SIGNATURES,
         };
-        Ok((summary, verified))
+        let (start_head, state) = self.sync_begin_state(until_signature)?;
+        *self.pending_sync.lock().map_err(|_| CommonError::Other { message: "sync cursor mutex poisoned".into() })? =
+            Some(PendingSync { start_head, state, view_accounts, slice });
+        Ok(())
+    }
+
+    /// Runs one slice of the sliced sync. Returns `None` while slices remain
+    /// and the summary once the verified tail has been applied. Any error
+    /// drops the cursor (the next sync starts from the last applied head).
+    pub fn sync_wallet_sliced_step(&self) -> CommonResult<Option<CommonSyncSummary>> {
+        let _sync_guard =
+            self.sync_lock.lock().map_err(|_| CommonError::Other { message: "sync lock poisoned".into() })?;
+        let pending = self
+            .pending_sync
+            .lock()
+            .map_err(|_| CommonError::Other { message: "sync cursor mutex poisoned".into() })?
+            .take()
+            .ok_or_else(|| CommonError::Refused { message: "no sliced sync in progress".into() })?;
+        let PendingSync { start_head, state, view_accounts, slice } = pending;
+        let (state, step) = self.sync_one_slice(state, slice)?;
+        match step {
+            TailSyncStep::InProgress { .. } => {
+                *self
+                    .pending_sync
+                    .lock()
+                    .map_err(|_| CommonError::Other { message: "sync cursor mutex poisoned".into() })? =
+                    Some(PendingSync { start_head, state, view_accounts, slice });
+                Ok(None)
+            }
+            TailSyncStep::Done(new_head, recs, verified) => {
+                self.sync_apply(start_head, new_head, &recs, verified, &view_accounts).map(Some)
+            }
+            _ => Err(CommonError::Mirror { message: "unexpected cooperative tail sync step".into() }),
+        }
     }
 
     /// Serialized, prefix-authenticated, incrementally-cursored, cooperatively
@@ -880,6 +997,23 @@ impl CommonClient {
             wire_bytes: tx.serialize(),
             signature_b58: bs58::encode(tx.signature()).into_string(),
         })
+    }
+
+    /// A `"finalized"` recent blockhash from the safety route (base58), for
+    /// hosts that build transactions without a swap session.
+    pub fn finalized_blockhash_b58(&self) -> CommonResult<String> {
+        self.router.exec_high(|router, _, _| {
+            let bh = block_on(router.finalized_blockhash()).map_err(CommonError::from)?;
+            Ok(bs58::encode(bh.blockhash).into_string())
+        })
+    }
+
+    /// `Some(true)` once the signature is `"finalized"` without error,
+    /// `Some(false)` while it is seen but not finalized (or failed), `None`
+    /// while unknown to the safety route.
+    pub fn signature_finalized(&self, signature_b58: String) -> CommonResult<Option<bool>> {
+        let sig = parse_sig64_b58(&signature_b58)?;
+        self.router.exec_high(move |router, _, _| block_on(router.signature_finalized(&sig)).map_err(CommonError::from))
     }
 
     pub fn broadcast_transaction(&self, wire_bytes: Vec<u8>) -> CommonResult<CommonBroadcastResult> {
@@ -1269,7 +1403,7 @@ impl CommonClient {
             .map_err(|_| CommonError::Other { message: "key allocator mutex poisoned".into() })?;
         let newly_reserved = alloc.bind_or_reserve_for_open(role, key_index, &swap_id_hex)?;
 
-        let storage = match FfiWalStorage::open(
+        let storage = match self.open_wal(
             params.wal_path.as_deref(),
             params.head_path.as_deref(),
             swap_id_hex.clone(),
@@ -1342,16 +1476,13 @@ impl CommonClient {
             params.t0_profile.into(),
         )
         .map_err(CommonError::from)?;
-        let storage = FfiWalStorage::open(
-            Some(&params.wal_path),
-            params.head_path.as_deref(),
-            params.swap_id_hex.clone(),
-            head_store,
-        )
-        .map_err(CommonError::from)?;
+        let storage = self
+            .open_wal(Some(&params.wal_path), params.head_path.as_deref(), params.swap_id_hex.clone(), head_store)
+            .map_err(CommonError::from)?;
         let wal_key = *self.root.wal_key();
         let seed = self.root.swap_seed();
-        let session = SwapSession::resume_verified(
+        #[allow(unused_mut)]
+        let mut session = SwapSession::resume_verified(
             storage,
             wal_key,
             swap_id,
@@ -1361,6 +1492,16 @@ impl CommonClient {
             &mut OsRng,
         )
         .map_err(CommonError::from)?;
+        // A browser has no trusted anti-rollback anchor for the WAL head (the
+        // head store and the log share one origin, one quota and one eviction
+        // policy), so every resumed WAL head is unproven: the session durably
+        // adopts the recovered-party rules of `ESCROW_ED25519.md` Section 6.4
+        // item 5 (Alice never signs `set_ready`, Bob never co-signs
+        // `cancel_mutual`).
+        #[cfg(not(feature = "native"))]
+        session
+            .adopt_recovered_rules("browser WAL head is unproven (no trusted anti-rollback anchor)", &mut OsRng)
+            .map_err(CommonError::from)?;
         // P32-F-P2-02: re-reserve or validate the resumed swap's key index in the
         // persistent allocator so subsequent allocations never hand it out.
         {
@@ -1523,9 +1664,9 @@ impl CommonClient {
             candidates.into_iter().find_map(|amt| recovery::recover_terms(&full, amt, &escrow_prog, max_conf));
 
         let swap_id_hex = hex::encode(&full.terms_hash);
-        let storage =
-            FfiWalStorage::open(params.wal_path.as_deref(), params.head_path.as_deref(), swap_id_hex, head_store)
-                .map_err(CommonError::from)?;
+        let storage = self
+            .open_wal(params.wal_path.as_deref(), params.head_path.as_deref(), swap_id_hex, head_store)
+            .map_err(CommonError::from)?;
         let wal_key = *self.root.wal_key();
         let seed = self.root.swap_seed();
 

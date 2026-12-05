@@ -94,3 +94,28 @@ pub fn for_simulation(ixs: &[Instruction], p: &TxParams) -> Result<Transaction> 
     let sim = TxParams { cu_limit: crate::consts::CU_MAX_REQUEST, unit_price: 0, ..p.clone() };
     unsigned(ixs, &sim)
 }
+
+/// `SystemProgram::Transfer` (`u32_le(2) || u64_le(lamports)`, accounts
+/// `[from (writable, signer), to (writable)]`): the only instruction a
+/// connected external wallet signs when it funds a derived fee payer or the
+/// derived main account (the Wallet Standard signing boundary of the web
+/// wallet).
+pub fn system_transfer_ix(from: &Pubkey, to: &Pubkey, lamports: u64) -> Result<Instruction> {
+    if lamports == 0 {
+        return Err(err!(Refused, "a funding transfer of 0 lamports is refused"));
+    }
+    if from == to {
+        return Err(err!(Refused, "a funding transfer to the funding account itself is refused"));
+    }
+    let mut data = Vec::with_capacity(12);
+    data.extend_from_slice(&2u32.to_le_bytes());
+    data.extend_from_slice(&lamports.to_le_bytes());
+    Ok(Instruction {
+        program_id: well_known::SYSTEM_PROGRAM,
+        accounts: alloc::vec![
+            crate::solana::message::AccountMeta::writable(*from, true),
+            crate::solana::message::AccountMeta::writable(*to, false),
+        ],
+        data,
+    })
+}

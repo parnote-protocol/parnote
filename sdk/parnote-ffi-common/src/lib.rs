@@ -10,6 +10,7 @@ pub mod client;
 pub mod clock;
 pub mod error;
 pub mod router_actor;
+pub mod rt;
 pub mod session;
 pub mod transport;
 pub mod types;
@@ -36,8 +37,9 @@ pub fn sdk_version() -> String {
     "3.0.0".into()
 }
 
-/// Generates a fresh 24-word BIP-39 mnemonic using `OsRng`.
+/// Generates a fresh 24-word BIP-39 mnemonic using the OS random source
+/// (`crypto.getRandomValues` on `wasm32`).
 pub fn generate_mnemonic_24() -> String {
-    let m = generate_mnemonic(&mut parnote_sdk_core::platform::native::OsRng);
+    let m = generate_mnemonic(&mut rt::OsRng);
     m.to_string()
 }

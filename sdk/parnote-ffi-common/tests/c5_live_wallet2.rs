@@ -5,6 +5,7 @@
 //!
 //! Marked `#[ignore]` so default offline CI remains hermetic; run explicitly:
 //!   cargo test -p parnote-ffi-common --test c5_live_wallet2 -- --ignored --nocapture
+#![cfg(feature = "native")]
 
 use std::{
     collections::BTreeMap,

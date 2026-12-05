@@ -9,15 +9,17 @@ use std::sync::Arc;
 
 #[cfg(feature = "devnet")]
 use parnote_sdk_core::platform::MemWal;
-use parnote_sdk_core::{
-    Error as CoreError, Result as CoreResult,
-    platform::{WalStorage, native::FileWal},
-};
+#[cfg(feature = "native")]
+use parnote_sdk_core::platform::native::FileWal;
+use parnote_sdk_core::{Error as CoreError, Result as CoreResult, platform::WalStorage};
 
-use crate::callbacks::HostWalHeadStore;
+use crate::callbacks::{HostWalHeadStore, HostWalStorage};
 
 enum WalBackend {
+    #[cfg(feature = "native")]
     File(FileWal),
+    /// Host log storage (`wasm32`: OPFS sync access handle in the Worker).
+    Host { store: Arc<dyn HostWalStorage>, swap_id_hex: String },
     #[cfg(feature = "devnet")]
     Mem(MemWal),
 }
@@ -32,7 +34,7 @@ pub struct FfiWalStorage {
 impl core::fmt::Debug for FfiWalStorage {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FfiWalStorage")
-            .field("file_backed", &matches!(self.inner, WalBackend::File(_)))
+            .field("host_backed", &matches!(self.inner, WalBackend::Host { .. }))
             .field("external_head_store", &self.head_store.is_some())
             .finish()
     }
@@ -69,18 +71,34 @@ impl FfiWalStorage {
                         .into(),
                 ));
             }
-            let inner = match head_path {
-                Some(hp) => WalBackend::File(FileWal::open_with_head_path(wp, hp)?),
-                None => WalBackend::File(FileWal::open(wp)?),
-            };
-            Ok(FfiWalStorage { inner, head_store: head_store.map(|s| (swap_id_hex, s)) })
+            #[cfg(feature = "native")]
+            {
+                let inner = match head_path {
+                    Some(hp) => WalBackend::File(FileWal::open_with_head_path(wp, hp)?),
+                    None => WalBackend::File(FileWal::open(wp)?),
+                };
+                Ok(FfiWalStorage { inner, head_store: head_store.map(|s| (swap_id_hex, s)) })
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (wp, swap_id_hex);
+                Err(CoreError::Config("file WAL is unavailable in this build; configure a HostWalStorage".into()))
+            }
         }
 
         #[cfg(feature = "devnet")]
         {
             let inner = match (wal_path, head_path) {
+                #[cfg(feature = "native")]
                 (Some(wp), Some(hp)) => WalBackend::File(FileWal::open_with_head_path(wp, hp)?),
+                #[cfg(feature = "native")]
                 (Some(wp), None) => WalBackend::File(FileWal::open(wp)?),
+                #[cfg(not(feature = "native"))]
+                (Some(_), _) => {
+                    return Err(CoreError::Config(
+                        "file WAL is unavailable in this build; configure a HostWalStorage".into(),
+                    ));
+                }
                 (None, _) => WalBackend::Mem(MemWal::with_head()),
             };
             Ok(FfiWalStorage { inner, head_store: head_store.map(|s| (swap_id_hex, s)) })
@@ -88,10 +106,32 @@ impl FfiWalStorage {
     }
 }
 
+impl FfiWalStorage {
+    /// A WAL whose log lives in a host store and whose MAC-ed head commitment
+    /// lives in a separate [`HostWalHeadStore`] (mandatory: a log store never
+    /// holds its own head).
+    pub fn open_host(
+        store: Arc<dyn HostWalStorage>,
+        swap_id_hex: String,
+        head_store: Option<Arc<dyn HostWalHeadStore>>,
+    ) -> CoreResult<Self> {
+        let head_store = head_store
+            .ok_or_else(|| CoreError::Config("a HostWalHeadStore is required with a HostWalStorage log".into()))?;
+        Ok(FfiWalStorage {
+            inner: WalBackend::Host { store, swap_id_hex: swap_id_hex.clone() },
+            head_store: Some((swap_id_hex, head_store)),
+        })
+    }
+}
+
 impl WalStorage for FfiWalStorage {
     fn append(&mut self, bytes: &[u8]) -> CoreResult<()> {
         match &mut self.inner {
+            #[cfg(feature = "native")]
             WalBackend::File(f) => f.append(bytes),
+            WalBackend::Host { store, swap_id_hex } => {
+                store.append(swap_id_hex.clone(), bytes.to_vec()).map_err(CoreError::from)
+            }
             #[cfg(feature = "devnet")]
             WalBackend::Mem(m) => m.append(bytes),
         }
@@ -99,7 +139,9 @@ impl WalStorage for FfiWalStorage {
 
     fn sync(&mut self) -> CoreResult<()> {
         match &mut self.inner {
+            #[cfg(feature = "native")]
             WalBackend::File(f) => f.sync(),
+            WalBackend::Host { store, swap_id_hex } => store.sync(swap_id_hex.clone()).map_err(CoreError::from),
             #[cfg(feature = "devnet")]
             WalBackend::Mem(m) => m.sync(),
         }
@@ -107,7 +149,9 @@ impl WalStorage for FfiWalStorage {
 
     fn read_all(&self) -> CoreResult<Vec<u8>> {
         match &self.inner {
+            #[cfg(feature = "native")]
             WalBackend::File(f) => f.read_all(),
+            WalBackend::Host { store, swap_id_hex } => store.read_all(swap_id_hex.clone()).map_err(CoreError::from),
             #[cfg(feature = "devnet")]
             WalBackend::Mem(m) => m.read_all(),
         }
@@ -115,7 +159,11 @@ impl WalStorage for FfiWalStorage {
 
     fn truncate_to(&mut self, len: usize) -> CoreResult<()> {
         match &mut self.inner {
+            #[cfg(feature = "native")]
             WalBackend::File(f) => f.truncate_to(len),
+            WalBackend::Host { store, swap_id_hex } => {
+                store.truncate(swap_id_hex.clone(), len as u64).map_err(CoreError::from)
+            }
             #[cfg(feature = "devnet")]
             WalBackend::Mem(m) => m.truncate_to(len),
         }
@@ -124,7 +172,9 @@ impl WalStorage for FfiWalStorage {
     fn supports_head(&self) -> bool {
         self.head_store.is_some()
             || match &self.inner {
+                #[cfg(feature = "native")]
                 WalBackend::File(f) => f.supports_head(),
+                WalBackend::Host { .. } => false,
                 #[cfg(feature = "devnet")]
                 WalBackend::Mem(m) => m.supports_head(),
             }
@@ -135,7 +185,9 @@ impl WalStorage for FfiWalStorage {
             return store.read_head(swap_id.clone()).map_err(CoreError::from);
         }
         match &self.inner {
+            #[cfg(feature = "native")]
             WalBackend::File(f) => f.read_head(),
+            WalBackend::Host { .. } => Ok(None),
             #[cfg(feature = "devnet")]
             WalBackend::Mem(m) => m.read_head(),
         }
@@ -146,7 +198,9 @@ impl WalStorage for FfiWalStorage {
             return store.write_head(swap_id.clone(), head.to_vec()).map_err(CoreError::from);
         }
         match &mut self.inner {
+            #[cfg(feature = "native")]
             WalBackend::File(f) => f.write_head(head),
+            WalBackend::Host { .. } => Ok(()),
             #[cfg(feature = "devnet")]
             WalBackend::Mem(m) => m.write_head(head),
         }

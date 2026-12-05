@@ -7,6 +7,10 @@
 [workspace]
 resolver = "3"
 members = ["parnote-sdk-core", "parnote-ffi-common", "parnote-ffi-uniffi", "parnote-ffi-frb"]
+# `parnote-sdk-wasm` is its own workspace (own lock file): it enables the
+# `devnet` features of `parnote-sdk-core` and `parnote-ffi-common`, which must
+# never be unified into the mobile production crates of this workspace.
+exclude = ["parnote-sdk-wasm"]
 
 [workspace.package]
 edition = "2024"

@@ -895,6 +895,61 @@ pub fn host_key(url: &str) -> Result<String> {
     }
 }
 
+/// The largest number of quorum legs that can be drawn from `legs`
+/// (`(operator_id, url)` pairs) with pairwise-distinct `operator_id` **and**
+/// pairwise-distinct host keys (Section 5.4): a maximum bipartite matching
+/// between operators and host keys. A `"finalized"` safety read needs at
+/// least two; a client shows the swap and shielded-spend controls as blocked
+/// (fail closed) below that, with the same rule the router enforces.
+pub fn max_diverse_legs(legs: &[(String, String)]) -> Result<usize> {
+    let mut ops: Vec<&str> = Vec::new();
+    let mut hosts: Vec<String> = Vec::new();
+    let mut edges: Vec<Vec<usize>> = Vec::new();
+    for (op, url) in legs {
+        let hk = host_key(url)?;
+        let oi = match ops.iter().position(|o| *o == op.as_str()) {
+            Some(i) => i,
+            None => {
+                ops.push(op.as_str());
+                edges.push(Vec::new());
+                ops.len() - 1
+            }
+        };
+        let hi = match hosts.iter().position(|h| *h == hk) {
+            Some(i) => i,
+            None => {
+                hosts.push(hk);
+                hosts.len() - 1
+            }
+        };
+        if !edges[oi].contains(&hi) {
+            edges[oi].push(hi);
+        }
+    }
+    fn augment(o: usize, edges: &[Vec<usize>], seen: &mut [bool], host_of: &mut [Option<usize>]) -> bool {
+        for &h in &edges[o] {
+            if seen[h] {
+                continue;
+            }
+            seen[h] = true;
+            if host_of[h].is_none_or(|other| augment(other, edges, seen, host_of)) {
+                host_of[h] = Some(o);
+                return true;
+            }
+        }
+        false
+    }
+    let mut host_of: Vec<Option<usize>> = alloc::vec![None; hosts.len()];
+    let mut matched = 0;
+    for o in 0..ops.len() {
+        let mut seen = alloc::vec![false; hosts.len()];
+        if augment(o, &edges, &mut seen, &mut host_of) {
+            matched += 1;
+        }
+    }
+    Ok(matched)
+}
+
 /// `true` for loopback, private (RFC 1918 / RFC 4193), link-local, CGNAT,
 /// unspecified and documentation addresses and for `localhost`.
 fn is_non_public_host(h: &url::Host<&str>) -> bool {
