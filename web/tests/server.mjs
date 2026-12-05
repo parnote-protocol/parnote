@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Test server of the web wallet suite (never deployed).
+//
+//   node tests/server.mjs
+//
+// - :8411 serves dist/ (the production build) with the exact production
+//   headers of scripts/csp.mjs.
+// - :8412 serves dist-e2e/ (the `e2e-local` build) with the same headers,
+//   except that the Worker's connect-src additionally lists the loopback
+//   service origins below (the only test deviation from production).
+// - :8413 serves CORS-enabled mock services: the faucet API (real HMAC
+//   proof-of-work check, SOL via the local validator's requestAirdrop), a
+//   maker quote, and two JSON-RPC legs in front of the local validator
+//   (`127.0.0.1` and `localhost`: distinct host keys) whose leg B can be
+//   switched to `410 Gone` to emulate a revoked soak token.
+// - POST /__test/tamper on :8411 / :8412 serves a corrupted manifest or
+//   app.js until reset (integrity tests).
+
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
+import { extname, join, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
+import { COMMON_HEADERS, PAGE_CSP, workerCsp } from "../scripts/csp.mjs";
+
+const here = fileURLToPath(new URL(".", import.meta.url));
+const VALIDATOR = process.env.PARNOTE_LOCAL_RPC || "http://127.0.0.1:8899";
+const SVC_ORIGINS = ["http://127.0.0.1:8413", "http://localhost:8413"];
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+  ".sig": "text/plain; charset=utf-8",
+  ".ark": "application/octet-stream",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+function staticServer(port, dir, extraConnect) {
+  const tamper = { target: null };
+  createServer((req, res) => {
+    const url = new URL(req.url, `http://localhost:${port}`);
+    if (url.pathname === "/__test/tamper" && req.method === "POST") {
+      tamper.target = url.searchParams.get("target") || null;
+      res.writeHead(204).end();
+      return;
+    }
+    let path = url.pathname === "/" ? "/index.html" : url.pathname;
+    path = normalize(path).replace(/^(\.\.[/\\])+/, "");
+    const file = join(dir, path);
+    if (!file.startsWith(dir) || !existsSync(file)) {
+      res.writeHead(404, { "content-type": "text/plain" }).end("not found");
+      return;
+    }
+    let body = readFileSync(file);
+    if (tamper.target === "manifest" && path === "/manifest.json") body = Buffer.from(body.toString().replace('"devnet"', '"devnet" '));
+    if (tamper.target === "app" && path === "/app.js") body = Buffer.concat([body, Buffer.from("\n// tampered\n")]);
+    if (tamper.target === "circuit" && path === "/circuit/transact.wasm") body = Buffer.from(body).fill(0, 100, 200);
+    const headers = { ...COMMON_HEADERS, "content-type": TYPES[extname(file)] || "application/octet-stream" };
+    headers["Content-Security-Policy"] = path === "/worker.js" ? workerCsp(extraConnect) : PAGE_CSP;
+    headers["Cache-Control"] = /\.(html|json|sig)$/.test(path) ? "no-cache" : "public, max-age=31536000, immutable";
+    res.writeHead(200, headers).end(body);
+  }).listen(port, "127.0.0.1");
+}
+
+// ---------------------------------------------------------------- services -
+
+const POW_KEY = randomBytes(32);
+const POW_BITS = 12;
+const used = new Set();
+const legs = { a: "live", b: "live" };
+
+function json(res, status, obj, extra = {}) {
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers": "content-type, authorization",
+    "access-control-expose-headers": "retry-after",
+    ...extra,
+  });
+  res.end(JSON.stringify(obj));
+}
+
+async function body(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return Buffer.concat(chunks);
+}
+
+function rpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+    const r = httpRequest(VALIDATOR, { method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+      const parts = [];
+      res.on("data", (d) => parts.push(d));
+      res.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(parts).toString()));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    r.on("error", reject);
+    r.end(data);
+  });
+}
+
+function powCheck(nonce, solution) {
+  const m = /^(\d+)\.([0-9a-f]{16})\.([0-9a-f]{16})$/.exec(String(nonce || ""));
+  if (!m) return "bad nonce";
+  const mac = createHmac("sha256", POW_KEY).update(`${m[1]}.${m[2]}`).digest("hex").slice(0, 16);
+  if (mac !== m[3]) return "nonce not issued here";
+  if (Number(m[1]) < Date.now() / 1000) return "nonce expired";
+  if (used.has(nonce)) return "nonce already used";
+  const d = createHash("sha256").update(`${nonce}${solution}`).digest();
+  let z = 0;
+  for (const b of d) {
+    if (b === 0) z += 8;
+    else {
+      z += Math.clz32(b) - 24;
+      break;
+    }
+  }
+  if (z < POW_BITS) return "proof of work does not meet the difficulty";
+  used.add(nonce);
+  return null;
+}
+
+const services = createServer(async (req, res) => {
+  const url = new URL(req.url, "http://localhost:8413");
+  if (req.method === "OPTIONS") {
+    json(res, 204, {});
+    return;
+  }
+  const p = url.pathname;
+  try {
+    if (p === "/control/leg" && req.method === "POST") {
+      legs[url.searchParams.get("leg")] = url.searchParams.get("mode");
+      json(res, 200, legs);
+    } else if (p === "/rpc-a" || p === "/rpc-b") {
+      const leg = p.slice(-1);
+      if (legs[leg] === "gone") {
+        json(res, 410, { error: "token revoked" });
+        return;
+      }
+      const raw = await body(req);
+      const r = httpRequest(VALIDATOR, { method: "POST", headers: { "content-type": "application/json" } }, (up) => {
+        res.writeHead(up.statusCode, { "content-type": "application/json", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type, authorization" });
+        up.pipe(res);
+      });
+      r.on("error", (e) => json(res, 502, { error: String(e) }));
+      r.end(raw);
+    } else if (p === "/faucet/api/info") {
+      json(res, 200, { ok: true, pow: { difficulty_bits: POW_BITS }, network: "localnet-test" });
+    } else if (p === "/faucet/api/challenge") {
+      const exp = Math.floor(Date.now() / 1000) + 300;
+      const rnd = randomBytes(8).toString("hex");
+      const mac = createHmac("sha256", POW_KEY).update(`${exp}.${rnd}`).digest("hex").slice(0, 16);
+      json(res, 200, { nonce: `${exp}.${rnd}.${mac}`, difficulty_bits: POW_BITS, expires_unix: exp });
+    } else if (p === "/faucet/api/drip/sol" && req.method === "POST") {
+      const b = JSON.parse((await body(req)).toString() || "{}");
+      const err = powCheck(b.pow_nonce, b.pow_solution);
+      if (err) {
+        json(res, 400, { ok: false, error: err });
+        return;
+      }
+      const r = await rpc("requestAirdrop", [b.solana_address, 2_000_000_000]);
+      if (r.error) json(res, 502, { ok: false, error: r.error.message });
+      else json(res, 200, { ok: true, signature: r.result, message: "2 SOL sent (local validator airdrop)" });
+    } else if (p === "/faucet/api/redeem/zephyr" && req.method === "POST") {
+      const b = JSON.parse((await body(req)).toString() || "{}");
+      const err = powCheck(b.pow_nonce, b.pow_solution);
+      if (err) {
+        json(res, 400, { ok: false, error: err });
+        return;
+      }
+      if (!/^PF-ZPH-[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(String(b.code || ""))) {
+        json(res, 400, { ok: false, error: "invalid redeem code (expected PF-ZPH-XXXX-XXXX)" });
+        return;
+      }
+      json(res, 200, { ok: true, message: "Starter Pack queued (mock)", zephyr_address: b.zephyr_address });
+    } else if (p === "/maker/quote/indicative") {
+      json(res, 200, {
+        asset: "zephyr:ZPH",
+        bid_e8: 76008493934,
+        ask_e8: 77927803654,
+        deployer_fee_bps: 50,
+        include_oracle_memo: url.searchParams.get("memo") !== "off",
+        timelock_profiles: [
+          { direction: 1, t0_offset: 3600, claim_window: 1800, t2_offset: 604800 },
+          { direction: 1, t0_offset: 3600, claim_window: 1800, t2_offset: 259200 },
+        ],
+      });
+    } else if (p === "/oracle/latest") {
+      json(res, 200, JSON.parse(readFileSync(join(here, "../../sdk/parnote-sdk-wasm/tests/fixtures/oracle_dev_snapshot_seq147.json"), "utf8")));
+    } else {
+      json(res, 404, { error: "not found" });
+    }
+  } catch (e) {
+    json(res, 500, { error: String(e && e.message ? e.message : e) });
+  }
+});
+services.listen(8413, "127.0.0.1");
+// "localhost" may resolve to ::1 first: serve the same handler there too.
+const services6 = createServer((req, res) => services.emit("request", req, res));
+services6.on("error", () => {});
+services6.listen(8413, "::1");
+
+staticServer(8411, join(here, "../dist"), []);
+if (existsSync(join(here, "../dist-e2e"))) staticServer(8412, join(here, "../dist-e2e"), SVC_ORIGINS);
+console.log("parnote web test server: 8411 (prod), 8412 (e2e), 8413 (services)");

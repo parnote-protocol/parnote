@@ -18,9 +18,11 @@ parnote/
 ├── sdk/
 │   ├── parnote-sdk-core/           # [MIT OR Apache-2.0] Pure-Rust prover, mirror sync, HD-ECDH swap WAL
 │   ├── parnote-ffi-uniffi/         # [MIT OR Apache-2.0] Kotlin (Android) & Swift (iOS) bindings
-│   └── parnote-ffi-frb/            # [MIT OR Apache-2.0] Dart / Flutter bindings
+│   ├── parnote-ffi-frb/            # [MIT OR Apache-2.0] Dart / Flutter bindings
+│   └── parnote-sdk-wasm/           # [MIT OR Apache-2.0] wasm-bindgen binding for the browser wallet (own workspace)
 ├── maker/                          # [AGPL-3.0-or-later] Standalone parnote-maker daemon (.onion/HTTPS)
 ├── client/                         # [AGPL-3.0-or-later] CLI, open-bounty submitter, offline recovery tool
+├── web/                            # [AGPL-3.0-or-later] Static browser wallet (Worker-confined keys, strict CSP)
 └── tests/                          # [MIT OR Apache-2.0] LiteSVM e2e CPI suite, fuzzers, devnet-vps/
 ```
 
