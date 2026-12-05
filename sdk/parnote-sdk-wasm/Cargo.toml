@@ -22,8 +22,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 # Local end-to-end harness only: lets the client reach loopback RPC legs (a
-# local `solana-test-validator`). Never enabled in a published build; the
-# build manifest records which features a `.wasm` was built with.
+# local `solana-test-validator`) and pins an ephemeral manifest test key
+# instead of the Devnet key. Never enabled in a published build; the signed
+# manifest must declare exactly the features the `.wasm` was built with.
 e2e-local = []
 
 [dependencies]

@@ -14,32 +14,20 @@
 //   (`127.0.0.1` and `localhost`: distinct host keys) whose leg B can be
 //   switched to `410 Gone` to emulate a revoked soak token.
 // - POST /__test/tamper on :8411 / :8412 serves a corrupted manifest or
-//   app.js until reset (integrity tests).
+//   app.js until reset (integrity tests); `target=foreign-manifest` serves
+//   the other build's validly signed manifest (cross-build replay test).
 
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COMMON_HEADERS, PAGE_CSP, workerCsp } from "../scripts/csp.mjs";
+import { COMMON_HEADERS, contentType, routeHeaders } from "../scripts/csp.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const VALIDATOR = process.env.PARNOTE_LOCAL_RPC || "http://127.0.0.1:8899";
 const SVC_ORIGINS = ["http://127.0.0.1:8413", "http://localhost:8413"];
-const TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".wasm": "application/wasm",
-  ".woff2": "font/woff2",
-  ".svg": "image/svg+xml",
-  ".json": "application/json",
-  ".sig": "text/plain; charset=utf-8",
-  ".ark": "application/octet-stream",
-  ".txt": "text/plain; charset=utf-8",
-};
-
-function staticServer(port, dir, extraConnect) {
+function staticServer(port, dir, extraConnect, otherDir) {
   const tamper = { target: null };
   createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${port}`);
@@ -56,12 +44,15 @@ function staticServer(port, dir, extraConnect) {
       return;
     }
     let body = readFileSync(file);
+    if (tamper.target === "foreign-manifest" && /^\/manifest\.(json|sig)$/.test(path) && otherDir) body = readFileSync(join(otherDir, path));
     if (tamper.target === "manifest" && path === "/manifest.json") body = Buffer.from(body.toString().replace('"devnet"', '"devnet" '));
     if (tamper.target === "app" && path === "/app.js") body = Buffer.concat([body, Buffer.from("\n// tampered\n")]);
     if (tamper.target === "circuit" && path === "/circuit/transact.wasm") body = Buffer.from(body).fill(0, 100, 200);
-    const headers = { ...COMMON_HEADERS, "content-type": TYPES[extname(file)] || "application/octet-stream" };
-    headers["Content-Security-Policy"] = path === "/worker.js" ? workerCsp(extraConnect) : PAGE_CSP;
-    headers["Cache-Control"] = /\.(html|json|sig)$/.test(path) ? "no-cache" : "public, max-age=31536000, immutable";
+    // The same per-path decisions as deploy/headers.conf (scripts/csp.mjs).
+    const route = routeHeaders(url.pathname, url.searchParams, extraConnect);
+    const headers = { ...COMMON_HEADERS, "content-type": contentType(extname(file).slice(1)) };
+    headers["Content-Security-Policy"] = route.csp;
+    headers["Cache-Control"] = route.cache;
     res.writeHead(200, headers).end(body);
   }).listen(port, "127.0.0.1");
 }
@@ -210,6 +201,6 @@ const services6 = createServer((req, res) => services.emit("request", req, res))
 services6.on("error", () => {});
 services6.listen(8413, "::1");
 
-staticServer(8411, join(here, "../dist"), []);
-if (existsSync(join(here, "../dist-e2e"))) staticServer(8412, join(here, "../dist-e2e"), SVC_ORIGINS);
+staticServer(8411, join(here, "../dist"), [], join(here, "../dist-e2e"));
+if (existsSync(join(here, "../dist-e2e"))) staticServer(8412, join(here, "../dist-e2e"), SVC_ORIGINS, join(here, "../dist"));
 console.log("parnote web test server: 8411 (prod), 8412 (e2e), 8413 (services)");

@@ -163,8 +163,13 @@ pub fn split_bearer_url(raw: &str) -> Result<(String, Option<String>), String> {
         }
         None => (raw.to_string(), None),
     };
-    if url.contains('?') && url.to_ascii_lowercase().contains("token=") {
-        return Err("RPC tokens are never sent in a query string; use #bearer=<token>".into());
+    // No query string at all: `?token=`, `?api-key=`, `?apikey=`, `?key=`
+    // and every other query-string credential would leak into logs,
+    // referrers and the router's cache keys.
+    if url.contains('?') {
+        return Err("RPC URLs take no query string (credentials such as ?token=, ?api-key= or ?key= are refused); \
+                    put a token in #bearer=<token>, which is sent only as an Authorization header"
+            .into());
     }
     parnote_sdk_core::rpc::validate_endpoint_url(&url, profile::ALLOW_PRIVATE_URLS).map_err(|e| e.to_string())?;
     Ok((url, token))
@@ -349,20 +354,38 @@ pub fn lock_verdict_dual(
 // ----------------------------------------------------------- manifest ------
 
 /// Verifies the detached build-manifest signature against the pinned signer
-/// and returns the parsed manifest.
+/// of this build and returns the parsed manifest. The manifest must also
+/// declare exactly this build's features (`"none"` for a published build,
+/// `"e2e-local"` for the local harness build).
 pub fn verify_manifest(manifest: &[u8], sig_hex: &str) -> Result<Value, String> {
+    verify_manifest_with(manifest, sig_hex, profile::MANIFEST_SIGNER_PUBKEY, profile::BUILD_FEATURES)
+}
+
+/// [`verify_manifest`] with an explicit signer and expected feature set.
+pub fn verify_manifest_with(
+    manifest: &[u8],
+    sig_hex: &str,
+    signer_b58: &str,
+    expected_features: &str,
+) -> Result<Value, String> {
     let sig = parnote_sdk_core::hex::decode(sig_hex.trim()).map_err(|e| format!("signature hex: {e}"))?;
     let sig: [u8; 64] = sig.as_slice().try_into().map_err(|_| "manifest signature must be 64 bytes")?;
     let mut msg = Vec::with_capacity(MANIFEST_DOMAIN.len() + manifest.len());
     msg.extend_from_slice(MANIFEST_DOMAIN);
     msg.extend_from_slice(manifest);
-    if !verify_strict(&pk(profile::MANIFEST_SIGNER_PUBKEY)?, &msg, &sig) {
+    if !verify_strict(&pk(signer_b58)?, &msg, &sig) {
         return Err("the build manifest signature does not verify against the pinned signer".into());
     }
     let v: Value = serde_json::from_slice(manifest).map_err(|e| format!("manifest JSON: {e}"))?;
     if v.get("version").and_then(Value::as_u64) != Some(1) || v.get("network").and_then(Value::as_str) != Some("devnet")
     {
         return Err("unsupported manifest version or network".into());
+    }
+    let features = v.get("features").and_then(Value::as_str).unwrap_or("<missing>");
+    if features != expected_features {
+        return Err(format!(
+            "the build manifest declares features {features:?}, but this .wasm was built with {expected_features:?}"
+        ));
     }
     Ok(v)
 }
@@ -383,6 +406,35 @@ pub fn check_artifact(manifest: &Value, path: &str, bytes: &[u8]) -> Result<(), 
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     parnote_sdk_core::hex::encode(&Sha256::digest(bytes))
+}
+
+// ------------------------------------------------------------ amounts ------
+
+/// Parses a `u64` amount (lamports, atomic ZPH units) from its canonical
+/// decimal string. JavaScript numbers lose integer precision above `2^53`
+/// (about 9,007 ZPH in atomic units), so every amount crosses the Worker
+/// boundary as a string: digits only, no sign, no exponent, no fraction, no
+/// leading zero, and nothing above `u64::MAX`.
+pub fn parse_u64_amount(s: &str) -> Result<u64, String> {
+    let ok =
+        !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+    if !ok {
+        return Err(format!("amount {s:?} must be a decimal integer string without sign, exponent or leading zero"));
+    }
+    s.parse::<u64>().map_err(|_| format!("amount {s:?} does not fit in u64"))
+}
+
+// ---------------------------------------------------------- broadcast ------
+
+/// The outcome of a broadcast: an error unless at least one endpoint
+/// acknowledged the transaction (a zero-ack broadcast never reports success).
+pub fn broadcast_outcome(acks: usize, failed: usize, mismatched: usize) -> Result<Value, String> {
+    if acks == 0 {
+        return Err(format!(
+            "no endpoint accepted the transaction ({failed} failed, {mismatched} answered a different signature)"
+        ));
+    }
+    Ok(json!({ "acks": acks, "failed": failed, "mismatched": mismatched }))
 }
 
 // ---------------------------------------------------------------- pow ------

@@ -3,8 +3,9 @@
 // runs the pinned Devnet pool and escrow ELFs (tests/localnet.mjs): faucet
 // (real proof of work), Wallet Standard funding (sign only, the SDK
 // broadcasts), shield, private transfer, unshield (real Groth16 proofs in
-// the Worker), fail closed on a 410 leg, local wipe and seed-only recovery,
-// and the swap planning UX. One fresh wallet per browser.
+// the Worker), endpoint changes that rebuild the router, fail closed on a
+// leg revoked mid-session (410, no manual re-check), local wipe and
+// seed-only recovery, and the swap planning UX. One fresh wallet per browser.
 import { generateKeyPairSync } from "node:crypto";
 import { test, expect, injectWallet } from "./fixtures.mjs";
 import { E2E, PASSWORD, SVC, booted, call, callErr } from "./helpers.mjs";
@@ -82,18 +83,22 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
   await test.step("faucet: proof of work in the Worker, SOL drip", async () => {
     await page.click("#faucet-sol");
     await expect(page.locator("#faucet-out")).toContainText("2 SOL sent", { timeout: 120_000 });
-    await expect.poll(async () => (await call(page, "balances")).public_lamports, { timeout: 120_000, intervals: [2000] }).toBeGreaterThanOrEqual(2 * SOL);
+    await expect.poll(async () => Number((await call(page, "balances")).public_lamports), { timeout: 120_000, intervals: [2000] }).toBeGreaterThanOrEqual(2 * SOL);
   });
 
   await test.step("fund from the connected wallet: sign only, the SDK broadcasts", async () => {
     const wallet = await page.evaluate(() => window.__mockWallet.address);
     const air = await rpc("requestAirdrop", [wallet, SOL]);
     await expect.poll(async () => (await rpc("getSignatureStatuses", [[air]])).value[0]?.confirmationStatus, { timeout: 90_000 }).toBe("finalized");
-    const before = (await call(page, "balances")).public_lamports;
+    const before = Number((await call(page, "balances")).public_lamports);
+    // The funding destination is always the wallet's own main account: a
+    // destination from the page is ignored.
+    const m = await call(page, "funding-message", { from: wallet, to: freshAddress(), lamports: "1000" });
+    expect(m.to).toBe(mainAddress);
     await page.fill("#fund-amt", "0.1");
     await page.click("#fund-btn");
     await expect(page.locator("#status-line")).toContainText("Funding transfer broadcast by the SDK", { timeout: 120_000 });
-    await expect.poll(async () => (await call(page, "balances")).public_lamports, { timeout: 120_000, intervals: [2000] }).toBe(before + SOL / 10);
+    await expect.poll(async () => Number((await call(page, "balances")).public_lamports), { timeout: 120_000, intervals: [2000] }).toBe(before + SOL / 10);
     const mw = await page.evaluate(() => window.__mockWallet);
     expect(mw.signTransactionCalls).toBe(1);
     expect(mw.signAndSendCalls).toBe(0);
@@ -132,6 +137,73 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     expect((await rpc("getBalance", [recipient, { commitment: "finalized" }])).value).toBe(0.01 * SOL);
     const s = await syncNow(page);
     expect(s.balance.spendable_lamports).toBe(0.04 * SOL);
+  });
+
+  await test.step("an endpoint change rebuilds the router: reconnect on quorum, disconnect without", async () => {
+    expect((await call(page, "status")).connected).toBe(true);
+    // Re-adding a leg changes the endpoint set: the old router is dropped and,
+    // with the quorum still met, the wallet reconnects at once.
+    const r = await call(page, "add-endpoint", { url: "http://localhost:8413/rpc-b", operator_id: "local-b" });
+    expect(r.reconnected).toBe(true);
+    expect((await call(page, "status")).connected).toBe(true);
+    // Removing a leg below the quorum disconnects cleanly.
+    await page.locator("#ep-body tr", { hasText: "http://localhost:8413/rpc-b" }).getByRole("button", { name: "Remove" }).click();
+    await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 1/2");
+    await expect.poll(async () => (await call(page, "status")).connected).toBe(false);
+    await expect(page.locator("#w-shielded")).toHaveText("connect first");
+    expect(await callErr(page, "transfer", { to: recipient, lamports: 1000 })).toMatch(/NOT_CONNECTED|QUORUM_BLOCKED/);
+    await page.fill("#ep-url", "http://localhost:8413/rpc-b");
+    await page.fill("#ep-op", "local-b");
+    await page.click("#ep-add");
+    await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
+    await connect(page);
+    // The rebuilt client starts without notes; a sync recovers them from chain.
+    const s = await syncNow(page);
+    expect(s.summary.verified).toBe("head");
+    expect(s.balance.spendable_lamports).toBe(0.04 * SOL);
+    expect(s.balance.unspent_note_count).toBe(2);
+  });
+
+  await test.step("a leg revoked mid-session is dropped by the transport itself (a quorum read inside Rust hits the 410)", async () => {
+    const quorumMsgs = () => page.evaluate(() => window.__pwMessages.filter((m) => m.includes('"type":"quorum"')));
+    const before = (await quorumMsgs()).length;
+    await fetch(`${SVC}/control/leg?leg=b&mode=gone`, { method: "POST" });
+    try {
+      // No re-check: a sync's quorum reads reach leg B through the Worker's
+      // synchronous XHR, which drops the leg and tells the page at once.
+      await call(page, "sync", { slice: 25 });
+      await expect.poll(async () => (await quorumMsgs()).length, { timeout: 60_000 }).toBeGreaterThan(before);
+      const m = JSON.parse((await quorumMsgs()).at(-1));
+      expect(m.dead).toBe("http://localhost:8413/rpc-b");
+      expect(m.status).toBe(410);
+      expect(m.gate.shielded_spends_allowed).toBe(false);
+      await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 1/2");
+      await expect(page.locator("#unshield-btn")).toBeDisabled();
+      expect(await callErr(page, "unshield", { to: recipient, lamports: 1000 })).toMatch(/^QUORUM_BLOCKED: /);
+    } finally {
+      await fetch(`${SVC}/control/leg?leg=b&mode=live`, { method: "POST" });
+    }
+    await page.click("#probe-btn");
+    await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
+  });
+
+  await test.step("fail closed mid-session: a leg revoked (410) without any re-check blocks the next spend at once", async () => {
+    const { address } = await call(page, "shielded-address", { index: 4 });
+    await fetch(`${SVC}/control/leg?leg=b&mode=gone`, { method: "POST" });
+    try {
+      // No click on #probe-btn: the spend itself discovers the revoked leg.
+      expect(await callErr(page, "transfer", { to: address, lamports: 1000 })).toMatch(/^QUORUM_BLOCKED: /);
+      await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 1/2");
+      await expect(page.locator("#xfer-btn")).toBeDisabled();
+      await expect(page.locator("#shield-btn")).toBeDisabled();
+      await expect(page.locator("#ep-body")).toContainText("gone (410)");
+      expect(await callErr(page, "shield", { lamports: 1000 })).toMatch(/^QUORUM_BLOCKED: /);
+      expect((await call(page, "swap-blockers")).blockers.join("\n")).toContain("fewer than 2 diverse RPC legs");
+    } finally {
+      await fetch(`${SVC}/control/leg?leg=b&mode=live`, { method: "POST" });
+    }
+    await page.click("#probe-btn");
+    await expect(page.locator("#pill-quorum")).toHaveText("RPC quorum 2/2");
   });
 
   await test.step("fail closed: a revoked leg (410) blocks every shielded spend", async () => {

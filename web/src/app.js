@@ -2,8 +2,8 @@
 // Parnote web wallet: page (UI thread). Holds no secret: every key, proof
 // and log lives in the wallet Worker. The page sends what the user types
 // (passwords, a recovery phrase on restore) to the Worker and clears the
-// field; it receives public data, and the recovery phrase only on an
-// explicit, password re-authenticated export.
+// field; it receives public data and signatures, and the recovery phrase
+// only on an explicit, password re-authenticated export.
 
 // Replaced by the build (scripts/build.mjs).
 const BUILD = {
@@ -18,7 +18,7 @@ const $ = (id) => document.getElementById(id);
 // end-to-end build (ignored by every published build).
 const SERVICES = new URLSearchParams(location.search).get("services");
 const svc = (path) => (SERVICES ? `${SERVICES}${path}` : undefined);
-const LAMPORTS = 1_000_000_000;
+const LAMPORTS = 1_000_000_000n;
 
 // ------------------------------------------------------------- formatting -
 
@@ -29,17 +29,25 @@ export function fmtUtc(epoch) {
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} UTC`;
 }
 
+// Amounts are exact integers end to end: BigInt here, decimal strings to
+// the Worker (a JavaScript number is exact only up to 2^53).
 function sol(lamports) {
   if (lamports === null || lamports === undefined) return "-";
-  const n = Number(lamports);
-  return `${(n / LAMPORTS).toFixed(9).replace(/0+$/, "").replace(/\.$/, "")} SOL`;
+  let n;
+  try {
+    n = BigInt(lamports);
+  } catch (_) {
+    return "-";
+  }
+  const frac = (n % LAMPORTS).toString().padStart(9, "0").replace(/0+$/, "");
+  return `${n / LAMPORTS}${frac ? `.${frac}` : ""} SOL`;
 }
 
 function lamportsOf(text) {
   const t = String(text).trim();
-  if (!/^\d+(\.\d{1,9})?$/.test(t)) throw new Error("enter an amount in SOL with at most 9 decimals");
+  if (!/^\d{1,11}(\.\d{1,9})?$/.test(t)) throw new Error("enter an amount in SOL with at most 9 decimals");
   const [w, f = ""] = t.split(".");
-  return Number(w) * LAMPORTS + Number((f + "000000000").slice(0, 9));
+  return (BigInt(w) * LAMPORTS + BigInt((f + "000000000").slice(0, 9))).toString();
 }
 
 function el(tag, attrs, ...children) {
@@ -127,7 +135,7 @@ async function startWorker() {
   };
 }
 
-const view = { status: null, quote: null, plan: null };
+const view = { status: null, quote: null, plan: null, vaultExists: false, address: null };
 
 function onWorkerMessage(m) {
   if (m.type === "reply") {
@@ -145,6 +153,15 @@ function onWorkerMessage(m) {
   if (m.type === "locked") {
     say(`Wallet locked: ${m.reason}.`);
     renderLocked();
+  } else if (m.type === "quorum") {
+    // A leg answered 401 / 403 / 410 mid-session: the Worker dropped it.
+    renderEndpoints(m.endpoints, m.gate);
+    say(`RPC leg ${m.dead} answered ${m.status}: it is no longer counted.${m.gate && m.gate.shielded_spends_allowed ? "" : " Shielded spends and swaps are blocked."}`);
+  } else if (m.type === "disconnected") {
+    resetConnected();
+    say(`Disconnected: ${m.reason}. Press Connect again.`);
+  } else if (m.type === "secret") {
+    $("secret-banner").hidden = !m.in_flight;
   } else if (m.type === "progress") {
     say(m.message);
   } else if (m.type === "synced") {
@@ -191,8 +208,23 @@ function renderStatus(s) {
     for (const id of ["create-btn", "restore-btn", "ext-btn", "ep-add", "fund-btn", "faucet-sol", "faucet-redeem"]) $(id).disabled = true;
     say("Another tab holds this wallet. This tab is read-only: you can view, but not change anything.");
   }
-  if (s.unlocked) renderOpen(s.wallet, s.auto_lock_s);
+  if (s.unlocked) renderOpen(s.wallet, s.auto_lock_s, s.connected);
   else renderLocked();
+}
+
+/** With a stored vault, creating, restoring or deriving another wallet is
+ *  hidden behind "Replace wallet..." plus an explicit acknowledgement. */
+function renderVault(exists) {
+  view.vaultExists = !!exists;
+  $("replace-frame").hidden = !exists;
+  $("wallet-new").hidden = !!exists;
+  $("replace-ack-row").hidden = true;
+  $("replace-ack").checked = false;
+  $("replace-toggle").setAttribute("aria-expanded", "false");
+}
+
+function confirmOverwrite() {
+  return view.vaultExists && $("replace-ack").checked;
 }
 
 function renderIntegrity(s) {
@@ -239,14 +271,25 @@ function renderGate(gate) {
   for (const b of document.querySelectorAll("button.spend")) b.disabled = !ok;
 }
 
+/** Clears every value that belongs to one wallet's connected session, so a
+ *  stale address or balance never bleeds into another wallet's view. */
+function resetConnected() {
+  $("w-shielded").textContent = "connect first";
+  for (const id of ["b-public", "b-shielded", "b-notes", "b-sync"]) $(id).textContent = "-";
+}
+
 function renderLocked() {
   $("wallet-locked").hidden = false;
   $("wallet-open").hidden = true;
   $("export-out").hidden = true;
   $("export-out").textContent = "";
+  resetConnected();
+  view.address = null;
 }
 
-function renderOpen(w, autoLockS) {
+function renderOpen(w, autoLockS, connected) {
+  if (view.address !== w.solana_address || !connected) resetConnected();
+  view.address = w.solana_address;
   $("wallet-locked").hidden = true;
   $("wallet-open").hidden = false;
   $("w-kind").textContent = w.kind === "external" ? "derived from a Solana wallet (Section 8.1)" : "recovery phrase (24 words)";
@@ -262,6 +305,8 @@ function renderShielded(b) {
 
 function update(r) {
   if (r && r.endpoints) renderEndpoints(r.endpoints, r.gate);
+  if (r && r.connected === false) resetConnected();
+  if (r && r.reconnected) say("RPC endpoints changed: reconnected and program pins verified again.");
 }
 
 function logTx(label, r) {
@@ -290,8 +335,9 @@ async function refreshStatus() {
 }
 
 async function afterUnlock(info) {
-  renderOpen(info, view.status ? view.status.auto_lock_s : 300);
+  renderOpen(info, view.status ? view.status.auto_lock_s : 300, false);
   say("Wallet unlocked.");
+  renderVault((await call("vault-status")).exists);
   await refreshStatus();
 }
 
@@ -299,14 +345,23 @@ function wire() {
   $("unlock-btn").addEventListener("click", () => act(async () => afterUnlock(await call("unlock", { password: takeValue("unlock-pass") }))));
   $("create-btn").addEventListener("click", () =>
     act(async () => {
-      const info = await call("create", { password: takeValue("new-pass") });
+      const info = await call("create", { password: takeValue("new-pass"), confirmOverwrite: confirmOverwrite() });
       await afterUnlock(info);
       say("Wallet created. Back up the recovery phrase now: enter your password under Backup and export.");
     }),
   );
   $("restore-btn").addEventListener("click", () =>
-    act(async () => afterUnlock(await call("restore", { phrase: takeValue("restore-phrase"), password: takeValue("new-pass") }))),
+    act(async () =>
+      afterUnlock(await call("restore", { phrase: takeValue("restore-phrase"), password: takeValue("new-pass"), confirmOverwrite: confirmOverwrite() })),
+    ),
   );
+  $("replace-toggle").addEventListener("click", () => {
+    const open = $("wallet-new").hidden;
+    $("wallet-new").hidden = !open;
+    $("replace-ack-row").hidden = !open;
+    $("replace-ack").checked = false;
+    $("replace-toggle").setAttribute("aria-expanded", String(open));
+  });
   $("lock-btn").addEventListener("click", () => act(async () => call("lock")));
   $("persist-btn").addEventListener("click", () =>
     act(async () => {
@@ -446,25 +501,53 @@ async function connectedAccount() {
 }
 
 async function deriveFromWallet() {
+  // Every local check runs before the wallet is asked for a signature: a
+  // signature requested for a setup that is then refused is a signature
+  // handed out for nothing.
   const password = $("new-pass").value;
+  if (password.length < 10) throw new Error("PASSWORD: the new wallet password needs at least 10 characters");
+  const sigOnly = $("ext-sigonly").checked;
+  const passphrase = $("ext-pass").value;
+  if (!passphrase && !sigOnly) {
+    throw new Error("PASSPHRASE_REQUIRED: a wallet-derived root needs a passphrase (a signature alone can be phished by any website), or the explicit signature-only opt-in");
+  }
+  if (passphrase !== $("ext-pass2").value) throw new Error("PASSPHRASE_MISMATCH: the two passphrase entries differ");
+  if (view.vaultExists && !$("replace-ack").checked) {
+    throw new Error("VAULT_EXISTS: a wallet is already stored in this browser; confirm the replacement under Replace wallet first");
+  }
   const { w, account } = await connectedAccount();
+  if (!Array.isArray(account.chains) || !account.chains.some((c) => String(c).startsWith("solana:"))) {
+    throw new Error("WRONG_CHAIN: the connected account is not a Solana account");
+  }
   const { message } = await call("external-message", { wallet: account.address });
+  const outs = [];
   const sign = async () => {
     const [out] = await w.features["solana:signMessage"].signMessage({ account, message: new Uint8Array(message) });
+    outs.push(out.signature);
     return Array.from(out.signature);
   };
   say("Asking the wallet to sign the derivation message (1 of 2).");
   const sig1 = await sign();
   say("Asking the wallet to sign the same message again (2 of 2): an honest wallet returns the identical signature.");
   const sig2 = await sign();
-  const info = await call("external-finish", {
-    wallet: account.address,
-    sig1,
-    sig2,
-    passphrase: takeValue("ext-pass"),
-    allowSignatureOnly: $("ext-sigonly").checked,
-    password,
-  });
+  let info;
+  try {
+    info = await call("external-finish", {
+      wallet: account.address,
+      sig1,
+      sig2,
+      passphrase: takeValue("ext-pass"),
+      allowSignatureOnly: sigOnly,
+      password,
+      confirmOverwrite: confirmOverwrite(),
+    });
+  } finally {
+    // The signatures are root material: overwrite the page's copies.
+    sig1.fill(0);
+    sig2.fill(0);
+    for (const o of outs) if (o && typeof o.fill === "function") o.fill(0);
+    $("ext-pass2").value = "";
+  }
   $("new-pass").value = "";
   await afterUnlock(info);
 }
@@ -473,6 +556,7 @@ async function fundFromWallet() {
   const { w, account } = await connectedAccount();
   if (!w.features["solana:signTransaction"]) throw new Error("the wallet cannot sign transactions");
   const lamports = lamportsOf($("fund-amt").value);
+  // The Worker always pays the wallet's own derived main account.
   const m = await call("funding-message", { from: account.address, lamports });
   // A legacy message with one signer: the wire transaction is
   // shortvec(1) || zero signature || message, which the wallet signs.
@@ -482,7 +566,7 @@ async function fundFromWallet() {
   wireIn.set(msg, 65);
   const [out] = await w.features["solana:signTransaction"].signTransaction({ account, transaction: wireIn, chain: "solana:devnet" });
   const signature = Array.from(out.signedTransaction.slice(1, 65));
-  const r = await call("funding-submit", { from: account.address, to: m.to, lamports, blockhash: m.blockhash, signature });
+  const r = await call("funding-submit", { from: account.address, lamports: m.lamports, blockhash: m.blockhash, signature });
   say(`Funding transfer broadcast by the SDK (${r.acks} acks).`);
 }
 
@@ -506,11 +590,11 @@ async function renderPlan() {
     renderBlockers(b.blockers, false);
     return;
   }
-  let payout = 0;
+  let payout = "0";
   try {
     payout = lamportsOf($("swap-amt").value);
   } catch (_) {
-    payout = 0;
+    payout = "0";
   }
   const plan = await call("swap-plan", { profile: view.profile, payout_lamports: payout });
   view.plan = plan;
@@ -600,11 +684,14 @@ async function main() {
   renderWallets();
   try {
     await startWorker();
-    const params = new URLSearchParams(location.search);
-    const autoLock = params.get("autolock");
+    // Honoured only by the local end-to-end build's Worker; a published
+    // Worker ignores it (auto-lock changes only through set-autolock after
+    // unlock).
+    const autoLock = new URLSearchParams(location.search).get("autolock");
     const s = await call("boot", { autoLockS: autoLock ? Number(autoLock) : undefined });
     renderStatus(s);
     const v = await call("vault-status");
+    renderVault(v.exists);
     say(v.exists ? "Enter your password to unlock." : "Create a wallet or restore one from its recovery phrase.");
     update(await call("probe"));
   } catch (e) {

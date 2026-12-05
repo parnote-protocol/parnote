@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Parnote web wallet: the Worker's job scheduler and the inactivity
+// auto-lock (wallet Worker only; pure, unit-tested with a fake clock).
+//
+// Jobs run one at a time in two priority lanes: user operations ("high")
+// always before cooperative wallet-sync slices ("low"). A job may await
+// (proving key download, endpoint checks); the next job starts only after it
+// settles, so no two jobs ever interleave.
+//
+// The auto-lock never runs beside a job: its timer only enqueues a lock
+// check through the same queue (as an internal job that does not count as
+// activity), and only while nothing is pumping and no swap secret is in
+// flight. The check re-reads every condition when it finally runs, so a
+// user job that started meanwhile, or a secret broadcast that began, keeps
+// the wallet unlocked. A user job counts as activity when it starts and
+// when it completes, so a long proof never locks the wallet the moment it
+// returns.
+
+export function createScheduler({ onError, onActivity, defer = (f) => setTimeout(f, 0) } = {}) {
+  const high = [];
+  const low = [];
+  let pumping = false;
+
+  async function pump() {
+    const item = high.shift() || low.shift();
+    if (item) {
+      if (item.activity && onActivity) onActivity();
+      try {
+        await item.job();
+      } catch (e) {
+        if (onError) onError(e);
+      } finally {
+        if (item.activity && onActivity) onActivity();
+      }
+    }
+    if (high.length || low.length) defer(pump);
+    else pumping = false;
+  }
+
+  return {
+    /** `activity` defaults to true for high-priority jobs (user operations). */
+    schedule(job, priority = "high", { activity = priority === "high" } = {}) {
+      (priority === "high" ? high : low).push({ job, activity });
+      if (!pumping) {
+        pumping = true;
+        defer(pump);
+      }
+    },
+    get pumping() {
+      return pumping;
+    },
+    get queued() {
+      return high.length + low.length;
+    },
+  };
+}
+
+/** The auto-lock policy. `tick()` is called by a timer (every second). */
+export function createAutoLock({ scheduler, isUnlocked, secretInFlight, idleMs, timeoutMs, lock }) {
+  let checkQueued = false;
+  const due = () => isUnlocked() && !secretInFlight() && idleMs() > timeoutMs();
+  return {
+    tick() {
+      if (checkQueued || scheduler.pumping || !due()) return false;
+      checkQueued = true;
+      scheduler.schedule(
+        () => {
+          checkQueued = false;
+          if (due()) lock();
+        },
+        "high",
+        { activity: false },
+      );
+      return true;
+    },
+    get checkQueued() {
+      return checkQueued;
+    },
+  };
+}

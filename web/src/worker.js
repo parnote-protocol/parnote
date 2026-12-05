@@ -8,12 +8,15 @@
 // data and signatures only, plus the recovery phrase on an explicit export
 // after password re-authentication (never copied to the clipboard).
 //
-// The Worker is single-threaded. Jobs run one per macrotask in two priority
-// lanes: user operations (shield, transfer, unshield, swap steps) always run
-// before cooperative wallet-sync slices.
+// The Worker is single-threaded. Jobs run one at a time in two priority
+// lanes (lib/jobs.js): user operations (shield, transfer, unshield, swap
+// steps) always run before cooperative wallet-sync slices. The inactivity
+// auto-lock is itself a queued job, never a timer callback beside a job.
 
 import init, * as sdk from "./pkg/parnote_sdk_wasm.js";
 import { TransactWitness } from "./lib/witness.js";
+import { createAutoLock, createScheduler } from "./lib/jobs.js";
+import { SlotFile, pickSlots, readAll, walAppendVerified } from "./lib/storage.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -21,13 +24,21 @@ const BUILD = {
   wasmSri: "__PARNOTE_WASM_SRI__",
   features: "__PARNOTE_FEATURES__",
 };
+// The local end-to-end harness build (never published): test-only
+// operations, the `?autolock=` boot parameter and loopback service
+// overrides exist only here.
+const E2E = BUILD.features === "e2e-local";
 
 const DB_NAME = "parnote-wallet";
 const DB_VERSION = 1;
 const WRITER_LOCK = "parnote-wallet-writer";
 const MIN_AUTOLOCK_S = 5;
 const MAX_AUTOLOCK_S = 3600;
+const DEFAULT_AUTOLOCK_S = 300;
 const HTTP_TIMEOUT_MS = 20000;
+const STATE_KEYS = ["burned-keys", "key-allocator"];
+const DEAD_STATUSES = new Set([401, 403, 410]);
+const LOOPBACK_SERVICE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//;
 
 const state = {
   ready: false,
@@ -38,20 +49,28 @@ const state = {
   writer: false,
   persisted: false,
   opfs: false,
+  idbStrict: null,
   ephemeralReason: null,
   wallet: null,
+  walletAddr: null,
   client: null,
+  witnessModule: null,
   witness: null,
   proverLoaded: false,
   endpoints: [],
   liveEndpoints: [],
   gate: null,
+  gateDirty: false,
   oraclePrev: null,
-  autoLockS: 300,
+  autoLockS: DEFAULT_AUTOLOCK_S,
   lastActivity: Date.now(),
+  secretInFlight: false,
   syncing: false,
   opfsHandles: new Map(),
+  slotFiles: new Map(),
   memState: new Map(),
+  walBroken: new Set(),
+  wtnsToWipe: [],
 };
 
 // ------------------------------------------------------------- messaging --
@@ -60,29 +79,15 @@ function post(type, payload) {
   self.postMessage({ type, ...payload });
 }
 
-const high = [];
-const low = [];
-let pumping = false;
+const jobs = createScheduler({
+  onError: (e) => post("error", { message: errText(e) }),
+  onActivity: () => {
+    state.lastActivity = Date.now();
+  },
+});
 
 function schedule(job, priority = "high") {
-  (priority === "high" ? high : low).push(job);
-  if (!pumping) {
-    pumping = true;
-    setTimeout(pump, 0);
-  }
-}
-
-async function pump() {
-  const job = high.shift() || low.shift();
-  if (job) {
-    try {
-      await job();
-    } catch (e) {
-      post("error", { message: errText(e) });
-    }
-  }
-  if (high.length || low.length) setTimeout(pump, 0);
-  else pumping = false;
+  jobs.schedule(job, priority);
 }
 
 function errText(e) {
@@ -102,14 +107,15 @@ self.onmessage = (ev) => {
     state.lastActivity = Date.now();
     return;
   }
-  const handler = HANDLERS[op];
+  const handler = Object.prototype.hasOwnProperty.call(HANDLERS, op) ? HANDLERS[op] : null;
   const reply = (ok, data) => post("reply", { id, ok, ...data });
   if (!handler) {
-    reply(false, { code: "UNKNOWN_OP", message: `unknown operation ${op}` });
+    reply(false, { code: "UNKNOWN_OP", message: `UNKNOWN_OP: unknown operation ${op}` });
     return;
   }
   const run = async () => {
     try {
+      applyGate();
       const data = await handler(msg);
       reply(true, { data: data === undefined ? null : data });
     } catch (e) {
@@ -196,21 +202,35 @@ async function idbGet(store, key) {
   }
 }
 
-/** Durable write: `durability: "strict"`, then an independent read-back. */
+/** A read-write transaction that asks for `durability: "strict"` and
+ *  records whether the browser actually granted it (`state.idbStrict`,
+ *  reported by `status()` and listed as a swap blocker when false). */
+function strictTx(db, store) {
+  let tx;
+  try {
+    tx = db.transaction(store, "readwrite", { durability: "strict" });
+  } catch (_) {
+    tx = db.transaction(store, "readwrite");
+  }
+  if (tx.durability === "strict") {
+    if (state.idbStrict === null) state.idbStrict = true;
+  } else {
+    state.idbStrict = false;
+  }
+  return tx;
+}
+
+/** Durable write: a strict-durability transaction, then an independent
+ *  read-back. */
 async function idbPut(store, key, value, compare) {
   const db = await idb();
   try {
     await new Promise((resolve, reject) => {
-      let tx;
-      try {
-        tx = db.transaction(store, "readwrite", { durability: "strict" });
-      } catch (_) {
-        tx = db.transaction(store, "readwrite");
-      }
+      const tx = strictTx(db, store);
       tx.objectStore(store).put(value, key);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error || new Error("transaction aborted"));
+      tx.onerror = () => reject(tx.error || new Error("STORAGE: IndexedDB write failed"));
+      tx.onabort = () => reject(tx.error || new Error("STORAGE: IndexedDB transaction aborted"));
     });
   } finally {
     db.close();
@@ -223,10 +243,11 @@ async function idbDelete(store, key) {
   const db = await idb();
   try {
     await new Promise((resolve, reject) => {
-      const tx = db.transaction(store, "readwrite", { durability: "strict" });
+      const tx = strictTx(db, store);
       tx.objectStore(store).delete(key);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error || new Error("STORAGE: IndexedDB delete failed"));
+      tx.onabort = () => reject(tx.error || new Error("STORAGE: IndexedDB delete aborted"));
     });
   } finally {
     db.close();
@@ -273,6 +294,10 @@ async function loadVault() {
   return rec ? unwrap(rec) : null;
 }
 
+async function vaultExists() {
+  return !!(await idbGet("vault", "main"));
+}
+
 async function saveEndpoints(list) {
   const bytes = new TextEncoder().encode(JSON.stringify(list));
   const rec = await wrap(bytes);
@@ -288,6 +313,14 @@ async function loadEndpoints() {
 // OPFS synchronous access handles: the WAL logs, their head commitments and
 // the wallet state files (burned keys, swap key allocator). Handles take an
 // exclusive per-file lock, so a second tab can never open them for writing.
+// Heads and state files are two-slot atomic files (lib/storage.js).
+
+function sha256Bytes(bytes) {
+  const hex = sdk.sha256Hex(bytes);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  return out;
+}
 
 async function opfsOpen(name) {
   if (state.opfsHandles.has(name)) return state.opfsHandles.get(name);
@@ -304,27 +337,56 @@ function opfsHandle(name) {
   return h;
 }
 
-function opfsRead(name) {
-  const h = opfsHandle(name);
-  const size = h.getSize();
-  const buf = new Uint8Array(size);
-  if (size) h.read(buf, { at: 0 });
-  return buf;
+function opfsClose(name) {
+  const h = state.opfsHandles.get(name);
+  if (h) {
+    try {
+      h.close();
+    } catch (_) {
+      /* closed */
+    }
+  }
+  state.opfsHandles.delete(name);
 }
 
-function opfsReplace(name, bytes) {
-  const h = opfsHandle(name);
-  h.truncate(0);
-  h.write(bytes, { at: 0 });
-  h.flush();
-  if (!sameBytes(opfsRead(name), bytes)) throw new Error(`STORAGE: read-back of ${name} failed`);
+async function openSlotFile(name) {
+  if (state.slotFiles.has(name)) return state.slotFiles.get(name);
+  const a = await opfsOpen(`${name}.a`);
+  const b = await opfsOpen(`${name}.b`);
+  const sf = new SlotFile(name, a, b, sha256Bytes);
+  sf.current(); // fail closed at open time on a corrupt pair
+  state.slotFiles.set(name, sf);
+  return sf;
+}
+
+function slotFile(name) {
+  const sf = state.slotFiles.get(name);
+  if (!sf) throw new Error(`STORAGE: ${name} is not open (read-only tab or ephemeral storage)`);
+  return sf;
+}
+
+function closeSlotFile(name) {
+  state.slotFiles.delete(name);
+  opfsClose(`${name}.a`);
+  opfsClose(`${name}.b`);
+}
+
+/** Wallet state files are namespaced by the wallet's Solana address, so a
+ *  replaced or second wallet never inherits another wallet's burned keys or
+ *  swap key allocator. */
+function stateName(key) {
+  if (!state.walletAddr) throw new Error("LOCKED: unlock the wallet first");
+  return `state-${key}-${state.walletAddr}.bin`;
 }
 
 const pendingWal = new Map();
 
+const walName = (id) => `wal-${id}.log`;
+const probeName = (id) => `probe-${id}.log`;
+
 async function openWal(swapId) {
-  await opfsOpen(`wal-${swapId}.log`);
-  await opfsOpen(`head-${swapId}.bin`);
+  await opfsOpen(walName(swapId));
+  await openSlotFile(`head-${swapId}.bin`);
 }
 
 async function probeStorage() {
@@ -345,9 +407,84 @@ async function probeStorage() {
     state.opfs = false;
     state.ephemeralReason = `private or ephemeral storage: ${errText(e)}`;
   }
+  try {
+    await idbPut("meta", "durability-probe", 1, (b) => b === 1);
+  } catch (_) {
+    state.idbStrict = false;
+  }
 }
 
 // ------------------------------------------------------------ host object --
+
+/** A leg answered 401 / 403 / 410 (revoked or invalid token): it is dead
+ *  now, not at the next manual re-check. The quorum gate is recomputed at
+ *  once and the page is told, so spend and swap controls disable
+ *  immediately. Called from inside Rust calls (synchronous XHR), so the
+ *  client's own gate is refreshed only after the current call returns
+ *  (`applyGate`). */
+function legDied(url, status) {
+  const leg = state.liveEndpoints.find((l) => url === l.url || url.startsWith(`${l.url.replace(/\/+$/, "")}/`));
+  if (!leg) return false;
+  state.liveEndpoints = state.liveEndpoints.filter((l) => l !== leg);
+  const e = state.endpoints.find((x) => x.url === leg.url);
+  if (e) e.status = deadText(status);
+  state.gate = JSON.parse(sdk.quorumGate(JSON.stringify(state.liveEndpoints)));
+  state.gateDirty = true;
+  post("quorum", { endpoints: publicEndpoints(), gate: state.gate, dead: leg.url, status });
+  return true;
+}
+
+function deadText(status) {
+  return status === 410 ? "gone (410): token revoked or expired" : `refused (${status}): token missing or invalid`;
+}
+
+/** Pushes the Worker's live-leg view into the client (outside any Rust
+ *  call, so the client is not borrowed). */
+function applyGate() {
+  if (state.gateDirty && state.client) {
+    state.client.setLiveEndpoints(JSON.stringify(state.liveEndpoints));
+  }
+  state.gateDirty = false;
+}
+
+// The SDK's router keeps a token bucket per leg (80 % of `rps_cap`) and, in
+// the browser, cannot wait for it (its futures complete on first poll): an
+// empty bucket skips the leg, and a quorum read then fails. Fast legs drain
+// it within one sync slice. The host therefore mirrors each leg's bucket a
+// little more conservatively (slower refill, one token less) and, after
+// every request, waits until the router's next attempt on that leg is
+// guaranteed a token. The mirror is never ahead of the router's bucket, so
+// "mirror >= 1 token" implies "router >= 1 token".
+const legBuckets = new Map();
+
+function legFor(url) {
+  return state.endpoints.find((e) => url === e.url || url.startsWith(`${e.url.replace(/\/+$/, "")}/`)) || null;
+}
+
+function paceLeg(url) {
+  const e = legFor(url);
+  if (!e) return;
+  const cap = e.rps_cap || 25;
+  let b = legBuckets.get(e.url);
+  const now = performance.now();
+  if (!b) {
+    const capacity = Math.max(1, Math.floor(Math.max(0.8 * cap, 1)) - 1);
+    b = { capacity, perMs: (0.75 * cap) / 1000, tokens: capacity, last: now };
+    legBuckets.set(e.url, b);
+  }
+  const refill = (t) => {
+    b.tokens = Math.min(b.capacity, b.tokens + (t - b.last) * b.perMs);
+    b.last = t;
+  };
+  refill(now);
+  b.tokens -= 1;
+  // A dedicated Worker may block (synchronous XHR already does); without
+  // cross-origin isolation there is no Atomics.wait, so this spins briefly
+  // (at most one refill interval, about 53 ms at the default rps_cap).
+  for (let t = performance.now(); (refill(t), b.tokens < 1); t = performance.now()) {
+    /* wait for the next token */
+  }
+}
 
 function xhr(method, url, headers, body) {
   const x = new XMLHttpRequest();
@@ -355,7 +492,12 @@ function xhr(method, url, headers, body) {
   x.responseType = "arraybuffer";
   x.timeout = HTTP_TIMEOUT_MS;
   for (const [k, v] of headers) x.setRequestHeader(k, v);
-  x.send(body || null);
+  try {
+    x.send(body || null);
+  } finally {
+    paceLeg(url);
+  }
+  if (DEAD_STATUSES.has(x.status)) legDied(url, x.status);
   const ra = x.getResponseHeader("Retry-After");
   return {
     status: x.status,
@@ -364,7 +506,20 @@ function xhr(method, url, headers, body) {
   };
 }
 
-function makeHost() {
+function walSyncNamed(name) {
+  if (state.walBroken.has(name)) throw new Error(`WAL_IO: ${name} failed earlier; this swap log is closed`);
+  const h = opfsHandle(name);
+  try {
+    walAppendVerified(h, pendingWal.get(name) || [], name);
+  } catch (e) {
+    state.walBroken.add(name);
+    throw e;
+  }
+  // Cleared only after a verified sync.
+  pendingWal.set(name, []);
+}
+
+function makeHost(logName = walName) {
   const t0 = performance.now();
   return {
     httpPost: (url, headers, body) => xhr("POST", url, headers, body),
@@ -372,64 +527,48 @@ function makeHost() {
     nowUtc: () => Math.floor(Date.now() / 1000),
     monoMs: () => Math.floor(performance.now() - t0),
     walAppend: (id, bytes) => {
-      const p = pendingWal.get(id) || [];
+      const name = logName(id);
+      if (state.walBroken.has(name)) throw new Error(`WAL_IO: ${name} failed earlier; this swap log is closed`);
+      const p = pendingWal.get(name) || [];
       p.push(bytes.slice());
-      pendingWal.set(id, p);
+      pendingWal.set(name, p);
     },
-    walSync: (id) => {
-      const name = `wal-${id}.log`;
-      const h = opfsHandle(name);
-      const parts = pendingWal.get(id) || [];
-      let at = h.getSize();
-      const start = at;
-      for (const p of parts) {
-        h.write(p, { at });
-        at += p.byteLength;
-      }
-      h.flush();
-      // Read back every appended byte before the engine may act on it (a
-      // secret broadcast follows a synced SECRET_BROADCAST record).
-      const back = new Uint8Array(at - start);
-      h.read(back, { at: start });
-      let off = 0;
-      for (const p of parts) {
-        if (!sameBytes(back.subarray(off, off + p.byteLength), p)) throw new Error("STORAGE: WAL read-back mismatch");
-        off += p.byteLength;
-      }
-      pendingWal.set(id, []);
-    },
-    walReadAll: (id) => opfsRead(`wal-${id}.log`),
+    walSync: (id) => walSyncNamed(logName(id)),
+    walReadAll: (id) => readAll(opfsHandle(logName(id))),
     walTruncate: (id, len) => {
-      const h = opfsHandle(`wal-${id}.log`);
+      const name = logName(id);
+      const h = opfsHandle(name);
       h.truncate(len);
       h.flush();
-      pendingWal.set(id, []);
+      pendingWal.set(name, []);
     },
-    headRead: (id) => {
-      const b = opfsRead(`head-${id}.bin`);
-      return b.byteLength ? b : null;
-    },
-    headWrite: (id, bytes) => opfsReplace(`head-${id}.bin`, bytes),
-    headDelete: (id) => opfsReplace(`head-${id}.bin`, new Uint8Array(0)),
+    headRead: (id) => slotFile(`head-${id}.bin`).load(),
+    headWrite: (id, bytes) => slotFile(`head-${id}.bin`).write(bytes),
+    headDelete: (id) => slotFile(`head-${id}.bin`).tombstone(),
     stateLoad: (key) => {
-      const name = `state-${key}.bin`;
-      if (state.opfsHandles.has(name)) {
-        const b = opfsRead(name);
-        return b.byteLength ? b : null;
-      }
-      return state.memState.get(key) || null;
+      const name = stateName(key);
+      if (state.slotFiles.has(name)) return state.slotFiles.get(name).load();
+      return state.memState.get(name) || null;
     },
     stateSave: (key, bytes) => {
       if (!state.writer) throw new Error("STORAGE: this tab is read-only");
-      const name = `state-${key}.bin`;
-      if (state.opfsHandles.has(name)) opfsReplace(name, bytes);
-      else state.memState.set(key, bytes.slice());
+      const name = stateName(key);
+      if (state.slotFiles.has(name)) state.slotFiles.get(name).write(bytes);
+      else state.memState.set(name, bytes.slice());
     },
     witness: (inputJson) => {
       if (!state.witness) throw new Error("PROVER: witness generator not loaded");
-      return state.witness.wtns(JSON.parse(inputJson));
+      const wtns = state.witness.wtns(JSON.parse(inputJson));
+      // Rust copies the bytes at once; this copy is wiped when the job ends.
+      state.wtnsToWipe.push(wtns);
+      return wtns;
     },
   };
+}
+
+function wipeWitnessBuffers() {
+  for (const b of state.wtnsToWipe) b.fill(0);
+  state.wtnsToWipe = [];
 }
 
 // ------------------------------------------------------------- endpoints --
@@ -465,27 +604,41 @@ async function probeEndpoint(e) {
       credentials: "omit",
       cache: "no-store",
     });
-    if (r.status === 410) return "gone (410): token revoked or expired";
-    if (r.status === 401 || r.status === 403) return `refused (${r.status}): token missing or invalid`;
-    if (!r.ok) return `HTTP ${r.status}`;
+    if (DEAD_STATUSES.has(r.status)) return { status: deadText(r.status), code: r.status };
+    if (!r.ok) return { status: `HTTP ${r.status}`, code: r.status };
     const j = await r.json();
-    if (!j || !j.result || typeof j.result.blockHeight !== "number") return "not a Solana RPC answer";
-    return "live";
+    if (!j || !j.result || typeof j.result.blockHeight !== "number") return { status: "not a Solana RPC answer", code: r.status };
+    return { status: "live", code: r.status };
   } catch (err) {
-    return `unreachable: ${errText(err)}`;
+    return { status: `unreachable: ${errText(err)}`, code: 0 };
   }
 }
 
 async function probeAll() {
   const live = [];
   for (const e of state.endpoints) {
-    e.status = await probeEndpoint(e);
+    e.status = (await probeEndpoint(e)).status;
     if (e.status === "live") live.push({ operator_id: e.operator_id, url: e.url });
   }
   state.liveEndpoints = live;
   state.gate = JSON.parse(sdk.quorumGate(JSON.stringify(live)));
-  if (state.client) state.client.setLiveEndpoints(JSON.stringify(live));
+  state.gateDirty = true;
+  applyGate();
   return { endpoints: publicEndpoints(), gate: state.gate };
+}
+
+/** Before a spend: re-check every live leg once, and drop any that now
+ *  answers 401 / 403 / 410, so a token revoked since the last check fails
+ *  the spend closed (`QUORUM_BLOCKED`) before any proof is built. Transient
+ *  failures are left to the SDK router's own quorum handling. */
+async function recheckLiveLegs() {
+  for (const l of state.liveEndpoints.slice()) {
+    const e = state.endpoints.find((x) => x.url === l.url);
+    if (!e) continue;
+    const r = await probeEndpoint(e);
+    if (DEAD_STATUSES.has(r.code)) legDied(e.url, r.code);
+  }
+  applyGate();
 }
 
 // --------------------------------------------------------------- wallet ---
@@ -519,6 +672,9 @@ function dropClient() {
   }
   state.client = null;
   state.proverLoaded = false;
+  state.syncing = false;
+  for (const name of [...state.slotFiles.keys()]) if (name.startsWith("state-")) closeSlotFile(name);
+  for (const k of [...state.memState.keys()]) state.memState.delete(k);
 }
 
 function lockWallet(reason) {
@@ -532,14 +688,31 @@ function lockWallet(reason) {
     }
   }
   state.wallet = null;
+  state.walletAddr = null;
+  // The witness instance's linear memory held the last witness (spending
+  // secrets): drop it; the next spend instantiates a fresh one.
+  state.witness = null;
+  wipeWitnessBuffers();
   post("locked", { reason });
 }
 
-setInterval(() => {
-  if (state.wallet && Date.now() - state.lastActivity > state.autoLockS * 1000) {
-    lockWallet(`locked after ${state.autoLockS} s of inactivity`);
+const autoLock = createAutoLock({
+  scheduler: jobs,
+  isUnlocked: () => !!state.wallet,
+  secretInFlight: () => state.secretInFlight,
+  idleMs: () => Date.now() - state.lastActivity,
+  timeoutMs: () => state.autoLockS * 1000,
+  lock: () => lockWallet(`locked after ${state.autoLockS} s of inactivity`),
+});
+setInterval(() => autoLock.tick(), 1000);
+
+async function guardOverwrite(msg) {
+  if ((await vaultExists()) && msg.confirmOverwrite !== true) {
+    throw new Error(
+      "VAULT_EXISTS: a wallet is already stored in this browser; replacing it needs the explicit confirmation under Replace wallet (back up its recovery phrase first)",
+    );
   }
-}, 1000);
+}
 
 async function installWallet(w, persistVault) {
   if (state.wallet) lockWallet("replaced");
@@ -556,41 +729,78 @@ async function connect() {
   const w = requireWallet();
   if (!state.gate || !state.gate.shielded_spends_allowed) await probeAll();
   dropClient();
+  state.walletAddr = w.solanaAddress();
   if (state.writer && state.opfs) {
-    await opfsOpen("state-burned-keys.bin");
-    await opfsOpen("state-key-allocator.bin");
+    for (const key of STATE_KEYS) await openSlotFile(stateName(key));
   } else if (state.opfs) {
     // Read-only tab: read the persisted state without taking the file locks.
     const dir = await navigator.storage.getDirectory();
-    for (const key of ["burned-keys", "key-allocator"]) {
+    const bytesOf = async (name) => {
       try {
-        const f = await (await dir.getFileHandle(`state-${key}.bin`)).getFile();
-        state.memState.set(key, new Uint8Array(await f.arrayBuffer()));
+        return new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer());
       } catch (_) {
-        /* nothing persisted yet */
+        return new Uint8Array(0);
       }
+    };
+    for (const key of STATE_KEYS) {
+      const name = stateName(key);
+      const picked = pickSlots(name, await bytesOf(`${name}.a`), await bytesOf(`${name}.b`), sha256Bytes);
+      if (picked.exists) state.memState.set(name, picked.payload);
     }
   }
+  // A new client starts with full router buckets: so does the mirror.
+  legBuckets.clear();
   state.client = new sdk.WasmClient(w, makeHost(), JSON.stringify(endpointConfig()));
   state.client.setLiveEndpoints(JSON.stringify(state.liveEndpoints));
   return { main_address: state.client.mainAddress(), gate: JSON.parse(state.client.quorumGate()) };
 }
 
 async function ensureProver() {
+  if (!state.witness) {
+    if (!state.witnessModule) throw new Error("PROVER: the circuit is not loaded");
+    state.witness = await TransactWitness.create(state.witnessModule);
+  }
   if (state.proverLoaded) return;
-  const c = requireClient();
+  requireClient();
   post("progress", { what: "prover", message: "loading the 10.3 MB proving key (verified against the signed manifest)" });
   const { bytes } = await artifact("prover/transact_pk.ark");
-  c.loadProver(bytes, state.manifestBytes, state.manifestSig);
+  // Re-read the client after the await: it may have been replaced.
+  requireClient().loadProver(bytes, state.manifestBytes, state.manifestSig);
   state.proverLoaded = true;
 }
 
-function spendGate() {
+/** Synchronous gate on the current client (no await between this check and
+ *  the Rust call that follows it). */
+function spendGateNow() {
   requireWriter();
+  applyGate();
   const c = requireClient();
   const g = JSON.parse(c.quorumGate());
   if (!g.shielded_spends_allowed) throw new Error(`QUORUM_BLOCKED: ${g.reason}`);
   return c;
+}
+
+/** A shielded spend: gate, re-check the live legs, load the prover, then
+ *  re-read the client and the gate after every await before calling Rust.
+ *  A leg revoked during the call turns its failure into `QUORUM_BLOCKED`. */
+async function spend(run) {
+  spendGateNow();
+  await recheckLiveLegs();
+  spendGateNow();
+  await ensureProver();
+  const c = spendGateNow();
+  post("progress", { what: "prove", message: "proving in the Worker (single-threaded)" });
+  try {
+    return JSON.parse(run(c));
+  } catch (e) {
+    if (state.gate && !state.gate.shielded_spends_allowed && errCode(e) !== "QUORUM_BLOCKED") {
+      throw new Error(`QUORUM_BLOCKED: ${state.gate.reason} (an RPC leg was revoked during the operation: ${errText(e)})`);
+    }
+    throw e;
+  } finally {
+    wipeWitnessBuffers();
+    applyGate();
+  }
 }
 
 function swapBlockers() {
@@ -601,16 +811,38 @@ function swapBlockers() {
   if (!state.persisted) {
     b.push("the browser has not granted persistent storage; it may evict the swap log (WebKit evicts script-written storage after 7 days without interaction)");
   }
+  if (state.idbStrict !== true) {
+    b.push("this browser's IndexedDB does not grant strict durability (durability: \"strict\"); the vault and device key could be lost on a crash");
+  }
   b.push("this build has no pinned Zephyr WASM wallet layer for locking and sweeping ZPH (open item before audit)");
   return b;
 }
 
+/** Amounts cross into Rust as decimal `u64` strings: a JavaScript number is
+ *  exact only up to 2^53. */
+function amountArg(v) {
+  if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return String(v);
+  if (typeof v === "string" && /^(0|[1-9]\d{0,19})$/.test(v)) return v;
+  throw new Error("AMOUNT: an amount is a non-negative integer (a decimal string above 2^53)");
+}
+
 // ----------------------------------------------------------------- sync ----
 
-function runSyncSlice(slice) {
-  const c = state.client;
-  if (!c) {
-    state.syncing = false;
+/** Starts a cooperative sliced sync on client `c` (one slice per low-priority
+ *  job). A new client starts with no notes (`W-12`), so it must sync. */
+function startSync(c, slice) {
+  if (state.syncing) return false;
+  state.syncing = true;
+  c.syncBegin(Math.max(1, Math.min(100, Number(slice) || 25)));
+  schedule(() => runSyncSlice(c), "low");
+  return true;
+}
+
+function runSyncSlice(c) {
+  // The slice belongs to the client that started the sync; a replaced or
+  // dropped client ends it.
+  if (!c || state.client !== c) {
+    if (!state.client) state.syncing = false;
     return;
   }
   try {
@@ -620,7 +852,7 @@ function runSyncSlice(slice) {
       post("synced", { summary: JSON.parse(done), balance: JSON.parse(c.shieldedBalance()) });
     } else {
       post("progress", { what: "sync", message: "syncing (cooperative slice)" });
-      schedule(() => runSyncSlice(slice), "low");
+      schedule(() => runSyncSlice(c), "low");
     }
   } catch (e) {
     state.syncing = false;
@@ -629,6 +861,27 @@ function runSyncSlice(slice) {
 }
 
 // -------------------------------------------------------------- handlers ---
+
+/** After an endpoint change the client's router still holds the old
+ *  endpoint vector: drop it, and reconnect at once when the wallet is
+ *  unlocked and the new set still meets the quorum. */
+async function endpointsChanged() {
+  const wasConnected = !!state.client;
+  dropClient();
+  const r = await probeAll();
+  let reconnectError = null;
+  if (wasConnected && state.wallet && state.gate && state.gate.shielded_spends_allowed) {
+    try {
+      await connect();
+      // The rebuilt client holds no notes yet: resync in the background.
+      startSync(state.client, 25);
+    } catch (e) {
+      reconnectError = errText(e);
+    }
+  }
+  if (wasConnected && !state.client) post("disconnected", { reason: reconnectError || "the RPC endpoint set changed" });
+  return { ...r, connected: !!state.client, reconnected: wasConnected && !!state.client, reconnect_error: reconnectError };
+}
 
 const HANDLERS = {
   async boot(msg) {
@@ -646,8 +899,12 @@ const HANDLERS = {
     const info = JSON.parse(sdk.buildInfo());
     state.profile = info.profile;
     const circ = await artifact("circuit/transact.wasm");
-    state.witness = await TransactWitness.create(await WebAssembly.compile(circ.bytes));
-    if (msg.autoLockS) state.autoLockS = Math.min(MAX_AUTOLOCK_S, Math.max(MIN_AUTOLOCK_S, Number(msg.autoLockS)));
+    state.witnessModule = await WebAssembly.compile(circ.bytes);
+    state.witness = await TransactWitness.create(state.witnessModule);
+    // Published builds ignore a boot-time auto-lock value (a link must not
+    // stretch the unlock window); they change it only through
+    // `set-autolock` after unlock.
+    if (E2E && msg.autoLockS) state.autoLockS = clampAutoLock(msg.autoLockS);
     await probeStorage();
     if (navigator.locks) {
       await new Promise((resolve) => {
@@ -670,7 +927,7 @@ const HANDLERS = {
   status: () => status(),
 
   async "vault-status"() {
-    return { exists: !!(await idbGet("vault", "main")) };
+    return { exists: await vaultExists() };
   },
 
   async "request-persist"() {
@@ -684,18 +941,20 @@ const HANDLERS = {
 
   async create(msg) {
     requireWriter();
-    return installWallet(sdk.WasmWallet.create(msg.password), true);
+    await guardOverwrite(msg);
+    return installWallet(sdk.WasmWallet.create(String(msg.password || "")), true);
   },
 
   async restore(msg) {
     requireWriter();
-    return installWallet(sdk.WasmWallet.restore(msg.phrase, msg.password), true);
+    await guardOverwrite(msg);
+    return installWallet(sdk.WasmWallet.restore(String(msg.phrase || ""), String(msg.password || "")), true);
   },
 
   async unlock(msg) {
     const sealed = await loadVault();
     if (!sealed) throw new Error("NO_VAULT: no wallet is stored in this browser");
-    return installWallet(sdk.WasmWallet.unlock(sealed, msg.password), false);
+    return installWallet(sdk.WasmWallet.unlock(sealed, String(msg.password || "")), false);
   },
 
   lock() {
@@ -709,27 +968,36 @@ const HANDLERS = {
 
   async "external-finish"(msg) {
     requireWriter();
-    const w = sdk.WasmWallet.fromExternal(
-      msg.wallet,
-      new Uint8Array(msg.sig1),
-      new Uint8Array(msg.sig2),
-      msg.passphrase || undefined,
-      !!msg.allowSignatureOnly,
-      msg.password,
-    );
-    return installWallet(w, true);
+    await guardOverwrite(msg);
+    const sig1 = new Uint8Array(msg.sig1 || []);
+    const sig2 = new Uint8Array(msg.sig2 || []);
+    try {
+      const w = sdk.WasmWallet.fromExternal(
+        String(msg.wallet),
+        sig1,
+        sig2,
+        msg.passphrase ? String(msg.passphrase) : undefined,
+        !!msg.allowSignatureOnly,
+        String(msg.password || ""),
+      );
+      return await installWallet(w, true);
+    } finally {
+      sig1.fill(0);
+      sig2.fill(0);
+    }
   },
 
   "export-phrase"(msg) {
-    return { phrase: requireWallet().exportPhrase(msg.password) };
+    return { phrase: requireWallet().exportPhrase(String(msg.password || "")) };
   },
 
   "export-zephyr"(msg) {
-    return { spend_key_hex: requireWallet().exportZephyrSpendKey(msg.password) };
+    return { spend_key_hex: requireWallet().exportZephyrSpendKey(String(msg.password || "")) };
   },
 
   async "set-autolock"(msg) {
-    state.autoLockS = Math.min(MAX_AUTOLOCK_S, Math.max(MIN_AUTOLOCK_S, Number(msg.seconds) || 300));
+    requireWallet();
+    state.autoLockS = clampAutoLock(msg.seconds);
     return { seconds: state.autoLockS };
   },
 
@@ -741,14 +1009,14 @@ const HANDLERS = {
     state.endpoints = state.endpoints.filter((e) => e.url !== parsed.url);
     state.endpoints.push({ url: parsed.url, operator_id: op, bearer_token: parsed.bearer_token || null });
     await saveEndpoints(state.endpoints);
-    return probeAll();
+    return endpointsChanged();
   },
 
   async "remove-endpoint"(msg) {
     requireWriter();
     state.endpoints = state.endpoints.filter((e) => e.url !== msg.url);
     await saveEndpoints(state.endpoints);
-    return probeAll();
+    return endpointsChanged();
   },
 
   async probe() {
@@ -776,22 +1044,16 @@ const HANDLERS = {
         credentials: "omit",
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [w.solanaAddress(), { commitment: "finalized" }] }),
       });
-      const j = await r.json();
-      out.public_lamports = j && j.result ? j.result.value : null;
+      if (DEAD_STATUSES.has(r.status)) legDied(state.liveEndpoints[0].url, r.status);
+      const j = await r.json().catch(() => null);
+      out.public_lamports = j && j.result && Number.isSafeInteger(j.result.value) ? String(j.result.value) : null;
       out.view_only = true;
     }
     return out;
   },
 
   sync: Object.assign(
-    async (msg) => {
-      const c = requireClient();
-      if (state.syncing) return { started: false };
-      state.syncing = true;
-      c.syncBegin(Math.max(1, Math.min(100, Number(msg.slice) || 25)));
-      schedule(() => runSyncSlice(msg.slice), "low");
-      return { started: true };
-    },
+    async (msg) => ({ started: startSync(requireClient(), msg.slice) }),
     { priority: "low" },
   ),
 
@@ -800,44 +1062,39 @@ const HANDLERS = {
   },
 
   async shield(msg) {
-    const c = spendGate();
-    await ensureProver();
-    post("progress", { what: "prove", message: "proving in the Worker (single-threaded)" });
-    return JSON.parse(c.deposit(Number(msg.lamports), Number(msg.keyIndex) || 0));
+    const lamports = amountArg(msg.lamports);
+    return spend((c) => c.deposit(lamports, Number(msg.keyIndex) || 0));
   },
 
   async transfer(msg) {
-    const c = spendGate();
-    await ensureProver();
-    post("progress", { what: "prove", message: "proving in the Worker (single-threaded)" });
-    return JSON.parse(c.transfer(String(msg.to), Number(msg.lamports), Number(msg.changeIndex) || 1));
+    const lamports = amountArg(msg.lamports);
+    return spend((c) => c.transfer(String(msg.to), lamports, Number(msg.changeIndex) || 1));
   },
 
   async unshield(msg) {
-    const c = spendGate();
-    await ensureProver();
-    post("progress", { what: "prove", message: "proving in the Worker (single-threaded)" });
-    return JSON.parse(c.withdraw(String(msg.to), Number(msg.lamports), Number(msg.changeIndex) || 2));
+    const lamports = amountArg(msg.lamports);
+    return spend((c) => c.withdraw(String(msg.to), lamports, Number(msg.changeIndex) || 2));
   },
 
   "signature-status"(msg) {
     return { status: requireClient().signatureStatus(String(msg.signature)) };
   },
 
+  // External-wallet funding: the destination is always this wallet's own
+  // derived main account (enforced in Rust); a `to` from the page is ignored.
   "funding-message"(msg) {
     requireWriter();
     const c = requireClient();
+    const lamports = amountArg(msg.lamports);
     const blockhash = c.finalizedBlockhash();
-    const to = msg.to || c.mainAddress();
-    const m = sdk.fundingMessage(msg.from, to, Number(msg.lamports), blockhash);
-    return { message: Array.from(m), blockhash, to };
+    const m = c.fundingMessage(String(msg.from), lamports, blockhash);
+    return { message: Array.from(m), blockhash, to: c.mainAddress(), lamports };
   },
 
   "funding-submit"(msg) {
     requireWriter();
     const c = requireClient();
-    const wire = sdk.attachFundingSignature(msg.from, msg.to, Number(msg.lamports), msg.blockhash, new Uint8Array(msg.signature));
-    return JSON.parse(c.broadcastWire(wire));
+    return JSON.parse(c.submitFunding(String(msg.from), amountArg(msg.lamports), String(msg.blockhash), new Uint8Array(msg.signature || [])));
   },
 
   async oracle(msg) {
@@ -865,12 +1122,8 @@ const HANDLERS = {
     return v;
   },
 
-  "oracle-raw"(msg) {
-    return JSON.parse(sdk.verifyOracleSnapshot(String(msg.raw), undefined, undefined, Number(msg.now) || Date.now() / 1000));
-  },
-
   async registry() {
-    return JSON.parse(requireClient().fetchRegistry(0));
+    return JSON.parse(requireClient().fetchRegistry("0"));
   },
 
   "memo-negotiate"(msg) {
@@ -883,10 +1136,6 @@ const HANDLERS = {
 
   "claim-memo-allowed"(msg) {
     return { allowed: sdk.claimMemoAllowed(Number(msg.now), Number(msg.tcd), !!msg.resign) };
-  },
-
-  "lock-verdict"(msg) {
-    return JSON.parse(sdk.lockVerdictDual(msg.incoming, msg.aTxs, msg.bTxs, msg.aHeaders, msg.bHeaders, msg.split, msg.viewKey, Number(msg.target), Number(msg.minConf)));
   },
 
   "swap-plan"(msg) {
@@ -905,7 +1154,7 @@ const HANDLERS = {
       latest_safe_return: lsr.latest_safe_return,
       deadline: lsr.deadline,
       why: lsr.why,
-      cap_ok: sdk.devnetSwapCapOk(Number(msg.payout_lamports)),
+      cap_ok: sdk.devnetSwapCapOk(amountArg(msg.payout_lamports)),
       cap_lamports: state.profile.devnet_swap_cap_lamports,
       blockers: swapBlockers(),
     };
@@ -951,15 +1200,20 @@ const HANDLERS = {
     if (!r.ok) throw new Error(`FAUCET: ${j.error || r.status}`);
     return { ...j, pow_bits: ch.difficulty_bits };
   },
+};
 
+// Test and diagnostic operations: present only in the local end-to-end
+// harness build (`e2e-local`); a published Worker answers UNKNOWN_OP.
+const E2E_HANDLERS = {
   async "wal-probe"(msg) {
-    // Durability check of the swap WAL path: append + flush + read-back,
-    // surviving a reload (`tab-reload resume`).
+    // Durability check of the WAL append path (append + flush + read-back,
+    // surviving a reload) in its own `probe-<id>.log` namespace: it never
+    // touches a real `wal-<id>.log`.
     requireWriter();
     if (!state.opfs) throw new Error(`STORAGE: ${state.ephemeralReason}`);
     const id = String(msg.swapId || "probe").replace(/[^0-9a-f]/gi, "").slice(0, 64) || "probe";
-    await openWal(id);
-    const host = makeHost();
+    await opfsOpen(probeName(id));
+    const host = makeHost(probeName);
     if (msg.write) {
       host.walAppend(id, new TextEncoder().encode(String(msg.write)));
       host.walSync(id);
@@ -967,19 +1221,23 @@ const HANDLERS = {
     return { contents: new TextDecoder().decode(host.walReadAll(id)) };
   },
 
+  "oracle-raw"(msg) {
+    return JSON.parse(sdk.verifyOracleSnapshot(String(msg.raw), undefined, undefined, Number(msg.now) || Date.now() / 1000));
+  },
+
+  "lock-verdict"(msg) {
+    return JSON.parse(
+      sdk.lockVerdictDual(msg.incoming, msg.aTxs, msg.bTxs, msg.aHeaders, msg.bHeaders, msg.split, msg.viewKey, amountArg(msg.target), Number(msg.minConf)),
+    );
+  },
+
   async "wipe-local"() {
-    // Removes every local copy of the wallet (vault, device key, OPFS). Used
-    // by the seed-only recovery drill; the recovery phrase is the backup.
+    // Removes every local copy of the wallet (vault, device key, OPFS) for
+    // the seed-only recovery drill; the recovery phrase is the backup.
     requireWriter();
     lockWallet("local data wiped");
-    for (const h of state.opfsHandles.values()) {
-      try {
-        h.close();
-      } catch (_) {
-        /* closed */
-      }
-    }
-    state.opfsHandles.clear();
+    for (const name of [...state.opfsHandles.keys()]) opfsClose(name);
+    state.slotFiles.clear();
     await idbDelete("vault", "main");
     await idbDelete("vault", "endpoints");
     await idbDelete("meta", "device-key");
@@ -992,12 +1250,42 @@ const HANDLERS = {
     state.endpoints = defaultEndpoints();
     return null;
   },
+
+  async "test-busy"(msg) {
+    // Holds the job queue for `ms` with an await inside (an async job such
+    // as a proving-key download) to test the auto-lock race.
+    await new Promise((r) => setTimeout(r, Math.min(60000, Number(msg.ms) || 0)));
+    return { unlocked: !!state.wallet };
+  },
+
+  "test-secret-in-flight"(msg) {
+    state.secretInFlight = !!msg.on;
+    post("secret", { in_flight: state.secretInFlight });
+    return { secret_in_flight: state.secretInFlight };
+  },
+
+  "test-opfs-names": async () => {
+    const dir = await navigator.storage.getDirectory();
+    const names = [];
+    for await (const name of dir.keys()) names.push(name);
+    return { names: names.sort() };
+  },
 };
+if (E2E) Object.assign(HANDLERS, E2E_HANDLERS);
+
+function clampAutoLock(v) {
+  const n = Number(v);
+  return Math.min(MAX_AUTOLOCK_S, Math.max(MIN_AUTOLOCK_S, Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_AUTOLOCK_S));
+}
 
 /** Service base URL: the pinned profile endpoint, or (only in the local
  *  end-to-end build) a loopback override passed by the test page. */
 function serviceBase(kind, override) {
-  if (override && BUILD.features.includes("e2e-local")) return String(override);
+  if (override !== undefined && override !== null && E2E) {
+    const o = String(override);
+    if (!LOOPBACK_SERVICE.test(o)) throw new Error("CONFIG: service overrides are loopback-only (http://127.0.0.1 or http://localhost)");
+    return o;
+  }
   return state.profile.endpoints[kind];
 }
 
@@ -1017,7 +1305,7 @@ async function solvePow(nonce, bits) {
     if (s !== undefined && s !== null) return s;
     start += chunk;
     post("progress", { what: "pow", message: `proof of work: ${start} hashes` });
-    // Yield so higher-priority jobs and messages are not starved.
+    // Yield to the event loop so incoming messages are queued promptly.
     await new Promise((r) => setTimeout(r, 0));
     if (start > 1e9) throw new Error("FAUCET: proof of work exceeded its budget");
   }
@@ -1032,6 +1320,7 @@ function status() {
     writer: state.writer,
     persisted: state.persisted,
     opfs: state.opfs,
+    idb_strict: state.idbStrict === true,
     ephemeral_reason: state.ephemeralReason,
     unlocked: !!state.wallet,
     wallet: walletInfo(),
@@ -1039,6 +1328,6 @@ function status() {
     endpoints: publicEndpoints(),
     gate: state.gate,
     auto_lock_s: state.autoLockS,
-    secret_in_flight: false,
+    secret_in_flight: state.secretInFlight,
   };
 }

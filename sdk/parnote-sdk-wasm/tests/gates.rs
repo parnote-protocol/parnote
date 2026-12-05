@@ -107,6 +107,76 @@ fn s81_divergent_signatures_are_refused() {
     assert!(r.is_err());
 }
 
+/// An RFC 8032 Ed25519 signature with a caller-chosen nonce `r` instead of
+/// the deterministic `SHA-512(prefix || M)`: what a randomized-nonce signer
+/// (some hardware and MPC wallets) produces. Every such signature verifies,
+/// yet two of them over the same message differ.
+fn randomized_nonce_signature(seed: [u8; 32], msg: &[u8], nonce_seed: u8) -> [u8; 64] {
+    use sha2::Sha512;
+    let h = Sha512::digest(seed);
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&h[..32]);
+    a[0] &= 248;
+    a[31] &= 127;
+    a[31] |= 64;
+    let a = Scalar::from_bytes_mod_order(a);
+    let big_a = (&a * ED25519_BASEPOINT_TABLE).compress();
+    let r = Scalar::from_bytes_mod_order_wide(
+        &Sha512::digest([b"parnote-test-nonce".as_slice(), &[nonce_seed]].concat()).into(),
+    );
+    let big_r = (&r * ED25519_BASEPOINT_TABLE).compress();
+    let k = Scalar::from_bytes_mod_order_wide(
+        &Sha512::new()
+            .chain_update(big_r.as_bytes())
+            .chain_update(big_a.as_bytes())
+            .chain_update(msg)
+            .finalize()
+            .into(),
+    );
+    let s = r + k * a;
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(big_r.as_bytes());
+    sig[32..].copy_from_slice(s.as_bytes());
+    sig
+}
+
+const NONDET_SEED: [u8; 32] = [41u8; 32];
+const NONDET_FIXTURE: &str = "tests/fixtures/s81_nondeterministic_signer.json";
+
+#[test]
+fn s81_two_valid_distinct_signatures_are_refused_as_non_deterministic() {
+    let sk = SigningKey::from_bytes(&NONDET_SEED);
+    let pk = bs58::encode(sk.verifying_key().to_bytes()).into_string();
+    let msg = pure::derivation_message_for(&pk).unwrap();
+    let sig1 = randomized_nonce_signature(NONDET_SEED, &msg, 1);
+    let sig2 = randomized_nonce_signature(NONDET_SEED, &msg, 2);
+    assert_ne!(sig1, sig2);
+    // Both are individually valid, strict, raw (not enveloped) signatures.
+    let signer = Pubkey::from_base58(&pk).unwrap();
+    for s in [&sig1, &sig2] {
+        assert!(parnote_sdk_core::solana::message::verify_strict(&signer, &msg, s));
+        assert_eq!(pure::classify_signature(&pk, s).unwrap(), "raw");
+    }
+    match pure::external_root(&pk, &sig1, &sig2, Some("correct horse".into()), false) {
+        ExternalRoot::Refused { code, .. } => assert_eq!(code, "NON_DETERMINISTIC"),
+        ExternalRoot::Root(_) => panic!("a randomized-nonce signer must be refused"),
+    }
+    // The same fixture drives the browser test (the mock wallet returns
+    // these two signatures for its fixed key).
+    let fixture = json!({
+        "wallet": pk,
+        "seed_hex": parnote_sdk_core::hex::encode(&NONDET_SEED),
+        "sig1_hex": parnote_sdk_core::hex::encode(&sig1),
+        "sig2_hex": parnote_sdk_core::hex::encode(&sig2),
+    });
+    let text = format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(NONDET_FIXTURE);
+    if std::env::var_os("PARNOTE_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &text).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "regenerate with PARNOTE_WRITE_FIXTURES=1");
+}
+
 #[test]
 fn s81_passphrase_is_enforced_and_signature_only_needs_opt_in() {
     let (sk, pk) = wallet_key(4);
@@ -235,8 +305,12 @@ fn endpoint_policy_https_only_and_header_tokens() {
     assert_eq!(http.is_err(), !profile::ALLOW_PRIVATE_URLS);
     assert_eq!(pure::split_bearer_url("http://sol-dev.parnote.org/a").is_err(), !profile::ALLOW_PRIVATE_URLS);
     assert_eq!(pure::split_bearer_url("https://127.0.0.1:8899").is_err(), !profile::ALLOW_PRIVATE_URLS);
-    // Tokens never travel in a query string, in every build.
-    assert!(pure::split_bearer_url("https://sol-dev.parnote.org/a?token=abc").is_err());
+    // Tokens never travel in a query string, in every build: no query string
+    // is accepted at all (`?token=`, `?api-key=`, `?apikey=`, `?key=`, any).
+    for q in ["?token=abc", "?api-key=abc", "?apikey=abc", "?key=abc", "?API-KEY=abc", "?cluster=devnet", "?"] {
+        let e = pure::split_bearer_url(&format!("https://sol-dev.parnote.org/a{q}")).unwrap_err();
+        assert!(e.contains("query string"), "{q}: {e}");
+    }
     let (u, t) = pure::split_bearer_url("https://sol-dev.parnote.org/a#bearer=tok-123").unwrap();
     assert_eq!(u, "https://sol-dev.parnote.org/a");
     assert_eq!(t.as_deref(), Some("tok-123"));
@@ -635,6 +709,75 @@ fn faucet_pow_meets_difficulty() {
         d.iter().take_while(|b| **b == 0).count() * 8 + d.iter().find(|b| **b != 0).unwrap().leading_zeros() as usize;
     assert!(zeros >= 12);
     assert!(pure::solve_pow("x", 64, 0, 10).is_none());
+}
+
+#[test]
+fn manifest_signer_and_features_are_bound_to_the_build() {
+    // Published builds pin the Devnet key and features "none"; the local
+    // end-to-end build pins its own ephemeral test key and "e2e-local".
+    if cfg!(feature = "e2e-local") {
+        assert_eq!(profile::BUILD_FEATURES, "e2e-local");
+        assert_eq!(profile::MANIFEST_SIGNER_PUBKEY, "4uQDYXkaiBt7tRLg3mScsev1vjdF7L2Vu4FDpZuhhgdo");
+    } else {
+        assert_eq!(profile::BUILD_FEATURES, "none");
+        assert_eq!(profile::MANIFEST_SIGNER_PUBKEY, "2sqrNxSPxWFDpkTadTzKjLYgYgB7g87vDBn9Tqcf1waM");
+    }
+    assert_eq!(profile::profile_json()["build_features"], profile::BUILD_FEATURES);
+    // With an explicit signer: the features field must match exactly.
+    let (sk, signer) = wallet_key(31);
+    let sign = |m: &[u8]| {
+        let mut msg = pure::MANIFEST_DOMAIN.to_vec();
+        msg.extend_from_slice(m);
+        parnote_sdk_core::hex::encode(&sk.sign(&msg).to_bytes())
+    };
+    let prod = br#"{"features":"none","files":{},"network":"devnet","version":1}"#;
+    let e2e = br#"{"features":"e2e-local","files":{},"network":"devnet","version":1}"#;
+    let none = br#"{"files":{},"network":"devnet","version":1}"#;
+    assert!(pure::verify_manifest_with(prod, &sign(prod), &signer, "none").is_ok());
+    assert!(pure::verify_manifest_with(e2e, &sign(e2e), &signer, "e2e-local").is_ok());
+    let e = pure::verify_manifest_with(e2e, &sign(e2e), &signer, "none").unwrap_err();
+    assert!(e.contains("features"), "{e}");
+    assert!(pure::verify_manifest_with(prod, &sign(prod), &signer, "e2e-local").is_err());
+    assert!(pure::verify_manifest_with(none, &sign(none), &signer, "none").is_err());
+    // A manifest signed by any other key is refused by this build's pin.
+    assert!(pure::verify_manifest(prod, &sign(prod)).is_err());
+}
+
+#[test]
+fn amounts_cross_the_boundary_as_exact_u64_strings() {
+    // 2^53 + 1 atomic units (about 9,007 ZPH): a JavaScript number would
+    // silently round it; the decimal string parses exactly.
+    assert_eq!(pure::parse_u64_amount("9007199254740993").unwrap(), 9_007_199_254_740_993);
+    assert_eq!(pure::parse_u64_amount("18446744073709551615").unwrap(), u64::MAX);
+    assert_eq!(pure::parse_u64_amount("0").unwrap(), 0);
+    for bad in ["", "18446744073709551616", "1e21", "-1", "+1", "01", "1.5", " 1", "1 ", "0x10", "NaN", "Infinity"] {
+        assert!(pure::parse_u64_amount(bad).is_err(), "{bad:?} must be refused");
+    }
+    // The Devnet cap check works on the exact value.
+    assert!(pure::devnet_swap_cap_ok(pure::parse_u64_amount("1000000000").unwrap()));
+    assert!(!pure::devnet_swap_cap_ok(pure::parse_u64_amount("1000000001").unwrap()));
+}
+
+#[test]
+fn zero_ack_broadcast_is_an_error() {
+    let e = pure::broadcast_outcome(0, 2, 0).unwrap_err();
+    assert!(e.contains("no endpoint accepted"), "{e}");
+    assert!(pure::broadcast_outcome(0, 0, 1).is_err());
+    assert_eq!(pure::broadcast_outcome(1, 1, 0).unwrap()["acks"], 1);
+}
+
+#[test]
+fn a_locked_wallet_fails_closed() {
+    let mut w = parnote_sdk_wasm::WasmWallet::create("correct horse battery staple".into()).unwrap();
+    assert!(!w.is_locked());
+    w.lock();
+    assert!(w.is_locked());
+    // Every secret-bearing call now refuses (`LOCKED`). Natively a `JsError`
+    // cannot be constructed, so the refusal surfaces as a panic there.
+    let kind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.kind().is_ok()));
+    assert!(!matches!(kind, Ok(true)), "a locked wallet must not answer");
+    let sealed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.sealed().is_ok()));
+    assert!(!matches!(sealed, Ok(true)), "a locked wallet must not hand out its vault");
 }
 
 #[test]

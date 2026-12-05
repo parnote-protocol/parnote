@@ -197,6 +197,9 @@ impl HostKeyAllocatorStore for JsHost {
 
 impl HostWitnessCallback for JsHost {
     fn generate_wtns(&self, input_json: String) -> CommonResult<Vec<u8>> {
+        // The input carries spending secrets: wipe the Rust copy once the
+        // host has its own (JavaScript strings cannot be wiped, `W-8`).
+        let input_json = zeroize::Zeroizing::new(input_json);
         self.call_bytes("witness", &[JsValue::from_str(&input_json)])?
             .ok_or_else(|| CommonError::Prover { message: "witness generator returned nothing".into() })
     }

@@ -24,7 +24,7 @@
 //! | `verify_oracle_snapshot` | `parnote_oracle_verify::snapshot` (pinned Devnet root) |
 //! | `negotiate_oracle_memo`, `claim_memo_allowed` | `ADR-005` (`ffi-common`, `swap::oracle_memo`) |
 //! | `lock_verdict_dual` | `ffi-common::evaluate_lock_verdict_dual` (Section 10.2) |
-//! | `verify_build_manifest`, `check_artifact` | signed web build manifest |
+//! | `verify_build_manifest`, `check_artifact` | signed web build manifest (signer and features pinned per build) |
 
 #![forbid(unsafe_code)]
 
@@ -65,31 +65,58 @@ pub fn build_info() -> String {
 
 // ------------------------------------------------------------------ wallet -
 
-/// The unlocked wallet. Secrets never leave this object except through
-/// [`WasmWallet::export_phrase`] and [`WasmWallet::export_zephyr_spend_key`],
-/// both of which re-check the password.
-#[wasm_bindgen]
-pub struct WasmWallet {
+/// The secrets of an unlocked wallet (zeroized on drop).
+struct UnlockedWallet {
     kind: SecretKind,
     root: Zeroizing<[u8; 64]>,
     phrase: Zeroizing<String>,
     sealed: Vec<u8>,
 }
 
+/// The wallet handle. Secrets never leave this object except through
+/// [`WasmWallet::export_phrase`] and [`WasmWallet::export_zephyr_spend_key`],
+/// both of which re-check the password. After [`WasmWallet::lock`] the
+/// secrets are gone and every method fails closed with `LOCKED`.
+///
+/// Secret inputs (passwords, phrases, passphrases) are taken as owned
+/// `String`s and wrapped in `Zeroizing` at once, so the copy wasm-bindgen
+/// makes in linear memory is wiped instead of merely freed.
+#[wasm_bindgen]
+pub struct WasmWallet {
+    inner: Option<UnlockedWallet>,
+}
+
 impl core::fmt::Debug for WasmWallet {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("WasmWallet").field("kind", &self.kind).finish_non_exhaustive()
+        f.debug_struct("WasmWallet")
+            .field("kind", &self.inner.as_ref().map(|u| u.kind))
+            .field("locked", &self.inner.is_none())
+            .finish_non_exhaustive()
     }
 }
 
+fn locked() -> JsError {
+    coded("LOCKED", "the wallet is locked; unlock it first")
+}
+
 impl WasmWallet {
-    fn root(&self) -> WalletRoot {
-        WalletRoot::from_bytes(*self.root)
+    fn unlocked(&self) -> Result<&UnlockedWallet, JsError> {
+        self.inner.as_ref().ok_or_else(locked)
+    }
+
+    fn root(&self) -> Result<WalletRoot, JsError> {
+        Ok(WalletRoot::from_bytes(*self.unlocked()?.root))
+    }
+
+    /// The root bytes for [`WasmClient::new`] (fails closed when locked).
+    fn root_bytes(&self) -> Result<Zeroizing<Vec<u8>>, JsError> {
+        Ok(Zeroizing::new(self.unlocked()?.root.to_vec()))
     }
 
     fn reauth(&self, password: &str) -> Result<vault::Opened, JsError> {
-        let o = vault::open(&self.sealed, password).map_err(|e| coded("REAUTH_FAILED", e))?;
-        if *o.root != *self.root {
+        let u = self.unlocked()?;
+        let o = vault::open(&u.sealed, password).map_err(|e| coded("REAUTH_FAILED", e))?;
+        if *o.root != *u.root {
             return Err(coded("REAUTH_FAILED", "the vault does not belong to this wallet"));
         }
         Ok(o)
@@ -97,34 +124,50 @@ impl WasmWallet {
 
     fn from_parts(kind: SecretKind, phrase: &str, root: &[u8; 64], password: &str) -> Result<WasmWallet, JsError> {
         let sealed = vault::seal(&mut rand_core::OsRng, password, kind, phrase, root).map_err(|e| coded("VAULT", e))?;
-        Ok(WasmWallet { kind, root: Zeroizing::new(*root), phrase: Zeroizing::new(phrase.to_owned()), sealed })
+        Ok(WasmWallet {
+            inner: Some(UnlockedWallet {
+                kind,
+                root: Zeroizing::new(*root),
+                phrase: Zeroizing::new(phrase.to_owned()),
+                sealed,
+            }),
+        })
+    }
+
+    fn restore_normalized(phrase: &str, password: &str) -> Result<WasmWallet, JsError> {
+        let normalized = Zeroizing::new(phrase.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase());
+        let root = WalletRoot::from_mnemonic(&normalized, "").map_err(|e| coded("BAD_PHRASE", e))?;
+        Self::from_parts(SecretKind::Mnemonic, &normalized, root.as_bytes(), password)
     }
 }
 
 #[wasm_bindgen]
 impl WasmWallet {
     /// A fresh 24-word wallet sealed under `password`.
-    pub fn create(password: &str) -> Result<WasmWallet, JsError> {
+    pub fn create(password: String) -> Result<WasmWallet, JsError> {
+        let password = Zeroizing::new(password);
         let phrase = Zeroizing::new(parnote_sdk_core::keys::generate_mnemonic(&mut rand_core::OsRng));
-        Self::restore(&phrase, password)
+        Self::restore_normalized(&phrase, &password)
     }
 
     /// Restores from a BIP-39 phrase (no BIP-39 passphrase in the web wallet).
-    pub fn restore(phrase: &str, password: &str) -> Result<WasmWallet, JsError> {
-        let normalized = Zeroizing::new(phrase.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase());
-        let root = WalletRoot::from_mnemonic(&normalized, "").map_err(|e| coded("BAD_PHRASE", e))?;
-        Self::from_parts(SecretKind::Mnemonic, &normalized, root.as_bytes(), password)
+    pub fn restore(phrase: String, password: String) -> Result<WasmWallet, JsError> {
+        let (phrase, password) = (Zeroizing::new(phrase), Zeroizing::new(password));
+        Self::restore_normalized(&phrase, &password)
     }
 
     /// Opens a sealed vault blob (the inner layer; the Worker strips the
     /// WebCrypto layer first).
-    pub fn unlock(sealed: &[u8], password: &str) -> Result<WasmWallet, JsError> {
-        let o = vault::open(sealed, password).map_err(|e| coded("UNLOCK_FAILED", e))?;
+    pub fn unlock(sealed: &[u8], password: String) -> Result<WasmWallet, JsError> {
+        let password = Zeroizing::new(password);
+        let o = vault::open(sealed, &password).map_err(|e| coded("UNLOCK_FAILED", e))?;
         Ok(WasmWallet {
-            kind: o.kind,
-            root: Zeroizing::new(*o.root),
-            phrase: o.phrase.clone(),
-            sealed: sealed.to_vec(),
+            inner: Some(UnlockedWallet {
+                kind: o.kind,
+                root: Zeroizing::new(*o.root),
+                phrase: o.phrase.clone(),
+                sealed: sealed.to_vec(),
+            }),
         })
     }
 
@@ -138,48 +181,62 @@ impl WasmWallet {
         sig2: &[u8],
         passphrase: Option<String>,
         allow_signature_only: bool,
-        password: &str,
+        password: String,
     ) -> Result<WasmWallet, JsError> {
-        match pure::external_root(wallet_b58, sig1, sig2, passphrase, allow_signature_only) {
+        let password = Zeroizing::new(password);
+        let passphrase = passphrase.map(Zeroizing::new);
+        // The shared mobile path takes the passphrase by value; hand it a
+        // copy and wipe ours.
+        let pass = passphrase.as_ref().map(|p| p.as_str().to_owned());
+        match pure::external_root(wallet_b58, sig1, sig2, pass, allow_signature_only) {
             pure::ExternalRoot::Refused { code, message } => Err(coded(code, message)),
             pure::ExternalRoot::Root(r) => {
                 let mut root = Zeroizing::new([0u8; 64]);
                 root.copy_from_slice(&r);
-                Self::from_parts(SecretKind::ExternalRoot, "", &root, password)
+                Self::from_parts(SecretKind::ExternalRoot, "", &root, &password)
             }
         }
     }
 
     /// The sealed vault blob to persist (wrapped again by the Worker).
-    pub fn sealed(&self) -> Vec<u8> {
-        self.sealed.clone()
+    pub fn sealed(&self) -> Result<Vec<u8>, JsError> {
+        Ok(self.unlocked()?.sealed.clone())
     }
 
     /// `"mnemonic"` or `"external"`.
-    pub fn kind(&self) -> String {
-        match self.kind {
+    pub fn kind(&self) -> Result<String, JsError> {
+        Ok(match self.unlocked()?.kind {
             SecretKind::Mnemonic => "mnemonic".into(),
             SecretKind::ExternalRoot => "external".into(),
-        }
+        })
+    }
+
+    /// `true` once [`Self::lock`] has run (every other method then fails
+    /// with `LOCKED`).
+    #[wasm_bindgen(js_name = isLocked)]
+    pub fn is_locked(&self) -> bool {
+        self.inner.is_none()
     }
 
     /// The derived main Solana account (`m/44'/501'/0'/0'`).
     #[wasm_bindgen(js_name = solanaAddress)]
-    pub fn solana_address(&self) -> String {
-        parnote_sdk_core::keys::address(&self.root().solana_main_account()).to_base58()
+    pub fn solana_address(&self) -> Result<String, JsError> {
+        Ok(parnote_sdk_core::keys::address(&self.root()?.solana_main_account()).to_base58())
     }
 
-    /// Checks the password without exporting anything (inactivity re-auth).
+    /// Checks the password without exporting anything (re-authentication).
     #[wasm_bindgen(js_name = checkPassword)]
-    pub fn check_password(&self, password: &str) -> bool {
-        self.reauth(password).is_ok()
+    pub fn check_password(&self, password: String) -> bool {
+        let password = Zeroizing::new(password);
+        self.reauth(&password).is_ok()
     }
 
     /// The recovery phrase, after re-authentication. External-wallet roots
     /// have no phrase (they are re-derived from the wallet and passphrase).
     #[wasm_bindgen(js_name = exportPhrase)]
-    pub fn export_phrase(&self, password: &str) -> Result<String, JsError> {
-        let o = self.reauth(password)?;
+    pub fn export_phrase(&self, password: String) -> Result<String, JsError> {
+        let password = Zeroizing::new(password);
+        let o = self.reauth(&password)?;
         if o.kind != SecretKind::Mnemonic {
             return Err(coded("NO_PHRASE", "a wallet-derived root has no recovery phrase"));
         }
@@ -190,16 +247,21 @@ impl WasmWallet {
     /// derived from this root (`"ZPH"` chain tag), after re-authentication.
     /// Importing it elsewhere never leads back to this Parnote wallet.
     #[wasm_bindgen(js_name = exportZephyrSpendKey)]
-    pub fn export_zephyr_spend_key(&self, password: &str) -> Result<String, JsError> {
-        self.reauth(password)?;
-        let k = self.root().derive_cryptonote_spend_key(pure::ADR004_CHAIN_TAG_ZPH).map_err(err)?;
+    pub fn export_zephyr_spend_key(&self, password: String) -> Result<String, JsError> {
+        let password = Zeroizing::new(password);
+        self.reauth(&password)?;
+        let k = self.root()?.derive_cryptonote_spend_key(pure::ADR004_CHAIN_TAG_ZPH).map_err(err)?;
         Ok(parnote_sdk_core::hex::encode(k.as_ref()))
     }
 
-    /// Wipes the secrets now (also done on drop).
+    /// Wipes the secrets now (also done on drop); afterwards every call fails
+    /// closed with `LOCKED`.
     pub fn lock(&mut self) {
-        self.root.zeroize();
-        self.phrase.zeroize();
+        if let Some(mut u) = self.inner.take() {
+            u.root.zeroize();
+            u.phrase.zeroize();
+            u.sealed.zeroize();
+        }
     }
 }
 
@@ -249,6 +311,10 @@ fn endpoints_from_json(s: &str) -> Result<Vec<CommonEndpointConfig>, JsError> {
         .collect()
 }
 
+fn amount_arg(s: &str) -> Result<u64, JsError> {
+    pure::parse_u64_amount(s).map_err(|e| coded("AMOUNT", e))
+}
+
 fn signed_json(t: &parnote_ffi_common::types::CommonSignedTransaction) -> Value {
     json!({ "signature": t.signature_b58, "wire_len": t.wire_bytes.len() })
 }
@@ -275,8 +341,8 @@ impl WasmClient {
             burned_keys_path: None,
             key_allocator_path: None,
         };
+        let mut root = wallet.root_bytes()?;
         let h = JsHost::register(host);
-        let mut root = Zeroizing::new(wallet.root.to_vec());
         let inner = CommonClient::new_devnet(
             None,
             String::new(),
@@ -345,10 +411,12 @@ impl WasmClient {
         self.inner.wallet_shielded_address(key_index, 0).map_err(err)
     }
 
-    /// Public balance in lamports (`null` address: the derived main account).
+    /// Public balance in lamports as a decimal string (`null` address: the
+    /// derived main account). A string, because a JavaScript number is exact
+    /// only up to `2^53`.
     #[wasm_bindgen(js_name = publicBalance)]
-    pub fn public_balance(&self, address: Option<String>) -> Result<f64, JsError> {
-        self.inner.public_sol_balance(address).map(|v| v as f64).map_err(|e| coded("RPC", e))
+    pub fn public_balance(&self, address: Option<String>) -> Result<String, JsError> {
+        self.inner.public_sol_balance(address).map(|v| v.to_string()).map_err(|e| coded("RPC", e))
     }
 
     /// Starts a cooperative sliced sync (one slice per [`Self::sync_step`]).
@@ -394,12 +462,7 @@ impl WasmClient {
 
     fn send(&self, tx: parnote_ffi_common::types::CommonSignedTransaction) -> Result<String, JsError> {
         let b = self.inner.broadcast_transaction(tx.wire_bytes.clone()).map_err(|e| coded("BROADCAST", e))?;
-        if b.acks.is_empty() {
-            return Err(coded(
-                "BROADCAST",
-                format!("no endpoint accepted the transaction ({} failed)", b.failed.len()),
-            ));
-        }
+        pure::broadcast_outcome(b.acks.len(), b.failed.len(), b.mismatched.len()).map_err(|e| coded("BROADCAST", e))?;
         let mut v = signed_json(&tx);
         v["acks"] = json!(b.acks.len());
         Ok(v.to_string())
@@ -407,25 +470,28 @@ impl WasmClient {
 
     /// Shield: deposits `amount` lamports from the derived main account into
     /// a note for shielded key `out_key_index` (signed locally in the Worker).
-    pub fn deposit(&self, amount: f64, out_key_index: u32) -> Result<String, JsError> {
+    /// Amounts are decimal `u64` strings ([`pure::parse_u64_amount`]).
+    pub fn deposit(&self, amount: &str, out_key_index: u32) -> Result<String, JsError> {
+        let amount = amount_arg(amount)?;
         self.require_quorum()?;
         let bh = self.inner.finalized_blockhash_b58().map_err(|e| coded("RPC", e))?;
         let tx = self
             .inner
-            .build_transact_deposit(amount as u64, 0, None, out_key_index, 0, bh, CU_TRANSACT_PATH_LIMIT, 0)
+            .build_transact_deposit(amount, 0, None, out_key_index, 0, bh, CU_TRANSACT_PATH_LIMIT, 0)
             .map_err(|e| coded("BUILD", e))?;
         self.send(tx)
     }
 
     /// Private transfer to a shielded address.
-    pub fn transfer(&self, recipient: &str, amount: f64, change_key_index: u32) -> Result<String, JsError> {
+    pub fn transfer(&self, recipient: &str, amount: &str, change_key_index: u32) -> Result<String, JsError> {
+        let amount = amount_arg(amount)?;
         self.require_quorum()?;
         let bh = self.inner.finalized_blockhash_b58().map_err(|e| coded("RPC", e))?;
         let tx = self
             .inner
             .build_transact_transfer(
                 recipient.into(),
-                amount as u64,
+                amount,
                 0,
                 None,
                 change_key_index,
@@ -439,14 +505,15 @@ impl WasmClient {
     }
 
     /// Unshield to a public Solana address.
-    pub fn withdraw(&self, recipient: &str, amount: f64, change_key_index: u32) -> Result<String, JsError> {
+    pub fn withdraw(&self, recipient: &str, amount: &str, change_key_index: u32) -> Result<String, JsError> {
+        let amount = amount_arg(amount)?;
         self.require_quorum()?;
         let bh = self.inner.finalized_blockhash_b58().map_err(|e| coded("RPC", e))?;
         let tx = self
             .inner
             .build_transact_withdraw(
                 recipient.into(),
-                amount as u64,
+                amount,
                 0,
                 None,
                 change_key_index,
@@ -476,19 +543,47 @@ impl WasmClient {
         self.inner.finalized_blockhash_b58().map_err(|e| coded("RPC", e))
     }
 
-    /// Broadcasts an externally signed funding transaction (never through
-    /// the wallet's `signAndSendTransaction`).
+    /// The only message a connected external wallet is asked to sign: a
+    /// plain `SystemProgram::Transfer` from `from` to this wallet's own
+    /// derived main account. The destination is never taken from the page.
+    #[wasm_bindgen(js_name = fundingMessage)]
+    pub fn funding_message(&self, from: &str, lamports: &str, blockhash: &str) -> Result<Uint8Array, JsError> {
+        let to = self.inner.wallet_public_solana_address();
+        pure::funding_message(from, &to, amount_arg(lamports)?, blockhash)
+            .map(|m| Uint8Array::from(m.as_slice()))
+            .map_err(|e| coded("FUNDING", e))
+    }
+
+    /// Re-derives the funding message (destination: the derived main
+    /// account), verifies the external wallet's signature strictly and
+    /// broadcasts the transaction through the SDK (never through the
+    /// wallet's `signAndSendTransaction`). Fails with `BROADCAST` when no
+    /// endpoint acknowledged it.
+    #[wasm_bindgen(js_name = submitFunding)]
+    pub fn submit_funding(&self, from: &str, lamports: &str, blockhash: &str, sig: &[u8]) -> Result<String, JsError> {
+        let to = self.inner.wallet_public_solana_address();
+        let wire = pure::attach_funding_signature(from, &to, amount_arg(lamports)?, blockhash, sig)
+            .map_err(|e| coded("FUNDING", e))?;
+        self.broadcast_wire(&wire)
+    }
+
+    /// Broadcasts a signed wire transaction; an error unless at least one
+    /// endpoint acknowledged it.
     #[wasm_bindgen(js_name = broadcastWire)]
     pub fn broadcast_wire(&self, wire: &[u8]) -> Result<String, JsError> {
         let b = self.inner.broadcast_transaction(wire.to_vec()).map_err(|e| coded("BROADCAST", e))?;
-        Ok(json!({ "acks": b.acks.len(), "failed": b.failed.len(), "mismatched": b.mismatched.len() }).to_string())
+        pure::broadcast_outcome(b.acks.len(), b.failed.len(), b.mismatched.len())
+            .map(|v| v.to_string())
+            .map_err(|e| coded("BROADCAST", e))
     }
 
     /// Fetches and verifies `parnote-registry.json` (pinned directory key).
     #[wasm_bindgen(js_name = fetchRegistry)]
-    pub fn fetch_registry(&self, highest_seen_sequence: f64) -> Result<String, JsError> {
-        let r =
-            self.inner.fetch_and_merge_registry(highest_seen_sequence as u64, 0).map_err(|e| coded("REGISTRY", e))?;
+    pub fn fetch_registry(&self, highest_seen_sequence: &str) -> Result<String, JsError> {
+        let r = self
+            .inner
+            .fetch_and_merge_registry(amount_arg(highest_seen_sequence)?, 0)
+            .map_err(|e| coded("REGISTRY", e))?;
         Ok(json!({ "sequence": r.sequence, "expires_at": r.expires_at, "nodes_merged": r.nodes_merged,
                     "confirmed_pins": r.confirmed_pins })
         .to_string())
@@ -554,9 +649,10 @@ pub fn lock_verdict_dual(
     b_headers: &str,
     split_json: &str,
     view_key_hex: String,
-    target_amount: f64,
+    target_amount: &str,
     min_conf: u32,
 ) -> Result<String, JsError> {
+    let view_key_hex = Zeroizing::new(view_key_hex);
     pure::lock_verdict_dual(
         incoming_json,
         a_txs,
@@ -564,8 +660,8 @@ pub fn lock_verdict_dual(
         a_headers,
         b_headers,
         split_json,
-        view_key_hex,
-        target_amount as u64,
+        view_key_hex.as_str().to_owned(),
+        amount_arg(target_amount)?,
         min_conf,
     )
     .map(|v| v.to_string())
@@ -593,24 +689,6 @@ pub fn solve_pow(nonce: &str, bits: u32, start: f64, max_iters: f64) -> Option<S
     pure::solve_pow(nonce, bits, start as u64, max_iters as u64)
 }
 
-#[wasm_bindgen(js_name = fundingMessage)]
-pub fn funding_message(from: &str, to: &str, lamports: f64, blockhash: &str) -> Result<Uint8Array, JsError> {
-    pure::funding_message(from, to, lamports as u64, blockhash).map(|m| Uint8Array::from(m.as_slice())).map_err(err)
-}
-
-#[wasm_bindgen(js_name = attachFundingSignature)]
-pub fn attach_funding_signature(
-    from: &str,
-    to: &str,
-    lamports: f64,
-    blockhash: &str,
-    sig: &[u8],
-) -> Result<Uint8Array, JsError> {
-    pure::attach_funding_signature(from, to, lamports as u64, blockhash, sig)
-        .map(|w| Uint8Array::from(w.as_slice()))
-        .map_err(err)
-}
-
 #[wasm_bindgen(js_name = latestSafeReturn)]
 pub fn latest_safe_return(
     role: &str,
@@ -633,6 +711,6 @@ pub fn latest_safe_return(
 }
 
 #[wasm_bindgen(js_name = devnetSwapCapOk)]
-pub fn devnet_swap_cap_ok(payout_lamports: f64) -> bool {
-    payout_lamports.is_finite() && payout_lamports >= 0.0 && pure::devnet_swap_cap_ok(payout_lamports as u64)
+pub fn devnet_swap_cap_ok(payout_lamports: &str) -> bool {
+    pure::parse_u64_amount(payout_lamports).is_ok_and(pure::devnet_swap_cap_ok)
 }

@@ -26,11 +26,14 @@ export const test = base.extend({
 export { expect } from "@playwright/test";
 
 /** Injects a Wallet Standard wallet backed by a WebCrypto Ed25519 key. Modes:
- *  "ok" (deterministic), "random" (second signature differs), "envelope"
- *  (signs inside the Solana off-chain message envelope). Counts every
+ *  "ok" (deterministic), "random" (second signature tampered, so invalid),
+ *  "envelope" (signs inside the Solana off-chain message envelope),
+ *  "fixture" (a randomized-nonce signer: returns the two individually valid
+ *  but distinct signatures of `fixture` for its fixed wallet), "nochain"
+ *  (an account without Solana chains). Counts every signMessage and
  *  signAndSendTransaction call (the wallet must never be asked to send). */
-export async function injectWallet(page, mode = "ok") {
-  await page.addInitScript((m) => {
+export async function injectWallet(page, mode = "ok", fixture = null) {
+  await page.addInitScript(([m, fx]) => {
     const ALPHA = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     const b58 = (bytes) => {
       let n = 0n;
@@ -54,9 +57,15 @@ export async function injectWallet(page, mode = "ok") {
       return { kp, pub };
     })();
     const sign = async (bytes) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, (await ready).kp.privateKey, bytes));
+    const hex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
     const account = async () => {
       const { pub } = await ready;
-      return { address: b58(pub), publicKey: pub, chains: ["solana:devnet"], features: ["solana:signMessage", "solana:signTransaction"] };
+      if (m === "fixture") {
+        window.__mockWallet.address = fx.wallet;
+        return { address: fx.wallet, publicKey: new Uint8Array(32), chains: ["solana:devnet"], features: ["solana:signMessage"] };
+      }
+      const chains = m === "nochain" ? ["bitcoin:mainnet"] : ["solana:devnet"];
+      return { address: b58(pub), publicKey: pub, chains, features: ["solana:signMessage", "solana:signTransaction"] };
     };
     const wallet = {
       version: "1.0.0",
@@ -77,6 +86,9 @@ export async function injectWallet(page, mode = "ok") {
             if (w.mode === "envelope") {
               const head = new Uint8Array([0xff, ...new TextEncoder().encode("solana offchain"), 0, 1, message.length & 0xff, message.length >> 8]);
               bytes = new Uint8Array([...head, ...message]);
+            }
+            if (w.mode === "fixture") {
+              return [{ signedMessage: message, signature: hex(w.signMessageCalls % 2 === 1 ? fx.sig1_hex : fx.sig2_hex) }];
             }
             let signature = await sign(bytes);
             if (w.mode === "random" && w.signMessageCalls % 2 === 0) {
@@ -108,5 +120,5 @@ export async function injectWallet(page, mode = "ok") {
     const register = (api) => api.register(wallet);
     window.addEventListener("wallet-standard:app-ready", (ev) => register(ev.detail));
     window.dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
-  }, mode);
+  }, [mode, fixture]);
 }

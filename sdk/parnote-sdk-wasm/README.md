@@ -6,6 +6,10 @@ Thin `wasm-bindgen` binding of the Parnote v3 client for the static browser wall
 
 The module is instantiated only inside one dedicated Worker. `WasmWallet` keeps the 64-byte root, the recovery phrase and every derived key in Rust memory; JavaScript holds an opaque handle. The page receives public data and signatures; the recovery phrase leaves the Worker only on an explicit export after password re-authentication.
 
+- Secret inputs (passwords, phrases, passphrases) are owned `String`s wrapped in `Zeroizing` at once; the witness input and the `.wtns` bytes are `Zeroizing` in `ffi-common`. After `lock()` the handle holds no secret (`inner: None`) and every call fails closed with `LOCKED`.
+- Amounts cross the boundary as decimal `u64` strings (`pure::parse_u64_amount`), never as JavaScript numbers (exact only up to `2^53`, about 9,007 ZPH in atomic units).
+- External-wallet funding (`WasmClient::fundingMessage`, `submitFunding`) always pays the wallet's own derived main account; a broadcast that no endpoint acknowledged is an error.
+
 ## Host
 
 `WasmClient` wraps `parnote_ffi_common::client::CommonClient` built without its `native` feature. Every callback is synchronous and implemented by the Worker:
@@ -22,7 +26,7 @@ The router runs inline on the Worker thread (`ffi-common` `RouterActor` without 
 
 ## Pinned Devnet Profile
 
-`src/profile.rs` compiles in the pool and escrow pins, the deployer fee recipient, the directory signer, the build-manifest signer and the default endpoints of the live Devnet. The oracle root comes from `parnote-oracle-verify` (`DEV_ROOT_PUBKEY`). The `e2e-local` feature only permits loopback RPC legs for the local end-to-end suite and is recorded in the signed build manifest.
+`src/profile.rs` compiles in the pool and escrow pins, the deployer fee recipient, the directory signer, the build-manifest signer and the default endpoints of the live Devnet. The oracle root comes from `parnote-oracle-verify` (`DEV_ROOT_PUBKEY`). The `e2e-local` feature permits loopback RPC legs for the local end-to-end suite and swaps the manifest signer for an ephemeral test key; `pure::verify_manifest` requires the manifest's `features` to be exactly `"none"` (published builds) or `"e2e-local"`, so neither build accepts the other's signed manifest. RPC URLs with any query string are refused (`#bearer=` tokens travel as headers).
 
 ## Own Workspace
 
@@ -39,7 +43,7 @@ cargo test --locked
 cargo deny check
 ```
 
-`tests/gates.rs` holds the Phase 3.5 gate tests: Section 8.1 (divergent signatures, passphrase, network binding, off-chain envelope), single-RPC fail closed, `ADR-005` negotiation and snapshot verification, adversarial Zephyr lock rejection, the funding message, proof of work and the manifest. The browser build is `web/scripts/build-wasm.sh`.
+`tests/gates.rs` holds the Phase 3.5 gate tests: Section 8.1 (divergent signatures, two valid randomized-nonce signatures refused as exactly `NON_DETERMINISTIC`, passphrase, network binding, off-chain envelope), single-RPC fail closed, query-string credentials, `ADR-005` negotiation and snapshot verification, adversarial Zephyr lock rejection, the funding message, zero-ack broadcasts, exact `u64` amounts, the `LOCKED` sentinel, proof of work, and the manifest signer and feature binding. `tests/fixtures/s81_nondeterministic_signer.json` (regenerate with `PARNOTE_WRITE_FIXTURES=1`) drives the browser test of the same refusal. Run the checks with and without `--features e2e-local`. The browser build is `web/scripts/build-wasm.sh`.
 
 ## License
 

@@ -36,9 +36,21 @@ pub const DEPLOYER_FEE_RECIPIENT: &str = "AEUEzpf4jVWny16Jhxn8KJKqAtcAWDAoHxkyeJ
 /// `DIRECTORY_EXPECTED_PUBKEY` of `directory-dev.parnote.org`.
 pub const DIRECTORY_PUBKEY: &str = "CkLMJoAbPg5yLcuaKUVQKwFW573bmGwzwhHRxAP8roaq";
 
-/// Ed25519 key that signs the web build manifest (Devnet builds). Its secret
-/// half never enters a repository.
+/// Ed25519 key that signs the web build manifest (published Devnet builds).
+/// Its secret half never enters a repository.
+#[cfg(not(feature = "e2e-local"))]
 pub const MANIFEST_SIGNER_PUBKEY: &str = "2sqrNxSPxWFDpkTadTzKjLYgYgB7g87vDBn9Tqcf1waM";
+
+/// Ephemeral test key that signs only the local end-to-end build
+/// (`dist-e2e`). A published `.wasm` never trusts it, and an `e2e-local`
+/// `.wasm` never trusts the Devnet key, so neither manifest can be replayed
+/// against the other build. Its secret half never enters a repository.
+#[cfg(feature = "e2e-local")]
+pub const MANIFEST_SIGNER_PUBKEY: &str = "4uQDYXkaiBt7tRLg3mScsev1vjdF7L2Vu4FDpZuhhgdo";
+
+/// The `features` value the signed manifest must carry for this `.wasm`
+/// (`"none"` in published builds, `"e2e-local"` in the local harness build).
+pub const BUILD_FEATURES: &str = if cfg!(feature = "e2e-local") { "e2e-local" } else { "none" };
 
 /// Devnet per-swap payout cap enforced by the web wallet (1 SOL).
 pub const DEVNET_SWAP_CAP_LAMPORTS: u64 = 1_000_000_000;
@@ -118,6 +130,7 @@ pub fn profile_json() -> Value {
         "oracle_genesis_hash": parnote_oracle_verify::snapshot::DEVNET_GENESIS_HASH,
         "directory_pubkey": DIRECTORY_PUBKEY,
         "manifest_signer_pubkey": MANIFEST_SIGNER_PUBKEY,
+        "build_features": BUILD_FEATURES,
         "devnet_swap_cap_lamports": DEVNET_SWAP_CAP_LAMPORTS,
         "prover_pk_sha256": parnote_sdk_core::hex::encode(&parnote_sdk_core::prover::pins::DEVNET_PK_ARK_SHA256),
         "endpoints": {

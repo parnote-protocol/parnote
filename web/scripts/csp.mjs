@@ -35,7 +35,13 @@ export function workerCsp(extraConnect = []) {
   ].join("; ");
 }
 
+/** The signed manifest and its signature are data, never a document. */
+export const MANIFEST_CSP = "default-src 'none'; frame-ancestors 'none'";
+
+export const HSTS = "max-age=63072000; includeSubDomains";
+
 export const COMMON_HEADERS = {
+  "Strict-Transport-Security": HSTS,
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "X-Robots-Tag": "noindex, nofollow",
@@ -44,3 +50,44 @@ export const COMMON_HEADERS = {
   // No COOP/COEP: the single-threaded prover needs no cross-origin isolation,
   // and `same-origin` COOP would break Wallet Standard popups.
 };
+
+/** Every file type the wallet ships, with its exact media type. Under
+ *  `nosniff` a wrong type breaks the page, so the nginx include carries this
+ *  complete map (a `types {}` block replaces nginx's inherited map) and a
+ *  test checks it against every file in `dist/`. */
+export const MIME_TYPES = {
+  html: "text/html",
+  css: "text/css",
+  js: "text/javascript",
+  wasm: "application/wasm",
+  woff2: "font/woff2",
+  svg: "image/svg+xml",
+  json: "application/json",
+  sig: "text/plain",
+  txt: "text/plain",
+  ark: "application/octet-stream",
+};
+
+/** Text types served with `charset=utf-8`. */
+export const CHARSET_TYPES = ["text/html", "text/css", "text/javascript", "text/plain", "application/json", "image/svg+xml"];
+
+export function contentType(ext) {
+  const t = MIME_TYPES[ext] || "application/octet-stream";
+  return CHARSET_TYPES.includes(t) ? `${t}; charset=utf-8` : t;
+}
+
+export const IMMUTABLE = "public, max-age=31536000, immutable";
+export const REVALIDATE = "no-cache";
+/** The `?v=` value the build gives every versioned asset URL. */
+export const VERSION_ARG = /^[0-9a-f]{16}$/;
+
+/** Per-path CSP and caching (the same decisions as deploy/headers.conf):
+ *  `immutable` only for versioned URLs (`?v=<16 hex>`), everything else is
+ *  revalidated. */
+export function routeHeaders(pathname, searchParams, extraConnect = []) {
+  const versioned = VERSION_ARG.test(searchParams.get("v") || "");
+  if (pathname === "/worker.js") return { csp: workerCsp(extraConnect), cache: versioned ? IMMUTABLE : REVALIDATE };
+  if (/^\/(index\.html)?$/.test(pathname)) return { csp: PAGE_CSP, cache: REVALIDATE };
+  if (/^\/manifest\.(json|sig)$/.test(pathname)) return { csp: MANIFEST_CSP, cache: REVALIDATE };
+  return { csp: PAGE_CSP, cache: versioned ? IMMUTABLE : REVALIDATE };
+}

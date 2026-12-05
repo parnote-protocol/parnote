@@ -12,11 +12,14 @@
 //   SRI by the Worker);
 // - writes manifest.json (sorted keys, no timestamps: the same inputs give
 //   byte-identical output) and, with --sign-key, manifest.sig: Ed25519 over
-//   "parnote-web-manifest-v1\0" || manifest.json;
+//   "parnote-web-manifest-v1\0" || manifest.json. The key must be the one
+//   the `.wasm` pins for its feature set (profile.rs): the Devnet key for a
+//   published build ("none"), the ephemeral test key for "e2e-local";
+//   anything else is refused;
 // - prints the build id (SHA-256 of the canonical file list) and the
 //   manifest SHA-256.
 
-import { createHash, createPrivateKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +36,20 @@ const circuit = join(root, "../circuits/build/transact_js/transact.wasm");
 const PK_PIN = "fff5cc9b068d2a30549a0a412abc56ec42ab12707dd41e7b16fd84d599f35b75";
 
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function b58(bytes) {
+  let n = BigInt(`0x${Buffer.from(bytes).toString("hex") || "0"}`);
+  let s = "";
+  while (n > 0n) {
+    s = B58[Number(n % 58n)] + s;
+    n /= 58n;
+  }
+  for (const x of bytes) {
+    if (x !== 0) break;
+    s = `1${s}`;
+  }
+  return s;
+}
 const sri = (b) => `sha384-${createHash("sha384").update(b).digest("base64")}`;
 const v = (b) => sha256(b).slice(0, 16);
 
@@ -51,7 +68,8 @@ mkdirSync(join(out, "circuit"), { recursive: true });
 mkdirSync(join(out, "prover"), { recursive: true });
 cpSync(join(root, "src/fonts"), join(out, "fonts"), { recursive: true });
 for (const f of ["favicon.svg", "theme.js", "styles.css"]) cpSync(join(root, "src", f), join(out, f));
-cpSync(join(root, "src/lib/witness.js"), join(out, "lib/witness.js"));
+const LIBS = readdirSync(join(root, "src/lib")).filter((f) => f.endsWith(".js")).sort();
+for (const f of LIBS) cpSync(join(root, "src/lib", f), join(out, "lib", f));
 cpSync(circuit, join(out, "circuit/transact.wasm"));
 writeFileSync(join(out, "prover/transact_pk.ark"), pkBytes);
 
@@ -60,9 +78,11 @@ const wasm = readFileSync(join(pkg, "parnote_sdk_wasm_bg.wasm"));
 writeFileSync(join(out, "pkg/parnote_sdk_wasm.js"), glue);
 writeFileSync(join(out, "pkg/parnote_sdk_wasm_bg.wasm"), wasm);
 
-const witness = readFileSync(join(out, "lib/witness.js"));
 const glueUrl = `./pkg/parnote_sdk_wasm.js?v=${v(glue)}`;
-const witnessUrl = `./lib/witness.js?v=${v(witness)}`;
+const libs = LIBS.map((f) => {
+  const b = readFileSync(join(out, "lib", f));
+  return { f, bytes: b, url: `./lib/${f}?v=${v(b)}` };
+});
 
 function fill(text, map) {
   let t = text;
@@ -75,9 +95,13 @@ function fill(text, map) {
 }
 
 let worker = readFileSync(join(root, "src/worker.js"), "utf8");
-worker = worker
-  .replace('from "./pkg/parnote_sdk_wasm.js";', `from "${glueUrl}";`)
-  .replace('from "./lib/witness.js";', `from "${witnessUrl}";`);
+if (!worker.includes('from "./pkg/parnote_sdk_wasm.js";')) throw new Error("worker.js: the wasm-bindgen import is missing");
+worker = worker.replace('from "./pkg/parnote_sdk_wasm.js";', `from "${glueUrl}";`);
+for (const l of libs) {
+  // Every Worker import gets its immutable URL and an SRI pre-check.
+  if (worker.includes(`from "./lib/${l.f}";`)) worker = worker.replace(`from "./lib/${l.f}";`, `from "${l.url}";`);
+}
+if (/from "\.\/lib\/[^"?]+";/.test(worker)) throw new Error("worker.js imports a lib module that is not versioned");
 worker = fill(worker, {
   __PARNOTE_WASM_URL__: `pkg/parnote_sdk_wasm_bg.wasm?v=${v(wasm)}`,
   __PARNOTE_WASM_SRI__: sri(wasm),
@@ -103,7 +127,7 @@ app = fill(app, {
   __PARNOTE_WORKER_SRI__: sri(workerBytes),
   __PARNOTE_WORKER_DEPS__: JSON.stringify([
     { url: glueUrl.slice(2), integrity: sri(glue) },
-    { url: witnessUrl.slice(2), integrity: sri(witness) },
+    ...libs.filter((l) => worker.includes(l.url)).map((l) => ({ url: l.url.slice(2), integrity: sri(l.bytes) })),
   ]).replace(/"/g, '\\"'),
   __PARNOTE_BUILD_ID__: buildId,
 });
@@ -143,6 +167,13 @@ const manifestBytes = Buffer.from(canonical(manifest));
 writeFileSync(join(out, "manifest.json"), manifestBytes);
 if (args["sign-key"]) {
   const key = createPrivateKey(readFileSync(args["sign-key"]));
+  // The signer must be the key the `.wasm` pins for this feature set.
+  const profileRs = readFileSync(join(root, "../sdk/parnote-sdk-wasm/src/profile.rs"), "utf8");
+  const pins = [...profileRs.matchAll(/#\[cfg\((not\()?feature = "e2e-local"\)?\)\]\s*pub const MANIFEST_SIGNER_PUBKEY: &str = "([1-9A-HJ-NP-Za-km-z]+)";/g)];
+  const want = pins.find((m) => (features === "e2e-local") === !m[1]);
+  if (pins.length !== 2 || !want) throw new Error("profile.rs: cannot read the two pinned manifest signers");
+  const raw = createPublicKey(key).export({ type: "spki", format: "der" }).subarray(12);
+  if (b58(raw) !== want[2]) throw new Error(`--sign-key is ${b58(raw)}, but a "${features || "none"}" build pins ${want[2]}`);
   const sig = sign(null, Buffer.concat([Buffer.from("parnote-web-manifest-v1\0"), manifestBytes]), key);
   writeFileSync(join(out, "manifest.sig"), `${sig.toString("hex")}\n`);
 }

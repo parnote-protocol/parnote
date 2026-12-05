@@ -73,7 +73,7 @@
           <span id="pill-tab" class="pill">Tab</span>
           <span id="pill-quorum" class="pill">RPC quorum</span>
         </div>
-        <p class="subtitle">A static, single-file-origin wallet for the Parnote shielded <code>SOL</code> pool. Keys, proofs and the swap log stay inside one browser Worker; this page only ever sees public data.</p>
+        <p class="subtitle">A static, single-file-origin wallet for the Parnote shielded <code>SOL</code> pool. Keys, proofs and the swap log stay inside one browser Worker; this page only ever sees public data and signatures.</p>
         <p id="status-line" class="status-line" role="status" aria-live="polite">Starting.</p>
       </div>
     </section>
@@ -81,31 +81,43 @@
     <div class="wrap sections">
       <section id="wallet" class="card" aria-labelledby="wallet-h">
         <h2 id="wallet-h">Wallet</h2>
-        <div id="wallet-locked" class="grid2">
-          <div class="frame">
-            <h3>Unlock</h3>
-            <label for="unlock-pass">Wallet password</label>
-            <input id="unlock-pass" type="password" autocomplete="current-password">
-            <button id="unlock-btn" type="button">Unlock</button>
+        <div id="wallet-locked">
+          <div class="grid2">
+            <div class="frame">
+              <h3>Unlock</h3>
+              <label for="unlock-pass">Wallet password</label>
+              <input id="unlock-pass" type="password" autocomplete="current-password">
+              <button id="unlock-btn" type="button">Unlock</button>
+            </div>
+            <div id="replace-frame" class="frame" hidden>
+              <h3>Replace wallet</h3>
+              <p class="note warn">A wallet is already stored in this browser. Creating, restoring or deriving another one replaces it: without its recovery phrase, its funds are lost.</p>
+              <button id="replace-toggle" class="ghost" type="button" aria-expanded="false" aria-controls="wallet-new">Replace wallet...</button>
+              <label id="replace-ack-row" class="check" hidden><input id="replace-ack" type="checkbox"> I have backed up the recovery phrase of the stored wallet. Replace it.</label>
+            </div>
           </div>
-          <div class="frame">
-            <h3>New or restore</h3>
-            <label for="new-pass">New wallet password (10+ characters)</label>
-            <input id="new-pass" type="password" autocomplete="new-password">
-            <button id="create-btn" type="button">Create wallet</button>
-            <label for="restore-phrase">Recovery phrase (24 words)</label>
-            <input id="restore-phrase" type="password" autocomplete="off" spellcheck="false">
-            <button id="restore-btn" class="ghost" type="button">Restore from phrase</button>
-          </div>
-          <div class="frame">
-            <h3>Use a Solana wallet</h3>
-            <p class="note">Derives your Parnote keys from a <code>signMessage</code> signature plus a passphrase (Section 8.1). The wallet is asked twice; a wallet that signs differently, or wraps the message in the off-chain envelope, is refused and you get a local recovery phrase instead.</p>
-            <label for="ext-wallets">Detected wallets</label>
-            <select id="ext-wallets"></select>
-            <label for="ext-pass">Derivation passphrase</label>
-            <input id="ext-pass" type="password" autocomplete="off">
-            <label class="check"><input id="ext-sigonly" type="checkbox"> Allow a signature-only root (phishable: any site that obtains the same signature controls the funds)</label>
-            <button id="ext-btn" class="ghost" type="button">Derive from wallet</button>
+          <div id="wallet-new" class="grid2">
+            <div class="frame">
+              <h3>New or restore</h3>
+              <label for="new-pass">New wallet password (10+ characters)</label>
+              <input id="new-pass" type="password" autocomplete="new-password">
+              <button id="create-btn" type="button">Create wallet</button>
+              <label for="restore-phrase">Recovery phrase (24 words)</label>
+              <input id="restore-phrase" type="password" autocomplete="off" spellcheck="false">
+              <button id="restore-btn" class="ghost" type="button">Restore from phrase</button>
+            </div>
+            <div class="frame">
+              <h3>Use a Solana wallet</h3>
+              <p class="note">Derives your Parnote keys from a <code>signMessage</code> signature plus a passphrase (Section 8.1). The wallet is asked twice; a wallet that signs differently, or wraps the message in the off-chain envelope, is refused and you get a local recovery phrase instead.</p>
+              <label for="ext-wallets">Detected wallets</label>
+              <select id="ext-wallets"></select>
+              <label for="ext-pass">Derivation passphrase</label>
+              <input id="ext-pass" type="password" autocomplete="off">
+              <label for="ext-pass2">Repeat the derivation passphrase</label>
+              <input id="ext-pass2" type="password" autocomplete="off">
+              <label class="check"><input id="ext-sigonly" type="checkbox"> Allow a signature-only root (phishable: any site that obtains the same signature controls the funds)</label>
+              <button id="ext-btn" class="ghost" type="button">Derive from wallet</button>
+            </div>
           </div>
         </div>
         <div id="wallet-open" hidden>
