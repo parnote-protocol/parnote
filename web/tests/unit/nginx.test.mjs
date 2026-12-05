@@ -141,6 +141,14 @@ test("headers.conf in a real nginx: clean config test, exact media types and hea
     const missing = await fetch(`${base}/no-such-file.html`);
     assert.equal(missing.status, 404);
     assert.equal(missing.headers.get("strict-transport-security"), HSTS, "always: also on errors");
+    // R2-N1: a 404 for a versioned URL is never cached as immutable.
+    for (const p of ["/missing.js?v=0123456789abcdef", "/worker.js.missing?v=0123456789abcdef", "/lib/missing.js?v=0123456789abcdef"]) {
+      const r = await fetch(`${base}${p}`);
+      await r.arrayBuffer();
+      assert.equal(r.status, 404, p);
+      assert.doesNotMatch(r.headers.get("cache-control") || "", /immutable/, `${p}: ${r.headers.get("cache-control")}`);
+      assert.equal(r.headers.get("x-content-type-options"), "nosniff", p);
+    }
   } finally {
     spawnSync("podman", ["rm", "-f", name], { stdio: "ignore" });
     rmSync(work, { recursive: true, force: true });

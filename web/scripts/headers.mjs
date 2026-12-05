@@ -37,7 +37,9 @@ ${types}
 # Caching: only versioned URLs (\`?v=<16 hex>\`, every asset URL the build
 # emits) are immutable; unversioned paths, the HTML, manifest.json and
 # manifest.sig are revalidated on every load. Server-level \`if\` with \`set\`
-# only (no location-level \`if\`).
+# only (no location-level \`if\`). The variable Cache-Control is sent without
+# \`always\`, so nginx adds it only to 2xx / 3xx answers: an error page (a
+# 404 for a versioned URL, a 403, a 5xx) is never cached as immutable.
 set $parnote_cache "${REVALIDATE}";
 if ($arg_v ~ "^[0-9a-f]{16}$") {
     set $parnote_cache "${IMMUTABLE}";
@@ -46,7 +48,7 @@ if ($arg_v ~ "^[0-9a-f]{16}$") {
 location = /worker.js {
     add_header Content-Security-Policy "${workerCsp()}" always;
 ${common}
-    add_header Cache-Control $parnote_cache always;
+    add_header Cache-Control $parnote_cache;
 }
 
 location ~ ^/(index\\.html)?$ {
@@ -64,7 +66,7 @@ ${common}
 location / {
     add_header Content-Security-Policy "${PAGE_CSP}" always;
 ${common}
-    add_header Cache-Control $parnote_cache always;
+    add_header Cache-Control $parnote_cache;
 }
 `;
 }

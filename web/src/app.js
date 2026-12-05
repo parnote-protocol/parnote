@@ -532,11 +532,13 @@ async function deriveFromWallet() {
   const sig2 = await sign();
   let info;
   try {
+    // R2-N2: the passphrase validated before signing is the one sent; the
+    // field is not re-read after the wallet popup closed.
     info = await call("external-finish", {
       wallet: account.address,
       sig1,
       sig2,
-      passphrase: takeValue("ext-pass"),
+      passphrase,
       allowSignatureOnly: sigOnly,
       password,
       confirmOverwrite: confirmOverwrite(),
@@ -546,6 +548,7 @@ async function deriveFromWallet() {
     sig1.fill(0);
     sig2.fill(0);
     for (const o of outs) if (o && typeof o.fill === "function") o.fill(0);
+    $("ext-pass").value = "";
     $("ext-pass2").value = "";
   }
   $("new-pass").value = "";

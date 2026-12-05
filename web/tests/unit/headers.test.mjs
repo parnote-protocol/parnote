@@ -124,7 +124,7 @@ test("every location sends CSP, HSTS, nosniff and the common headers with always
     assert.equal(HSTS, "max-age=63072000; includeSubDomains");
     assert.deepEqual(h["X-Content-Type-Options"], ["nosniff", "always"]);
     assert.ok(h["Content-Security-Policy"] && h["Content-Security-Policy"][1] === "always", `${l.args.join(" ")}: CSP`);
-    assert.ok(h["Cache-Control"] && h["Cache-Control"][1] === "always");
+    assert.ok(h["Cache-Control"], `${l.args.join(" ")}: Cache-Control`);
   }
   assert.equal(headersOf(loc("= /worker.js"))["Content-Security-Policy"][0], workerCsp());
   assert.equal(headersOf(loc("~ ^/(index\\.html)?$"))["Content-Security-Policy"][0], PAGE_CSP);
@@ -139,10 +139,13 @@ test("immutable only for versioned URLs; HTML and manifest always revalidate", (
   const iff = conf.find((d) => d.name === "if");
   assert.deepEqual(iff.args, ["($arg_v", "~", "^[0-9a-f]{16}$", ")"]);
   assert.deepEqual(iff.block, [{ name: "set", args: ["$parnote_cache", IMMUTABLE] }]);
-  assert.equal(headersOf(loc("= /worker.js"))["Cache-Control"][0], "$parnote_cache");
-  assert.equal(headersOf(loc("/"))["Cache-Control"][0], "$parnote_cache");
-  assert.equal(headersOf(loc("~ ^/(index\\.html)?$"))["Cache-Control"][0], REVALIDATE);
-  assert.equal(headersOf(loc("~ ^/manifest\\.(json|sig)$"))["Cache-Control"][0], REVALIDATE);
+  // R2-N1: the variable (possibly immutable) Cache-Control has no `always`,
+  // so nginx sends it only on 2xx / 3xx and never caches an error page as
+  // immutable; the fixed `no-cache` may go on every answer.
+  assert.deepEqual(headersOf(loc("= /worker.js"))["Cache-Control"], ["$parnote_cache"]);
+  assert.deepEqual(headersOf(loc("/"))["Cache-Control"], ["$parnote_cache"]);
+  assert.deepEqual(headersOf(loc("~ ^/(index\\.html)?$"))["Cache-Control"], [REVALIDATE, "always"]);
+  assert.deepEqual(headersOf(loc("~ ^/manifest\\.(json|sig)$"))["Cache-Control"], [REVALIDATE, "always"]);
   // No location-level `if`, no immutable literal inside a location.
   for (const l of locations) {
     assert.ok(!l.block.some((d) => d.name === "if"));
