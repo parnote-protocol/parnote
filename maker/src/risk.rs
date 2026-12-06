@@ -34,11 +34,16 @@ pub fn reset_sigusr1_kill_switch() {
 #[derive(Clone, Debug, Default)]
 pub struct InventorySnapshot {
     pub sol_available_lamports: u64,
-    pub zph_available_atomic: u64,
     /// True once real SOL balance has been observed (prevents false-latch reserve pause at boot, `R2-M2-P2-05`).
     pub sol_balance_observed: bool,
-    /// True once real unlocked ZPH balance has been observed (fails closed on `SolToZph` until observed, `R2-M2-P1-01`).
-    pub zph_balance_observed: bool,
+    /// Real unlocked target-asset balances (atomic units) keyed by
+    /// `asset_chain_tag` (Phase 3.5b). An absent key means the balance of that
+    /// asset has not been observed yet, and `SolToZph` for it fails closed
+    /// (`R2-M2-P1-01`).
+    pub target_available_atomic: BTreeMap<String, u64>,
+    /// Target amounts promised by pending (not yet confirmed) `SolToZph`
+    /// negotiations, keyed by `asset_chain_tag`.
+    pub target_reserved_atomic: BTreeMap<String, u64>,
     pub sub_60_conf_exposure_lamports: u64,
     pub locked_sol_zph_to_sol_lamports: u64,
     pub open_swaps: u32,
@@ -213,6 +218,7 @@ impl RiskController {
         &mut self,
         cfg: &MakerConfig,
         inv: &InventorySnapshot,
+        asset: &str,
         direction: SwapDirection,
         payout_lamports: u64,
         target_amount_atomic: u64,
@@ -329,22 +335,28 @@ impl RiskController {
                 }
             }
             SwapDirection::SolToZph => {
-                // Fail closed until real unlocked ZPH balance is observed (`R2-M2-P1-01`).
-                if !inv.zph_balance_observed {
+                // Fail closed until the real unlocked balance of THIS asset is
+                // observed (`R2-M2-P1-01`, per asset since Phase 3.5b).
+                let Some(available) = inv.target_available_atomic.get(asset).copied() else {
                     return Err(MakerError::http(
                         HttpErrorCode::CapacityExhausted,
-                        "unlocked ZPH balance not yet observed; failing closed on SolToZph",
+                        format!(
+                            "unlocked {asset} balance not yet observed; failing closed on SolToZph"
+                        ),
                     ));
-                }
-                // Hot-wallet ZPH floor + per-identity aggregate tier cap
-                if inv
-                    .zph_available_atomic
+                };
+                // Per-asset hot-wallet floor, after the target amounts already
+                // promised by pending negotiations of the same asset.
+                let reserved = inv.target_reserved_atomic.get(asset).copied().unwrap_or(0);
+                if available
+                    .saturating_sub(reserved)
                     .saturating_sub(target_amount_atomic)
-                    < cfg.zph_hot_floor_atomic
+                    < cfg.hot_floor_for(asset)
+                    || available.saturating_sub(reserved) < target_amount_atomic
                 {
                     return Err(MakerError::http(
                         HttpErrorCode::CapacityExhausted,
-                        "ZPH hot-wallet floor would be breached",
+                        format!("{asset} hot-wallet floor would be breached"),
                     ));
                 }
                 if self

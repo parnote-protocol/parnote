@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    config::MakerConfig,
+    config::{MakerConfig, ZPH_ASSET},
     error::{HttpErrorCode, MakerError, Result},
     jcs::to_jcs_string,
 };
@@ -40,12 +40,15 @@ pub struct SignedQuoteEcho {
     pub signature_hex: String,
 }
 
+/// Swap direction. The wire names are historical: `zph` stands for the
+/// swap's target asset (`asset`), which since Phase 3.5b may be any served
+/// Zephyr asset (`ZPH`, `ZSD`, `ZRS`, `ZYS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwapDirection {
-    /// Taker sends SOL (Alice), Maker sends ZPH (Bob).
+    /// Taker sends SOL (Alice), Maker sends the target asset (Bob).
     SolToZph,
-    /// Taker sends ZPH (Bob), Maker sends SOL (Alice).
+    /// Taker sends the target asset (Bob), Maker sends SOL (Alice).
     ZphToSol,
 }
 
@@ -69,11 +72,146 @@ impl SwapDirection {
     }
 }
 
-/// Snapshot of upstream reference price (`1e8`-scaled ZPH per 1 SOL, integer-only).
+/// Snapshot of upstream reference price (`1e8`-scaled target-asset units per
+/// 1 SOL, integer-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferenceFeed {
     pub mid_price_e8: u64,
     pub updated_at_utc: i64,
+}
+
+/// Status of one asset's quotes under the reserve-ratio policy (Phase 3.5b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetQuoteStatus {
+    /// Extra half-spread on top of `half_spread_bps`.
+    pub extra_half_spread_bps: u16,
+    /// `"OK"` or `"RESERVE_RATIO_WIDENED"`.
+    pub status: &'static str,
+    /// Last observed Zephyr reserve ratio in bps, if any.
+    pub reserve_ratio_bps: Option<u64>,
+}
+
+impl AssetQuoteStatus {
+    /// No policy applies.
+    pub const OK: AssetQuoteStatus = AssetQuoteStatus {
+        extra_half_spread_bps: 0,
+        status: "OK",
+        reserve_ratio_bps: None,
+    };
+}
+
+/// Applies the optional reserve-ratio policy to `asset` (Phase 3.5b): an
+/// uncovered asset is `OK`; a covered asset pauses (`503 PAUSED`) when the
+/// reserve ratio is unknown or below `pause_below_bps`, and widens its
+/// half-spread by `extra_half_spread_bps` below `widen_below_bps`.
+pub fn reserve_ratio_gate(
+    cfg: &MakerConfig,
+    asset: &str,
+    reserve_ratio_bps: Option<u64>,
+) -> Result<AssetQuoteStatus> {
+    let ok = AssetQuoteStatus {
+        reserve_ratio_bps,
+        ..AssetQuoteStatus::OK
+    };
+    let Some(p) = cfg
+        .reserve_ratio_policy
+        .as_ref()
+        .filter(|p| p.assets.iter().any(|a| a == asset))
+    else {
+        return Ok(ok);
+    };
+    let Some(rr) = reserve_ratio_bps else {
+        return Err(MakerError::http(
+            HttpErrorCode::AssetPaused,
+            format!("{asset} quotes paused: Zephyr reserve ratio unavailable"),
+        ));
+    };
+    if rr < p.pause_below_bps {
+        return Err(MakerError::http(
+            HttpErrorCode::AssetPaused,
+            format!(
+                "{asset} quotes paused: Zephyr reserve ratio {rr} bps is below the pause threshold {} bps",
+                p.pause_below_bps
+            ),
+        ));
+    }
+    if rr < p.widen_below_bps {
+        return Ok(AssetQuoteStatus {
+            extra_half_spread_bps: p.extra_half_spread_bps,
+            status: "RESERVE_RATIO_WIDENED",
+            reserve_ratio_bps,
+        });
+    }
+    Ok(ok)
+}
+
+/// One validated maker-feed document (`GET <reference_feed_url>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceDoc {
+    pub mid_price_e8: u64,
+    pub reserve_ratio_bps: Option<u64>,
+}
+
+fn u64_field(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+/// Parses a reference-feed document for `expected_asset` (Phase 3.5b). The
+/// document must echo `"asset": expected_asset`; only `zephyr:ZPH` may omit
+/// it (the pre-3.5b `/mid` schema). An echo of another asset, a missing or
+/// zero `mid_price_e8`, or a malformed `reserve_ratio_bps` is rejected, so a
+/// feed URL that points at the wrong asset can never price a swap.
+pub fn parse_reference_doc(
+    doc: &Value,
+    expected_asset: &str,
+) -> std::result::Result<ReferenceDoc, String> {
+    match doc.get("asset") {
+        Some(Value::String(a)) if a == expected_asset => {}
+        None if expected_asset == ZPH_ASSET => {}
+        Some(other) => {
+            return Err(format!(
+                "feed document is for asset {other}, expected {expected_asset}"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "feed document does not name its asset (expected {expected_asset})"
+            ));
+        }
+    }
+    let mid = doc
+        .get("mid_price_e8")
+        .and_then(u64_field)
+        .filter(|m| *m > 0)
+        .ok_or_else(|| "feed document has no positive integer mid_price_e8".to_string())?;
+    let rr = match doc.get("reserve_ratio_bps") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(u64_field(v).ok_or_else(|| "malformed reserve_ratio_bps".to_string())?),
+    };
+    Ok(ReferenceDoc {
+        mid_price_e8: mid,
+        reserve_ratio_bps: rr,
+    })
+}
+
+/// Rejects an asset this maker does not serve (`400 INVALID_REQUEST`).
+pub fn require_served_asset(cfg: &MakerConfig, asset: &str) -> Result<()> {
+    if cfg.serves_asset(asset) {
+        return Ok(());
+    }
+    let served: Vec<String> = cfg
+        .effective_assets()
+        .into_iter()
+        .map(|a| a.chain_tag)
+        .collect();
+    Err(MakerError::http(
+        HttpErrorCode::InvalidRequest,
+        format!(
+            "unsupported asset {asset:?}; this maker serves {}",
+            served.join(", ")
+        ),
+    ))
 }
 
 /// Consecutive, mutually consistent over-cap samples that confirm a genuine
@@ -301,6 +439,18 @@ pub fn compute_bid_ask(
     feed: Option<ReferenceFeed>,
     now_utc: i64,
 ) -> Result<(u64, u64)> {
+    compute_bid_ask_ext(cfg, feed, now_utc, 0)
+}
+
+/// [`compute_bid_ask`] with `extra_half_spread_bps` added to
+/// `cfg.half_spread_bps` (the reserve-ratio widening, Phase 3.5b). The total
+/// snapped spread stays capped at `500 bps`.
+pub fn compute_bid_ask_ext(
+    cfg: &MakerConfig,
+    feed: Option<ReferenceFeed>,
+    now_utc: i64,
+    extra_half_spread_bps: u16,
+) -> Result<(u64, u64)> {
     let f = feed.ok_or_else(|| {
         MakerError::http(
             HttpErrorCode::PriceStale,
@@ -332,7 +482,7 @@ pub fn compute_bid_ask(
         ));
     }
     let mid = f.mid_price_e8 as u128;
-    let hs = cfg.half_spread_bps as u128;
+    let hs = (cfg.half_spread_bps as u128 + extra_half_spread_bps as u128).min(250);
     let bid_num = mid
         .checked_mul(10_000u128.saturating_sub(hs))
         .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "bid math overflow"))?;
@@ -356,6 +506,8 @@ pub fn compute_bid_ask(
 
 /// Computes integer-only quote amounts for `direction` given `payout_amount`
 /// (or `target_amount`), respecting `DEPLOYER_FEE_BPS` and `min/max_payout`.
+/// `feed` must be the reference feed of `asset_chain_tag` (a served asset).
+#[allow(clippy::too_many_arguments)]
 pub fn price_swap(
     cfg: &MakerConfig,
     feed: Option<ReferenceFeed>,
@@ -364,21 +516,17 @@ pub fn price_swap(
     direction: SwapDirection,
     payout_amount: Option<u64>,
     target_amount: Option<u64>,
+    extra_half_spread_bps: u16,
 ) -> Result<SnappedQuote> {
-    if asset_chain_tag != "zephyr:ZPH" {
-        return Err(MakerError::http(
-            HttpErrorCode::InvalidRequest,
-            format!("unsupported asset {asset_chain_tag:?}; only 'zephyr:ZPH' is enabled"),
-        ));
-    }
+    require_served_asset(cfg, asset_chain_tag)?;
     let (_, decimals) = asset_memo_info(asset_chain_tag)?;
-    let (bid_e8, ask_e8) = compute_bid_ask(cfg, feed, now_utc)?;
+    let (bid_e8, ask_e8) = compute_bid_ask_ext(cfg, feed, now_utc, extra_half_spread_bps)?;
     let side_price_e8 = match direction {
         SwapDirection::SolToZph => bid_e8,
         SwapDirection::ZphToSol => ask_e8,
     };
 
-    let scale = 10u128.pow((17 - decimals) as u32); // 10^5 for ZPH (decimals=12)
+    let scale = 10u128.pow((17 - decimals) as u32); // 10^5 for every Zephyr asset (decimals = 12)
 
     let (payout, target) = match (payout_amount, target_amount) {
         (Some(p), None) => {
@@ -614,17 +762,22 @@ pub fn verify_signed_quote(
 ///   so a taker can NEVER cross the maker's mid price.
 /// - Large stale favorable moves (`> 200 bps` from current snapped side) are also
 ///   rejected `503 PRICE_STALE` so quotes from a major market move refresh cleanly.
+#[allow(clippy::too_many_arguments)]
 pub fn check_quote_tolerance(
     cfg: &MakerConfig,
     feed: Option<ReferenceFeed>,
     now_utc: i64,
+    asset_chain_tag: &str,
     direction: SwapDirection,
     payout_amount: u64,
     target_amount: u64,
     signed_quote_verified: bool,
+    extra_half_spread_bps: u16,
 ) -> Result<(u64, u64)> {
-    let (bid_e8, ask_e8) = compute_bid_ask(cfg, feed, now_utc)?;
-    let realized = realized_price_e8(target_amount, payout_amount, 12, cfg.deployer_fee_bps)?;
+    require_served_asset(cfg, asset_chain_tag)?;
+    let (_, decimals) = asset_memo_info(asset_chain_tag)?;
+    let (bid_e8, ask_e8) = compute_bid_ask_ext(cfg, feed, now_utc, extra_half_spread_bps)?;
+    let realized = realized_price_e8(target_amount, payout_amount, decimals, cfg.deployer_fee_bps)?;
     let adverse_tol_bps: u128 = if signed_quote_verified {
         cfg.quote_tolerance_bps.min(cfg.half_spread_bps) as u128
     } else {
@@ -692,20 +845,25 @@ pub fn check_quote_tolerance(
     Ok((bid_e8, ask_e8))
 }
 
-/// Builds and signs `GET /quote/indicative` (`SOL/ZPH` ONLY, zero floats,
-/// domain `b"parnote-indicative-quote-v1\x00"`, `env` + `cluster_genesis_hash`
-/// bound).
+/// Builds and signs `GET /quote/indicative` for one served asset (zero
+/// floats, domain `b"parnote-indicative-quote-v1\x00"`, `env` +
+/// `cluster_genesis_hash` bound). `feed` must be the feed of `asset`. The
+/// payload carries `asset_status` and, when known, `reserve_ratio_bps`.
 pub fn build_signed_indicative_quote(
     cfg: &MakerConfig,
     maker_sk: &SigningKey,
+    asset: &str,
     feed: Option<ReferenceFeed>,
+    status: AssetQuoteStatus,
     now_utc: i64,
 ) -> Result<Value> {
-    let (bid_e8, ask_e8) = compute_bid_ask(cfg, feed, now_utc)?;
+    require_served_asset(cfg, asset)?;
+    let (bid_e8, ask_e8) = compute_bid_ask_ext(cfg, feed, now_utc, status.extra_half_spread_bps)?;
     let maker_key_b58 = bs58::encode(maker_sk.verifying_key().to_bytes()).into_string();
-    let payload = json!({
+    let mut payload = json!({
         "ask_e8": ask_e8.to_string(),
-        "asset": "zephyr:ZPH",
+        "asset": asset,
+        "asset_status": status.status,
         "bid_e8": bid_e8.to_string(),
         "cluster_genesis_hash": cfg.cluster_genesis_hash,
         "deployer_fee_bps": cfg.deployer_fee_bps,
@@ -718,6 +876,9 @@ pub fn build_signed_indicative_quote(
         "min_payout_lamports": cfg.min_payout_lamports.to_string(),
         "timestamp": now_utc,
     });
+    if let Some(rr) = status.reserve_ratio_bps {
+        payload["reserve_ratio_bps"] = json!(rr.to_string());
+    }
     let jcs = to_jcs_string(&payload)?;
     let mut preimage = Vec::with_capacity(INDICATIVE_QUOTE_DOMAIN.len() + jcs.len());
     preimage.extend_from_slice(INDICATIVE_QUOTE_DOMAIN);
@@ -762,7 +923,11 @@ pub fn build_signed_announcement(
     let ann = MakerAnnouncement {
         maker_key,
         endpoints: cfg.announced_endpoints.clone(),
-        assets: vec![AssetChainTag::new("zephyr:ZPH")?.0],
+        assets: cfg
+            .effective_assets()
+            .iter()
+            .map(|a| AssetChainTag::new(&a.chain_tag).map(|t| t.0))
+            .collect::<parnote_sdk_core::Result<Vec<_>>>()?,
         escrow_program_id,
         deployer_fee_bps: cfg.deployer_fee_bps,
         min_payout: cfg.min_payout_lamports,
@@ -786,4 +951,174 @@ pub fn build_signed_announcement(
     let mut wire = body;
     wire.extend_from_slice(&sig);
     Ok((ann, wire))
+}
+
+#[cfg(test)]
+mod p35b_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::{AssetConfig, ReserveRatioPolicy};
+
+    fn cfg() -> MakerConfig {
+        let mut c = MakerConfig::dev_default(
+            "/tmp/p35b-d".into(),
+            "/tmp/p35b-h".into(),
+            "11111111111111111111111111111112".into(),
+            10,
+        );
+        c.assets = ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]
+            .iter()
+            .map(|t| AssetConfig {
+                chain_tag: (*t).into(),
+                reference_feed_url: None,
+                hot_floor_atomic: None,
+            })
+            .collect();
+        c
+    }
+
+    #[test]
+    fn reference_doc_must_echo_its_asset() {
+        let zsd = json!({"asset": "zephyr:ZSD", "mid_price_e8": "13000000000", "reserve_ratio_bps": 54959});
+        assert_eq!(
+            parse_reference_doc(&zsd, "zephyr:ZSD").unwrap(),
+            ReferenceDoc {
+                mid_price_e8: 13_000_000_000,
+                reserve_ratio_bps: Some(54_959)
+            }
+        );
+        for other in ["zephyr:ZPH", "zephyr:ZRS", "zephyr:ZYS"] {
+            assert!(parse_reference_doc(&zsd, other).is_err(), "{other}");
+        }
+        // The pre-3.5b `/mid` schema (no `asset`) is accepted for ZPH only.
+        let legacy = json!({"mid_price_e8": "5000000000", "pair": "ZPH per SOL (1e8)"});
+        assert_eq!(
+            parse_reference_doc(&legacy, "zephyr:ZPH")
+                .unwrap()
+                .mid_price_e8,
+            5_000_000_000
+        );
+        for t in ["zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"] {
+            assert!(parse_reference_doc(&legacy, t).is_err(), "{t}");
+        }
+        for bad in [
+            json!({"asset": "zephyr:ZSD", "mid_price_e8": "0"}),
+            json!({"asset": "zephyr:ZSD", "mid_price_e8": 1.5}),
+            json!({"asset": "zephyr:ZSD", "mid_price_e8": "-3"}),
+            json!({"asset": "zephyr:ZSD"}),
+            json!({"asset": "zephyr:ZSD", "mid_price_e8": "1", "reserve_ratio_bps": "x"}),
+            json!({"asset": ["zephyr:ZSD"], "mid_price_e8": "1"}),
+        ] {
+            assert!(parse_reference_doc(&bad, "zephyr:ZSD").is_err(), "{bad}");
+        }
+        let null_rr = json!({"asset": "zephyr:ZSD", "mid_price_e8": 7, "reserve_ratio_bps": null});
+        assert_eq!(
+            parse_reference_doc(&null_rr, "zephyr:ZSD")
+                .unwrap()
+                .reserve_ratio_bps,
+            None
+        );
+    }
+
+    #[test]
+    fn reserve_ratio_gate_thresholds() {
+        let mut c = cfg();
+        assert_eq!(
+            reserve_ratio_gate(&c, "zephyr:ZSD", None).unwrap().status,
+            "OK"
+        );
+        c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+            widen_below_bps: 40_000,
+            extra_half_spread_bps: 75,
+            pause_below_bps: 30_000,
+            assets: vec!["zephyr:ZSD".into()],
+        });
+        assert!(reserve_ratio_gate(&c, "zephyr:ZSD", None).is_err());
+        assert!(reserve_ratio_gate(&c, "zephyr:ZSD", Some(29_999)).is_err());
+        let w = reserve_ratio_gate(&c, "zephyr:ZSD", Some(30_000)).unwrap();
+        assert_eq!(
+            (w.status, w.extra_half_spread_bps),
+            ("RESERVE_RATIO_WIDENED", 75)
+        );
+        let w = reserve_ratio_gate(&c, "zephyr:ZSD", Some(39_999)).unwrap();
+        assert_eq!(w.status, "RESERVE_RATIO_WIDENED");
+        let ok = reserve_ratio_gate(&c, "zephyr:ZSD", Some(40_000)).unwrap();
+        assert_eq!(
+            (ok.status, ok.extra_half_spread_bps, ok.reserve_ratio_bps),
+            ("OK", 0, Some(40_000))
+        );
+        // Uncovered assets ignore the ratio entirely.
+        assert_eq!(
+            reserve_ratio_gate(&c, "zephyr:ZRS", Some(1))
+                .unwrap()
+                .status,
+            "OK"
+        );
+    }
+
+    #[test]
+    fn price_swap_scales_every_zephyr_asset_and_refuses_unserved() {
+        let c = cfg();
+        let feed = Some(ReferenceFeed {
+            mid_price_e8: 13_000_000_000,
+            updated_at_utc: 1_000,
+        });
+        for asset in ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"] {
+            let q = price_swap(
+                &c,
+                feed,
+                1_000,
+                asset,
+                SwapDirection::SolToZph,
+                Some(1_000_000_000),
+                None,
+                0,
+            )
+            .unwrap();
+            // ~130 units (12 decimals) per SOL at the bid.
+            assert!(
+                q.target_amount > 125_000_000_000_000 && q.target_amount < 131_000_000_000_000,
+                "{asset}: {q:?}"
+            );
+        }
+        for bad in ["monero:XMR", "zephyr:ZEPH", "zephyr:zsd"] {
+            assert!(
+                price_swap(
+                    &c,
+                    feed,
+                    1_000,
+                    bad,
+                    SwapDirection::SolToZph,
+                    Some(1_000_000_000),
+                    None,
+                    0
+                )
+                .is_err()
+            );
+        }
+        let wide = price_swap(
+            &c,
+            feed,
+            1_000,
+            "zephyr:ZSD",
+            SwapDirection::SolToZph,
+            Some(1_000_000_000),
+            None,
+            100,
+        )
+        .unwrap();
+        let base = price_swap(
+            &c,
+            feed,
+            1_000,
+            "zephyr:ZSD",
+            SwapDirection::SolToZph,
+            Some(1_000_000_000),
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(wide.bid_e8 < base.bid_e8 && wide.ask_e8 > base.ask_e8);
+    }
 }

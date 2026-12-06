@@ -85,6 +85,48 @@ pub struct ConfTierConfig {
     pub confirmations: u32,
 }
 
+/// The escrow asset tag of `ZPH`, the asset every maker quotes by default.
+pub const ZPH_ASSET: &str = "zephyr:ZPH";
+
+/// One Zephyr asset this maker quotes, announces and settles (Phase 3.5b).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssetConfig {
+    /// Escrow `asset_chain_tag`: `zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS` or `zephyr:ZYS`.
+    pub chain_tag: String,
+    /// Reference feed of this asset (`mid_price_e8` = atomic asset units per
+    /// 1 SOL x 1e8). For `zephyr:ZPH` it defaults to the top-level
+    /// `reference_feed_url`; every other asset needs its own feed to quote.
+    #[serde(default)]
+    pub reference_feed_url: Option<String>,
+    /// Hot-wallet floor of this asset (atomic units). For `zephyr:ZPH` it
+    /// defaults to `zph_hot_floor_atomic`, otherwise to `0`.
+    #[serde(default)]
+    pub hot_floor_atomic: Option<u64>,
+}
+
+fn default_reserve_ratio_assets() -> Vec<String> {
+    vec![
+        "zephyr:ZSD".into(),
+        "zephyr:ZRS".into(),
+        "zephyr:ZYS".into(),
+    ]
+}
+
+/// Optional Zephyr reserve-ratio policy (Phase 3.5b): below `widen_below_bps`
+/// the half-spread of the covered assets grows by `extra_half_spread_bps`;
+/// below `pause_below_bps` (or when the reserve ratio is unknown) their
+/// quotes and new swaps pause with `503 PAUSED`. Open swaps always continue.
+/// Ratios are in basis points of the Zephyr reserve ratio (`40_000` = 400%).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReserveRatioPolicy {
+    pub widen_below_bps: u64,
+    pub extra_half_spread_bps: u16,
+    pub pause_below_bps: u64,
+    /// Covered assets (default: `zephyr:ZSD`, `zephyr:ZRS`, `zephyr:ZYS`).
+    #[serde(default = "default_reserve_ratio_assets")]
+    pub assets: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MakerDevnetPins {
     pub pool_program_id: String,
@@ -244,6 +286,14 @@ pub struct MakerConfig {
     /// credentials are never allowed.
     #[serde(default)]
     pub cors_allowed_origins: Option<Vec<String>>,
+    /// Zephyr assets this maker quotes, announces and settles, each with its
+    /// own reference feed, inventory and hot floor (Phase 3.5b). Empty means
+    /// `zephyr:ZPH` only (the pre-3.5b behaviour).
+    #[serde(default)]
+    pub assets: Vec<AssetConfig>,
+    /// Optional Zephyr reserve-ratio spread / pause policy (Phase 3.5b).
+    #[serde(default)]
+    pub reserve_ratio_policy: Option<ReserveRatioPolicy>,
 }
 
 impl MakerConfig {
@@ -326,7 +376,66 @@ impl MakerConfig {
             maker_bob_lock_margin_s: DEFAULT_MAKER_BOB_LOCK_MARGIN_S,
             ephemeral_call_timeout_s: DEFAULT_EPHEMERAL_CALL_TIMEOUT_S,
             cors_allowed_origins: None,
+            assets: Vec::new(),
+            reserve_ratio_policy: None,
         }
+    }
+
+    /// The assets this maker serves, in configured order: `assets`, or
+    /// `[zephyr:ZPH]` when it is empty. The `zephyr:ZPH` row inherits the
+    /// top-level `reference_feed_url` and `zph_hot_floor_atomic` when unset.
+    pub fn effective_assets(&self) -> Vec<AssetConfig> {
+        let rows = if self.assets.is_empty() {
+            vec![AssetConfig {
+                chain_tag: ZPH_ASSET.into(),
+                reference_feed_url: None,
+                hot_floor_atomic: None,
+            }]
+        } else {
+            self.assets.clone()
+        };
+        rows.into_iter()
+            .map(|mut a| {
+                if a.chain_tag == ZPH_ASSET {
+                    if a.reference_feed_url.is_none() {
+                        a.reference_feed_url = self.reference_feed_url.clone();
+                    }
+                    if a.hot_floor_atomic.is_none() {
+                        a.hot_floor_atomic = Some(self.zph_hot_floor_atomic);
+                    }
+                }
+                a
+            })
+            .collect()
+    }
+
+    /// The configured row of `chain_tag` (exact match), if this maker serves it.
+    pub fn asset_config(&self, chain_tag: &str) -> Option<AssetConfig> {
+        self.effective_assets()
+            .into_iter()
+            .find(|a| a.chain_tag == chain_tag)
+    }
+
+    /// `true` when this maker serves `chain_tag`.
+    pub fn serves_asset(&self, chain_tag: &str) -> bool {
+        self.asset_config(chain_tag).is_some()
+    }
+
+    /// Hot-wallet floor of `chain_tag` in atomic units (`0` when unset).
+    pub fn hot_floor_for(&self, chain_tag: &str) -> u64 {
+        self.asset_config(chain_tag)
+            .and_then(|a| a.hot_floor_atomic)
+            .unwrap_or(0)
+    }
+
+    /// Exact target-chain wire asset type of a served asset (`ZPH`, `ZSD`, `ZRS`, `ZYS`).
+    pub fn wire_asset_for(&self, chain_tag: &str) -> Option<&'static str> {
+        if !self.serves_asset(chain_tag) {
+            return None;
+        }
+        parnote_sdk_core::adapters::escrow_ed25519::enabled_asset(chain_tag)
+            .ok()
+            .map(|a| a.wire_asset)
     }
 
     /// Effective CORS origin allowlist (`W-3`): the configured list, else the
@@ -588,6 +697,7 @@ impl MakerConfig {
             })?;
         }
         self.validate_target_daemon_urls()?;
+        self.validate_assets()?;
         if let Some(pk) = &self.jito_tip_pubkey {
             Pubkey::from_base58(pk)
                 .map_err(|e| MakerError::Config(format!("invalid jito_tip_pubkey {pk:?}: {e}")))?;
@@ -624,6 +734,65 @@ impl MakerConfig {
                 "head_dir must be separate and non-nested from data_dir for WAL anti-rollback"
                     .into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Phase 3.5b: every served asset is an enabled Zephyr row of the SDK
+    /// asset table, listed once, with a valid optional feed URL; the
+    /// reserve-ratio policy is ordered, keeps the total spread within
+    /// `500 bps`, and covers only served assets.
+    pub fn validate_assets(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for a in &self.assets {
+            let ok = parnote_sdk_core::adapters::escrow_ed25519::enabled_zephyr_assets()
+                .any(|z| z.chain_tag == a.chain_tag);
+            if !ok {
+                return Err(MakerError::Config(format!(
+                    "assets entry {:?} is not an enabled Zephyr asset (zephyr:ZPH, zephyr:ZSD, zephyr:ZRS, zephyr:ZYS)",
+                    a.chain_tag
+                )));
+            }
+            if !seen.insert(a.chain_tag.clone()) {
+                return Err(MakerError::Config(format!(
+                    "assets lists {} twice",
+                    a.chain_tag
+                )));
+            }
+            if let Some(url) = &a.reference_feed_url {
+                validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
+                    MakerError::Config(redacted_url_error(
+                        &format!("reference_feed_url of {}", a.chain_tag),
+                        url,
+                        &e.to_string(),
+                    ))
+                })?;
+            }
+        }
+        if let Some(p) = &self.reserve_ratio_policy {
+            if p.widen_below_bps == 0 || p.pause_below_bps > p.widen_below_bps {
+                return Err(MakerError::Config(
+                    "reserve_ratio_policy must satisfy 0 < widen_below_bps and pause_below_bps <= widen_below_bps".into(),
+                ));
+            }
+            if u32::from(self.half_spread_bps) + u32::from(p.extra_half_spread_bps) > 250 {
+                return Err(MakerError::Config(
+                    "half_spread_bps + reserve_ratio_policy.extra_half_spread_bps must be <= 250 (total spread <= 500 bps)"
+                        .into(),
+                ));
+            }
+            if p.assets.is_empty() {
+                return Err(MakerError::Config(
+                    "reserve_ratio_policy.assets must not be empty".into(),
+                ));
+            }
+            for tag in &p.assets {
+                if !self.serves_asset(tag) {
+                    return Err(MakerError::Config(format!(
+                        "reserve_ratio_policy covers {tag:?}, which this maker does not serve"
+                    )));
+                }
+            }
         }
         Ok(())
     }

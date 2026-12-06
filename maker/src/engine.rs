@@ -34,7 +34,7 @@ use parnote_ffi_common::{
 use parnote_sdk_core::{
     consts::{
         MIN_REFUND_WINDOW, READY_DEADLINE_MIN_S, READY_DEADLINE_SECS_PER_CONF,
-        SDK_CLAIM_WINDOW_FLOOR, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB,
+        SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_MAX_AGE, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB,
     },
     escrow::{
         SwapTerms,
@@ -47,22 +47,24 @@ use parnote_sdk_core::{
         message::verify_strict,
         pubkey::Pubkey,
     },
-    swap::oracle_memo::{OracleMemo, OracleMemoConfig},
+    swap::oracle_memo::{OracleMemo, OracleMemoConfig, asset_memo_info},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::MakerConfig,
+    assets::SplitAssetRegistry,
+    config::{MakerConfig, ZPH_ASSET},
     error::{HttpErrorCode, MakerError, OperatorAlert, Result},
     jcs::{reject_floats, to_jcs_string},
     lease::SingleWriterLease,
     pow::{PowChallenge, PowGate, PowSolution},
     pricing::{
-        FeedUpdate, PendingRegimeShift, ReferenceFeed, SignedQuoteEcho, SwapDirection,
-        apply_reference_feed_sample, build_signed_announcement, build_signed_indicative_quote,
-        check_quote_tolerance, price_swap, sign_quote, verify_signed_quote,
+        AssetQuoteStatus, FeedUpdate, PendingRegimeShift, ReferenceFeed, SignedQuoteEcho,
+        SwapDirection, apply_reference_feed_sample, build_signed_announcement,
+        build_signed_indicative_quote, check_quote_tolerance, price_swap, require_served_asset,
+        reserve_ratio_gate, sign_quote, verify_signed_quote,
     },
     retention::RetentionSchedule,
     risk::{GLOBAL_SIGUSR1_KILL_SWITCH, InventorySnapshot, RiskController},
@@ -111,6 +113,26 @@ pub struct QuoteResponse {
     pub pow_challenge: PowChallenge,
     /// Maker-signed quote echo (`M2-P1-07`) bound to `(price, amounts, expiry)`.
     pub signed_quote: SignedQuoteEcho,
+    /// `"OK"` or `"RESERVE_RATIO_WIDENED"` (Phase 3.5b reserve-ratio policy).
+    #[serde(default = "default_asset_status")]
+    pub asset_status: String,
+    /// Last observed Zephyr reserve ratio of the asset's feed, in bps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_ratio_bps: Option<String>,
+}
+
+fn default_asset_status() -> String {
+    "OK".into()
+}
+
+/// Reference feed state of one served asset (Phase 3.5b): the accepted
+/// price, the pending regime-shift candidate (`W-20`), and the last reserve
+/// ratio the feed reported.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AssetFeedState {
+    pub feed: Option<ReferenceFeed>,
+    pub shift: Option<PendingRegimeShift>,
+    pub reserve_ratio_bps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -314,11 +336,19 @@ struct ActiveSwapEntry {
 /// It also records every failing wallet call of the step for the step
 /// decision log (`G3-F19`: a failing `check_lock_output` leaves the engine
 /// without a target view, so Bob waits instead of locking).
+///
+/// Phase 3.5b: it also binds the split address to the swap's exact wire asset
+/// in the [`SplitAssetRegistry`] before forwarding any call that names the
+/// split (so the live worker sends with that asset's `Wallet2`), and refuses a
+/// lock check or sweep whose `asset_type` is not the swap's asset (`Neg-2`).
 struct SplitCaptureWallet {
     inner: Arc<dyn HostWalletCallback>,
     two_phase: Option<Arc<dyn HostWalletTwoPhaseCallback>>,
     captured: Arc<Mutex<Option<String>>>,
     errors: Arc<Mutex<Vec<String>>>,
+    /// Exact wire asset of this swap (`None`: the terms did not decode).
+    wire_asset: Option<String>,
+    registry: Arc<SplitAssetRegistry>,
 }
 
 impl SplitCaptureWallet {
@@ -327,6 +357,34 @@ impl SplitCaptureWallet {
             && g.is_none()
         {
             *g = Some(addr.to_string());
+        }
+        if let Some(w) = &self.wire_asset
+            && let Err(e) = self.registry.bind(addr, w)
+        {
+            let mut g = self.errors.lock().unwrap_or_else(|p| p.into_inner());
+            push_wallet_error(&mut g, "split_asset_binding", &e);
+        }
+    }
+
+    /// `Neg-2` at the maker boundary: the asset of a lock check or sweep must
+    /// be exactly this swap's wire asset.
+    fn require_swap_asset(
+        &self,
+        method: &str,
+        asset_type: &str,
+    ) -> parnote_ffi_common::error::CommonResult<()> {
+        match &self.wire_asset {
+            Some(w) if w == asset_type => Ok(()),
+            other => {
+                let e = CommonError::Wallet {
+                    message: format!(
+                        "{method}: asset_type {asset_type:?} is not this swap's wire asset {other:?}"
+                    ),
+                };
+                let mut g = self.errors.lock().unwrap_or_else(|p| p.into_inner());
+                push_wallet_error(&mut g, method, &e.to_string());
+                Err(e)
+            }
         }
     }
 
@@ -372,6 +430,7 @@ impl HostWalletCallback for SplitCaptureWallet {
         req: parnote_ffi_common::types::CommonLockCheckRequest,
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonLockVerdict> {
         self.record(&req.split.address);
+        self.require_swap_asset("check_lock_output", &req.asset_type)?;
         self.note("check_lock_output", self.inner.check_lock_output(req))
     }
     fn sweep_split_output(
@@ -380,6 +439,7 @@ impl HostWalletCallback for SplitCaptureWallet {
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonSweepReceipt>
     {
         self.record(&req.split.address);
+        self.require_swap_asset("sweep_split_output", &req.asset_type)?;
         self.note("sweep_split_output", self.inner.sweep_split_output(req))
     }
 }
@@ -458,6 +518,17 @@ struct PendingRecoveryEntry {
     last_error: String,
 }
 
+/// The exact wire asset (`ZPH`, `ZSD`, `ZRS`, `ZYS`) of a persisted swap,
+/// decoded from its `SwapTermsV3` bytes; `None` when the terms do not decode
+/// or name an asset the SDK does not enable (the worker then refuses sends).
+fn swap_wire_asset(terms_hex: &str) -> Option<String> {
+    let bytes = hex::decode(terms_hex).ok()?;
+    let terms = SwapTerms::from_bytes(&bytes).ok()?;
+    parnote_sdk_core::adapters::escrow_ed25519::enabled_asset(terms.asset_chain_tag.as_str())
+        .ok()
+        .map(|a| a.wire_asset.to_string())
+}
+
 /// Builds the exact signing payload for `POST /swap/cosign` counterparty
 /// authentication (`b"parnote-cosign-auth-v1" || swap_id[32] || SHA256(message_bytes)`).
 pub fn cosign_auth_preimage(swap_id: &[u8; 32], message_bytes: &[u8]) -> Vec<u8> {
@@ -524,9 +595,10 @@ pub struct MakerState {
     sponsor_submitter: Arc<dyn AtomicBundleSubmitter>,
     sponsor_ctx_provider: Option<Arc<dyn Fn() -> Result<SponsorChainContext> + Send + Sync>>,
     on_split_unpin: Option<SplitUnpinCallback>,
-    pub feed: Option<ReferenceFeed>,
-    /// Pending reference regime-shift candidate (`W-20`).
-    feed_shift: Option<PendingRegimeShift>,
+    /// Reference feed per served asset (`asset_chain_tag` -> state).
+    pub feeds: BTreeMap<String, AssetFeedState>,
+    /// Split address -> wire asset bindings read by the wallet workers.
+    split_assets: Arc<SplitAssetRegistry>,
     pub inventory: InventorySnapshot,
     pub announcement_seq: u64,
     cached_announcement: Option<PersistedAnnouncement>,
@@ -632,6 +704,11 @@ impl MakerDaemon {
             .map(|a| a.sequence)
             .unwrap_or(0);
 
+        let feeds: BTreeMap<String, AssetFeedState> = cfg
+            .effective_assets()
+            .into_iter()
+            .map(|a| (a.chain_tag, AssetFeedState::default()))
+            .collect();
         let mut state = MakerState {
             cfg,
             client,
@@ -648,8 +725,8 @@ impl MakerDaemon {
             sponsor_submitter: Arc::new(UnavailableSponsorSubmitter),
             sponsor_ctx_provider: None,
             on_split_unpin: None,
-            feed: None,
-            feed_shift: None,
+            feeds,
+            split_assets: Arc::new(SplitAssetRegistry::new()),
             inventory: InventorySnapshot::default(),
             announcement_seq,
             cached_announcement,
@@ -1023,22 +1100,82 @@ impl MakerDaemon {
         mid_price_e8: u64,
         updated_at_utc: i64,
     ) -> Result<FeedUpdate> {
+        self.update_asset_reference_feed(ZPH_ASSET, mid_price_e8, updated_at_utc)
+    }
+
+    /// [`Self::update_reference_feed`] for one served asset (Phase 3.5b):
+    /// each asset has its own feed, jump guard and regime-shift candidate, so
+    /// a move or an outage of one asset never touches another asset's quotes.
+    pub fn update_asset_reference_feed(
+        &self,
+        asset: &str,
+        mid_price_e8: u64,
+        updated_at_utc: i64,
+    ) -> Result<FeedUpdate> {
         let mut g = self.lock_state();
-        let pending = g.feed_shift.take();
-        let step =
-            apply_reference_feed_sample(&g.cfg, g.feed, pending, mid_price_e8, updated_at_utc);
-        g.feed_shift = step.pending;
-        let (feed, update) = step.result?;
-        g.feed = Some(feed);
-        Ok(update)
+        require_served_asset(&g.cfg, asset)?;
+        let mut st = g.feeds.get(asset).copied().unwrap_or_default();
+        let step = apply_reference_feed_sample(
+            &g.cfg,
+            st.feed,
+            st.shift.take(),
+            mid_price_e8,
+            updated_at_utc,
+        );
+        st.shift = step.pending;
+        let res = step.result.map(|(feed, update)| {
+            st.feed = Some(feed);
+            update
+        });
+        g.feeds.insert(asset.to_string(), st);
+        res
+    }
+
+    /// Records the Zephyr reserve ratio (bps) the feed of `asset` reported
+    /// (`None`: the feed did not report one).
+    pub fn set_asset_reserve_ratio(
+        &self,
+        asset: &str,
+        reserve_ratio_bps: Option<u64>,
+    ) -> Result<()> {
+        let mut g = self.lock_state();
+        require_served_asset(&g.cfg, asset)?;
+        g.feeds
+            .entry(asset.to_string())
+            .or_default()
+            .reserve_ratio_bps = reserve_ratio_bps;
+        Ok(())
+    }
+
+    /// The `split address -> wire asset` registry the live wallet workers
+    /// read to pick the per-asset `Wallet2` (Phase 3.5b).
+    pub fn split_asset_registry(&self) -> Arc<SplitAssetRegistry> {
+        Arc::clone(&self.lock_state().split_assets)
+    }
+
+    /// Shares an externally created registry with the engine (the live
+    /// daemon builds its wallet workers first). Call before stepping swaps.
+    pub fn set_split_asset_registry(&self, registry: Arc<SplitAssetRegistry>) {
+        self.lock_state().split_assets = registry;
+    }
+
+    /// The assets this maker serves (`asset_chain_tag`, configured order).
+    pub fn served_assets(&self) -> Vec<String> {
+        self.lock_state()
+            .cfg
+            .effective_assets()
+            .into_iter()
+            .map(|a| a.chain_tag)
+            .collect()
     }
 
     pub fn update_inventory(&self, sol_available_lamports: u64, zph_available_atomic: u64) {
         let mut g = self.lock_state();
         g.inventory.sol_available_lamports = sol_available_lamports;
-        g.inventory.zph_available_atomic = zph_available_atomic;
+        g.inventory
+            .target_available_atomic
+            .insert(ZPH_ASSET.into(), zph_available_atomic);
         g.inventory.sol_balance_observed = true;
-        g.inventory.zph_balance_observed = true;
         let inv = g.inventory.clone();
         if g.risk.auto_paused && g.risk.live_fee_reserve_healthy(&g.cfg, &inv) {
             g.risk.clear_auto_pause();
@@ -1058,9 +1195,18 @@ impl MakerDaemon {
 
     /// Updates live unlocked ZPH balance independently (`R2-M2-P1-01`).
     pub fn update_zph_inventory(&self, zph_available_atomic: u64) {
+        self.update_target_inventory(ZPH_ASSET, zph_available_atomic);
+    }
+
+    /// Updates the live unlocked balance of one served target asset
+    /// (Phase 3.5b). Unserved assets are ignored.
+    pub fn update_target_inventory(&self, asset: &str, available_atomic: u64) {
         let mut g = self.lock_state();
-        g.inventory.zph_available_atomic = zph_available_atomic;
-        g.inventory.zph_balance_observed = true;
+        if g.cfg.serves_asset(asset) {
+            g.inventory
+                .target_available_atomic
+                .insert(asset.to_string(), available_atomic);
+        }
     }
 
     pub fn set_chain_paused(&self, paused: bool) {
@@ -1130,13 +1276,42 @@ impl MakerDaemon {
             "pending_recoveries": g.pending_recovery.len(),
             "open_swaps_reserved": inv.open_swaps,
             "sol_balance_observed": inv.sol_balance_observed,
-            "zph_balance_observed": inv.zph_balance_observed,
+            "zph_balance_observed": inv.target_available_atomic.contains_key(ZPH_ASSET),
+            "assets": Self::asset_status_locked(&g, &inv, now_utc),
             "locked_sol_zph_to_sol_lamports": inv.locked_sol_zph_to_sol_lamports.to_string(),
             "sub_60_conf_exposure_lamports": inv.sub_60_conf_exposure_lamports.to_string(),
             "fee_reserve_healthy": !inv.sol_balance_observed || g.risk.live_fee_reserve_healthy(&g.cfg, &inv),
             "announcement_seq": g.announcement_seq,
             "alerts_count": g.risk.alerts.len(),
         })
+    }
+
+    /// Per-asset operator view (Phase 3.5b): observed balance, pending
+    /// reservations, feed age, reserve ratio and quote status. No secrets.
+    fn asset_status_locked(g: &MakerState, inv: &InventorySnapshot, now_utc: i64) -> Value {
+        let mut out = serde_json::Map::new();
+        for a in g.cfg.effective_assets() {
+            let st = g.feeds.get(&a.chain_tag).copied().unwrap_or_default();
+            let quote_status = match reserve_ratio_gate(&g.cfg, &a.chain_tag, st.reserve_ratio_bps)
+            {
+                Ok(q) => q.status.to_string(),
+                Err(e) => e.to_string(),
+            };
+            out.insert(
+                a.chain_tag.clone(),
+                json!({
+                    "balance_observed": inv.target_available_atomic.contains_key(&a.chain_tag),
+                    "available_atomic": inv.target_available_atomic.get(&a.chain_tag).map(u64::to_string),
+                    "reserved_atomic": inv.target_reserved_atomic.get(&a.chain_tag).copied().unwrap_or(0).to_string(),
+                    "hot_floor_atomic": a.hot_floor_atomic.unwrap_or(0).to_string(),
+                    "feed_configured": a.reference_feed_url.is_some(),
+                    "feed_age_s": st.feed.map(|f| now_utc.saturating_sub(f.updated_at_utc)),
+                    "reserve_ratio_bps": st.reserve_ratio_bps,
+                    "quote_status": quote_status,
+                }),
+            );
+        }
+        Value::Object(out)
     }
 
     /// Computes live inventory snapshot across deduplicated active + pending swaps
@@ -1164,12 +1339,19 @@ impl MakerDaemon {
                 }
             }
         }
+        let mut target_reserved: BTreeMap<String, u64> = BTreeMap::new();
         for (id, pend) in &g.pending {
             if exclude_pending_id == Some(id.as_str()) || counted_ids.contains(id) {
                 continue;
             }
             counted_ids.insert(id.clone());
             open_swaps = open_swaps.saturating_add(1);
+            if pend.direction == SwapDirection::SolToZph {
+                let r = target_reserved
+                    .entry(pend.terms.asset_chain_tag.clone())
+                    .or_default();
+                *r = r.saturating_add(pend.target_amount);
+            }
             if pend.direction == SwapDirection::ZphToSol {
                 locked_sol = locked_sol.saturating_add(pend.payout_lamports);
                 if pend.target_min_conf < 60 {
@@ -1187,9 +1369,9 @@ impl MakerDaemon {
 
         let inv = InventorySnapshot {
             sol_available_lamports: g.inventory.sol_available_lamports,
-            zph_available_atomic: g.inventory.zph_available_atomic,
             sol_balance_observed: g.inventory.sol_balance_observed,
-            zph_balance_observed: g.inventory.zph_balance_observed,
+            target_available_atomic: g.inventory.target_available_atomic.clone(),
+            target_reserved_atomic: target_reserved,
             sub_60_conf_exposure_lamports: sub_60_exp,
             locked_sol_zph_to_sol_lamports: locked_sol,
             open_swaps,
@@ -1203,8 +1385,15 @@ impl MakerDaemon {
     /// or cached expiry approaches (`M2-P2-06`).
     pub fn handle_announcement(&self, now_utc: i64) -> Result<(Value, Vec<u8>)> {
         let mut g = self.lock_state();
+        let served: Vec<String> = g
+            .cfg
+            .effective_assets()
+            .into_iter()
+            .map(|a| a.chain_tag)
+            .collect();
         let content_sig = json!({
             "announced_endpoints": g.cfg.announced_endpoints,
+            "assets": served,
             "conf_tiers": g.cfg.conf_tiers,
             "deployer_fee_bps": g.cfg.deployer_fee_bps,
             "escrow_program_id": g.cfg.escrow_program_id,
@@ -1255,24 +1444,35 @@ impl MakerDaemon {
         Ok((body, wire))
     }
 
-    /// `GET /quote/indicative`: `SOL/ZPH` ONLY, signed integer-scaled JSON.
+    /// `GET /quote/indicative`: signed integer-scaled JSON for one served
+    /// asset (`zephyr:ZPH` when `asset` is absent). An asset this maker does
+    /// not serve is `400`; a stale feed of that asset is `503 PRICE_STALE`;
+    /// a reserve-ratio pause of that asset is `503 PAUSED` (Phase 3.5b).
     pub fn handle_indicative_quote(&self, asset: Option<&str>, now_utc: i64) -> Result<Value> {
-        if let Some(a) = asset
-            && a != "zephyr:ZPH"
-        {
-            return Err(MakerError::http(
-                HttpErrorCode::InvalidRequest,
-                "GET /quote/indicative supports SOL/ZPH (zephyr:ZPH) only",
-            ));
-        }
+        let asset = asset.unwrap_or(ZPH_ASSET);
         let g = self.lock_state();
+        require_served_asset(&g.cfg, asset)?;
         if g.risk.is_intake_paused() {
             return Err(MakerError::http(
                 HttpErrorCode::Paused,
                 "maker quotes paused",
             ));
         }
-        build_signed_indicative_quote(&g.cfg, &g.maker_sk, g.feed, now_utc)
+        let st = g.feeds.get(asset).copied().unwrap_or_default();
+        let status = reserve_ratio_gate(&g.cfg, asset, st.reserve_ratio_bps)?;
+        build_signed_indicative_quote(&g.cfg, &g.maker_sk, asset, st.feed, status, now_utc)
+    }
+
+    /// Feed and reserve-ratio status of a served asset, or the error a quote
+    /// for it must return.
+    fn asset_pricing_locked(
+        g: &MakerState,
+        asset: &str,
+    ) -> Result<(Option<ReferenceFeed>, AssetQuoteStatus)> {
+        require_served_asset(&g.cfg, asset)?;
+        let st = g.feeds.get(asset).copied().unwrap_or_default();
+        let status = reserve_ratio_gate(&g.cfg, asset, st.reserve_ratio_bps)?;
+        Ok((st.feed, status))
     }
 
     /// `GET /quote`: stateless maker-signed quote + stateless HMAC PoW challenge
@@ -1293,21 +1493,26 @@ impl MakerDaemon {
                 "maker quotes paused",
             ));
         }
-        // R2-M2-P1-01: Fail closed on SolToZph quotes until a real unlocked ZPH balance is observed!
-        if direction == SwapDirection::SolToZph && !g.inventory.zph_balance_observed {
+        let (feed, status) = Self::asset_pricing_locked(&g, asset)?;
+        // R2-M2-P1-01: Fail closed on SolToZph quotes until a real unlocked
+        // balance of THIS asset is observed (per asset since Phase 3.5b).
+        if direction == SwapDirection::SolToZph
+            && !g.inventory.target_available_atomic.contains_key(asset)
+        {
             return Err(MakerError::http(
                 HttpErrorCode::CapacityExhausted,
-                "unlocked ZPH balance not yet observed",
+                format!("unlocked {asset} balance not yet observed"),
             ));
         }
         let snapped = price_swap(
             &g.cfg,
-            g.feed,
+            feed,
             now_utc,
             asset,
             direction,
             payout_amount,
             target_amount,
+            status.extra_half_spread_bps,
         )?;
         let min_conf = g.cfg.confirmations_for(snapped.payout_amount);
         let t0_offset = match direction {
@@ -1352,6 +1557,8 @@ impl MakerDaemon {
             include_oracle_memo_default: g.cfg.include_oracle_memo,
             pow_challenge: challenge,
             signed_quote,
+            asset_status: status.status.to_string(),
+            reserve_ratio_bps: status.reserve_ratio_bps.map(|r| r.to_string()),
         })
     }
 
@@ -1416,11 +1623,9 @@ impl MakerDaemon {
         })?;
 
         let direction = SwapDirection::parse(&req.direction)?;
-        if req.asset != "zephyr:ZPH" {
-            return Err(MakerError::http(
-                HttpErrorCode::InvalidRequest,
-                "only zephyr:ZPH is supported",
-            ));
+        {
+            let g = self.lock_state();
+            require_served_asset(&g.cfg, &req.asset)?;
         }
         // M2-P2-12: strictly reject unknown opening strings!
         let parsed_opening: Option<CommonOpeningKind> = match req.opening.as_deref() {
@@ -1448,6 +1653,24 @@ impl MakerDaemon {
                 "invalid target_amount integer string",
             )
         })?;
+
+        // The taker reads the target tip itself and may be a block ahead of the
+        // maker's cached tip; a hint above the maker's tip then fails the
+        // confirm-time `check_agreed_terms` (`hint <= tip`) with an opaque
+        // `400`, which looked like a transient failure in the Gate 3 drills.
+        // A lower hint only widens the rescan, so clamp it to the maker's tip,
+        // and refuse at init a hint too old to pass the same check.
+        let hint = req
+            .zeph_height_hint
+            .map_or(target_tip, |h| h.min(target_tip));
+        if hint < target_tip.saturating_sub(SDK_HINT_MAX_AGE) {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!(
+                    "zeph_height_hint {hint} is more than {SDK_HINT_MAX_AGE} blocks below the maker's target tip {target_tip}"
+                ),
+            ));
+        }
 
         // Compute canonical request_hash over body WITHOUT `pow.solution_hex`
         let mut stripped = raw_body.clone();
@@ -1512,14 +1735,17 @@ impl MakerDaemon {
         } else {
             false
         };
+        let (feed, status) = Self::asset_pricing_locked(&g, &req.asset)?;
         let (bid_e8, ask_e8) = check_quote_tolerance(
             &g.cfg,
-            g.feed,
+            feed,
             now_utc,
+            &req.asset,
             direction,
             payout_amount,
             target_amount,
             signed_quote_verified,
+            status.extra_half_spread_bps,
         )?;
 
         // 4. Refresh live inventory across pending + active + recent sub-60-conf claims
@@ -1531,6 +1757,7 @@ impl MakerDaemon {
         state.risk.check_new_swap(
             &state.cfg,
             &inv,
+            &req.asset,
             direction,
             payout_amount,
             target_amount,
@@ -1592,7 +1819,6 @@ impl MakerDaemon {
         };
         let maker_auth = g.client.wallet_swap_auth_address(maker_role, key_index);
 
-        let hint = req.zeph_height_hint.unwrap_or(target_tip);
         let (alice_auth, bob_auth, s_a, s_b, u_a, u_b, a_salt, b_salt) = match maker_role {
             CommonRole::Alice => (
                 maker_auth,
@@ -1655,7 +1881,8 @@ impl MakerDaemon {
         // 7. Bilateral ADR-005 memo negotiation (ONLY when BOTH opt in)
         let both_opt_in = g.cfg.include_oracle_memo && req.include_oracle_memo;
         let memo_candidate = if both_opt_in {
-            let m = OracleMemo::new("ZPH", addrs.state, bid_e8, ask_e8)?;
+            let (memo_asset, _) = asset_memo_info(&req.asset)?;
+            let m = OracleMemo::new(memo_asset, addrs.state, bid_e8, ask_e8)?;
             Some(m.encode())
         } else {
             None
@@ -1762,23 +1989,28 @@ impl MakerDaemon {
         let inv = Self::compute_live_inventory_locked(&mut g, now_utc, Some(&pending.swap_id_hex));
         let recheck_res = (|| -> Result<()> {
             let state = &mut *g;
+            let asset = pending.terms.asset_chain_tag.clone();
             state.risk.check_new_swap(
                 &state.cfg,
                 &inv,
+                &asset,
                 pending.direction,
                 pending.payout_lamports,
                 pending.target_amount,
                 &pending.identity,
                 now_utc,
             )?;
+            let (feed, status) = Self::asset_pricing_locked(state, &asset)?;
             let _ = check_quote_tolerance(
                 &state.cfg,
-                state.feed,
+                feed,
                 now_utc,
+                &asset,
                 pending.direction,
                 pending.payout_lamports,
                 pending.target_amount,
                 pending.signed_quote_verified,
+                status.extra_half_spread_bps,
             )?;
             Ok(())
         })();
@@ -2038,6 +2270,8 @@ impl MakerDaemon {
         // 2. Run blocking RPC + wallet step strictly under the PER-SWAP mutex!
         let step_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let step_started = std::time::Instant::now();
+        let registry = self.split_asset_registry();
+        let wire_asset = swap_wire_asset(&entry.sidecar.terms_hex);
         let step_res = {
             let has_tp = two_phase.is_some();
             let wrapped = Arc::new(SplitCaptureWallet {
@@ -2045,6 +2279,8 @@ impl MakerDaemon {
                 two_phase,
                 captured: Arc::clone(&entry.split_address),
                 errors: Arc::clone(&step_errors),
+                wire_asset,
+                registry,
             });
             let tp_arg: Option<Arc<dyn HostWalletTwoPhaseCallback>> =
                 if has_tp { Some(wrapped.clone()) } else { None };
@@ -2146,11 +2382,13 @@ impl MakerDaemon {
             };
             g.active.remove(swap_id_hex);
             g.pow_gate.unpin_session_token(&entry.sidecar.session_token);
-            if let Some(ref unpin) = g.on_split_unpin
-                && let Ok(mut sa) = entry.split_address.lock()
+            if let Ok(mut sa) = entry.split_address.lock()
                 && let Some(addr) = sa.take()
             {
-                unpin(&addr);
+                g.split_assets.unbind(&addr);
+                if let Some(ref unpin) = g.on_split_unpin {
+                    unpin(&addr);
+                }
             }
             if g.completed_tombstones.len() >= MAX_COMPLETED_TOMBSTONES
                 && let Some(first) = g.completed_tombstones.keys().next().cloned()
@@ -2683,5 +2921,161 @@ impl MakerDaemon {
         let entry = self.lock_state().active.get(swap_id_hex).cloned()?;
         let sess = entry.session.lock().unwrap_or_else(|p| p.into_inner());
         Some((sess.include_oracle_memo(), sess.oracle_memo()))
+    }
+}
+
+#[cfg(test)]
+mod split_capture_tests {
+    use parnote_ffi_common::{
+        error::CommonResult,
+        types::{
+            CommonLockCheckRequest, CommonLockReceipt, CommonLockVerdict, CommonSplitAddress,
+            CommonSweepReceipt, CommonSweepRequest,
+        },
+    };
+
+    use super::*;
+
+    /// Inner wallet that records which calls reached it.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl HostWalletCallback for Recorder {
+        fn get_chain_tip(&self) -> CommonResult<u64> {
+            Ok(1)
+        }
+        fn is_chain_paused(&self) -> CommonResult<bool> {
+            Ok(false)
+        }
+        fn get_receive_address(&self) -> CommonResult<String> {
+            Ok("Z".into())
+        }
+        fn estimate_fee(&self, _: u64) -> CommonResult<u64> {
+            Ok(1)
+        }
+        fn send_to_split_address(
+            &self,
+            _: CommonSplitAddress,
+            _: u64,
+        ) -> CommonResult<CommonLockReceipt> {
+            self.0.lock().unwrap().push("send".into());
+            Ok(CommonLockReceipt {
+                tx_hash: "h".into(),
+                fee: 1,
+            })
+        }
+        fn check_lock_output(
+            &self,
+            req: CommonLockCheckRequest,
+        ) -> CommonResult<CommonLockVerdict> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("check:{}", req.asset_type));
+            Ok(CommonLockVerdict::NotFound)
+        }
+        fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("sweep:{}", req.asset_type));
+            Ok(CommonSweepReceipt {
+                tx_hashes: vec![],
+                amount: 0,
+                fee: 0,
+                remaining_balance: Some(0),
+            })
+        }
+    }
+
+    fn split(addr: &str) -> CommonSplitAddress {
+        CommonSplitAddress {
+            prefix: 1,
+            spend_hex: "00".repeat(32),
+            view_hex: "00".repeat(32),
+            address: addr.into(),
+        }
+    }
+
+    fn lock_req(addr: &str, asset: &str) -> CommonLockCheckRequest {
+        CommonLockCheckRequest {
+            split: split(addr),
+            view_key_hex: "00".repeat(32),
+            asset_type: asset.into(),
+            target_amount: 1,
+            target_min_conf: 1,
+            zeph_height_hint: 1,
+            bound_tx_hash: None,
+            bound_output_key: None,
+        }
+    }
+
+    fn wrapper(
+        inner: Arc<Recorder>,
+        wire: Option<&str>,
+        reg: Arc<SplitAssetRegistry>,
+    ) -> SplitCaptureWallet {
+        SplitCaptureWallet {
+            inner,
+            two_phase: None,
+            captured: Arc::new(Mutex::new(None)),
+            errors: Arc::new(Mutex::new(Vec::new())),
+            wire_asset: wire.map(String::from),
+            registry: reg,
+        }
+    }
+
+    /// Phase 3.5b `Neg-2` at the maker boundary: for each of the 4 swap assets,
+    /// a lock check or sweep naming any of the 3 other assets never reaches
+    /// the wallet, and the split is bound to the swap's own asset.
+    #[test]
+    fn neg2_split_capture_refuses_foreign_asset_and_binds_split() {
+        let assets = ["ZPH", "ZSD", "ZRS", "ZYS"];
+        let mut refused = 0;
+        for swap in assets {
+            let inner = Arc::new(Recorder::default());
+            let reg = Arc::new(SplitAssetRegistry::new());
+            let w = wrapper(Arc::clone(&inner), Some(swap), Arc::clone(&reg));
+            for asked in assets {
+                let r = w.check_lock_output(lock_req("ZEPHYRsplit", asked));
+                let s = w.sweep_split_output(CommonSweepRequest {
+                    split: split("ZEPHYRsplit"),
+                    spend_key_hex: "00".repeat(32),
+                    view_key_hex: "00".repeat(32),
+                    asset_type: asked.into(),
+                    restore_height: 1,
+                    destination: "d".into(),
+                });
+                if asked == swap {
+                    assert!(r.is_ok() && s.is_ok(), "{swap}");
+                } else {
+                    assert!(r.is_err() && s.is_err(), "{swap} <- {asked}");
+                    refused += 1;
+                }
+            }
+            assert_eq!(
+                *inner.0.lock().unwrap(),
+                vec![format!("check:{swap}"), format!("sweep:{swap}")]
+            );
+            assert_eq!(reg.get("ZEPHYRsplit").as_deref(), Some(swap));
+            w.send_to_split_address(split("ZEPHYRsplit"), 5).unwrap();
+            assert_eq!(reg.get("ZEPHYRsplit").as_deref(), Some(swap));
+        }
+        assert_eq!(refused, 12);
+    }
+
+    /// Terms that do not decode leave no binding (so the live worker refuses
+    /// to send) and fail every lock check closed.
+    #[test]
+    fn undecodable_terms_never_bind_or_check() {
+        assert_eq!(swap_wire_asset(""), None);
+        assert_eq!(swap_wire_asset("zz"), None);
+        let inner = Arc::new(Recorder::default());
+        let reg = Arc::new(SplitAssetRegistry::new());
+        let w = wrapper(Arc::clone(&inner), None, Arc::clone(&reg));
+        assert!(w.check_lock_output(lock_req("ZEPHYRx", "ZPH")).is_err());
+        w.send_to_split_address(split("ZEPHYRx"), 5).unwrap();
+        assert!(reg.is_empty());
+        assert_eq!(*inner.0.lock().unwrap(), vec!["send".to_string()]);
     }
 }

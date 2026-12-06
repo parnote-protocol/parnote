@@ -13,6 +13,9 @@ pub enum HttpErrorCode {
     PriceStale,
     SponsorUnavailable,
     Paused,
+    /// One asset paused by the reserve-ratio policy (Phase 3.5b): wire code
+    /// `PAUSED` (`503`), with its own public message.
+    AssetPaused,
     CapacityExhausted,
     Internal,
 }
@@ -28,6 +31,7 @@ impl HttpErrorCode {
             HttpErrorCode::PriceStale
             | HttpErrorCode::SponsorUnavailable
             | HttpErrorCode::Paused
+            | HttpErrorCode::AssetPaused
             | HttpErrorCode::CapacityExhausted => 503,
             HttpErrorCode::Internal => 500,
         }
@@ -42,7 +46,7 @@ impl HttpErrorCode {
             HttpErrorCode::RateLimited => "RATE_LIMITED",
             HttpErrorCode::PriceStale => "PRICE_STALE",
             HttpErrorCode::SponsorUnavailable => "SPONSOR_UNAVAILABLE",
-            HttpErrorCode::Paused => "PAUSED",
+            HttpErrorCode::Paused | HttpErrorCode::AssetPaused => "PAUSED",
             HttpErrorCode::CapacityExhausted => "CAPACITY_EXHAUSTED",
             HttpErrorCode::Internal => "INTERNAL",
         }
@@ -117,6 +121,9 @@ impl MakerError {
                 HttpErrorCode::PriceStale => "price quote stale or unavailable",
                 HttpErrorCode::SponsorUnavailable => "atomic sponsorship unavailable",
                 HttpErrorCode::Paused => "maker temporarily paused for new swaps",
+                HttpErrorCode::AssetPaused => {
+                    "asset paused: Zephyr reserve ratio below the maker threshold or unavailable"
+                }
                 HttpErrorCode::CapacityExhausted => "maker capacity temporarily exhausted",
                 HttpErrorCode::Internal => "internal server error",
             },

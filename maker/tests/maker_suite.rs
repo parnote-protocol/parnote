@@ -39,8 +39,9 @@ use parnote_ffi_common::{
     },
 };
 use parnote_maker::{
+    assets::SplitAssetRegistry,
     background::{feed_refresh_interval, spawn_periodic},
-    config::{DEFAULT_MAKER_BOB_LOCK_MARGIN_S, MakerConfig},
+    config::{AssetConfig, DEFAULT_MAKER_BOB_LOCK_MARGIN_S, MakerConfig, ReserveRatioPolicy},
     engine::{MakerDaemon, SwapConfirmRequest, SwapPoksWire, cosign_auth_preimage},
     error::{MakerError, OperatorAlert},
     http_api::{ApiClockAndTip, MakerAdminServer, MakerHttpServer},
@@ -1227,7 +1228,10 @@ fn mk_05_and_mk_06_fee_escalation_reserve_invariant_and_secret_budget_bypass() {
     let mut risk = RiskController::new(Arc::new(AtomicBool::new(false)));
     let low_inv = InventorySnapshot {
         sol_available_lamports: 400_000_000, // below hot floor + reserve
-        zph_available_atomic: 100_000_000_000_000,
+        target_available_atomic: std::collections::BTreeMap::from([(
+            "zephyr:ZPH".to_string(),
+            100_000_000_000_000u64,
+        )]),
         open_swaps: 4,
         ..Default::default()
     };
@@ -1235,6 +1239,7 @@ fn mk_05_and_mk_06_fee_escalation_reserve_invariant_and_secret_budget_bypass() {
         risk.check_new_swap(
             &cfg,
             &low_inv,
+            "zephyr:ZPH",
             SwapDirection::SolToZph,
             LAMPORTS_PER_SOL,
             50_000_000_000_000,
@@ -5332,4 +5337,1146 @@ fn w20_sustained_regime_shift_confirms_after_three_samples() {
         assert_eq!(code, 200, "probe {i}: {v}");
     }
     server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3.5b: multi-asset Zephyr swaps (ZPH, ZSD, ZRS, ZYS)
+// ---------------------------------------------------------------------------
+
+const P35B_ASSETS: [(&str, &str, u64); 4] = [
+    // (asset_chain_tag, wire asset, mid_price_e8 = atomic units per SOL x 1e8)
+    ("zephyr:ZPH", "ZPH", 5_000_000_000),
+    ("zephyr:ZSD", "ZSD", 13_000_000_000),
+    ("zephyr:ZRS", "ZRS", 200_000_000_000),
+    ("zephyr:ZYS", "ZYS", 6_000_000_000),
+];
+
+fn p35b_assets_cfg(tags: &[&str]) -> Vec<AssetConfig> {
+    tags.iter()
+        .map(|t| AssetConfig {
+            chain_tag: (*t).into(),
+            reference_feed_url: None,
+            hot_floor_atomic: Some(1_000_000_000_000),
+        })
+        .collect()
+}
+
+/// A maker serving all four Zephyr assets, each with its own fresh feed and
+/// a large observed unlocked balance.
+fn p35b_env(tweak: impl FnOnce(&mut MakerConfig)) -> TestEnv {
+    let env = setup_env_with(50, true, |c| {
+        c.assets = p35b_assets_cfg(&["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]);
+        tweak(c);
+    });
+    let now = env.clock.now_utc();
+    for (tag, _, mid) in P35B_ASSETS {
+        if env.daemon.served_assets().iter().any(|a| a == tag) {
+            env.daemon
+                .update_asset_reference_feed(tag, mid, now)
+                .unwrap();
+            env.daemon
+                .update_target_inventory(tag, 10_000_000_000_000_000);
+        }
+    }
+    env
+}
+
+fn p35b_init_body(
+    env: &TestEnv,
+    asset: &str,
+    direction: &str,
+    payout: u64,
+    taker_key_index: u32,
+) -> (Value, parnote_maker::engine::QuoteResponse) {
+    p35b_init_body_hint(
+        env,
+        asset,
+        direction,
+        payout,
+        taker_key_index,
+        env.clock.target_tip(),
+    )
+}
+
+fn p35b_init_body_hint(
+    env: &TestEnv,
+    asset: &str,
+    direction: &str,
+    payout: u64,
+    taker_key_index: u32,
+    hint: u64,
+) -> (Value, parnote_maker::engine::QuoteResponse) {
+    let now = env.clock.now_utc();
+    let q = env
+        .daemon
+        .handle_quote(direction, asset, Some(payout), None, now)
+        .unwrap();
+    let taker_role = if direction == "sol_to_zph" {
+        CommonRole::Alice
+    } else {
+        CommonRole::Bob
+    };
+    let offer = env.taker_client.new_swap_offer(taker_role).unwrap();
+    let taker_auth = env
+        .taker_client
+        .wallet_swap_auth_address(taker_role, taker_key_index);
+    let mut body = json!({
+        "quote_id": q.quote_id,
+        "signed_quote": q.signed_quote,
+        "direction": direction,
+        "asset": asset,
+        "payout_amount": q.payout_amount,
+        "target_amount": q.target_amount,
+        "opening": "open_swap_public",
+        "taker_auth_pubkey": taker_auth,
+        "taker_offer": {
+            "spend_pub_hex": offer.spend_pub_hex,
+            "view_pub_hex": offer.view_pub_hex,
+            "salt_hex": offer.salt_hex,
+        },
+        "zeph_height_hint": hint,
+        "include_oracle_memo": true,
+        "pow": { "nonce_hex": q.pow_challenge.nonce_hex },
+    });
+    let jcs = to_jcs_string(&body).unwrap();
+    let req_hash: [u8; 32] = Sha256::digest(jcs.as_bytes()).into();
+    let maker_key = env.maker_root.maker_key().verifying_key().to_bytes();
+    let nonce: [u8; 16] = hex::decode(&q.pow_challenge.nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sol = solve_pow(&maker_key, &nonce, &req_hash, q.pow_challenge.pow_bits);
+    body["pow"]["solution_hex"] = json!(hex::encode(sol));
+    (body, q)
+}
+
+/// One simulated Zephyr chain whose outputs carry an asset type.
+#[derive(Default)]
+struct AssetChain {
+    /// split address -> (tx_hash, amount, confirmations, wire asset)
+    locked: Mutex<BTreeMap<String, (String, u64, u64, String)>>,
+    lock_calls: AtomicUsize,
+}
+
+enum AssetMode {
+    /// A user wallet for one asset (the taker).
+    Fixed(String),
+    /// The maker's routing: the asset the engine bound to the split.
+    Registry(Arc<SplitAssetRegistry>),
+}
+
+/// Asset-aware simulated wallet: locks record their asset, and a lock check
+/// confirms only an output whose asset equals the request's `asset_type`.
+struct AssetSimWallet {
+    clock: Arc<SimClock>,
+    chain: Arc<AssetChain>,
+    mode: AssetMode,
+    /// `(method, asset)` of every call that names an asset.
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+impl AssetSimWallet {
+    fn send_asset(&self, split: &str) -> CommonResult<String> {
+        match &self.mode {
+            AssetMode::Fixed(a) => Ok(a.clone()),
+            AssetMode::Registry(r) => r.get(split).ok_or_else(|| CommonError::Wallet {
+                message: "no asset bound to split".into(),
+            }),
+        }
+    }
+    fn assets_seen(&self, method: &str) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+}
+
+impl HostWalletCallback for AssetSimWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        Ok(self.clock.target_tip())
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        Ok(false)
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        Ok("ZEPHYR_DEST".into())
+    }
+    fn estimate_fee(&self, _: u64) -> CommonResult<u64> {
+        Ok(500_000_000)
+    }
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        let asset = self.send_asset(&split.address)?;
+        self.seen
+            .lock()
+            .unwrap()
+            .push(("send".into(), asset.clone()));
+        let n = self.chain.lock_calls.fetch_add(1, Ordering::SeqCst);
+        let h = format!("{:064x}", 0x3000 + n);
+        self.chain
+            .locked
+            .lock()
+            .unwrap()
+            .insert(split.address, (h.clone(), amount, 0, asset));
+        Ok(CommonLockReceipt {
+            tx_hash: h,
+            fee: 500_000_000,
+        })
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(("check".into(), req.asset_type.clone()));
+        match self
+            .chain
+            .locked
+            .lock()
+            .unwrap()
+            .get(&req.split.address)
+            .cloned()
+        {
+            Some((_, _, _, asset)) if asset != req.asset_type => Ok(CommonLockVerdict::Rejected {
+                reasons: vec![format!(
+                    "wire asset_type is not exactly {:?}",
+                    req.asset_type
+                )],
+            }),
+            Some((h, amt, confs, _)) if confs >= req.target_min_conf as u64 => {
+                Ok(CommonLockVerdict::Confirmed {
+                    tx_hash: h,
+                    output_key: "cc".repeat(32),
+                    amount: amt,
+                })
+            }
+            Some((h, _, confs, _)) => Ok(CommonLockVerdict::Pending {
+                tx_hash: h,
+                confirmations: confs,
+            }),
+            None => Ok(CommonLockVerdict::NotFound),
+        }
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(("sweep".into(), req.asset_type.clone()));
+        Ok(CommonSweepReceipt {
+            tx_hashes: vec!["ee".repeat(32)],
+            amount: 1_000_000_000_000,
+            fee: 500_000_000,
+            remaining_balance: Some(0),
+        })
+    }
+}
+
+impl HostWalletTwoPhaseCallback for AssetSimWallet {
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        let asset = self.send_asset(&split.address)?;
+        self.seen
+            .lock()
+            .unwrap()
+            .push(("build".into(), asset.clone()));
+        let n = self.chain.lock_calls.fetch_add(1, Ordering::SeqCst);
+        let h = format!("{:064x}", 0x4000 + n);
+        let meta = format!("meta:{}:{amount}:{asset}", split.address).into_bytes();
+        Ok(Some(CommonBuiltLock {
+            tx_hash: h,
+            tx_metadata: meta,
+            fee: 500_000_000,
+        }))
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        let s = String::from_utf8(built.tx_metadata.clone()).unwrap();
+        let parts: Vec<&str> = s.split(':').collect();
+        let (addr, amt, asset) = (parts[1].to_string(), parts[2].parse().unwrap(), parts[3]);
+        self.chain.locked.lock().unwrap().entry(addr).or_insert((
+            built.tx_hash.clone(),
+            amt,
+            0,
+            asset.to_string(),
+        ));
+        Ok(CommonLockReceipt {
+            tx_hash: built.tx_hash.clone(),
+            fee: built.fee,
+        })
+    }
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        match self.chain.locked.lock().unwrap().get(&split.address) {
+            Some((h, _, _, _)) => Ok(CommonOwnOutgoing::Found { tx_hash: h.clone() }),
+            None => Ok(CommonOwnOutgoing::NotFound),
+        }
+    }
+    fn sweep_confirmed(&self, tx_hashes: Vec<String>, _: u32) -> CommonResult<Option<String>> {
+        Ok(tx_hashes.first().cloned())
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        _: CommonSplitAddress,
+        _: String,
+        _: u64,
+    ) -> CommonResult<Vec<u64>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Full lifecycle of one swap per asset and direction against a maker that
+/// serves all four assets: the terms carry the asset, the memo carries its
+/// token, the maker's lock is built in exactly that asset (the split binding
+/// routes it), and every lock check by both parties names that asset.
+#[test]
+fn p35b_e2e_each_zephyr_asset_both_directions() {
+    let _serial = serial_test();
+    for (tag, wire, _) in P35B_ASSETS {
+        for dir in ["sol_to_zph", "zph_to_sol"] {
+            let env = p35b_env(|_| {});
+            let (body, q) = p35b_init_body(&env, tag, dir, LAMPORTS_PER_SOL, 0);
+            assert_eq!(q.asset, tag);
+            assert_eq!(q.signed_quote.asset, tag);
+            assert_eq!(q.asset_status, "OK");
+            let init = env
+                .daemon
+                .handle_swap_init(&body, env.clock.now_utc(), env.clock.target_tip(), None)
+                .unwrap();
+            let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+            assert_eq!(terms.asset_chain_tag.as_str(), tag, "{tag} {dir}");
+            let memo = init.oracle_memo.clone().expect("both sides opt in");
+            assert!(memo.starts_with(&format!("PNQ1:{wire}:")), "{memo}");
+
+            let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+            let taker_role = if dir == "sol_to_zph" {
+                CommonRole::Alice
+            } else {
+                CommonRole::Bob
+            };
+            let maker_poks = parnote_ffi_common::types::CommonPartyPoks {
+                spend_pok_hex: init.maker_poks.spend_pok_hex.clone(),
+                view_pok_hex: init.maker_poks.view_pok_hex.clone(),
+            };
+            let tok = env
+                .taker_client
+                .check_agreed_terms(
+                    taker_role,
+                    ffi_terms.clone(),
+                    maker_poks,
+                    CommonT0Profile::Standard,
+                    env.clock.target_tip(),
+                )
+                .unwrap();
+            let taker_poks = env
+                .taker_client
+                .prove_swap_keys(taker_role, ffi_terms.clone())
+                .unwrap();
+            let taker_sess = env
+                .taker_client
+                .open_swap_session(
+                    CommonCreateSwapParams {
+                        role: taker_role,
+                        terms: ffi_terms,
+                        key_index: 0,
+                        opening: (taker_role == CommonRole::Alice)
+                            .then_some(CommonOpeningKind::OpenSwapPublic),
+                        t0_profile: CommonT0Profile::Standard,
+                        target_destination: "TAKER_ZEPHYR".into(),
+                        settle_destination: env.taker_client.wallet_public_solana_address(),
+                        wal_path: None,
+                        head_path: None,
+                        settle_shielded: false,
+                        forbid_main_account_linkage: Some(false),
+                        checked_terms_token: tok,
+                        include_oracle_memo: init.include_oracle_memo,
+                        oracle_memo: init.oracle_memo.clone(),
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            env.daemon
+                .handle_swap_confirm(
+                    SwapConfirmRequest {
+                        swap_id_hex: init.swap_id_hex.clone(),
+                        session_token: init.session_token,
+                        taker_poks: SwapPoksWire {
+                            spend_pok_hex: taker_poks.spend_pok_hex,
+                            view_pok_hex: taker_poks.view_pok_hex,
+                        },
+                    },
+                    env.clock.now_utc(),
+                )
+                .unwrap();
+
+            let chain = Arc::new(AssetChain::default());
+            let taker_wallet = Arc::new(AssetSimWallet {
+                clock: Arc::clone(&env.clock),
+                chain: Arc::clone(&chain),
+                mode: AssetMode::Fixed(wire.into()),
+                seen: Mutex::new(Vec::new()),
+            });
+            let maker_wallet = Arc::new(AssetSimWallet {
+                clock: Arc::clone(&env.clock),
+                chain: Arc::clone(&chain),
+                mode: AssetMode::Registry(env.daemon.split_asset_registry()),
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut done = false;
+            // 48 rounds of 60 s cover the 5..30 min random sweep jitter.
+            for round in 0..48 {
+                let s_taker = taker_sess
+                    .step(taker_wallet.clone(), Some(taker_wallet.clone()))
+                    .unwrap();
+                let s_maker = env
+                    .daemon
+                    .step_active_swap(
+                        &init.swap_id_hex,
+                        maker_wallet.clone(),
+                        Some(maker_wallet.clone()),
+                        env.clock.now_utc(),
+                    )
+                    .unwrap();
+                let keys: Vec<String> = chain.locked.lock().unwrap().keys().cloned().collect();
+                for k in keys {
+                    if let Some(e) = chain.locked.lock().unwrap().get_mut(&k) {
+                        e.2 = 30;
+                    }
+                }
+                if std::env::var("P35B_DEBUG").is_ok() {
+                    eprintln!(
+                        "{tag} {dir} round {round}: taker {:?} maker {:?}",
+                        s_taker.action, s_maker.action
+                    );
+                    for l in env.daemon.drain_step_log() {
+                        eprintln!("  {l}");
+                    }
+                }
+                env.clock.set_tip(1_000 + (round + 1) * 5);
+                env.clock.advance(60);
+                if matches!(s_taker.action, CommonSwapAction::Done { .. })
+                    && matches!(s_maker.action, CommonSwapAction::Done { .. })
+                {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done, "{tag} {dir} must complete");
+            let locks: Vec<String> = chain
+                .locked
+                .lock()
+                .unwrap()
+                .values()
+                .map(|v| v.3.clone())
+                .collect();
+            assert_eq!(
+                locks,
+                vec![wire.to_string()],
+                "{tag} {dir}: exactly one lock, in {wire}"
+            );
+            let (locker, watcher) = if dir == "sol_to_zph" {
+                (&maker_wallet, &taker_wallet)
+            } else {
+                (&taker_wallet, &maker_wallet)
+            };
+            let sends: Vec<String> =
+                [locker.assets_seen("build"), locker.assets_seen("send")].concat();
+            assert!(
+                !sends.is_empty() && sends.iter().all(|a| a == wire),
+                "{tag} {dir}: {sends:?}"
+            );
+            for w in [&maker_wallet, &taker_wallet] {
+                let checks = w.assets_seen("check");
+                assert!(checks.iter().all(|a| a == wire), "{tag} {dir}: {checks:?}");
+            }
+            assert!(
+                !watcher.assets_seen("check").is_empty(),
+                "{tag} {dir}: the receiver checked the lock"
+            );
+            // The binding is dropped once the swap leaves `active`.
+            assert!(env.daemon.split_asset_registry().is_empty(), "{tag} {dir}");
+        }
+    }
+}
+
+/// A lock in another asset at the swap's split address is never accepted by
+/// the receiving maker: the swap does not reach `set_ready` (`Neg-2`, all 12
+/// cross-asset pairs, maker as SOL-side Alice).
+#[test]
+fn p35b_neg2_maker_never_accepts_cross_asset_lock() {
+    let _serial = serial_test();
+    let mut pairs = 0;
+    for (tag, wire, _) in P35B_ASSETS {
+        for (_, other, _) in P35B_ASSETS.iter().filter(|(_, w, _)| *w != wire) {
+            let env = p35b_env(|_| {});
+            let (body, _) = p35b_init_body(&env, tag, "zph_to_sol", LAMPORTS_PER_SOL, 0);
+            let init = env
+                .daemon
+                .handle_swap_init(&body, env.clock.now_utc(), env.clock.target_tip(), None)
+                .unwrap();
+            let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+            let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+            let maker_poks = parnote_ffi_common::types::CommonPartyPoks {
+                spend_pok_hex: init.maker_poks.spend_pok_hex.clone(),
+                view_pok_hex: init.maker_poks.view_pok_hex.clone(),
+            };
+            let tok = env
+                .taker_client
+                .check_agreed_terms(
+                    CommonRole::Bob,
+                    ffi_terms.clone(),
+                    maker_poks,
+                    CommonT0Profile::Standard,
+                    env.clock.target_tip(),
+                )
+                .unwrap();
+            let taker_poks = env
+                .taker_client
+                .prove_swap_keys(CommonRole::Bob, ffi_terms.clone())
+                .unwrap();
+            let taker_sess = env
+                .taker_client
+                .open_swap_session(
+                    CommonCreateSwapParams {
+                        role: CommonRole::Bob,
+                        terms: ffi_terms,
+                        key_index: 0,
+                        opening: None,
+                        t0_profile: CommonT0Profile::Standard,
+                        target_destination: "TAKER_ZEPHYR".into(),
+                        settle_destination: env.taker_client.wallet_public_solana_address(),
+                        wal_path: None,
+                        head_path: None,
+                        settle_shielded: false,
+                        forbid_main_account_linkage: Some(false),
+                        checked_terms_token: tok,
+                        include_oracle_memo: init.include_oracle_memo,
+                        oracle_memo: init.oracle_memo.clone(),
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            env.daemon
+                .handle_swap_confirm(
+                    SwapConfirmRequest {
+                        swap_id_hex: init.swap_id_hex.clone(),
+                        session_token: init.session_token,
+                        taker_poks: SwapPoksWire {
+                            spend_pok_hex: taker_poks.spend_pok_hex,
+                            view_pok_hex: taker_poks.view_pok_hex,
+                        },
+                    },
+                    env.clock.now_utc(),
+                )
+                .unwrap();
+            let chain = Arc::new(AssetChain::default());
+            // The taker (Bob) locks in the WRONG asset at the right split address.
+            let taker_wallet = Arc::new(AssetSimWallet {
+                clock: Arc::clone(&env.clock),
+                chain: Arc::clone(&chain),
+                mode: AssetMode::Fixed((*other).into()),
+                seen: Mutex::new(Vec::new()),
+            });
+            let maker_wallet = Arc::new(AssetSimWallet {
+                clock: Arc::clone(&env.clock),
+                chain: Arc::clone(&chain),
+                mode: AssetMode::Registry(env.daemon.split_asset_registry()),
+                seen: Mutex::new(Vec::new()),
+            });
+            for round in 0..12 {
+                let _ = taker_sess.step(taker_wallet.clone(), Some(taker_wallet.clone()));
+                let _ = env.daemon.step_active_swap(
+                    &init.swap_id_hex,
+                    maker_wallet.clone(),
+                    Some(maker_wallet.clone()),
+                    env.clock.now_utc(),
+                );
+                let keys: Vec<String> = chain.locked.lock().unwrap().keys().cloned().collect();
+                for k in keys {
+                    if let Some(e) = chain.locked.lock().unwrap().get_mut(&k) {
+                        e.2 = 30;
+                    }
+                }
+                env.clock.set_tip(1_000 + (round + 1) * 5);
+                env.clock.advance(60);
+            }
+            assert!(
+                chain.locked.lock().unwrap().values().any(|v| v.3 == *other),
+                "{tag}: the {other} lock landed"
+            );
+            let checks = maker_wallet.assets_seen("check");
+            assert!(
+                !checks.is_empty() && checks.iter().all(|a| a == wire),
+                "{tag}: {checks:?}"
+            );
+            // The maker (Alice) never sent set_ready over a cross-asset lock.
+            let recorded = env.rpc.state.lock().unwrap().recorded_txs.clone();
+            for wire_tx in &recorded {
+                let dec = decode_transaction(wire_tx).unwrap();
+                for ix in &dec.instructions {
+                    if dec.static_keys[ix.program_id_index as usize] == env.esc_id
+                        && !ix.data.is_empty()
+                    {
+                        assert_ne!(
+                            EscrowIxKind::from_disc(ix.data[0]),
+                            Some(EscrowIxKind::SetReady),
+                            "{tag} <- {other}: set_ready over a cross-asset lock"
+                        );
+                    }
+                }
+            }
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, 12);
+}
+
+/// Indicative quotes per asset: each payload echoes its asset and verifies
+/// under the maker key; an unserved or malformed asset is `400`; a stale feed
+/// of one asset is `503 PRICE_STALE` for that asset only.
+#[test]
+fn p35b_indicative_quotes_per_asset_and_feed_isolation() {
+    let _serial = serial_test();
+    let env = p35b_env(|c| {
+        c.assets = p35b_assets_cfg(&["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZYS"]);
+    });
+    let now = env.clock.now_utc();
+    let vk =
+        VerifyingKey::from_bytes(&env.maker_root.maker_key().verifying_key().to_bytes()).unwrap();
+    let mut mids = Vec::new();
+    for tag in ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZYS"] {
+        let ind = env.daemon.handle_indicative_quote(Some(tag), now).unwrap();
+        assert_eq!(ind["payload"]["asset"], tag);
+        assert_eq!(ind["payload"]["asset_status"], "OK");
+        let mut pre = Vec::from(INDICATIVE_QUOTE_DOMAIN);
+        pre.extend_from_slice(to_jcs_string(&ind["payload"]).unwrap().as_bytes());
+        let sig: [u8; 64] = hex::decode(ind["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        vk.verify(&pre, &Signature::from_bytes(&sig)).unwrap();
+        mids.push(ind["payload"]["bid_e8"].as_str().unwrap().to_string());
+    }
+    mids.dedup();
+    assert_eq!(mids.len(), 3, "each asset is priced from its own feed");
+    // Absent asset = ZPH (pre-3.5b clients).
+    assert_eq!(
+        env.daemon.handle_indicative_quote(None, now).unwrap()["payload"]["asset"],
+        "zephyr:ZPH"
+    );
+    for bad in [
+        "zephyr:ZRS",
+        "monero:XMR",
+        "zephyr:zsd",
+        "ZSD",
+        "zephyr:ZEPH",
+        "",
+    ] {
+        let e = env
+            .daemon
+            .handle_indicative_quote(Some(bad), now)
+            .unwrap_err();
+        assert_eq!(e.http_status_and_code().0, 400, "{bad:?}: {e}");
+        let e = env
+            .daemon
+            .handle_quote("sol_to_zph", bad, Some(LAMPORTS_PER_SOL), None, now)
+            .unwrap_err();
+        assert_eq!(e.http_status_and_code().0, 400, "{bad:?}: {e}");
+    }
+    // Only ZPH is refreshed: after max_feed_age_s, ZSD and ZYS go stale alone.
+    env.clock.advance(31);
+    let later = env.clock.now_utc();
+    env.daemon
+        .update_asset_reference_feed("zephyr:ZPH", 5_000_000_000, later)
+        .unwrap();
+    assert!(
+        env.daemon
+            .handle_indicative_quote(Some("zephyr:ZPH"), later)
+            .is_ok()
+    );
+    for tag in ["zephyr:ZSD", "zephyr:ZYS"] {
+        let e = env
+            .daemon
+            .handle_indicative_quote(Some(tag), later)
+            .unwrap_err();
+        assert_eq!(e.http_status_and_code().0, 503, "{tag}: {e}");
+        assert!(
+            e.to_string().contains("PRICE_STALE") || e.to_string().contains("feed age"),
+            "{tag}: {e}"
+        );
+    }
+    // A feed update for an unserved asset is refused.
+    assert!(
+        env.daemon
+            .update_asset_reference_feed("zephyr:ZRS", 1, later)
+            .is_err()
+    );
+    // The announcement lists exactly the served assets.
+    let (_, wire) = env.daemon.handle_announcement(later).unwrap();
+    let ann = MakerAnnouncement::verify_with(&wire, &env.esc_id, 50, later, true).unwrap();
+    let tags: Vec<String> = ann
+        .assets
+        .iter()
+        .map(|a| {
+            parnote_sdk_core::escrow::AssetChainTag::from_bytes(*a)
+                .unwrap()
+                .as_str()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(tags, ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZYS"]);
+}
+
+/// The reserve-ratio policy widens and pauses only the covered assets, fails
+/// closed on an unknown ratio, and blocks new swaps (not quotes alone).
+#[test]
+fn p35b_reserve_ratio_policy_widen_and_pause() {
+    let _serial = serial_test();
+    let env = p35b_env(|c| {
+        c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+            widen_below_bps: 40_000,
+            extra_half_spread_bps: 100,
+            pause_below_bps: 30_000,
+            assets: vec![
+                "zephyr:ZSD".into(),
+                "zephyr:ZRS".into(),
+                "zephyr:ZYS".into(),
+            ],
+        });
+    });
+    let now = env.clock.now_utc();
+    // Unknown ratio: covered assets pause, ZPH (uncovered) quotes.
+    for tag in ["zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"] {
+        let e = env
+            .daemon
+            .handle_indicative_quote(Some(tag), now)
+            .unwrap_err();
+        assert_eq!(e.http_status_and_code().0, 503, "{tag}");
+        assert!(e.to_string().contains("reserve ratio unavailable"), "{e}");
+    }
+    assert!(
+        env.daemon
+            .handle_indicative_quote(Some("zephyr:ZPH"), now)
+            .is_ok()
+    );
+
+    let spread = |v: &Value| {
+        let b: u64 = v["payload"]["bid_e8"].as_str().unwrap().parse().unwrap();
+        let a: u64 = v["payload"]["ask_e8"].as_str().unwrap().parse().unwrap();
+        (a - b) * 10_000 / b
+    };
+    env.daemon
+        .set_asset_reserve_ratio("zephyr:ZSD", Some(54_959))
+        .unwrap();
+    let healthy = env
+        .daemon
+        .handle_indicative_quote(Some("zephyr:ZSD"), now)
+        .unwrap();
+    assert_eq!(healthy["payload"]["asset_status"], "OK");
+    assert_eq!(healthy["payload"]["reserve_ratio_bps"], "54959");
+    env.daemon
+        .set_asset_reserve_ratio("zephyr:ZSD", Some(35_000))
+        .unwrap();
+    let widened = env
+        .daemon
+        .handle_indicative_quote(Some("zephyr:ZSD"), now)
+        .unwrap();
+    assert_eq!(widened["payload"]["asset_status"], "RESERVE_RATIO_WIDENED");
+    assert!(
+        spread(&widened) >= spread(&healthy) + 150,
+        "{} vs {}",
+        spread(&widened),
+        spread(&healthy)
+    );
+    let q = env
+        .daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZSD",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            now,
+        )
+        .unwrap();
+    assert_eq!(q.asset_status, "RESERVE_RATIO_WIDENED");
+    assert_eq!(q.reserve_ratio_bps.as_deref(), Some("35000"));
+    // A widened quote still initializes (the tolerance check uses the same spread).
+    let (body, _) = p35b_init_body(&env, "zephyr:ZSD", "sol_to_zph", LAMPORTS_PER_SOL, 0);
+    env.daemon
+        .handle_swap_init(&body, now, env.clock.target_tip(), None)
+        .unwrap();
+
+    // Below the pause threshold: quotes and inits stop for ZSD only.
+    let (body, _) = p35b_init_body(&env, "zephyr:ZSD", "zph_to_sol", LAMPORTS_PER_SOL, 1);
+    env.daemon
+        .set_asset_reserve_ratio("zephyr:ZSD", Some(29_999))
+        .unwrap();
+    let e = env
+        .daemon
+        .handle_indicative_quote(Some("zephyr:ZSD"), now)
+        .unwrap_err();
+    assert_eq!(e.http_status_and_code().0, 503);
+    assert!(e.to_string().contains("below the pause threshold"), "{e}");
+    let e = env
+        .daemon
+        .handle_swap_init(&body, now, env.clock.target_tip(), None)
+        .unwrap_err();
+    assert_eq!(e.http_status_and_code().0, 503, "{e}");
+    assert!(
+        env.daemon
+            .handle_indicative_quote(Some("zephyr:ZPH"), now)
+            .is_ok()
+    );
+    let status = env.daemon.status_snapshot(now);
+    assert!(
+        status["assets"]["zephyr:ZSD"]["quote_status"]
+            .as_str()
+            .unwrap()
+            .contains("pause threshold"),
+        "{status}"
+    );
+    assert_eq!(status["assets"]["zephyr:ZPH"]["quote_status"], "OK");
+}
+
+/// Per-asset inventory: a SOL -> ZSD swap fails closed until a ZSD balance is
+/// observed (a ZPH balance does not count), respects the ZSD hot floor, and
+/// counts target amounts already promised by pending ZSD negotiations.
+#[test]
+fn p35b_per_asset_inventory_fail_closed_and_floor() {
+    let _serial = serial_test();
+    let env = setup_env_with(50, true, |c| {
+        c.assets = vec![
+            AssetConfig {
+                chain_tag: "zephyr:ZPH".into(),
+                reference_feed_url: None,
+                hot_floor_atomic: None,
+            },
+            AssetConfig {
+                chain_tag: "zephyr:ZSD".into(),
+                reference_feed_url: None,
+                hot_floor_atomic: Some(50_000_000_000_000),
+            },
+        ];
+    });
+    let now = env.clock.now_utc();
+    env.daemon
+        .update_asset_reference_feed("zephyr:ZSD", 13_000_000_000, now)
+        .unwrap();
+    // ZPH balance observed (setup), ZSD not yet.
+    let e = env
+        .daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZSD",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            now,
+        )
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("unlocked zephyr:ZSD balance not yet observed"),
+        "{e}"
+    );
+    // The other direction needs no ZSD inventory.
+    assert!(
+        env.daemon
+            .handle_quote(
+                "zph_to_sol",
+                "zephyr:ZSD",
+                Some(LAMPORTS_PER_SOL),
+                None,
+                now
+            )
+            .is_ok()
+    );
+    // 1 SOL buys about 130 ZSD (1.3e14 atomic); floor 50 ZSD.
+    env.daemon
+        .update_target_inventory("zephyr:ZSD", 200_000_000_000_000);
+    let (body, q) = p35b_init_body(&env, "zephyr:ZSD", "sol_to_zph", LAMPORTS_PER_SOL, 0);
+    let target: u64 = q.target_amount.parse().unwrap();
+    assert!(
+        target > 100_000_000_000_000 && target < 150_000_000_000_000,
+        "{target}"
+    );
+    env.daemon
+        .handle_swap_init(&body, now, env.clock.target_tip(), None)
+        .unwrap();
+    // A second pending SOL -> ZSD would breach the floor: 200 - 130 - 130 < 50.
+    let (body2, _) = p35b_init_body(&env, "zephyr:ZSD", "sol_to_zph", LAMPORTS_PER_SOL, 1);
+    let e = env
+        .daemon
+        .handle_swap_init(&body2, now, env.clock.target_tip(), None)
+        .unwrap_err();
+    assert!(e.to_string().contains("zephyr:ZSD hot-wallet floor"), "{e}");
+    // ZPH inventory is independent.
+    let (body3, _) = p35b_init_body(&env, "zephyr:ZPH", "sol_to_zph", LAMPORTS_PER_SOL, 2);
+    env.daemon
+        .handle_swap_init(&body3, now, env.clock.target_tip(), None)
+        .unwrap();
+    let status = env.daemon.status_snapshot(now);
+    assert_eq!(
+        status["assets"]["zephyr:ZSD"]["reserved_atomic"],
+        target.to_string()
+    );
+    assert_eq!(
+        status["assets"]["zephyr:ZSD"]["hot_floor_atomic"],
+        "50000000000000"
+    );
+}
+
+/// Config validation of the Phase 3.5b keys, and older config files without
+/// them still parse (ZPH only).
+#[test]
+fn p35b_config_validation() {
+    let _serial = serial_test();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = || {
+        MakerConfig::dev_default(
+            tmp.path().join("d"),
+            tmp.path().join("h"),
+            "11111111111111111111111111111112".into(),
+            10,
+        )
+    };
+    let c = base();
+    assert_eq!(
+        c.effective_assets()
+            .iter()
+            .map(|a| a.chain_tag.as_str())
+            .collect::<Vec<_>>(),
+        ["zephyr:ZPH"]
+    );
+    assert_eq!(c.hot_floor_for("zephyr:ZPH"), c.zph_hot_floor_atomic);
+    assert_eq!(c.wire_asset_for("zephyr:ZSD"), None);
+    let mut v = serde_json::to_value(base()).unwrap();
+    v.as_object_mut().unwrap().remove("assets");
+    v.as_object_mut().unwrap().remove("reserve_ratio_policy");
+    let back: MakerConfig = serde_json::from_value(v).unwrap();
+    assert!(back.assets.is_empty() && back.reserve_ratio_policy.is_none());
+
+    for bad in ["monero:XMR", "zephyr:zsd", "ZSD", "zephyr:ZEPH"] {
+        let mut c = base();
+        c.assets = p35b_assets_cfg(&[bad]);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("not an enabled Zephyr asset"),
+            "{bad}"
+        );
+    }
+    let mut c = base();
+    c.assets = p35b_assets_cfg(&["zephyr:ZSD", "zephyr:ZSD"]);
+    assert!(c.validate().unwrap_err().to_string().contains("twice"));
+    let mut c = base();
+    c.assets = p35b_assets_cfg(&["zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]);
+    c.validate().unwrap();
+    assert_eq!(c.wire_asset_for("zephyr:ZYS"), Some("ZYS"));
+    assert!(!c.serves_asset("zephyr:ZPH"), "an explicit list is exact");
+    let policy = |w, e, p| ReserveRatioPolicy {
+        widen_below_bps: w,
+        extra_half_spread_bps: e,
+        pause_below_bps: p,
+        assets: vec!["zephyr:ZSD".into()],
+    };
+    for (pol, what) in [
+        (
+            policy(30_000, 50, 40_000),
+            "pause_below_bps <= widen_below_bps",
+        ),
+        (policy(0, 0, 0), "0 < widen_below_bps"),
+        (policy(40_000, 240, 30_000), "<= 250"),
+    ] {
+        c.reserve_ratio_policy = Some(pol);
+        assert!(
+            c.validate().unwrap_err().to_string().contains(what),
+            "{what}"
+        );
+    }
+    c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+        assets: vec!["zephyr:ZPH".into()],
+        ..policy(40_000, 50, 30_000)
+    });
+    assert!(
+        c.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("does not serve")
+    );
+    c.reserve_ratio_policy = Some(policy(40_000, 50, 30_000));
+    c.validate().unwrap();
+}
+
+/// Over HTTP (the wallet's view): each served asset quotes, an unserved asset
+/// is `400 INVALID_REQUEST`, and a reserve-ratio pause is `503 PAUSED` with
+/// its own public message (no internal detail).
+#[test]
+fn p35b_http_indicative_quotes_and_asset_pause_body() {
+    let _serial = serial_test();
+    let env = p35b_env(|c| {
+        c.assets = p35b_assets_cfg(&["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]);
+        c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+            widen_below_bps: 45_000,
+            extra_half_spread_bps: 50,
+            pause_below_bps: 40_000,
+            assets: vec![
+                "zephyr:ZSD".into(),
+                "zephyr:ZRS".into(),
+                "zephyr:ZYS".into(),
+            ],
+        });
+    });
+    for t in ["zephyr:ZSD", "zephyr:ZRS"] {
+        env.daemon.set_asset_reserve_ratio(t, Some(54_959)).unwrap();
+    }
+    env.daemon
+        .set_asset_reserve_ratio("zephyr:ZYS", Some(39_000))
+        .unwrap();
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let base = server.base_url();
+    let get = |q: &str| match ureq::get(&format!("{base}/quote/indicative{q}")).call() {
+        Ok(r) => (r.status(), r.into_json::<Value>().unwrap()),
+        Err(ureq::Error::Status(c, r)) => (c, r.into_json::<Value>().unwrap()),
+        Err(e) => panic!("{e}"),
+    };
+    for (q, tag) in [
+        ("", "zephyr:ZPH"),
+        ("?asset=zephyr:ZPH", "zephyr:ZPH"),
+        ("?asset=zephyr:ZSD", "zephyr:ZSD"),
+        ("?asset=zephyr:ZRS", "zephyr:ZRS"),
+    ] {
+        let (code, v) = get(q);
+        assert_eq!(
+            (code, v["payload"]["asset"].as_str()),
+            (200, Some(tag)),
+            "{q}"
+        );
+    }
+    let (code, v) = get("?asset=zephyr:ZSD");
+    assert_eq!(
+        (code, &v["payload"]["reserve_ratio_bps"]),
+        (200, &json!("54959"))
+    );
+    let (code, v) = get("?asset=zephyr:ZYS");
+    assert_eq!(code, 503);
+    assert_eq!(v["error"]["code"], "PAUSED");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("reserve ratio"),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("39000"), "no internal detail: {v}");
+    for bad in ["?asset=monero:XMR", "?asset=zephyr:zsd", "?asset=ZSD"] {
+        let (code, v) = get(bad);
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (400, Some("INVALID_REQUEST")),
+            "{bad}"
+        );
+    }
+    server.stop();
+}
+
+/// Live finding of the Phase 3.5b smoke (the Gate 3 "transient" confirm
+/// `400`): a taker whose own tip read is a block ahead of the maker's cached
+/// tip sent `zeph_height_hint = tip + 1`, and the confirm-time
+/// `check_agreed_terms` (`hint <= tip`) refused it. The maker now clamps the
+/// hint to its tip at init (a lower hint only widens the rescan) and refuses a
+/// hint older than `SDK_HINT_MAX_AGE` blocks at init with a clear `400`.
+#[test]
+fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
+    let _serial = serial_test();
+    let env = p35b_env(|_| {});
+    let tip = env.clock.target_tip();
+    for (ahead, idx) in [(1u64, 0u32), (3, 1)] {
+        let (body, _) = p35b_init_body_hint(
+            &env,
+            "zephyr:ZSD",
+            "sol_to_zph",
+            LAMPORTS_PER_SOL,
+            idx,
+            tip + ahead,
+        );
+        let init = env
+            .daemon
+            .handle_swap_init(&body, env.clock.now_utc(), tip, None)
+            .unwrap();
+        let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+        assert_eq!(terms.zeph_height_hint, tip, "clamped to the maker's tip");
+        let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+        let maker_poks = parnote_ffi_common::types::CommonPartyPoks {
+            spend_pok_hex: init.maker_poks.spend_pok_hex.clone(),
+            view_pok_hex: init.maker_poks.view_pok_hex.clone(),
+        };
+        env.taker_client
+            .check_agreed_terms(
+                CommonRole::Alice,
+                ffi_terms.clone(),
+                maker_poks,
+                CommonT0Profile::MakerBobForSolTaker,
+                tip + ahead,
+            )
+            .unwrap();
+        let taker_poks = env
+            .taker_client
+            .prove_swap_keys(CommonRole::Alice, ffi_terms)
+            .unwrap();
+        env.daemon
+            .handle_swap_confirm(
+                SwapConfirmRequest {
+                    swap_id_hex: init.swap_id_hex.clone(),
+                    session_token: init.session_token,
+                    taker_poks: SwapPoksWire {
+                        spend_pok_hex: taker_poks.spend_pok_hex,
+                        view_pok_hex: taker_poks.view_pok_hex,
+                    },
+                },
+                env.clock.now_utc(),
+            )
+            .unwrap();
+    }
+    let (body, _) = p35b_init_body_hint(
+        &env,
+        "zephyr:ZSD",
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        2,
+        tip - 31,
+    );
+    let e = env
+        .daemon
+        .handle_swap_init(&body, env.clock.now_utc(), tip, None)
+        .unwrap_err();
+    assert_eq!(e.http_status_and_code().0, 400);
+    assert!(e.to_string().contains("zeph_height_hint"), "{e}");
+    let pending_before = env.daemon.pending_count();
+    let (body, _) = p35b_init_body_hint(
+        &env,
+        "zephyr:ZSD",
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        3,
+        tip - 30,
+    );
+    env.daemon
+        .handle_swap_init(&body, env.clock.now_utc(), tip, None)
+        .unwrap();
+    assert_eq!(
+        env.daemon.pending_count(),
+        pending_before + 1,
+        "a hint exactly 30 blocks old is accepted"
+    );
 }

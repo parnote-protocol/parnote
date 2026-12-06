@@ -6,6 +6,7 @@
 //! `parnote-ffi-common` runtime without duplicating protocol or swap-engine
 //! logic.
 
+pub mod assets;
 pub mod background;
 pub mod config;
 pub mod engine;

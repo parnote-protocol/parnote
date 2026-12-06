@@ -7,9 +7,9 @@
 //!   for clean shutdown.
 //! - Loads wallet secret strictly via `--secret-file` (`0600` + `O_NOFOLLOW`),
 //!   `--secret-fd`, or `--secret-stdin` (never via CLI argument or env var).
-//! - Wires strictly disjoint `(wallet_rpc_url, ephemeral_wallet_rpc_url)` pairs with a
-//!   persistent `Wallet2` client inside each `LiveWallet2Worker` and real unlocked ZPH
-//!   balance queries (`R2-M2-P1-01`).
+//! - Wires strictly disjoint `(wallet_rpc_url, ephemeral_wallet_rpc_url)` pairs with one
+//!   persistent `Wallet2` client per served Zephyr asset inside each `LiveWallet2Worker`
+//!   and real unlocked per-asset balance queries (`R2-M2-P1-01`, Phase 3.5b).
 //! - Wires `ArkGroth16Verifier`, live `RootHistory`/nullifier/rent `sponsor_ctx_provider`,
 //!   and `HttpJitoBundleSubmitter` when `jito_bundle_url` + `sponsor_vk_path` are configured (`R2-M2-P1-02`).
 //! - Serves HTTP handlers from a lock-free `CachedApiClockTip` updated strictly by the
@@ -18,6 +18,7 @@
 //!   restarts the daemon cleanly (`R2-M2-P2-02`).
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::Read,
     os::{
@@ -47,11 +48,12 @@ use parnote_ffi_common::{
     },
 };
 use parnote_maker::{
+    assets::SplitAssetRegistry,
     config::MakerConfig,
     engine::MakerDaemon,
     error::{HttpErrorCode, MakerError},
     http_api::{ApiClockAndTip, CachedApiClockTip, MakerAdminServer, MakerHttpServer},
-    pricing::FeedUpdate,
+    pricing::{FeedUpdate, parse_reference_doc},
     risk::GLOBAL_SIGUSR1_KILL_SWITCH,
     sponsor::{ArkGroth16Verifier, HttpJitoBundleSubmitter, SponsorChainContext},
     wallet_pool::{WalletRpcPool, WalletWorker},
@@ -194,19 +196,25 @@ fn parse_wallet_root(raw: &Zeroizing<Vec<u8>>) -> Result<ParsedWalletSecret, Str
     }
 }
 
-/// Parses unlocked ZPH balance from `zephyr-wallet-rpc` `get_balance` JSON (`R2-M2-P1-01`).
-fn parse_unlocked_zph_balance(result: &Value) -> Option<u64> {
+/// Parses the unlocked balance of one wire asset (`ZPH`, `ZSD`, `ZRS`, `ZYS`)
+/// from `zephyr-wallet-rpc` `get_balance({"all_assets": true})` JSON
+/// (`R2-M2-P1-01`, per asset since Phase 3.5b). The top-level
+/// `unlocked_balance` fallback is the wallet's default asset and is trusted
+/// for `ZPH` only.
+fn parse_unlocked_balance(result: &Value, wire_asset: &str) -> Option<u64> {
     if let Some(balances) = result.get("balances").and_then(Value::as_array) {
         let mut total = 0u64;
         for entry in balances {
-            if entry.get("asset_type").and_then(Value::as_str) == Some("ZPH") {
+            if entry.get("asset_type").and_then(Value::as_str) == Some(wire_asset) {
                 let unlocked = entry.get("unlocked_balance").and_then(Value::as_u64)?;
                 total = total.saturating_add(unlocked);
             }
         }
         return Some(total);
     }
-    if let Some(unlocked) = result.get("unlocked_balance").and_then(Value::as_u64) {
+    if wire_asset == "ZPH"
+        && let Some(unlocked) = result.get("unlocked_balance").and_then(Value::as_u64)
+    {
         return Some(unlocked);
     }
     if result.as_object().is_some_and(|m| m.is_empty()) {
@@ -219,9 +227,19 @@ fn parse_unlocked_zph_balance(result: &Value) -> Option<u64> {
 /// `wallet_rpc_url` (main sending wallet) and `ephemeral_wallet_rpc_url`
 /// (`check_lock_output` / `sweep_split_output`) so ephemeral `close_wallet`
 /// calls NEVER disturb the maker's hot wallet (`R2-M2-P1-01`).
+///
+/// Phase 3.5b: it holds one `Wallet2` per served asset (same endpoints,
+/// `asset_type` = that asset's wire tag) behind ONE mutex, so the ephemeral
+/// wallet-rpc still has exactly one client at a time. Sends pick the wallet of
+/// the asset the engine bound to the split address and refuse an unbound
+/// split; lock checks and sweeps pick the wallet of their request's asset.
 struct LiveWallet2Worker {
     wallet_rpc_url: String,
-    wallet: Mutex<Wallet2<UreqTransport>>,
+    wallets: Mutex<BTreeMap<String, Wallet2<UreqTransport>>>,
+    /// Wire asset of the wallet used for asset-independent calls (tip, pause,
+    /// fee estimate, receive address, `relay_tx`, sweep confirmations).
+    default_asset: String,
+    registry: Arc<SplitAssetRegistry>,
     http: ureq::Agent,
 }
 
@@ -231,6 +249,8 @@ impl LiveWallet2Worker {
         ephemeral_wallet_rpc_url: String,
         daemon_urls: Vec<String>,
         rpc_timeout: Duration,
+        wire_assets: &[&'static str],
+        registry: Arc<SplitAssetRegistry>,
     ) -> Result<Self, String> {
         let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
         if norm(&wallet_rpc_url) == norm(&ephemeral_wallet_rpc_url) {
@@ -243,19 +263,27 @@ impl LiveWallet2Worker {
             .cloned()
             .ok_or_else(|| "at least one target_daemon_url is required".to_string())?;
         let second = daemon_urls.get(1).cloned();
-        let cfg = Wallet2Config {
-            daemon_url: primary,
-            second_daemon_url: second,
-            wallet_rpc_url: wallet_rpc_url.clone(),
-            ephemeral_wallet_rpc_url,
-            allow_non_loopback_ephemeral_rpc: false,
-            asset_type: "ZPH".into(),
-        };
-        // One HTTP request may be a whole ephemeral `refresh` (G3-F19), so the
-        // transport allows the ephemeral call timeout; the pool still bounds
-        // hot-wallet calls at 15 s.
-        let wallet = Wallet2::new(UreqTransport::new(rpc_timeout), cfg, &mut OsRng)
-            .map_err(|e| format!("Wallet2 config validation: {e}"))?;
+        let default_asset = wire_assets
+            .first()
+            .map(|a| a.to_string())
+            .ok_or_else(|| "at least one served asset is required".to_string())?;
+        let mut wallets = BTreeMap::new();
+        for asset in wire_assets {
+            let cfg = Wallet2Config {
+                daemon_url: primary.clone(),
+                second_daemon_url: second.clone(),
+                wallet_rpc_url: wallet_rpc_url.clone(),
+                ephemeral_wallet_rpc_url: ephemeral_wallet_rpc_url.clone(),
+                allow_non_loopback_ephemeral_rpc: false,
+                asset_type: (*asset).into(),
+            };
+            // One HTTP request may be a whole ephemeral `refresh` (G3-F19), so the
+            // transport allows the ephemeral call timeout; the pool still bounds
+            // hot-wallet calls at 15 s.
+            let wallet = Wallet2::new(UreqTransport::new(rpc_timeout), cfg, &mut OsRng)
+                .map_err(|e| format!("Wallet2 config validation ({asset}): {e}"))?;
+            wallets.insert(asset.to_string(), wallet);
+        }
         let balance_timeout = Duration::from_secs(15);
         let http = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(5))
@@ -264,14 +292,56 @@ impl LiveWallet2Worker {
             .build();
         Ok(Self {
             wallet_rpc_url,
-            wallet: Mutex::new(wallet),
+            wallets: Mutex::new(wallets),
+            default_asset,
+            registry,
             http,
         })
     }
 
-    /// Queries real unlocked ZPH balance directly from the main `wallet_rpc_url`
-    /// (`R2-M2-P1-01`, `R2-M2-P2-08`).
-    fn query_unlocked_zph_balance(&self) -> Result<u64, String> {
+    /// Runs `f` on the wallet of `wire_asset` (under the single worker mutex).
+    fn with_wallet<T>(
+        &self,
+        wire_asset: &str,
+        f: impl FnOnce(&Wallet2<UreqTransport>) -> CommonResult<T>,
+    ) -> CommonResult<T> {
+        let g = self.wallets.lock().unwrap_or_else(|p| p.into_inner());
+        let w = g.get(wire_asset).ok_or_else(|| CommonError::Wallet {
+            message: format!("asset {wire_asset:?} is not served by this maker"),
+        })?;
+        f(w)
+    }
+
+    /// The wire asset bound to a split address by the engine; an unbound
+    /// split is refused so a lock is never sent in a guessed asset.
+    fn bound_asset(&self, split_address: &str) -> CommonResult<String> {
+        self.registry
+            .get(split_address)
+            .ok_or_else(|| CommonError::Wallet {
+                message: "no asset bound to this split address; refusing to guess the lock asset"
+                    .into(),
+            })
+    }
+
+    /// The wallet for a lock check or sweep: the request's asset, which must
+    /// match the split's binding when one exists (`Neg-2`).
+    fn request_asset(&self, split_address: &str, asset_type: &str) -> CommonResult<String> {
+        if let Some(bound) = self.registry.get(split_address)
+            && bound != asset_type
+        {
+            return Err(CommonError::Wallet {
+                message: format!(
+                    "asset_type {asset_type:?} does not match the split's bound asset {bound:?}"
+                ),
+            });
+        }
+        Ok(asset_type.to_string())
+    }
+
+    /// Queries the real unlocked balance of each wire asset directly from the
+    /// main `wallet_rpc_url` in one `get_balance` call (`R2-M2-P1-01`,
+    /// `R2-M2-P2-08`, Phase 3.5b).
+    fn query_unlocked_balances(&self) -> Result<BTreeMap<String, u64>, String> {
         let url = format!("{}/json_rpc", self.wallet_rpc_url.trim_end_matches('/'));
         let resp: Value = self
             .http
@@ -293,8 +363,20 @@ impl LiveWallet2Worker {
         let res = resp
             .get("result")
             .ok_or_else(|| "wallet-rpc get_balance missing result".to_string())?;
-        parse_unlocked_zph_balance(res)
-            .ok_or_else(|| "wallet-rpc get_balance missing unlocked ZPH balance".to_string())
+        let assets: Vec<String> = self
+            .wallets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let mut out = BTreeMap::new();
+        for a in assets {
+            let v = parse_unlocked_balance(res, &a)
+                .ok_or_else(|| format!("wallet-rpc get_balance missing unlocked {a} balance"))?;
+            out.insert(a, v);
+        }
+        Ok(out)
     }
 }
 
@@ -310,23 +392,27 @@ fn parse_scalar_hex(h: &str) -> CommonResult<Scalar> {
 
 impl HostWalletCallback for LiveWallet2Worker {
     fn get_chain_tip(&self) -> CommonResult<u64> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
-        block_on(w.get_chain_tip()).map_err(CommonError::from)
+        self.with_wallet(&self.default_asset, |w| {
+            block_on(w.get_chain_tip()).map_err(CommonError::from)
+        })
     }
 
     fn is_chain_paused(&self) -> CommonResult<bool> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
-        block_on(w.is_chain_paused()).map_err(CommonError::from)
+        self.with_wallet(&self.default_asset, |w| {
+            block_on(w.is_chain_paused()).map_err(CommonError::from)
+        })
     }
 
     fn get_receive_address(&self) -> CommonResult<String> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
-        block_on(w.get_receive_address()).map_err(CommonError::from)
+        self.with_wallet(&self.default_asset, |w| {
+            block_on(w.get_receive_address()).map_err(CommonError::from)
+        })
     }
 
     fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
-        block_on(w.estimate_fee(amount)).map_err(CommonError::from)
+        self.with_wallet(&self.default_asset, |w| {
+            block_on(w.estimate_fee(amount)).map_err(CommonError::from)
+        })
     }
 
     fn send_to_split_address(
@@ -334,18 +420,20 @@ impl HostWalletCallback for LiveWallet2Worker {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
+        let asset = self.bound_asset(&split.address)?;
         let core_split = split.to_core()?;
-        let r =
-            block_on(w.send_to_split_address(&core_split, amount)).map_err(CommonError::from)?;
-        Ok(CommonLockReceipt {
-            tx_hash: r.tx_hash,
-            fee: r.fee,
+        self.with_wallet(&asset, |w| {
+            let r = block_on(w.send_to_split_address(&core_split, amount))
+                .map_err(CommonError::from)?;
+            Ok(CommonLockReceipt {
+                tx_hash: r.tx_hash,
+                fee: r.fee,
+            })
         })
     }
 
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
+        let asset = self.request_asset(&req.split.address, &req.asset_type)?;
         let core_req = LockCheckRequest {
             split: req.split.to_core()?,
             view_key: parse_scalar_hex(&req.view_key_hex)?,
@@ -355,12 +443,14 @@ impl HostWalletCallback for LiveWallet2Worker {
             zeph_height_hint: req.zeph_height_hint,
             bound: req.bound_tx_hash.clone().zip(req.bound_output_key.clone()),
         };
-        let v = block_on(w.check_lock_output(&core_req)).map_err(CommonError::from)?;
-        Ok(CommonLockVerdict::from(&v))
+        self.with_wallet(&asset, |w| {
+            let v = block_on(w.check_lock_output(&core_req)).map_err(CommonError::from)?;
+            Ok(CommonLockVerdict::from(&v))
+        })
     }
 
     fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
+        let asset = self.request_asset(&req.split.address, &req.asset_type)?;
         let core_req = SweepRequest {
             split: req.split.to_core()?,
             spend_key: parse_scalar_hex(&req.spend_key_hex)?,
@@ -369,12 +459,14 @@ impl HostWalletCallback for LiveWallet2Worker {
             restore_height: req.restore_height,
             destination: req.destination.clone(),
         };
-        let r = block_on(w.sweep_split_output(&core_req)).map_err(CommonError::from)?;
-        Ok(CommonSweepReceipt {
-            tx_hashes: r.tx_hashes,
-            amount: r.amount,
-            fee: r.fee,
-            remaining_balance: r.remaining_balance,
+        self.with_wallet(&asset, |w| {
+            let r = block_on(w.sweep_split_output(&core_req)).map_err(CommonError::from)?;
+            Ok(CommonSweepReceipt {
+                tx_hashes: r.tx_hashes,
+                amount: r.amount,
+                fee: r.fee,
+                remaining_balance: r.remaining_balance,
+            })
         })
     }
 }
@@ -385,31 +477,38 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
         split: CommonSplitAddress,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
+        let asset = self.bound_asset(&split.address)?;
         let core_split = split.to_core()?;
-        let built = block_on(w.build_split_lock(&core_split, amount)).map_err(CommonError::from)?;
-        Ok(built.as_ref().map(CommonBuiltLock::from))
+        self.with_wallet(&asset, |w| {
+            let built =
+                block_on(w.build_split_lock(&core_split, amount)).map_err(CommonError::from)?;
+            Ok(built.as_ref().map(CommonBuiltLock::from))
+        })
     }
 
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
+        // `relay_tx` relays the signed transaction as built (asset already fixed).
         let core_built: BuiltLock = built.into();
-        let r = block_on(w.relay_lock(&core_built)).map_err(CommonError::from)?;
-        Ok(CommonLockReceipt {
-            tx_hash: r.tx_hash,
-            fee: r.fee,
+        self.with_wallet(&self.default_asset, |w| {
+            let r = block_on(w.relay_lock(&core_built)).map_err(CommonError::from)?;
+            Ok(CommonLockReceipt {
+                tx_hash: r.tx_hash,
+                fee: r.fee,
+            })
         })
     }
 
     fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
+        let asset = self.bound_asset(&split.address)?;
         let core_split = split.to_core()?;
-        let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
-        Ok(match o {
-            OwnOutgoing::NotFound => CommonOwnOutgoing::NotFound,
-            OwnOutgoing::Found { tx_hash } => CommonOwnOutgoing::Found { tx_hash },
-            OwnOutgoing::Unknown => CommonOwnOutgoing::Unknown,
-            _ => CommonOwnOutgoing::Unknown,
+        self.with_wallet(&asset, |w| {
+            let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
+            Ok(match o {
+                OwnOutgoing::NotFound => CommonOwnOutgoing::NotFound,
+                OwnOutgoing::Found { tx_hash } => CommonOwnOutgoing::Found { tx_hash },
+                OwnOutgoing::Unknown => CommonOwnOutgoing::Unknown,
+                _ => CommonOwnOutgoing::Unknown,
+            })
         })
     }
 
@@ -418,8 +517,9 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
         tx_hashes: Vec<String>,
         min_conf: u32,
     ) -> CommonResult<Option<String>> {
-        let w = self.wallet.lock().unwrap_or_else(|p| p.into_inner());
-        block_on(w.sweep_confirmed(&tx_hashes, min_conf)).map_err(CommonError::from)
+        self.with_wallet(&self.default_asset, |w| {
+            block_on(w.sweep_confirmed(&tx_hashes, min_conf)).map_err(CommonError::from)
+        })
     }
 
     fn incoming_amounts_for_split(
@@ -440,18 +540,25 @@ fn now_unix_s() -> i64 {
         .unwrap_or(0)
 }
 
-fn fetch_reference_mid_e8(url: &str) -> Option<u64> {
+/// Fetches one reference-feed document and validates it for `asset`
+/// (`parse_reference_doc`: the document must echo the asset; only
+/// `zephyr:ZPH` may use the pre-3.5b schema without `asset`).
+fn fetch_reference_doc(
+    url: &str,
+    asset: &str,
+) -> Result<parnote_maker::pricing::ReferenceDoc, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .build();
-    let v: Value = agent.get(url).call().ok()?.into_json().ok()?;
-    if let Some(u) = v.get("mid_price_e8").and_then(Value::as_u64) {
-        return Some(u);
-    }
-    if let Some(s) = v.get("mid_price_e8").and_then(Value::as_str) {
-        return s.parse::<u64>().ok();
-    }
-    None
+    let shown = parnote_maker::rpc_auth::redact_url(url);
+    let v: Value = match agent.get(url).call() {
+        Ok(r) => r
+            .into_json()
+            .map_err(|e| format!("{shown}: JSON: {}", e.kind()))?,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("{shown}: HTTP {code}")),
+        Err(ureq::Error::Transport(t)) => return Err(format!("{shown}: transport {:?}", t.kind())),
+    };
+    parse_reference_doc(&v, asset).map_err(|e| format!("{shown}: {e}"))
 }
 
 /// SDK router endpoint for one configured Solana RPC URL: the wire URL (no
@@ -895,6 +1002,19 @@ fn main() -> ExitCode {
         }
     };
 
+    // Phase 3.5b: one Wallet2 per served asset inside every worker, routed by
+    // the split -> asset bindings the engine writes before each wallet call.
+    let served_assets: Vec<(String, &'static str)> = cfg
+        .effective_assets()
+        .iter()
+        .filter_map(|a| {
+            cfg.wire_asset_for(&a.chain_tag)
+                .map(|w| (a.chain_tag.clone(), w))
+        })
+        .collect();
+    let wire_assets: Vec<&'static str> = served_assets.iter().map(|(_, w)| *w).collect();
+    let split_registry = Arc::new(SplitAssetRegistry::new());
+
     // Build bounded WalletRpcPool with strictly disjoint main + ephemeral RPCs (`R2-M2-P1-01`).
     let mut workers = Vec::with_capacity(cfg.wallet_rpc_urls.len());
     let mut live_workers = Vec::with_capacity(cfg.wallet_rpc_urls.len());
@@ -909,6 +1029,8 @@ fn main() -> ExitCode {
             eph_url.clone(),
             cfg.target_daemon_urls.clone(),
             Duration::from_secs(cfg.ephemeral_call_timeout_s),
+            &wire_assets,
+            Arc::clone(&split_registry),
         ) {
             Ok(w) => {
                 let w_arc = Arc::new(w);
@@ -948,6 +1070,8 @@ fn main() -> ExitCode {
             e.clone(),
             cfg.target_daemon_urls.clone(),
             Duration::from_secs(15),
+            &wire_assets,
+            Arc::new(SplitAssetRegistry::new()),
         ) {
             Ok(r) => Arc::new(r),
             Err(e) => {
@@ -980,7 +1104,11 @@ fn main() -> ExitCode {
     let bind_addr = cfg.bind_addr.clone();
     let admin_sock = cfg.effective_admin_socket_path();
     let tick_ms = cfg.tick_interval_ms.max(100);
-    let ref_feed_url = cfg.reference_feed_url.clone();
+    let asset_feeds: Vec<(String, String)> = cfg
+        .effective_assets()
+        .into_iter()
+        .filter_map(|a| a.reference_feed_url.map(|u| (a.chain_tag, u)))
+        .collect();
     let feed_interval = parnote_maker::background::feed_refresh_interval(cfg.max_feed_age_s);
     let sol_rpcs = cfg.solana_rpc_urls.clone();
     let jito_url = cfg.jito_bundle_url.clone();
@@ -1013,6 +1141,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    // Phase 3.5b: the engine binds split addresses to wire assets in the same
+    // registry the wallet workers read.
+    daemon.set_split_asset_registry(Arc::clone(&split_registry));
 
     // Unpin split slots in WalletRpcPool whenever a swap leaves `active` (`R2-M2-P1-01`).
     {
@@ -1095,15 +1227,23 @@ fn main() -> ExitCode {
     // turns every quote into `503 PRICE_STALE`; a stale tip pauses `/swap/init`).
     let background_stop = Arc::new(AtomicBool::new(false));
     let mut background_jobs = Vec::new();
-    if let Some(url) = ref_feed_url.clone() {
+    // Phase 3.5b: one refresher per served asset, so a slow or failing feed of
+    // one asset never delays another asset's price.
+    for (asset, url) in asset_feeds.clone() {
         let feed_daemon = Arc::clone(&daemon);
+        let job_name = format!("maker-feed-refresh-{}", asset.trim_start_matches("zephyr:"));
         match parnote_maker::background::spawn_periodic(
-            "maker-feed-refresh",
+            &job_name,
             feed_interval,
             Arc::clone(&background_stop),
-            move || {
-                if let Some(mid) = fetch_reference_mid_e8(&url) {
-                    match feed_daemon.update_reference_feed(mid, now_unix_s()) {
+            move || match fetch_reference_doc(&url, &asset) {
+                Ok(doc) => {
+                    let _ = feed_daemon.set_asset_reserve_ratio(&asset, doc.reserve_ratio_bps);
+                    match feed_daemon.update_asset_reference_feed(
+                        &asset,
+                        doc.mid_price_e8,
+                        now_unix_s(),
+                    ) {
                         Ok(FeedUpdate::Accepted) => {}
                         Ok(FeedUpdate::RegimeShiftConfirmed {
                             from_e8,
@@ -1111,11 +1251,14 @@ fn main() -> ExitCode {
                             samples,
                             first_seen_utc,
                         }) => eprintln!(
-                            "info: reference feed regime shift confirmed after {samples} consistent samples from_e8={from_e8} to_e8={to_e8} first_seen_utc={first_seen_utc}"
+                            "info: reference feed regime shift confirmed asset={asset} after {samples} consistent samples from_e8={from_e8} to_e8={to_e8} first_seen_utc={first_seen_utc}"
                         ),
-                        Err(e) => eprintln!("warning: reference feed update rejected: {e}"),
+                        Err(e) => {
+                            eprintln!("warning: reference feed update rejected asset={asset}: {e}")
+                        }
                     }
                 }
+                Err(e) => eprintln!("warning: reference feed unavailable asset={asset}: {e}"),
             },
         ) {
             Ok(h) => background_jobs.push(h),
@@ -1161,7 +1304,7 @@ fn main() -> ExitCode {
         daemon.prune_expired_sponsor_leases(now);
         daemon.retry_pending_recoveries(now);
 
-        // 2. Refresh chain pause and real SOL + unlocked ZPH balances (the target tip
+        // 2. Refresh chain pause and real SOL + unlocked target balances (the target tip
         //    and the reference feed run on their own threads, G3-F17).
         if tick_count.is_multiple_of(10) {
             if let Ok(paused) = wallet_pool.is_chain_paused() {
@@ -1170,10 +1313,15 @@ fn main() -> ExitCode {
             if let Ok(sol_bal) = client.public_sol_balance(None) {
                 daemon.update_sol_inventory(sol_bal);
             }
-            // R2-M2-P1-01: Query real unlocked ZPH balance (never hardcoded u64::MAX / 2!)
+            // R2-M2-P1-01: Query real unlocked balances (never hardcoded u64::MAX / 2!),
+            // one per served asset (Phase 3.5b).
             for lw in &live_workers {
-                if let Ok(zph_unlocked) = lw.query_unlocked_zph_balance() {
-                    daemon.update_zph_inventory(zph_unlocked);
+                if let Ok(balances) = lw.query_unlocked_balances() {
+                    for (chain_tag, wire) in &served_assets {
+                        if let Some(v) = balances.get(*wire) {
+                            daemon.update_target_inventory(chain_tag, *v);
+                        }
+                    }
                     break;
                 }
             }
@@ -1297,5 +1445,116 @@ mod bearer_rpc_tests {
         assert!(!format!("{ep:?}").contains("secret-tok"));
         let ep = solana_endpoint_config("https://rpc.second.example").expect("endpoint");
         assert!(ep.bearer_token.is_none());
+    }
+}
+
+#[cfg(test)]
+mod multi_asset_worker_tests {
+    use super::*;
+
+    fn worker(reg: Arc<SplitAssetRegistry>) -> LiveWallet2Worker {
+        LiveWallet2Worker::new(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:2".into(),
+            vec!["http://127.0.0.1:3".into()],
+            Duration::from_secs(1),
+            &["ZPH", "ZSD", "ZRS", "ZYS"],
+            reg,
+        )
+        .expect("worker")
+    }
+
+    fn split(addr: &str) -> CommonSplitAddress {
+        CommonSplitAddress {
+            prefix: 1,
+            spend_hex: "00".repeat(32),
+            view_hex: "00".repeat(32),
+            address: addr.into(),
+        }
+    }
+
+    /// Phase 3.5b: sends never guess an asset, and a lock check or sweep must
+    /// name the split's bound asset (all 12 cross-asset pairs refused before
+    /// any RPC).
+    #[test]
+    fn worker_routes_by_bound_asset_and_refuses_mismatch() {
+        let reg = Arc::new(SplitAssetRegistry::new());
+        let w = worker(Arc::clone(&reg));
+        assert!(w.bound_asset("ZEPHYRu").is_err(), "unbound split");
+        assert!(
+            w.send_to_split_address(split("ZEPHYRu"), 1)
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to guess")
+        );
+        assert!(w.build_split_lock(split("ZEPHYRu"), 1).is_err());
+        assert!(w.own_outgoing_to_split(split("ZEPHYRu")).is_err());
+        let mut refused = 0;
+        for bound in ["ZPH", "ZSD", "ZRS", "ZYS"] {
+            let addr = format!("ZEPHYR{bound}");
+            reg.bind(&addr, bound).unwrap();
+            assert_eq!(w.bound_asset(&addr).unwrap(), bound);
+            for asked in ["ZPH", "ZSD", "ZRS", "ZYS"] {
+                let r = w.request_asset(&addr, asked);
+                if asked == bound {
+                    assert_eq!(r.unwrap(), bound);
+                } else {
+                    assert!(r.is_err(), "{bound} <- {asked}");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(refused, 12);
+        // An unserved asset has no wallet.
+        assert!(w.with_wallet("XMR", |_| Ok(())).is_err());
+        let narrow = LiveWallet2Worker::new(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:2".into(),
+            vec!["http://127.0.0.1:3".into()],
+            Duration::from_secs(1),
+            &["ZPH"],
+            Arc::new(SplitAssetRegistry::new()),
+        )
+        .unwrap();
+        assert!(narrow.with_wallet("ZSD", |_| Ok(())).is_err());
+        assert!(
+            LiveWallet2Worker::new(
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:2".into(),
+                vec!["http://127.0.0.1:3".into()],
+                Duration::from_secs(1),
+                &[],
+                Arc::new(SplitAssetRegistry::new()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unlocked_balance_is_parsed_per_asset() {
+        let res = json!({"balances": [
+            {"asset_type": "ZPH", "balance": 9, "unlocked_balance": 7},
+            {"asset_type": "ZSD", "balance": 5, "unlocked_balance": 4},
+            {"asset_type": "ZYS", "balance": 3, "unlocked_balance": 3},
+        ]});
+        assert_eq!(parse_unlocked_balance(&res, "ZPH"), Some(7));
+        assert_eq!(parse_unlocked_balance(&res, "ZSD"), Some(4));
+        assert_eq!(
+            parse_unlocked_balance(&res, "ZRS"),
+            Some(0),
+            "absent asset = 0"
+        );
+        assert_eq!(parse_unlocked_balance(&res, "ZYS"), Some(3));
+        // The top-level fallback is the default asset: trusted for ZPH only.
+        let flat = json!({"balance": 9, "unlocked_balance": 7});
+        assert_eq!(parse_unlocked_balance(&flat, "ZPH"), Some(7));
+        assert_eq!(parse_unlocked_balance(&flat, "ZSD"), None);
+        assert_eq!(parse_unlocked_balance(&json!({}), "ZRS"), Some(0));
+        let bad = json!({"balances": [{"asset_type": "ZSD", "balance": 5}]});
+        assert_eq!(
+            parse_unlocked_balance(&bad, "ZSD"),
+            None,
+            "missing unlocked_balance fails closed"
+        );
     }
 }
