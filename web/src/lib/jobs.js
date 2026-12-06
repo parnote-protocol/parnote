@@ -18,13 +18,21 @@
 // when it completes, so a long proof never locks the wallet the moment it
 // returns.
 
-export function createScheduler({ onError, onActivity, defer = (f) => setTimeout(f, 0) } = {}) {
+export function createScheduler({
+  onError,
+  onActivity,
+  onBeforeBackground,
+  onAfterBackground,
+  defer = (f) => setTimeout(f, 0),
+} = {}) {
   const high = [];
   const low = [];
   let pumping = false;
   let running = null;
 
   async function pump() {
+    const next = high[0] || low[0];
+    if (next && !next.activity && onBeforeBackground) onBeforeBackground();
     const item = high.shift() || low.shift();
     if (item) {
       running = item;
@@ -36,6 +44,7 @@ export function createScheduler({ onError, onActivity, defer = (f) => setTimeout
       } finally {
         if (item.activity && onActivity) onActivity();
         running = null;
+        if (!item.activity && onAfterBackground) onAfterBackground();
       }
     }
     if (high.length || low.length) defer(pump);
@@ -65,11 +74,22 @@ export function createScheduler({ onError, onActivity, defer = (f) => setTimeout
   };
 }
 
-/** The auto-lock policy. `tick()` is called by a timer (every second). */
+/** The auto-lock policy. `tick()` is called by a timer (every second), while
+ *  `isDue()` and `lockIfDue()` enforce the deadline synchronously at scheduler
+ *  and sync-slice boundaries without waiting for `setInterval`. */
 export function createAutoLock({ scheduler, isUnlocked, secretInFlight, idleMs, timeoutMs, lock }) {
   let checkQueued = false;
   const due = () => isUnlocked() && !secretInFlight() && idleMs() > timeoutMs();
   return {
+    isDue() {
+      return due();
+    },
+    lockIfDue() {
+      if (!due()) return false;
+      checkQueued = false;
+      lock();
+      return true;
+    },
     tick() {
       if (checkQueued || scheduler.userBusy || !due()) return false;
       checkQueued = true;
@@ -87,4 +107,29 @@ export function createAutoLock({ scheduler, isUnlocked, secretInFlight, idleMs, 
       return checkQueued;
     },
   };
+}
+
+/** Runs one cooperative sync slice while enforcing the inactivity auto-lock
+ *  before the slice, immediately after `syncStep()` returns (or throws), and
+ *  before scheduling any subsequent slice. */
+export function executeSyncSlice({ isCurrent, autoLock, onStart, onEnd, syncStep, onDone, onContinue, onError }) {
+  if (!isCurrent()) return { status: "stale" };
+  if (autoLock.lockIfDue()) return { status: "locked" };
+  if (onStart) onStart();
+  try {
+    const done = syncStep();
+    if (autoLock.lockIfDue()) return { status: "locked" };
+    if (done) {
+      if (onDone) onDone(done);
+      return { status: "done", result: done };
+    }
+    if (onContinue) onContinue();
+    return { status: "continue" };
+  } catch (e) {
+    if (autoLock.lockIfDue()) return { status: "locked" };
+    if (onError) onError(e);
+    return { status: "error", error: e };
+  } finally {
+    if (onEnd) onEnd();
+  }
 }

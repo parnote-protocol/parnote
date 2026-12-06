@@ -4,7 +4,7 @@
 // secret is in flight, and a long job counts as activity when it completes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createAutoLock, createScheduler } from "../../src/lib/jobs.js";
+import { createAutoLock, createScheduler, executeSyncSlice } from "../../src/lib/jobs.js";
 
 function harness({ timeoutMs = 5000 } = {}) {
   const clock = { t: 0 };
@@ -179,4 +179,125 @@ test("a running or queued user job still holds the lock check off", async () => 
   await new Promise((r) => setImmediate(r));
   await drain();
   assert.equal(scheduler.userBusy, false);
+});
+
+test("SDH-01: a slow sync slice exceeding autoLockS locks immediately on return without setInterval", async () => {
+  const clock = { t: 0 };
+  const deferred = [];
+  const st = { unlocked: true, secret: false, lastActivity: 0, locks: 0, slicesRun: 0, nextScheduled: 0, errors: 0 };
+  let auto = null;
+  const scheduler = createScheduler({
+    onActivity: () => {
+      st.lastActivity = clock.t;
+    },
+    onBeforeBackground: () => auto && auto.lockIfDue(),
+    onAfterBackground: () => auto && auto.lockIfDue(),
+    defer: (f) => deferred.push(f),
+  });
+  auto = createAutoLock({
+    scheduler,
+    isUnlocked: () => st.unlocked,
+    secretInFlight: () => st.secret,
+    idleMs: () => clock.t - st.lastActivity,
+    timeoutMs: () => 5000,
+    lock: () => {
+      st.unlocked = false;
+      st.locks++;
+    },
+  });
+  const drain = async () => {
+    for (let i = 0; i < 100 && deferred.length; i++) {
+      deferred.shift()();
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  // Never call auto.tick() (simulating setInterval starvation during blocking XHR).
+  const runSlice = () => {
+    executeSyncSlice({
+      isCurrent: () => st.unlocked,
+      autoLock: auto,
+      syncStep: () => {
+        st.slicesRun++;
+        // Simulate a blocking syncStep() whose XHR took 6500ms (> 5000ms autoLockS).
+        clock.t += 6500;
+        return null;
+      },
+      onContinue: () => {
+        st.nextScheduled++;
+        scheduler.schedule(runSlice, "low");
+      },
+      onError: () => {
+        st.errors++;
+      },
+    });
+  };
+  scheduler.schedule(runSlice, "low");
+  await drain();
+  assert.equal(st.slicesRun, 1, "only the first slow slice ran");
+  assert.equal(st.nextScheduled, 0, "no follow-up slice was scheduled after deadline");
+  assert.equal(st.unlocked, false, "wallet locked immediately on syncStep return");
+  assert.equal(st.locks, 1);
+  assert.equal(st.errors, 0);
+});
+
+test("SDH-01: overdue deadline locks at pump() top before background job and on aborted sync XHR", async () => {
+  const clock = { t: 0 };
+  const deferred = [];
+  const st = { unlocked: true, secret: false, lastActivity: 0, locks: 0, ran: 0, errors: 0 };
+  let auto = null;
+  const scheduler = createScheduler({
+    onActivity: () => {
+      st.lastActivity = clock.t;
+    },
+    onBeforeBackground: () => auto && auto.lockIfDue(),
+    onAfterBackground: () => auto && auto.lockIfDue(),
+    defer: (f) => deferred.push(f),
+  });
+  auto = createAutoLock({
+    scheduler,
+    isUnlocked: () => st.unlocked,
+    secretInFlight: () => st.secret,
+    idleMs: () => clock.t - st.lastActivity,
+    timeoutMs: () => 5000,
+    lock: () => {
+      st.unlocked = false;
+      st.locks++;
+    },
+  });
+  const drain = async () => {
+    for (let i = 0; i < 100 && deferred.length; i++) {
+      deferred.shift()();
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  // Advance clock past autoLockS before the queued background job even starts.
+  clock.t = 7000;
+  scheduler.schedule(() => {
+    if (st.unlocked) st.ran++;
+  }, "low");
+  await drain();
+  assert.equal(st.unlocked, false, "pump() locked before running the low-priority job");
+  assert.equal(st.ran, 0);
+  assert.equal(st.locks, 1);
+
+  // Re-unlock and verify a sync XHR aborting on isDue() locks cleanly without sync-error.
+  st.unlocked = true;
+  st.lastActivity = clock.t;
+  const r = executeSyncSlice({
+    isCurrent: () => st.unlocked,
+    autoLock: auto,
+    syncStep: () => {
+      clock.t += 6000;
+      if (auto.isDue()) throw new Error("LOCKED: inactivity auto-lock deadline reached during sync");
+      return null;
+    },
+    onError: () => {
+      st.errors++;
+    },
+  });
+  assert.equal(r.status, "locked");
+  assert.equal(st.unlocked, false);
+  assert.equal(st.errors, 0, "auto-lock abort does not emit a spurious sync-error");
 });

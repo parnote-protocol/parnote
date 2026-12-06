@@ -18,10 +18,29 @@
 
 import init, * as sdk from "./pkg/parnote_sdk_wasm.js";
 import { TransactWitness } from "./lib/witness.js";
-import { createAutoLock, createScheduler } from "./lib/jobs.js";
+import { createAutoLock, createScheduler, executeSyncSlice } from "./lib/jobs.js";
 import { SlotFile, pickSlots, readAll, walAppendVerified } from "./lib/storage.js";
 import { MAX_WALLETS, cleanName, defaultName, findByAddress, isWalletKey, newWalletId, pickWallet, publicIndex, reconcileIndex } from "./lib/wallets.js";
 import { assetEvent, readWithProgress } from "./lib/progress.js";
+import { verifyBuildFeatures } from "./lib/build.js";
+import {
+  VAULT_ANCHOR_META_KEY,
+  VAULT_ANCHOR_SLOT,
+  VAULT_ENVELOPE_VERSION,
+  addressCommitment,
+  emptyAnchor,
+  encodeAnchorBytes,
+  indexAad,
+  mergeAnchors,
+  nextIndexSeq,
+  nextVaultSeq,
+  parseAnchorBytes,
+  parseAnchorObject,
+  vaultAad,
+  verifyIndexEnvelope,
+  verifyUnlockedAddress,
+  verifyVaultEnvelope,
+} from "./lib/vault.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -29,10 +48,6 @@ const BUILD = {
   wasmSri: "__PARNOTE_WASM_SRI__",
   features: "__PARNOTE_FEATURES__",
 };
-// The local end-to-end harness build (never published): test-only
-// operations, the `?autolock=` boot parameter and loopback service
-// overrides exist only here.
-const E2E = BUILD.features === "e2e-local";
 
 const DB_NAME = "parnote-wallet";
 const DB_VERSION = 1;
@@ -41,6 +56,7 @@ const MIN_AUTOLOCK_S = 5;
 const MAX_AUTOLOCK_S = 3600;
 const DEFAULT_AUTOLOCK_S = 300;
 const HTTP_TIMEOUT_MS = 20000;
+const SYNC_HTTP_TIMEOUT_MS = 8000;
 const STATE_KEYS = ["burned-keys", "key-allocator"];
 const DEAD_STATUSES = new Set([401, 403, 410]);
 // Transient: backed off and retried, never a permanent leg revocation.
@@ -56,6 +72,7 @@ const ARTIFACT_CACHE = "parnote-artifacts-v1";
 
 const state = {
   ready: false,
+  e2eBuild: false,
   manifestBytes: null,
   manifestSig: null,
   manifest: null,
@@ -84,6 +101,7 @@ const state = {
   // Wallet file export / import holds (auto-lock never fires mid-scrypt).
   secretHolds: 0,
   syncing: false,
+  inSyncSlice: false,
   // Aborts every in-flight asynchronous request on lock.
   net: new AbortController(),
   lockEpoch: 0,
@@ -106,11 +124,15 @@ function post(type, payload) {
   self.postMessage({ type, ...payload });
 }
 
+let autoLock = null;
+
 const jobs = createScheduler({
   onError: (e) => post("error", { message: errText(e) }),
   onActivity: () => {
     state.lastActivity = Date.now();
   },
+  onBeforeBackground: () => autoLock && autoLock.lockIfDue(),
+  onAfterBackground: () => autoLock && autoLock.lockIfDue(),
 });
 
 function schedule(job, priority = "high") {
@@ -435,29 +457,82 @@ async function deviceKey() {
   return key;
 }
 
-async function wrap(bytes) {
+async function wrap(bytes, aad = null) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await deviceKey(), bytes);
+  const alg = aad ? { name: "AES-GCM", iv, additionalData: aad } : { name: "AES-GCM", iv };
+  const ct = await crypto.subtle.encrypt(alg, await deviceKey(), bytes);
   return { iv, ct: new Uint8Array(ct) };
 }
 
-async function unwrap(rec) {
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: rec.iv }, await deviceKey(), rec.ct);
+async function unwrap(rec, aad = null) {
+  const alg = aad ? { name: "AES-GCM", iv: rec.iv, additionalData: aad } : { name: "AES-GCM", iv: rec.iv };
+  const pt = await crypto.subtle.decrypt(alg, await deviceKey(), rec.ct);
   return new Uint8Array(pt);
 }
 
-const sameRecord = (b, rec) => !!b && sameBytes(b.ct, rec.ct) && sameBytes(b.iv, rec.iv);
+const sameRecord = (b, rec) =>
+  !!b &&
+  sameBytes(b.ct, rec.ct) &&
+  sameBytes(b.iv, rec.iv) &&
+  b.v === rec.v &&
+  b.vault_seq === rec.vault_seq &&
+  b.address_commitment === rec.address_commitment;
+
+/** Reads the monotonic vault anchor from OPFS (`SlotFile`) and IndexedDB
+ *  `meta`, taking the high-water sequence across both backends. */
+async function loadVaultAnchor() {
+  let opfsAnchor = emptyAnchor();
+  if (state.writer && state.opfs) {
+    const sf = await openSlotFile(VAULT_ANCHOR_SLOT);
+    opfsAnchor = parseAnchorBytes(sf.load());
+  } else if (state.opfs) {
+    const dir = await navigator.storage.getDirectory();
+    const bytesOf = async (name) => {
+      try {
+        return new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer());
+      } catch (_) {
+        return new Uint8Array(0);
+      }
+    };
+    const picked = pickSlots(
+      VAULT_ANCHOR_SLOT,
+      await bytesOf(`${VAULT_ANCHOR_SLOT}.a`),
+      await bytesOf(`${VAULT_ANCHOR_SLOT}.b`),
+      sha256Bytes,
+    );
+    opfsAnchor = parseAnchorBytes(picked.exists ? picked.payload : null);
+  }
+  const metaObj = await idbGet("meta", VAULT_ANCHOR_META_KEY).catch(() => null);
+  const idbAnchor = parseAnchorObject(metaObj);
+  return mergeAnchors(opfsAnchor, idbAnchor);
+}
+
+/** Persists the monotonic vault anchor to OPFS first (flushed), then
+ *  IndexedDB `meta`. */
+async function saveVaultAnchor(anchor) {
+  requireWriter();
+  const bytes = encodeAnchorBytes(anchor);
+  if (state.opfs) {
+    const sf = await openSlotFile(VAULT_ANCHOR_SLOT);
+    sf.write(bytes);
+  }
+  await idbPut("meta", VAULT_ANCHOR_META_KEY, anchor, (b) => !!b && b.index_seq === anchor.index_seq);
+}
 
 /** The wallet index, reconciled with the wallet records that really exist
  *  (lib/wallets.js). A legacy single-vault store (key `main`) is adopted as
  *  "Wallet 1"; nothing is written until the next wallet change. */
-async function loadIndex() {
+async function loadIndex(anchorArg) {
+  const anchor = anchorArg || (await loadVaultAnchor());
   const keys = await idbKeys("vault");
   let raw = null;
   if (keys.includes("index")) {
+    const rec = await idbGet("vault", "index");
+    const env = verifyIndexEnvelope(rec, anchor);
     try {
-      raw = JSON.parse(new TextDecoder().decode(await unwrap(await idbGet("vault", "index"))));
-    } catch (_) {
+      raw = JSON.parse(new TextDecoder().decode(await unwrap(rec, env.aad)));
+    } catch (e) {
+      if (errCode(e) === "VAULT_ROLLBACK_OR_SWAP_DETECTED") throw e;
       // An unreadable index (for example after the device key was lost) is
       // rebuilt from the records themselves: no wallet record is ever lost.
       raw = null;
@@ -466,30 +541,57 @@ async function loadIndex() {
   return reconcileIndex(raw, keys);
 }
 
-async function indexRecord(index) {
-  return wrap(new TextEncoder().encode(JSON.stringify(index)));
+async function indexRecord(index, seq) {
+  const wrapped = await wrap(new TextEncoder().encode(JSON.stringify(index)), indexAad(seq));
+  return { v: VAULT_ENVELOPE_VERSION, vault_seq: seq, ...wrapped };
 }
 
-async function saveIndex(index) {
+async function saveIndex(index, anchorArg) {
   requireWriter();
-  const rec = await indexRecord(index);
+  const anchor = anchorArg || (await loadVaultAnchor());
+  const seq = nextIndexSeq(anchor);
+  const rec = await indexRecord(index, seq);
+  anchor.index_seq = seq;
+  await saveVaultAnchor(anchor);
   await idbPutMany("vault", [["index", rec, sameRecord]]);
 }
 
-/** Stores a new wallet record and the index listing it in one transaction. */
-async function saveNewWallet(index, id, sealed) {
+/** Stores a new wallet record (v2 authenticated envelope) and the index
+ *  listing it in one transaction, persisting the OPFS/meta anchor first. */
+async function saveNewWallet(index, id, sealed, address) {
   requireWriter();
-  const rec = await wrap(sealed);
+  const anchor = await loadVaultAnchor();
+  const walletSeq = nextVaultSeq(anchor, id);
+  const idxSeq = nextIndexSeq(anchor);
+  const commit = addressCommitment(address, sdk.sha256Hex);
+  const wrapped = await wrap(sealed, vaultAad(walletSeq, commit));
+  const rec = { v: VAULT_ENVELOPE_VERSION, vault_seq: walletSeq, address_commitment: commit, ...wrapped };
+  const idxRec = await indexRecord(index, idxSeq);
+  anchor.index_seq = idxSeq;
+  anchor.wallets[id] = { vault_seq: walletSeq, address_commitment: commit };
+  await saveVaultAnchor(anchor);
   await idbPutMany("vault", [
     [id, rec, sameRecord],
-    ["index", await indexRecord(index), sameRecord],
+    ["index", idxRec, sameRecord],
   ]);
 }
 
-async function loadVault(id) {
+async function loadVault(id, anchorArg) {
   if (!isWalletKey(id)) throw new Error("NO_VAULT: that wallet is not saved in this browser");
   const rec = await idbGet("vault", id);
-  return rec ? unwrap(rec) : null;
+  if (!rec) return null;
+  const anchor = anchorArg || (await loadVaultAnchor());
+  const meta = verifyVaultEnvelope(rec, id, anchor);
+  let bytes;
+  try {
+    bytes = await unwrap(rec, meta.aad);
+  } catch (e) {
+    if (meta.version === VAULT_ENVELOPE_VERSION) {
+      throw new Error("VAULT_ROLLBACK_OR_SWAP_DETECTED: vault envelope authentication failed; recover from your recovery phrase");
+    }
+    throw e;
+  }
+  return { bytes, meta };
 }
 
 async function saveEndpoints(list) {
@@ -700,12 +802,17 @@ function bodyHas(body, needle) {
 }
 
 function xhr(method, url, headers, body) {
+  // Never issue a blocking sync XHR once the inactivity auto-lock is due.
+  if (state.inSyncSlice && autoLock && autoLock.isDue()) {
+    throw new Error("LOCKED: inactivity auto-lock deadline reached during sync");
+  }
+  const isSendTx = method === "POST" && bodyHas(body, SEND_TX);
   // The first `sendTransaction` after the proof marks the submission step.
-  if (state.spendStage === "prove" && method === "POST" && bodyHas(body, SEND_TX)) spendStep("submit");
+  if (state.spendStage === "prove" && isSendTx) spendStep("submit");
   const x = new XMLHttpRequest();
   x.open(method, url, false);
   x.responseType = "arraybuffer";
-  x.timeout = HTTP_TIMEOUT_MS;
+  x.timeout = state.inSyncSlice && !isSendTx ? SYNC_HTTP_TIMEOUT_MS : HTTP_TIMEOUT_MS;
   for (const [k, v] of headers) x.setRequestHeader(k, v);
   try {
     x.send(body || null);
@@ -1001,7 +1108,7 @@ function lockWallet(reason) {
   post("locked", { reason });
 }
 
-const autoLock = createAutoLock({
+autoLock = createAutoLock({
   scheduler: jobs,
   isUnlocked: () => !!state.wallet,
   secretInFlight: () => state.secretInFlight || state.secretHolds > 0,
@@ -1033,7 +1140,7 @@ async function addWallet(w, msg, backedUp) {
       backed_up: backedUp,
     });
     index.last_used = id;
-    await saveNewWallet(index, id, w.sealed());
+    await saveNewWallet(index, id, w.sealed(), address);
     keep = true;
     return installWallet(w, id);
   } finally {
@@ -1202,22 +1309,31 @@ function startSync(c, slice) {
 function runSyncSlice(c) {
   // The slice belongs to the client that started the sync; a replaced or
   // dropped client ends it.
-  if (!c || state.client !== c) {
-    if (!state.client) state.syncing = false;
-    return;
-  }
-  try {
-    const done = c.syncStep();
-    if (done) {
+  const r = executeSyncSlice({
+    isCurrent: () => !!c && state.client === c,
+    autoLock,
+    onStart: () => {
+      state.inSyncSlice = true;
+    },
+    onEnd: () => {
+      state.inSyncSlice = false;
+    },
+    syncStep: () => c.syncStep(),
+    onDone: (done) => {
       state.syncing = false;
       post("synced", { summary: JSON.parse(done), balance: JSON.parse(c.shieldedBalance()) });
-    } else {
+    },
+    onContinue: () => {
       post("progress", { what: "sync", message: "syncing (cooperative slice)" });
       schedule(() => runSyncSlice(c), "low");
-    }
-  } catch (e) {
+    },
+    onError: (e) => {
+      state.syncing = false;
+      post("sync-error", { code: errCode(e), message: errText(e) });
+    },
+  });
+  if (r.status === "locked" || (r.status === "stale" && !state.client)) {
     state.syncing = false;
-    post("sync-error", { code: errCode(e), message: errText(e) });
   }
 }
 
@@ -1259,6 +1375,9 @@ const HANDLERS = {
     state.manifest = JSON.parse(sdk.verifyBuildManifest(state.manifestBytes, state.manifestSig));
     const info = JSON.parse(sdk.buildInfo());
     state.profile = info.profile;
+    // Fail closed if the JS bundle's build features disagree with the
+    // SRI-pinned WASM profile; E2E hooks attach only after this succeeds.
+    state.e2eBuild = verifyBuildFeatures(BUILD.features, state.profile && state.profile.build_features);
     const circ = await artifact("circuit/transact.wasm");
     state.witnessModule = await WebAssembly.compile(circ.bytes);
     state.witness = await TransactWitness.create(state.witnessModule);
@@ -1272,7 +1391,7 @@ const HANDLERS = {
     } catch (_) {
       /* keep the default */
     }
-    if (E2E && msg.autoLockS) state.autoLockS = clampAutoLock(msg.autoLockS);
+    if (state.e2eBuild && msg.autoLockS) state.autoLockS = clampAutoLock(msg.autoLockS);
     await probeStorage();
     await probeCachedAssets();
     if (navigator.locks) {
@@ -1289,6 +1408,7 @@ const HANDLERS = {
     }
     const saved = await loadEndpoints().catch(() => null);
     state.endpoints = saved || defaultEndpoints();
+    if (state.e2eBuild) Object.assign(HANDLERS, E2E_HANDLERS);
     state.ready = true;
     return status();
   },
@@ -1350,25 +1470,48 @@ const HANDLERS = {
 
   // Unlocks one saved wallet (`walletId`; default: the last used one).
   async unlock(msg) {
-    const index = await loadIndex();
+    const anchor = await loadVaultAnchor();
+    const index = await loadIndex(anchor);
     const entry = pickWallet(index, msg.walletId);
-    const sealed = await loadVault(entry.id);
-    if (!sealed) throw new Error("NO_VAULT: no wallet is saved in this browser");
-    const w = sdk.WasmWallet.unlock(sealed, String(msg.password || ""));
-    // A legacy record learns its address and kind at its first unlock.
-    const address = w.solanaAddress();
-    const changed = entry.address !== address || entry.kind !== w.kind() || index.last_used !== entry.id;
-    entry.address = address;
-    entry.kind = w.kind();
-    index.last_used = entry.id;
-    if (changed && state.writer) {
-      try {
-        await saveIndex(index);
-      } catch (_) {
-        /* the index is a convenience: the unlock stands */
+    const loaded = await loadVault(entry.id, anchor);
+    if (!loaded) throw new Error("NO_VAULT: no wallet is saved in this browser");
+    const w = sdk.WasmWallet.unlock(loaded.bytes, String(msg.password || ""));
+    let keep = false;
+    try {
+      const address = w.solanaAddress();
+      const commit = verifyUnlockedAddress(address, loaded.meta, entry, entry.id, anchor, sdk.sha256Hex);
+      const anchorMissing = !anchor.wallets[entry.id];
+      if (anchorMissing) {
+        anchor.wallets[entry.id] = {
+          vault_seq: Math.max(1, loaded.meta.vault_seq),
+          address_commitment: commit,
+        };
       }
+      // A legacy record learns its address and kind at its first unlock.
+      const changed = entry.address !== address || entry.kind !== w.kind() || index.last_used !== entry.id;
+      entry.address = address;
+      entry.kind = w.kind();
+      index.last_used = entry.id;
+      if (state.writer) {
+        if (changed) {
+          try {
+            await saveIndex(index, anchor);
+          } catch (_) {
+            /* the index is a convenience: the unlock stands */
+          }
+        } else if (anchorMissing) {
+          try {
+            await saveVaultAnchor(anchor);
+          } catch (_) {
+            /* best-effort anchor write on legacy adoption */
+          }
+        }
+      }
+      keep = true;
+      return installWallet(w, entry.id);
+    } finally {
+      if (!keep) freeWallet(w);
     }
-    return installWallet(w, entry.id);
   },
 
   lock() {
@@ -1821,6 +1964,7 @@ const E2E_HANDLERS = {
     for (const key of await idbKeys("vault")) await idbDelete("vault", key);
     await idbDelete("meta", "device-key");
     await idbDelete("meta", "auto-lock-s");
+    await idbDelete("meta", VAULT_ANCHOR_META_KEY);
     try {
       const dir = await navigator.storage.getDirectory();
       for await (const name of dir.keys()) await dir.removeEntry(name);
@@ -1851,7 +1995,6 @@ const E2E_HANDLERS = {
     return { names: names.sort() };
   },
 };
-if (E2E) Object.assign(HANDLERS, E2E_HANDLERS);
 
 function clampAutoLock(v) {
   const n = Number(v);
@@ -1861,7 +2004,7 @@ function clampAutoLock(v) {
 /** Service base URL: the pinned profile endpoint, or (only in the local
  *  end-to-end build) a loopback override passed by the test page. */
 function serviceBase(kind, override) {
-  if (override !== undefined && override !== null && E2E) {
+  if (override !== undefined && override !== null && state.e2eBuild) {
     const o = String(override);
     if (!LOOPBACK_SERVICE.test(o)) throw new Error("CONFIG: service overrides are loopback-only (http://127.0.0.1 or http://localhost)");
     return o;
@@ -1901,7 +2044,7 @@ async function solvePow(nonce, bits, alive = () => {}) {
 async function status() {
   return {
     ready: state.ready,
-    features: BUILD.features,
+    features: state.profile ? state.profile.build_features : BUILD.features,
     profile: state.profile,
     manifest: state.manifest ? { name: state.manifest.name, build_id: state.manifest.build_id, files: Object.keys(state.manifest.files).length } : null,
     writer: state.writer,

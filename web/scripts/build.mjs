@@ -60,6 +60,20 @@ for (const f of ["parnote_sdk_wasm.js", "parnote_sdk_wasm_bg.wasm"]) {
   if (!existsSync(join(pkg, f))) throw new Error(`missing ${f} in ${pkg}: run scripts/build-wasm.sh`);
 }
 const features = existsSync(join(pkg, "FEATURES")) ? readFileSync(join(pkg, "FEATURES"), "utf8").trim() : "";
+if (features !== "" && features !== "e2e-local") {
+  throw new Error(`unsupported FEATURES value in ${pkg}: ${JSON.stringify(features)}`);
+}
+const profileRs = readFileSync(join(root, "../sdk/parnote-sdk-wasm/src/profile.rs"), "utf8");
+const signerPins = [...profileRs.matchAll(/#\[cfg\((not\()?feature = "e2e-local"\)?\)\]\s*pub const MANIFEST_SIGNER_PUBKEY: &str = "([1-9A-HJ-NP-Za-km-z]+)";/g)];
+const wantPin = signerPins.find((m) => (features === "e2e-local") === !m[1]);
+const otherPin = signerPins.find((m) => (features === "e2e-local") !== !m[1]);
+if (signerPins.length !== 2 || !wantPin || !otherPin) throw new Error("profile.rs: cannot read the two pinned manifest signers");
+{
+  const wasmCheck = readFileSync(join(pkg, "parnote_sdk_wasm_bg.wasm"));
+  if (!wasmCheck.includes(Buffer.from(wantPin[2], "utf8")) || wasmCheck.includes(Buffer.from(otherPin[2], "utf8"))) {
+    throw new Error(`FEATURES (${features || "none"}) does not match the compiled .wasm in ${pkg}`);
+  }
+}
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, "pkg"), { recursive: true });
