@@ -56,6 +56,7 @@ pub fn asset_memo_info(asset_chain_tag: &str) -> Result<(&'static str, u8)> {
         "zephyr:ZPH" => Ok(("ZPH", 12)),
         "zephyr:ZSD" => Ok(("ZSD", 12)),
         "zephyr:ZRS" => Ok(("ZRS", 12)),
+        "zephyr:ZYS" => Ok(("ZYS", 12)),
         "monero:XMR" => Ok(("XMR", 12)),
         other => Err(err!(Refused, "unsupported asset_chain_tag for oracle memo: {other}")),
     }

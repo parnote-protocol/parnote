@@ -1,6 +1,6 @@
 # Parnote Oracle and Bilateral Quote Memo (`ADR-005`)
 
-- **Status:** `DRAFT` (Phase 3.3, pending Gate review)
+- **Status:** `DRAFT` (Phase 3.3, pending Gate review; Phase 3.5b asset table update, Section 2)
 - **License:** `CC0-1.0`
 - **Dependencies:** `ESCROW_ED25519.md` (`FROZEN`, Gate 0), `MIRROR_AND_REGISTRY.md` (`FROZEN`, Phase 3.1 rev 4)
 
@@ -22,9 +22,12 @@ Memo asset tokens are distinct from `ADR-004` cross-wallet seed derivation `chai
 | Escrow `asset_chain_tag` | Memo `<ASSET>` | Target Decimals (`D_target`) | Status |
 | :--- | :--- | ---: | :--- |
 | `zephyr:ZPH` | `ZPH` | `12` | Enabled |
-| `zephyr:ZSD` | `ZSD` | `12` | Reserved |
-| `zephyr:ZRS` | `ZRS` | `12` | Reserved |
+| `zephyr:ZSD` | `ZSD` | `12` | Enabled (Phase 3.5b) |
+| `zephyr:ZRS` | `ZRS` | `12` | Enabled (Phase 3.5b) |
+| `zephyr:ZYS` | `ZYS` | `12` | Enabled (Phase 3.5b) |
 | `monero:XMR` | `XMR` | `12` | Reserved |
+
+`zephyr:ZYS` (Zephyr yield share) is not among the Gate 0 reserved tags of `ESCROW_ED25519.md` Section 1; the escrow program is asset-agnostic, and the tag is added here with the same `12` decimals as every other Zephyr asset. The oracle indexer still counts only the assets enabled in its own configuration (default `ZPH`).
 
 Parsers MUST validate `<ASSET>` matches `^[A-Z0-9]{1,8}$` and equals the exact mapped token for `SwapTermsV3.asset_chain_tag`.
 

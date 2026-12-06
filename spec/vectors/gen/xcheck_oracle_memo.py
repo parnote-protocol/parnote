@@ -37,6 +37,7 @@ ASSET_MAP = {
     "zephyr:ZPH": ("ZPH", 12),
     "zephyr:ZSD": ("ZSD", 12),
     "zephyr:ZRS": ("ZRS", 12),
+    "zephyr:ZYS": ("ZYS", 12),
     "monero:XMR": ("XMR", 12),
 }
 

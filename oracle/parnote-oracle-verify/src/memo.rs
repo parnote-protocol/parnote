@@ -21,6 +21,7 @@ pub fn asset_mapping(asset_chain_tag: &str) -> Option<(&'static str, u8)> {
         "zephyr:ZPH" => Some(("ZPH", 12)),
         "zephyr:ZSD" => Some(("ZSD", 12)),
         "zephyr:ZRS" => Some(("ZRS", 12)),
+        "zephyr:ZYS" => Some(("ZYS", 12)),
         "monero:XMR" => Some(("XMR", 12)),
         _ => None,
     }
@@ -318,4 +319,22 @@ fn parse_canonical_price_e8(s: &str) -> Result<u64, String> {
         return Err(format!("price {v} out of range"));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod asset_mapping_tests {
+    use super::asset_mapping;
+
+    /// `ORACLE_AND_MEMO.md` Section 2 (Phase 3.5b): every Zephyr asset maps to
+    /// its exact memo token with 12 decimals; unknown spellings map to nothing.
+    #[test]
+    fn zephyr_assets_map_to_exact_memo_tokens() {
+        for a in ["ZPH", "ZSD", "ZRS", "ZYS"] {
+            assert_eq!(asset_mapping(&format!("zephyr:{a}")), Some((a, 12)));
+        }
+        assert_eq!(asset_mapping("monero:XMR"), Some(("XMR", 12)));
+        for bad in ["zephyr:zys", "zephyr:ZEPH", "ZYS", "zephyr:ZYS ", ""] {
+            assert_eq!(asset_mapping(bad), None, "{bad:?}");
+        }
+    }
 }

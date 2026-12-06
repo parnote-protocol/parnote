@@ -165,8 +165,9 @@ pub fn profile_json() -> Value {
         "asset_tags": {
             "adr004_chain_tag": crate::pure::ADR004_CHAIN_TAG_ZPH,
             "escrow_asset_tag": parnote_sdk_core::escrow::AssetChainTag::ZEPHYR_ZPH,
-            "swap_enabled": [parnote_sdk_core::escrow::AssetChainTag::ZEPHYR_ZPH],
-            "view_transfer_only": ["ZSD", "ZRS", "ZYS"],
+            "swap_enabled": crate::pure::swap_assets().iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            "swap_wire_assets": crate::pure::swap_assets().iter().map(|(_, w)| *w).collect::<Vec<_>>(),
+            "view_transfer_only": Vec::<&str>::new(),
         },
     })
 }

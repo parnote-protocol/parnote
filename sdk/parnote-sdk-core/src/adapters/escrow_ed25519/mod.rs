@@ -25,8 +25,15 @@ pub const KEY_ROLES: [u32; 2] = [1, 2];
 
 /// The single canonical asset table of this adapter: `asset_chain_tag`, the
 /// target-chain wire asset type, the standard-address network prefix, and
-/// whether this SDK release enables the asset (`ESCROW_ED25519.md` Section 1:
-/// only `zephyr:ZPH` is live-verified).
+/// whether this SDK release enables the asset.
+///
+/// Phase 3.5b enables all four Zephyr protocol assets (`ZPH`, `ZSD`, `ZRS`,
+/// `ZYS`). They share one chain, one daemon and one standard-address prefix,
+/// and differ only in the `tagged_key.asset_type` of an output, which the lock
+/// predicate matches exactly (`Neg-2`, [`wallet::lock::failures`]). `ZYS` is
+/// not among the Gate 0 reserved tags of `ESCROW_ED25519.md` Section 1; the
+/// escrow program is asset-agnostic and stores any 16-byte tag.
+/// `monero:XMR` stays disabled until its own target-chain verification.
 pub const ASSETS: &[AssetInfo] = &[
     AssetInfo {
         chain_tag: "zephyr:ZPH",
@@ -38,13 +45,19 @@ pub const ASSETS: &[AssetInfo] = &[
         chain_tag: "zephyr:ZSD",
         wire_asset: "ZSD",
         address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
-        enabled: false,
+        enabled: true,
     },
     AssetInfo {
         chain_tag: "zephyr:ZRS",
         wire_asset: "ZRS",
         address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
-        enabled: false,
+        enabled: true,
+    },
+    AssetInfo {
+        chain_tag: "zephyr:ZYS",
+        wire_asset: "ZYS",
+        address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
+        enabled: true,
     },
     AssetInfo {
         chain_tag: "monero:XMR",
@@ -67,6 +80,17 @@ pub struct AssetInfo {
 /// Looks up an `asset_chain_tag` in [`ASSETS`].
 pub fn asset_info(chain_tag: &str) -> Option<&'static AssetInfo> {
     ASSETS.iter().find(|a| a.chain_tag == chain_tag)
+}
+
+/// Looks up the enabled asset whose target-chain wire asset type is exactly
+/// `wire_asset` (case-sensitive). Every enabled row has a distinct wire asset.
+pub fn enabled_wire_asset(wire_asset: &str) -> Option<&'static AssetInfo> {
+    ASSETS.iter().find(|a| a.enabled && a.wire_asset == wire_asset)
+}
+
+/// The enabled Zephyr protocol assets, in table order.
+pub fn enabled_zephyr_assets() -> impl Iterator<Item = &'static AssetInfo> {
+    ASSETS.iter().filter(|a| a.enabled && a.chain_tag.starts_with("zephyr:"))
 }
 
 /// Looks up an asset that this release enables.

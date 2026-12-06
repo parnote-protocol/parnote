@@ -248,6 +248,10 @@ struct Daemon {
     names: RefCell<Vec<(String, String)>>,
     /// Yield once per call (to interleave concurrent futures).
     yield_once: bool,
+    /// `asset_type` of the lock output on the wire and in the view wallet
+    /// (`None`: `"ZPH"`); `wire_asset` overrides the wire side only.
+    lock_asset: Option<&'static str>,
+    wire_asset: Option<&'static str>,
 }
 
 struct YieldOnce(bool);
@@ -288,7 +292,7 @@ impl HttpTransport for &Daemon {
             }
             "incoming_transfers" => {
                 let mut t = vec![
-                    json!({"tx_hash": "lock", "pubkey": key, "amount": 7_000u64, "asset_type": "ZPH", "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true}),
+                    json!({"tx_hash": "lock", "pubkey": key, "amount": 7_000u64, "asset_type": self.lock_asset.unwrap_or("ZPH"), "subaddr_index": {"major": 0, "minor": 0}, "frozen": false, "unlocked": true}),
                 ];
                 t.extend(self.extra_incoming.iter().cloned());
                 json!({"transfers": t})
@@ -297,7 +301,7 @@ impl HttpTransport for &Daemon {
             "get_transactions" => {
                 let as_json = json!({
                     "unlock_time": 0,
-                    "vout": [{"target": {"tagged_key": {"key": key, "asset_type": "ZPH"}}}],
+                    "vout": [{"target": {"tagged_key": {"key": key, "asset_type": self.wire_asset.or(self.lock_asset).unwrap_or("ZPH")}}}],
                     "extra": self.tx_extra,
                     "rct_signatures": { "type": 6, "ecdhInfo": [{"amount": self.enc_amount_hex}] }
                 })
@@ -665,6 +669,7 @@ impl HttpTransport for &UserWallet {
                 assert_eq!(v["params"]["do_not_relay"], json!(true), "phase 1 never relays");
                 assert_eq!(v["params"]["get_tx_metadata"], json!(true), "R2-F-P1-03: requests tx_metadata");
                 assert_eq!(v["params"]["unlock_time"], json!(0));
+                assert_eq!(v["params"]["source_asset"], v["params"]["destination_asset"], "a lock never converts");
                 json!({"tx_hash": "lockhash", "tx_metadata": "cafebabe", "fee": 30})
             }
             "store" => {
@@ -1231,4 +1236,222 @@ fn m1_p2_04_wallet2_get_balance_parser_strict_empty_object_only() {
     assert_eq!(parse_get_balance_result(&json!({"multisig_import_needed": false}), "ZPH"), None);
     assert_eq!(parse_get_balance_result(&json!({"blocks_to_unlock": 0}), "ZPH"), None);
     assert_eq!(parse_get_balance_result(&json!(null), "ZPH"), None);
+}
+
+// ------------------------------------------------------------------------
+// Phase 3.5b: per-asset `Neg-2` isolation for all four Zephyr assets.
+// ------------------------------------------------------------------------
+
+const ZEPHYR_WIRE_ASSETS: [&str; 4] = ["ZPH", "ZSD", "ZRS", "ZYS"];
+
+fn facts_with(wallet: &str, wire: &str) -> OutputFacts {
+    OutputFacts { wallet_asset_type: Some(wallet.into()), wire_asset_type: Some(wire.into()), ..qualifying() }
+}
+
+/// The asset table enables exactly the four Zephyr assets, each with its own
+/// exact wire tag, and keeps `monero:XMR` disabled.
+#[test]
+fn neg2_asset_table_enables_four_zephyr_assets() {
+    use parnote_sdk_core::adapters::escrow_ed25519::{enabled_asset, enabled_wire_asset, enabled_zephyr_assets};
+    let tags: Vec<&str> = enabled_zephyr_assets().map(|a| a.chain_tag).collect();
+    assert_eq!(tags, ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]);
+    for w in ZEPHYR_WIRE_ASSETS {
+        let a = enabled_asset(&format!("zephyr:{w}")).unwrap();
+        assert_eq!(a.wire_asset, w);
+        assert_eq!(a.address_prefix, ZEPHYR_STD_PREFIX, "one Zephyr chain, one prefix");
+        assert_eq!(enabled_wire_asset(w).unwrap().chain_tag, a.chain_tag);
+    }
+    assert!(enabled_asset("monero:XMR").is_err());
+    for bad in ["zephyr:zsd", "zephyr:ZSD ", "ZSD", "zephyr:ZEPH", ""] {
+        assert!(enabled_asset(bad).is_err(), "{bad:?}");
+    }
+    for bad in ["XMR", "zsd", "ZSD ", " ZPH", "ZEPH", "zephyr:ZPH", ""] {
+        assert!(enabled_wire_asset(bad).is_none(), "{bad:?}");
+    }
+}
+
+/// The 4 x 4 predicate matrix: an output qualifies only when its wire and
+/// wallet asset both equal the expected asset (4 valid locks); the 12
+/// cross-asset pairs are rejected, and so is every wallet/wire disagreement.
+#[test]
+fn neg2_predicate_matrix_four_valid_twelve_rejected() {
+    let (mut valid, mut rejected) = (0, 0);
+    for expected in ZEPHYR_WIRE_ASSETS {
+        for actual in ZEPHYR_WIRE_ASSETS {
+            let f = facts_with(actual, actual);
+            let fl = failures(&f, expected, 5_000, 15);
+            let v = verdict(std::slice::from_ref(&f), expected, 5_000, 15, None);
+            if expected == actual {
+                assert!(fl.is_empty(), "{expected} lock must qualify: {fl:?}");
+                assert!(matches!(v, LockVerdict::Confirmed { amount: 5_000, .. }), "{expected}: {v:?}");
+                valid += 1;
+            } else {
+                assert!(
+                    fl.iter().any(|r| r.contains("wire asset_type is not exactly")),
+                    "{expected}<-{actual}: {fl:?}"
+                );
+                assert!(
+                    fl.iter().any(|r| r.contains("wallet asset_type is not exactly")),
+                    "{expected}<-{actual}: {fl:?}"
+                );
+                assert!(matches!(v, LockVerdict::Rejected { .. }), "{expected}<-{actual}: {v:?}");
+                rejected += 1;
+            }
+            // Spoofing one side only (wallet claims the expected asset while the
+            // wire output carries another, or the reverse) never qualifies.
+            if expected != actual {
+                for (wallet, wire) in [(expected, actual), (actual, expected)] {
+                    let f = facts_with(wallet, wire);
+                    assert!(!failures(&f, expected, 5_000, 15).is_empty(), "{expected}: wallet {wallet} wire {wire}");
+                    assert!(
+                        matches!(verdict(&[f], expected, 5_000, 15, None), LockVerdict::Rejected { .. }),
+                        "{expected}: wallet {wallet} wire {wire}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!((valid, rejected), (4, 12));
+}
+
+/// A mismatched-asset output paid to the same split address never hides a
+/// genuine lock, never counts as a second qualifying lock, and never becomes
+/// the item 9 "lock visible" input for another asset.
+#[test]
+fn neg2_cross_asset_junk_neither_blocks_nor_substitutes() {
+    for expected in ZEPHYR_WIRE_ASSETS {
+        let mut real = facts_with(expected, expected);
+        real.tx_hash = "real".into();
+        for other in ZEPHYR_WIRE_ASSETS.iter().copied().filter(|a| *a != expected) {
+            let mut junk = facts_with(other, other);
+            junk.tx_hash = "junk".into();
+            // Junk in another asset next to the real lock: still Confirmed.
+            assert!(
+                matches!(
+                    verdict(&[junk.clone(), real.clone()], expected, 5_000, 15, None),
+                    LockVerdict::Confirmed { .. }
+                ),
+                "{expected} with {other} junk"
+            );
+            // Only the other asset (even fully confirmed and large): Rejected.
+            assert!(matches!(verdict(&[junk.clone()], expected, 5_000, 15, None), LockVerdict::Rejected { .. }));
+            // A mempool output in the other asset is not a pending lock.
+            let mut pend = junk.clone();
+            pend.daemon_in_pool = Some(true);
+            pend.daemon_block_height = None;
+            pend.daemon_confirmations = Some(0);
+            assert!(!parnote_sdk_core::wallet::lock::is_pending_lock(&pend, expected, 5_000), "{expected}<-{other}");
+            assert!(matches!(verdict(&[pend], expected, 5_000, 15, None), LockVerdict::Rejected { .. }));
+        }
+    }
+}
+
+/// The expected asset itself must be an enabled wire asset: an empty,
+/// lowercase, padded, chain-tag-shaped or disabled value fails closed even when
+/// the output carries the very same string.
+#[test]
+fn neg2_unknown_expected_asset_fails_closed() {
+    for bad in ["", "zph", "ZPH ", "zephyr:ZPH", "XMR", "ZEPH", "zsd"] {
+        let f = facts_with(bad, bad);
+        let fl = failures(&f, bad, 5_000, 15);
+        assert!(fl.iter().any(|r| r.contains("not an enabled wire asset")), "{bad:?}: {fl:?}");
+        assert!(
+            matches!(verdict(std::slice::from_ref(&f), bad, 5_000, 15, None), LockVerdict::Rejected { .. }),
+            "{bad:?}"
+        );
+        assert!(matches!(verdict(&[], bad, 5_000, 15, None), LockVerdict::Rejected { .. }), "{bad:?} with no outputs");
+        assert!(!parnote_sdk_core::wallet::lock::is_pending_lock(&f, bad, 5_000), "{bad:?}");
+    }
+}
+
+fn cfg_for(asset: &str) -> Wallet2Config {
+    Wallet2Config { asset_type: asset.into(), ..cfg() }
+}
+
+/// End to end through `Wallet2::check_lock_output` over the scripted daemon:
+/// one wallet per expected asset, a lock output in each asset at the same
+/// split address. 4 Confirmed, 12 Rejected for the asset, plus the 24
+/// one-sided spoofs (view wallet and wire disagree).
+#[test]
+fn neg2_wallet2_check_lock_output_matrix() {
+    let (_, v, a) = split();
+    let (mut valid, mut rejected) = (0, 0);
+    for expected in ZEPHYR_WIRE_ASSETS {
+        for actual in ZEPHYR_WIRE_ASSETS {
+            let d = Daemon { lock_asset: Some(actual), ..daemon(false, &a) };
+            let w = Wallet2::new(&d, cfg_for(expected), &mut TestRng::new("neg2")).unwrap();
+            let mut req = req_for(&a, v);
+            req.asset_type = expected.into();
+            let got = block_on(w.check_lock_output(&req)).unwrap();
+            if expected == actual {
+                assert!(matches!(got, LockVerdict::Confirmed { amount: 7_000, .. }), "{expected}: {got:?}");
+                valid += 1;
+            } else {
+                match &got {
+                    LockVerdict::Rejected { reasons } => {
+                        assert!(
+                            reasons.join(";").contains("asset_type is not exactly"),
+                            "{expected}<-{actual}: {reasons:?}"
+                        )
+                    }
+                    other => panic!("{expected}<-{actual}: {other:?}"),
+                }
+                rejected += 1;
+                for (wallet, wire) in [(expected, actual), (actual, expected)] {
+                    let d = Daemon { lock_asset: Some(wallet), wire_asset: Some(wire), ..daemon(false, &a) };
+                    let w = Wallet2::new(&d, cfg_for(expected), &mut TestRng::new("neg2s")).unwrap();
+                    let got = block_on(w.check_lock_output(&req)).unwrap();
+                    assert!(
+                        matches!(got, LockVerdict::Rejected { .. }),
+                        "{expected}: wallet {wallet} wire {wire}: {got:?}"
+                    );
+                }
+            }
+            assert_eq!(d.log.borrow().last().map(String::as_str), Some("close_wallet"));
+        }
+    }
+    assert_eq!((valid, rejected), (4, 12));
+}
+
+/// `Wallet2` accepts only enabled wire assets, refuses an unknown expected
+/// asset before any RPC, and sends every lock with `source_asset ==
+/// destination_asset ==` its own asset.
+#[test]
+fn neg2_wallet2_asset_config_and_transfer_assets() {
+    let (s, v, a) = split();
+    for bad in ["", "XMR", "zph", "zephyr:ZSD", "ZSD "] {
+        let d = daemon(false, &a);
+        assert!(Wallet2::new(&d, cfg_for(bad), &mut TestRng::new("bad")).is_err(), "{bad:?}");
+        let w = Wallet2::new(&d, cfg(), &mut TestRng::new("bad")).unwrap();
+        let mut req = req_for(&a, v);
+        req.asset_type = bad.into();
+        assert!(block_on(w.check_lock_output(&req)).is_err(), "{bad:?}");
+        let sweep = SweepRequest {
+            split: a.clone(),
+            spend_key: s,
+            view_key: v,
+            asset_type: bad.into(),
+            restore_height: 1,
+            destination: "x".into(),
+        };
+        assert!(block_on(w.sweep_split_output(&sweep)).is_err(), "{bad:?}");
+        assert!(d.log.borrow().is_empty(), "{bad:?}: refused before any RPC");
+    }
+    for asset in ZEPHYR_WIRE_ASSETS {
+        let u = UserWallet {
+            split: a.address.clone(),
+            sent: RefCell::new(false),
+            cacheless_out: false,
+            stored: RefCell::new(0),
+            log: RefCell::new(vec![]),
+        };
+        let w = Wallet2::new(&u, cfg_for(asset), &mut TestRng::new("send")).unwrap();
+        assert_eq!(w.asset_type(), asset);
+        block_on(w.build_split_lock(&a, 7_000)).unwrap().unwrap();
+        let log = u.log.borrow();
+        let t = log.iter().find(|x| x["method"] == "transfer").expect("transfer");
+        assert_eq!(t["params"]["source_asset"], json!(asset));
+        assert_eq!(t["params"]["destination_asset"], json!(asset));
+        assert_eq!(t["params"]["destinations"].as_array().map(Vec::len), Some(1), "exactly one output");
+    }
 }

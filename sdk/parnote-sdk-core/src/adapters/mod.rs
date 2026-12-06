@@ -9,7 +9,7 @@
 //!
 //! | Namespace | Program | Target chains |
 //! | :--- | :--- | :--- |
-//! | [`escrow_ed25519`] | `parnote-escrow-ed25519` | `zephyr:ZPH` (live), `zephyr:ZSD`, `monero:XMR` |
+//! | [`escrow_ed25519`] | `parnote-escrow-ed25519` | `zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS`, `zephyr:ZYS` (enabled), `monero:XMR` (disabled) |
 //!
 //! Adapter-independent building blocks (the encrypted WAL framing in
 //! [`crate::wal`], the quorum view, the router, the pool and note code) stay

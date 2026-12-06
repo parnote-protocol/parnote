@@ -397,7 +397,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         "tx_hash": tx_hash,
         "pubkey": hex::encode(&out_key),
         "amount": amount,
-        "asset_type": "ZEPH",
+        "asset_type": "ZPH",
         "key_image": "00".repeat(32),
         "global_index": 1,
         "subaddr_index": { "major": 0, "minor": 0 },
@@ -417,7 +417,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
             "extra": extra,
             "vout": [{
                 "amount": 0,
-                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZPH" } }
             }],
             "rct_signatures": {
                 "type": 6,
@@ -432,7 +432,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         daemon_ok,
         common_split.clone(),
         vk_hex.clone(),
-        "ZEPH".into(),
+        "ZPH".into(),
         amount,
         30,
         None,
@@ -443,6 +443,42 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         verdict,
         CommonLockVerdict::Confirmed { tx_hash: tx_hash.clone(), output_key: hex::encode(&out_key), amount }
     );
+
+    // Phase 3.5b: the expected asset must be an enabled wire asset. The pre-V2
+    // name "ZEPH" (or any other string) fails closed even when the output
+    // carries the same string.
+    let zeph_incoming = incoming.replace("\"ZPH\"", "\"ZEPH\"");
+    let zeph_daemon = json!([{
+        "tx_hash": tx_hash,
+        "in_pool": false,
+        "double_spend_seen": false,
+        "block_height": 1000,
+        "confirmations": 30,
+        "as_json": serde_json::to_string(&json!({
+            "version": 3,
+            "unlock_time": 0,
+            "extra": extra,
+            "vout": [{
+                "amount": 0,
+                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+            }],
+            "rct_signatures": { "type": 6, "ecdhInfo": [{ "amount": hex::encode(&enc_amt) }] }
+        })).unwrap()
+    }])
+    .to_string();
+    let zeph = evaluate_lock_verdict(
+        zeph_incoming,
+        zeph_daemon,
+        common_split.clone(),
+        vk_hex.clone(),
+        "ZEPH".into(),
+        amount,
+        30,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(zeph, CommonLockVerdict::Rejected { .. }), "{zeph:?}");
 
     // Tamper encrypted amount byte -> must fail closed as Rejected!
     let mut bad_enc = enc_amt;
@@ -459,7 +495,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
             "extra": extra,
             "vout": [{
                 "amount": 0,
-                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZPH" } }
             }],
             "rct_signatures": {
                 "type": 6,
@@ -473,7 +509,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         daemon_bad,
         common_split.clone(),
         vk_hex.clone(),
-        "ZEPH".into(),
+        "ZPH".into(),
         amount,
         30,
         None,
@@ -495,7 +531,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
             "extra": extra,
             "vout": [{
                 "amount": 0,
-                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+                "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZPH" } }
             }]
         })).unwrap()
     }])
@@ -505,7 +541,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         daemon_no_ecdh,
         common_split.clone(),
         vk_hex.clone(),
-        "ZEPH".into(),
+        "ZPH".into(),
         amount,
         30,
         None,
@@ -533,7 +569,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
                     "extra": extra,
                     "vout": [{
                         "amount": 0,
-                        "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZEPH" } }
+                        "target": { "tagged_key": { "key": hex::encode(&out_key), "asset_type": "ZPH" } }
                     }],
                     "rct_signatures": {
                         "type": 6,
@@ -569,7 +605,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         s_hdr_ok,
         common_split.clone(),
         vk_hex.clone(),
-        "ZEPH".into(),
+        "ZPH".into(),
         amount,
         30,
         None,
@@ -591,7 +627,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
         s_hdr_low,
         common_split.clone(),
         vk_hex.clone(),
-        "ZEPH".into(),
+        "ZPH".into(),
         amount,
         30,
         None,
@@ -611,7 +647,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
             s_hdr_skew,
             common_split.clone(),
             vk_hex.clone(),
-            "ZEPH".into(),
+            "ZPH".into(),
             amount,
             30,
             None,
@@ -631,7 +667,7 @@ fn p32_c_p2_4_check_split_address_and_evaluate_lock_verdict() {
             s_hdr_fork,
             common_split,
             vk_hex,
-            "ZEPH".into(),
+            "ZPH".into(),
             amount,
             30,
             None,

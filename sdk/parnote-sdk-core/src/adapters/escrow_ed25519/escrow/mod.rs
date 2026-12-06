@@ -24,6 +24,7 @@ impl AssetChainTag {
     pub const ZEPHYR_ZPH: &'static str = "zephyr:ZPH";
     pub const ZEPHYR_ZSD: &'static str = "zephyr:ZSD";
     pub const ZEPHYR_ZRS: &'static str = "zephyr:ZRS";
+    pub const ZEPHYR_ZYS: &'static str = "zephyr:ZYS";
     pub const MONERO_XMR: &'static str = "monero:XMR";
 
     pub fn new(s: &str) -> Result<Self> {
@@ -50,8 +51,8 @@ impl AssetChainTag {
         core::str::from_utf8(&self.0[..n]).unwrap_or("")
     }
 
-    /// Tags this SDK release enables (`ESCROW_ED25519.md` Section 1: only
-    /// `zephyr:ZPH` is live-verified). Driven by the adapter asset table.
+    /// Tags this SDK release enables (the four Zephyr assets since Phase 3.5b).
+    /// Driven by the adapter asset table.
     pub fn is_enabled(&self) -> bool {
         crate::adapters::escrow_ed25519::asset_info(self.as_str()).is_some_and(|a| a.enabled)
     }

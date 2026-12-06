@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `wallet2`-backed [`CryptoNoteChainWallet`] for `zephyr:ZPH` over stock
-//! `zephyrd` and `zephyr-wallet-rpc` JSON-RPC (wire schemas of KS2 Section 9).
+//! `wallet2`-backed [`CryptoNoteChainWallet`] for the Zephyr assets
+//! (`zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS`, `zephyr:ZYS`; one instance per
+//! asset, [`Wallet2Config::asset_type`]) over stock `zephyrd` and
+//! `zephyr-wallet-rpc` JSON-RPC (wire schemas of KS2 Section 9).
 //!
 //! Scanning and sweeping stay delegated to `wallet2`, which handles
 //! `tx_extra` tag `0x04` correctly; the SDK adds the Section 9.5 key checks
@@ -90,7 +92,10 @@ pub struct Wallet2Config {
     /// Opt-in flag allowing a non-loopback `ephemeral_wallet_rpc_url`
     /// (off by default: view/spend keys and amounts trust the ephemeral RPC).
     pub allow_non_loopback_ephemeral_rpc: bool,
-    /// Exact wire asset tag, case-sensitive (`"ZPH"`).
+    /// Exact wire asset tag of this wallet, case-sensitive: `"ZPH"`, `"ZSD"`,
+    /// `"ZRS"` or `"ZYS"` (an enabled row of the adapter asset table). Lock
+    /// sends pass it as both `source_asset` and `destination_asset` of
+    /// `transfer`, so a `ZSD` wallet can only ever lock `ZSD`.
     pub asset_type: String,
 }
 
@@ -212,9 +217,18 @@ impl<T: HttpTransport> Wallet2<T> {
                 cfg.ephemeral_wallet_rpc_url
             ));
         }
+        if !super::lock::is_enabled_wire_asset(&cfg.asset_type) {
+            return Err(err!(Config, "asset_type {:?} is not an enabled wire asset", cfg.asset_type));
+        }
         let mut e = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(e.as_mut());
         Ok(Wallet2 { http, cfg, seq: Cell::new(0), entropy: e, eph: EphLock::default() })
+    }
+
+    /// The exact wire asset type this wallet sends (`source_asset` and
+    /// `destination_asset` of every lock `transfer`).
+    pub fn asset_type(&self) -> &str {
+        &self.cfg.asset_type
     }
 
     async fn post_raw(&self, url: &str, body: &[u8]) -> Result<Value> {
@@ -420,6 +434,11 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
     }
 
     async fn check_lock_output(&self, req: &LockCheckRequest) -> Result<LockVerdict> {
+        // Neg-2: the expected asset is part of the request; an asset the table
+        // does not enable never reaches the ephemeral wallet.
+        if !super::lock::is_enabled_wire_asset(&req.asset_type) {
+            return Err(err!(Refused, "expected asset_type {:?} is not an enabled wire asset", req.asset_type));
+        }
         req.split.check(&req.view_key, None)?;
         let _guard = Acquire(&self.eph).await;
         let eph = &self.cfg.ephemeral_wallet_rpc_url;
@@ -476,6 +495,9 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
     async fn sweep_split_output(&self, req: &SweepRequest) -> Result<SweepReceipt> {
         if !scalar_canonical(req.spend_key.as_bytes()) {
             return Err(err!(Crypto, "spend key is zero or not canonical"));
+        }
+        if !super::lock::is_enabled_wire_asset(&req.asset_type) {
+            return Err(err!(Refused, "sweep asset_type {:?} is not an enabled wire asset", req.asset_type));
         }
         req.split.check(&req.view_key, Some(&req.spend_key))?;
         let _guard = Acquire(&self.eph).await;

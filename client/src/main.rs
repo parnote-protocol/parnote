@@ -94,7 +94,7 @@ enum Commands {
         #[command(subcommand)]
         action: PoolCmd,
     },
-    /// SOL <-> ZPH atomic swap quote/execute and close_settled_state (0x08).
+    /// SOL <-> Zephyr asset (ZPH, ZSD, ZRS, ZYS) atomic swap quote/execute and close_settled_state (0x08).
     Swap {
         #[command(subcommand)]
         action: SwapCmd,
@@ -198,7 +198,7 @@ enum PoolCmd {
 
 #[derive(Subcommand, Debug)]
 enum SwapCmd {
-    /// Preview a SOL <-> ZPH swap with upfront DEPLOYER_FEE_BPS, total outflow, and ADR-005 memo validation.
+    /// Preview a SOL <-> Zephyr asset swap (ZPH, ZSD, ZRS or ZYS) with upfront DEPLOYER_FEE_BPS, total outflow, and ADR-005 memo validation.
     Preview {
         #[arg(long)]
         direction: String,

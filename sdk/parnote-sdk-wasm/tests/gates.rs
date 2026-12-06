@@ -615,8 +615,13 @@ fn split_json(s: &CommonSplitAddress) -> String {
 }
 
 fn verdict(f: &LockFixture, unlock_time: u64, wire_asset: &str) -> Value {
+    verdict_for("zephyr:ZPH", f, unlock_time, wire_asset)
+}
+
+fn verdict_for(asset_chain_tag: &str, f: &LockFixture, unlock_time: u64, wire_asset: &str) -> Value {
     let (tx, hdr) = daemon_pair(f, unlock_time, wire_asset);
     pure::lock_verdict_dual(
+        asset_chain_tag,
         &f.incoming.to_string(),
         &tx,
         &tx,
@@ -663,12 +668,73 @@ fn zephyr_lock_non_zph_asset_is_rejected() {
     }
 }
 
+/// Phase 3.5b `Neg-2` matrix through the browser binding: for each of the 4
+/// Zephyr swap assets, a lock in that asset is Confirmed and a lock in each
+/// of the 3 others (wallet and wire agreeing) is Rejected: 4 valid, 12
+/// rejected. One-sided spoofs (wallet and wire disagree) are rejected too.
+#[test]
+fn zephyr_lock_neg2_matrix_all_four_assets() {
+    let assets = ["ZPH", "ZSD", "ZRS", "ZYS"];
+    let (mut ok, mut rejected) = (0, 0);
+    for expected in assets {
+        let tag = format!("zephyr:{expected}");
+        for actual in assets {
+            let f = lock_fixture(actual);
+            let v = verdict_for(&tag, &f, 0, actual);
+            if expected == actual {
+                assert_eq!(v["verdict"], "Confirmed", "{tag}: {v}");
+                assert_eq!(v["amount"], f.amount);
+                ok += 1;
+            } else {
+                assert_eq!(v["verdict"], "Rejected", "{tag} <- {actual}: {v}");
+                assert!(v["reasons"].to_string().contains("asset_type is not exactly"), "{tag} <- {actual}: {v}");
+                rejected += 1;
+                // Wallet entry claims the expected asset, wire output carries another.
+                let f = lock_fixture(expected);
+                assert_eq!(verdict_for(&tag, &f, 0, actual)["verdict"], "Rejected", "{tag}: wire {actual}");
+                // Wire output carries the expected asset, wallet entry another.
+                let f = lock_fixture(actual);
+                assert_eq!(verdict_for(&tag, &f, 0, expected)["verdict"], "Rejected", "{tag}: wallet {actual}");
+            }
+        }
+        // `unlock_time != 0` stays rejected for every asset.
+        let f = lock_fixture(expected);
+        assert_eq!(verdict_for(&tag, &f, 0, expected)["verdict"], "Confirmed");
+        assert_eq!(verdict_for(&tag, &f, 7, expected)["verdict"], "Rejected", "{tag} unlock_time");
+    }
+    assert_eq!((ok, rejected), (4, 12));
+}
+
+/// The asset tag comes from the swap terms and must be an enabled Zephyr row:
+/// a wire tag, a disabled chain, or a malformed tag never selects an asset.
+#[test]
+fn zephyr_lock_unknown_swap_asset_is_refused() {
+    let f = lock_fixture("ZPH");
+    let (tx, hdr) = daemon_pair(&f, 0, "ZPH");
+    for bad in ["ZPH", "monero:XMR", "zephyr:zph", "zephyr:ZEPH", "", "zephyr:ZPH "] {
+        let r = pure::lock_verdict_dual(
+            bad,
+            &f.incoming.to_string(),
+            &tx,
+            &tx,
+            &hdr,
+            &hdr,
+            &split_json(&f.split),
+            f.vk_hex.clone(),
+            f.amount,
+            10,
+        );
+        assert!(r.is_err(), "{bad:?}: {r:?}");
+    }
+}
+
 #[test]
 fn zephyr_lock_daemon_disagreement_fails_closed() {
     let f = lock_fixture("ZPH");
     let (tx_a, hdr_a) = daemon_pair(&f, 0, "ZPH");
     let (tx_b, _) = daemon_pair(&f, 5, "ZPH");
     let r = pure::lock_verdict_dual(
+        "zephyr:ZPH",
         &f.incoming.to_string(),
         &tx_a,
         &tx_b,
@@ -816,6 +882,9 @@ fn profile_matches_live_devnet() {
     assert_eq!(p["directory_pubkey"], "CkLMJoAbPg5yLcuaKUVQKwFW573bmGwzwhHRxAP8roaq");
     assert_eq!(p["asset_tags"]["adr004_chain_tag"], "ZPH");
     assert_eq!(p["asset_tags"]["escrow_asset_tag"], "zephyr:ZPH");
+    assert_eq!(p["asset_tags"]["swap_enabled"], json!(["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]));
+    assert_eq!(p["asset_tags"]["swap_wire_assets"], json!(["ZPH", "ZSD", "ZRS", "ZYS"]));
+    assert_eq!(p["asset_tags"]["view_transfer_only"], json!([]));
     assert_eq!(p["e2e_local_build"], cfg!(feature = "e2e-local"));
     // PoolState PDA is the one the SDK derives.
     let pool = Pubkey::from_base58(profile::POOL_PROGRAM_ID).unwrap();

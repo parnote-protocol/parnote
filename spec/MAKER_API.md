@@ -1,6 +1,6 @@
 # Parnote Maker and Mirror HTTP API (`DRAFT`)
 
-- **Status:** `DRAFT` (Phase 3.3, pending Gate review)
+- **Status:** `DRAFT` (Phase 3.3, pending Gate review; Phase 3.5b multi-asset update, Section 4.1)
 - **License:** `CC0-1.0`
 - **Dependencies:** `ESCROW_ED25519.md` (`FROZEN`, Gate 0), `MIRROR_AND_REGISTRY.md` (`FROZEN`, Phase 3.1 rev 4), `ORACLE_AND_MEMO.md` (`DRAFT`)
 
@@ -28,14 +28,14 @@ This document defines the canonical HTTP/JSON wire interfaces for:
 
 | HTTP Status | Code | Meaning |
 | :--- | :--- | :--- |
-| `400` | `INVALID_REQUEST` | Malformed JSON, unsupported asset, invalid terms/floors, or unilateral memo mismatch |
+| `400` | `INVALID_REQUEST` | Malformed JSON, an asset the maker does not serve (Section 4.1), invalid terms/floors, or unilateral memo mismatch |
 | `401` | `POW_INVALID` | Missing, expired (`> 120 s`), reused, or insufficient PoW solution |
 | `404` | `NOT_FOUND` | Unknown swap or quote |
 | `409` | `CONFLICT` | Duplicate swap state or conflicting transition |
 | `429` | `RATE_LIMITED` | Session or global rate limit exceeded; includes `Retry-After` header |
-| `503` | `PRICE_STALE` | Reference feed exceeds `max_feed_age` |
+| `503` | `PRICE_STALE` | Reference feed of the requested asset exceeds `max_feed_age` |
 | `503` | `SPONSOR_UNAVAILABLE` | No atomic sponsorship path (Tx v1 or Jito bundle) available; fail-closed |
-| `503` | `PAUSED` | Target chain paused, dual-daemon divergence, or operator kill switch active |
+| `503` | `PAUSED` | Target chain paused, dual-daemon divergence, operator kill switch active, or the requested asset paused by the maker's reserve-ratio policy (Section 4.1) |
 | `503` | `CAPACITY_EXHAUSTED` | `max_pending_negotiations`, `max_locked_sol`, `max_open_swaps`, or inventory floor reached |
 
 ## 2. `GET /announcement`
@@ -64,8 +64,8 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
 
 | Parameter | Required | Description |
 | :--- | :--- | :--- |
-| `direction` | Yes | `"sol_to_zph"` (taker is Alice, maker is Bob) or `"zph_to_sol"` (taker is Bob, maker is Alice) |
-| `asset` | Yes | Escrow `asset_chain_tag` (e.g. `"zephyr:ZPH"`) |
+| `direction` | Yes | `"sol_to_zph"` (taker is Alice, maker is Bob) or `"zph_to_sol"` (taker is Bob, maker is Alice). The names are historical: `zph` denotes the swap's target asset `asset` |
+| `asset` | Yes | Escrow `asset_chain_tag` of a served asset: `"zephyr:ZPH"`, `"zephyr:ZSD"`, `"zephyr:ZRS"` or `"zephyr:ZYS"` (Section 4.1) |
 | `payout_amount` | One of `payout_amount` or `target_amount` | Desired net `SOL` payout in lamports (base-10 integer string) |
 | `target_amount` | One of `payout_amount` or `target_amount` | Desired target-chain atomic units (base-10 integer string) |
 
@@ -75,6 +75,7 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
 {
   "ask_e8": "5041090935",
   "asset": "zephyr:ZPH",
+  "asset_status": "OK",
   "bid_e8": "4966224481",
   "claim_stipend_lamports": "5000000",
   "claim_window_s": 1800,
@@ -101,11 +102,13 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
 }
 ```
 
-`bid_e8` and `ask_e8` MUST already be snapped to the `ORACLE_AND_MEMO.md` Section 5 `50 bps` tick grid with spread `<= 500 bps`.
+`bid_e8` and `ask_e8` MUST already be snapped to the `ORACLE_AND_MEMO.md` Section 5 `50 bps` tick grid with spread `<= 500 bps`. Prices are in atomic units of the requested `asset` per `1 SOL`, scaled by `1e8`.
 
-## 4. `GET /quote/indicative` (`SOL/ZPH` Only)
+`asset_status` is `"OK"` or `"RESERVE_RATIO_WIDENED"` (Section 4.1). `reserve_ratio_bps` (base-10 integer string) is present when the maker's feed for the asset reports a Zephyr reserve ratio.
 
-Signed indicative two-sided quote for `parnote-directory` and quote aggregators. Strictly restricted to `SOL/ZPH` (`asset == "zephyr:ZPH"`). If a query specifies another asset, the maker MUST return `400 INVALID_REQUEST`.
+## 4. `GET /quote/indicative` (Per Served Asset)
+
+Signed indicative two-sided quote for `parnote-directory`, quote aggregators and wallets. The optional `asset` query parameter selects one served asset (Section 4.1); it defaults to `"zephyr:ZPH"`. If the query names an asset the maker does not serve, the maker MUST return `400 INVALID_REQUEST`. A stale feed of the requested asset is `503 PRICE_STALE`; a reserve-ratio pause of the requested asset is `503 PAUSED`. Neither affects the other assets.
 
 ### Response (`200 OK`)
 
@@ -114,6 +117,7 @@ Signed indicative two-sided quote for `parnote-directory` and quote aggregators.
   "payload": {
     "ask_e8": "5041090935",
     "asset": "zephyr:ZPH",
+    "asset_status": "OK",
     "bid_e8": "4966224481",
     "cluster_genesis_hash": "<base58>",
     "deployer_fee_bps": 50,
@@ -137,6 +141,16 @@ Signed indicative two-sided quote for `parnote-directory` and quote aggregators.
 - Key: `maker_key` (`m/44'/501'/20558'/4'/0'`, matching `MakerAnnouncementV1.maker_key`).
 - Zero floats allowed; `bid_e8` and `ask_e8` MUST be integer-scaled base-10 strings on the `50 bps` tick grid (`0 < bid_e8 <= ask_e8`, spread `<= 500 bps`).
 - `env` MUST be `"dev"` or `"prod"` and `cluster_genesis_hash` MUST match the cluster genesis hash.
+- `asset` MUST equal the requested asset. A client MUST reject a quote whose `asset` differs from the asset it asked for. `asset_status` and the optional `reserve_ratio_bps` (base-10 integer string) are part of the signed payload.
+
+### 4.1 Multi-Asset Rules (Phase 3.5b)
+
+1. **Served assets:** a maker serves a configured subset of the enabled Zephyr assets `zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS` and `zephyr:ZYS` (wire asset types `ZPH`, `ZSD`, `ZRS`, `ZYS`, all with 12 decimals, one shared chain and standard-address prefix). `MakerAnnouncementV1.assets` lists exactly the served assets.
+2. **Independent pricing:** each served asset has its own reference feed, single-sample jump guard, regime-shift confirmation, staleness limit and unlocked inventory. A failure of one asset's feed or inventory MUST NOT change the quotes of another asset.
+3. **Reserve-ratio policy (optional):** for the assets it covers, a maker MAY widen its half-spread below a configured Zephyr reserve ratio and MUST pause quotes and new swaps (`503 PAUSED`) below a lower threshold or while the ratio is unknown. Open swaps always continue. The total snapped spread stays `<= 500 bps`.
+4. **Per-asset lock isolation (`Neg-2`):** a swap's target-chain lock MUST carry exactly the wire asset type of `SwapTermsV3.asset_chain_tag` in both the on-chain `tagged_key.asset_type` and the wallet's view (`ESCROW_ED25519.md` Section 10.2). A `zephyr:ZSD` swap accepts only `ZSD` outputs and rejects `ZPH`, `ZRS` and `ZYS` outputs at the same split address, and symmetrically for every other asset. A maker sends its own lock with `source_asset == destination_asset ==` that wire asset.
+5. **Memo:** the `PNQ1` memo of a swap carries the token of its asset (`ORACLE_AND_MEMO.md` Section 2).
+6. **Scope note:** `ESCROW_ED25519.md` Section 1 (`FROZEN`) reserves `zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS` and `monero:XMR` and records only `zephyr:ZPH` as live-verified at Gate 0. Enabling `zephyr:ZSD`, `zephyr:ZRS` and `zephyr:ZYS` relies on the asset-agnostic escrow program and the per-asset lock predicate above; their Devnet verification is recorded in the Phase 3.5b report, pending a Gate review of that frozen section.
 
 ## 5. `POST /swap/init` and Dry-Run `POST /swap/init?probe=1`
 
@@ -189,6 +203,8 @@ Verified by `spec/vectors/gen/xcheck_oracle_memo.py`:
 ```
 
 ### 5.2 Request Body
+
+`asset` is a served asset (Section 4.1); the maker rejects any other with `400 INVALID_REQUEST`.
 
 ```json
 {

@@ -43,7 +43,10 @@ use parnote_ffi_common::{
     },
 };
 use parnote_sdk_core::{
-    adapters::escrow_ed25519::wallet::wallet2::{Wallet2, Wallet2Config},
+    adapters::escrow_ed25519::{
+        enabled_zephyr_assets,
+        wallet::wallet2::{Wallet2, Wallet2Config},
+    },
     consts::{SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_RESCAN_MARGIN, SDK_QUORUM_MIN, SDK_REFUND_CUTOFF},
     escrow::{
         Status,
@@ -939,8 +942,13 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
                 let mut collect_entries = |arr_opt: Option<&Vec<Value>>| {
                     if let Some(entries) = arr_opt {
                         for entry in entries {
+                            // Candidate amounts only: any enabled Zephyr asset
+                            // (Phase 3.5b). The engine then re-verifies the lock
+                            // with `check_lock_output` under the swap's exact
+                            // asset (`Neg-2`), so a candidate from another asset
+                            // can never be accepted.
                             let asset_ok = match entry.get("asset_type").and_then(Value::as_str) {
-                                Some(a) => a == "ZPH",
+                                Some(a) => enabled_zephyr_assets().any(|z| z.wire_asset == a),
                                 None => true,
                             };
                             if !asset_ok {

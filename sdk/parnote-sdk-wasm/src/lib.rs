@@ -684,6 +684,7 @@ pub fn claim_memo_allowed(now_utc: f64, t_claim_deadline: f64, is_resign: bool) 
 #[allow(clippy::too_many_arguments)]
 #[wasm_bindgen(js_name = lockVerdictDual)]
 pub fn lock_verdict_dual(
+    asset_chain_tag: &str,
     incoming_json: &str,
     a_txs: &str,
     b_txs: &str,
@@ -696,6 +697,7 @@ pub fn lock_verdict_dual(
 ) -> Result<String, JsError> {
     let view_key_hex = Zeroizing::new(view_key_hex);
     pure::lock_verdict_dual(
+        asset_chain_tag,
         incoming_json,
         a_txs,
         b_txs,

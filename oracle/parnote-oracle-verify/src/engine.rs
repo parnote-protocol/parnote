@@ -49,7 +49,7 @@ pub const MAX_PYTH_SLOT_AHEAD: u64 = 15;
 pub const MIN_DISTINCT_SOL_USD_SOURCES: usize = 3;
 
 /// Default enabled asset set (`O-15`: only `ZPH` enabled unless reserved assets
-/// `ZSD`, `ZRS`, `XMR` are explicitly enabled in config).
+/// `ZSD`, `ZRS`, `ZYS`, `XMR` are explicitly enabled in config).
 pub fn default_enabled_assets() -> BTreeSet<String> {
     BTreeSet::from(["ZPH".to_string()])
 }
@@ -287,7 +287,7 @@ struct SwapLifecycle {
 ///   and signer key match against `alice_refund_auth`/`bob_claim_auth` (`O-02`).
 /// - Counts malformed-memo finalized claims in `eligible_swaps` denominator (`O-11`).
 /// - Applies retroactive quarantine cutoffs (`O-04`).
-/// - Gates reserved assets (`ZSD`, `ZRS`, `XMR`) behind `enabled_assets` (`O-15`).
+/// - Gates reserved assets (`ZSD`, `ZRS`, `ZYS`, `XMR`) behind `enabled_assets` (`O-15`).
 #[allow(clippy::too_many_arguments)]
 pub fn index_window_with_assets(
     txs: &[FinalizedTx],

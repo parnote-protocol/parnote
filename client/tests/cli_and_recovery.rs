@@ -1748,7 +1748,9 @@ fn r2_m2_p1_01_ephemeral_wallet_rpc_required_disjoint_and_incoming_amounts_for_s
                 "incoming_transfers" => json!({
                     "transfers": [
                         { "amount": 50_000_000_000_000u64, "asset_type": "ZPH" },
-                        { "amount": 99_000_000_000_000u64, "asset_type": "ZSD" }
+                        { "amount": 99_000_000_000_000u64, "asset_type": "ZSD" },
+                        { "amount": 77_000_000_000_000u64, "asset_type": "XMR" },
+                        { "amount": 66_000_000_000_000u64, "asset_type": "zys" }
                     ]
                 }),
                 "get_transfers" => json!({
@@ -1784,7 +1786,13 @@ fn r2_m2_p1_01_ephemeral_wallet_rpc_required_disjoint_and_incoming_amounts_for_s
         )
         .unwrap();
     srv_handle.join().unwrap();
-    assert_eq!(amounts, vec![12_500_000_000_000, 50_000_000_000_000]);
+    // Phase 3.5b: candidates come from every enabled Zephyr asset (ZSD here);
+    // the lock itself is re-verified under the swap's exact asset afterwards.
+    // Outputs of any other asset string (XMR, lowercase zys) are never candidates.
+    assert_eq!(
+        amounts,
+        vec![12_500_000_000_000, 50_000_000_000_000, 99_000_000_000_000]
+    );
     assert_eq!(
         *methods_seen.lock().unwrap(),
         vec![

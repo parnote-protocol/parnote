@@ -73,9 +73,27 @@ pub struct OutputFacts {
     pub wire_amount_ok: Option<bool>,
 }
 
+/// `true` when `expected_asset_type` is the exact wire asset type of an asset
+/// this SDK enables (`"ZPH"`, `"ZSD"`, `"ZRS"`, `"ZYS"`). The lock predicate
+/// fails closed for any other value (empty, lowercase, padded, unknown), so a
+/// caller can never weaken `Neg-2` by passing an asset the table does not know.
+pub fn is_enabled_wire_asset(expected_asset_type: &str) -> bool {
+    crate::adapters::escrow_ed25519::enabled_wire_asset(expected_asset_type).is_some()
+}
+
 /// The predicate: an empty list means the output qualifies.
+///
+/// `asset` is the swap's expected wire asset type (`Neg-2`): both the
+/// on-chain `tagged_key.asset_type` and the wallet's `asset_type` must equal
+/// it exactly, and it must itself be an enabled wire asset. A `zephyr:ZSD`
+/// swap therefore accepts only `ZSD` outputs and rejects `ZPH`, `ZRS` and
+/// `ZYS` outputs paid to the same split address, and symmetrically for every
+/// other Zephyr asset.
 pub fn failures(f: &OutputFacts, asset: &str, target_amount: u64, min_conf: u32) -> Vec<String> {
     let mut v = Vec::new();
+    if !is_enabled_wire_asset(asset) {
+        v.push(alloc::format!("expected asset_type {asset:?} is not an enabled wire asset"));
+    }
     if f.daemon_in_pool != Some(false) {
         v.push("daemon in_pool is not Some(false)".into());
     }
@@ -127,7 +145,8 @@ pub fn failures(f: &OutputFacts, asset: &str, target_amount: u64, min_conf: u32)
 /// The "lock visible" input of item 9: in the mempool or below `min_conf`,
 /// with daemon `double_spend_seen == Some(false)`, and otherwise well-formed.
 pub fn is_pending_lock(f: &OutputFacts, asset: &str, target_amount: u64) -> bool {
-    f.daemon_double_spend_seen == Some(false)
+    is_enabled_wire_asset(asset)
+        && f.daemon_double_spend_seen == Some(false)
         && f.unlock_time == Some(0)
         && f.wire_key_matches == 1
         && f.wire_asset_type.as_deref() == Some(asset)
@@ -354,6 +373,11 @@ pub fn verdict(
     min_conf: u32,
     bound: Option<&(String, String)>,
 ) -> LockVerdict {
+    if !is_enabled_wire_asset(asset) {
+        return LockVerdict::Rejected {
+            reasons: alloc::vec![alloc::format!("expected asset_type {asset:?} is not an enabled wire asset")],
+        };
+    }
     let cands: Vec<&OutputFacts> =
         facts.iter().filter(|f| bound.is_none_or(|(t, k)| &f.tx_hash == t && &f.output_key == k)).collect();
     if cands.is_empty() {
@@ -432,6 +456,9 @@ pub fn is_pending_pool_lock_verified(
     target_amount: u64,
     view_ctx: Option<(&Scalar, &[u8; 32])>,
 ) -> bool {
+    if !is_enabled_wire_asset(asset) {
+        return false;
+    }
     let Some(txid) = entry.get("txid").and_then(Value::as_str) else { return false };
     if pool_entries.iter().filter(|p| p.get("txid").and_then(Value::as_str) == Some(txid)).count() != 1 {
         return false;

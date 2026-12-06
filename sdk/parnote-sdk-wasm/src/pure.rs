@@ -295,12 +295,20 @@ pub fn claim_memo_allowed(now_utc: i64, t_claim_deadline: i64, is_resign: bool) 
 
 // --------------------------------------------------------------- lock ------
 
+/// Swap assets of the browser wallet (the SDK's enabled Zephyr rows), as
+/// `(asset_chain_tag, wire_asset)` pairs in table order.
+pub fn swap_assets() -> Vec<(&'static str, &'static str)> {
+    parnote_sdk_core::adapters::escrow_ed25519::enabled_zephyr_assets().map(|a| (a.chain_tag, a.wire_asset)).collect()
+}
+
 /// Dual-daemon lock verdict (the mobile `evaluate_lock_verdict_dual`): both
 /// daemons' raw `/get_transactions` and block-header answers must agree, and
 /// the Section 10.2 predicate rejects `unlock_time != 0` and any asset other
-/// than the swap's exact `"ZPH"` wire tag.
+/// than the exact wire tag of the swap's `asset_chain_tag` (`Neg-2`: a
+/// `zephyr:ZSD` swap accepts only `ZSD` outputs).
 #[allow(clippy::too_many_arguments)]
 pub fn lock_verdict_dual(
+    asset_chain_tag: &str,
     incoming_json: &str,
     a_txs: &str,
     b_txs: &str,
@@ -318,12 +326,13 @@ pub fn lock_verdict_dual(
         view_hex: sv.get("view_hex").and_then(Value::as_str).ok_or("split.view_hex")?.into(),
         address: sv.get("address").and_then(Value::as_str).ok_or("split.address")?.into(),
     };
-    // The swap UI only ever locks ZPH: the wire asset type comes from the
-    // SDK's asset table for `zephyr:ZPH`, never from the page.
-    let wire =
-        parnote_sdk_core::adapters::escrow_ed25519::enabled_asset(parnote_sdk_core::escrow::AssetChainTag::ZEPHYR_ZPH)
-            .map_err(|e| e.to_string())?
-            .wire_asset;
+    // The wire asset type comes from the SDK's asset table for the swap's
+    // `asset_chain_tag` (an enabled Zephyr row), never from a page string.
+    let wire = parnote_sdk_core::adapters::escrow_ed25519::enabled_asset(asset_chain_tag)
+        .ok()
+        .filter(|a| a.chain_tag.starts_with("zephyr:"))
+        .ok_or_else(|| format!("asset {asset_chain_tag:?} is not an enabled Zephyr swap asset"))?
+        .wire_asset;
     let v = evaluate_lock_verdict_dual(
         incoming_json.into(),
         a_txs.into(),
