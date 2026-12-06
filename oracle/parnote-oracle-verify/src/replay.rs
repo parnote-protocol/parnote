@@ -8,7 +8,10 @@
 //! (`spot_sol_e8`, `ma_24h_sol_e8`, `sources[]`, `status`, `cross_rates`)
 //! byte-for-byte from raw finalized Solana transactions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,22 +19,140 @@ use serde_json::Value;
 use crate::{
     claims::compute_claims_root_sha256,
     engine::{
-        AdapterHealth, CuratedAdaptersFile, SnapshotBuildInput, SolUsdInput, SolUsdSample,
-        build_snapshot_payload, default_enabled_assets, evaluate_adapter_legs,
-        index_window_with_assets,
+        AdapterHealth, CuratedAdaptersFile, ProgramDataLeg, SnapshotBuildInput, SolUsdInput,
+        SolUsdSample, build_snapshot_payload, default_enabled_assets,
+        evaluate_adapter_leg_outcomes, index_window_with_assets,
     },
     jcs::canonical_json,
     snapshot::VerifiedSnapshot,
     solana_tx::{
         BPF_LOADER_UPGRADEABLE_ID, FinalizedTx, ObservedProgramData,
         decode_program_account_to_program_data, decode_program_data_account, host_key,
-        parse_raw_solana_tx_json,
+        parse_raw_solana_tx_json, redact_rpc_url,
     },
 };
 
 /// Maximum slots before `window_start_slot` to scan for `Init`/`SetReady`
 /// transactions belonging to claims landing inside `[window_start_slot, finalized_slot]`.
 pub const DEFAULT_INIT_LOOKBACK_SLOTS: u64 = 432_000;
+/// Maximum number of cached RPC items per category in [`BoundedCachedRpc`].
+pub const MAX_REPLAY_CACHE_ENTRIES: usize = 8_192;
+/// Hard ceiling on distinct signatures processed per RPC in [`fetch_adapter_transactions`].
+pub const MAX_REPLAY_SIGNATURES: usize = 200_000;
+
+struct BoundedMap<K: Ord + Clone, V: Clone> {
+    cap: usize,
+    entries: BTreeMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Ord + Clone, V: Clone> BoundedMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, k: &K) -> Option<V> {
+        self.entries.get(k).cloned()
+    }
+
+    fn insert(&mut self, k: K, v: V) {
+        if self.entries.contains_key(&k) {
+            self.entries.insert(k, v);
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(k.clone());
+        self.entries.insert(k, v);
+    }
+}
+
+/// Bounded per-RPC cache wrapping any [`StandardSolanaRpc`] implementation so
+/// repeated finalized lookups (`getGenesisHash`, `getBlock`, `getAccountInfo`,
+/// `getTransaction`) are deduplicated without unbounded memory growth.
+pub struct BoundedCachedRpc<'a> {
+    inner: &'a dyn StandardSolanaRpc,
+    genesis: RefCell<Option<String>>,
+    blockhashes: RefCell<BoundedMap<u64, String>>,
+    accounts: RefCell<BoundedMap<String, Option<(String, Vec<u8>)>>>,
+    transactions: RefCell<BoundedMap<String, Option<Value>>>,
+}
+
+impl<'a> BoundedCachedRpc<'a> {
+    pub fn new(inner: &'a dyn StandardSolanaRpc, max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            inner,
+            genesis: RefCell::new(None),
+            blockhashes: RefCell::new(BoundedMap::new(cap)),
+            accounts: RefCell::new(BoundedMap::new(cap)),
+            transactions: RefCell::new(BoundedMap::new(cap)),
+        }
+    }
+}
+
+impl StandardSolanaRpc for BoundedCachedRpc<'_> {
+    fn endpoint_url(&self) -> &str {
+        self.inner.endpoint_url()
+    }
+
+    fn get_genesis_hash(&self) -> Result<String, String> {
+        if let Some(g) = self.genesis.borrow().as_ref() {
+            return Ok(g.clone());
+        }
+        let g = self.inner.get_genesis_hash()?;
+        *self.genesis.borrow_mut() = Some(g.clone());
+        Ok(g)
+    }
+
+    fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
+        if let Some(bh) = self.blockhashes.borrow().get(&slot) {
+            return Ok(bh);
+        }
+        let bh = self.inner.get_blockhash_at_slot(slot)?;
+        self.blockhashes.borrow_mut().insert(slot, bh.clone());
+        Ok(bh)
+    }
+
+    fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        let key = pubkey_b58.to_string();
+        if let Some(cached) = self.accounts.borrow().get(&key) {
+            return Ok(cached);
+        }
+        let acct = self.inner.get_account_info_raw(pubkey_b58)?;
+        self.accounts.borrow_mut().insert(key, acct.clone());
+        Ok(acct)
+    }
+
+    fn get_signatures_for_address(
+        &self,
+        address_b58: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RpcSignatureInfo>, String> {
+        self.inner
+            .get_signatures_for_address(address_b58, before, limit)
+    }
+
+    fn get_transaction_raw(&self, signature: &str) -> Result<Option<Value>, String> {
+        let key = signature.to_string();
+        if let Some(cached) = self.transactions.borrow().get(&key) {
+            return Ok(cached);
+        }
+        let tx = self.inner.get_transaction_raw(signature)?;
+        self.transactions.borrow_mut().insert(key, tx.clone());
+        Ok(tx)
+    }
+}
 
 /// One signature summary returned by standard Solana `getSignaturesForAddress`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,30 +279,54 @@ pub struct ReplayReport {
     pub exact_payload_match: bool,
 }
 
+/// Reads one adapter's BPF Loader Upgradeable `Program` and `ProgramData`
+/// accounts from a standard Solana RPC, distinguishing transient RPC transport
+/// failures (`Err`) from deterministic finalized on-chain account anomalies
+/// (`Ok(ProgramDataLeg::Invalid(reason))`, e.g., closed `ProgramData`).
+pub fn fetch_adapter_program_data_leg(
+    rpc: &dyn StandardSolanaRpc,
+    program_id_b58: &str,
+) -> Result<ProgramDataLeg, String> {
+    let Some((prog_owner, prog_bytes)) = rpc.get_account_info_raw(program_id_b58)? else {
+        return Ok(ProgramDataLeg::Invalid(format!(
+            "adapter Program account '{program_id_b58}' missing or closed"
+        )));
+    };
+    if prog_owner != BPF_LOADER_UPGRADEABLE_ID {
+        return Ok(ProgramDataLeg::Invalid(format!(
+            "adapter '{program_id_b58}' owner '{prog_owner}' != {BPF_LOADER_UPGRADEABLE_ID}"
+        )));
+    }
+    let pdata_b58 = match decode_program_account_to_program_data(&prog_bytes) {
+        Ok(pd) => pd,
+        Err(reason) => return Ok(ProgramDataLeg::Invalid(reason)),
+    };
+    let Some((pd_owner, pd_bytes)) = rpc.get_account_info_raw(&pdata_b58)? else {
+        return Ok(ProgramDataLeg::Invalid(format!(
+            "adapter ProgramData account '{pdata_b58}' missing or closed"
+        )));
+    };
+    if pd_owner != BPF_LOADER_UPGRADEABLE_ID {
+        return Ok(ProgramDataLeg::Invalid(format!(
+            "ProgramData '{pdata_b58}' owner '{pd_owner}' != {BPF_LOADER_UPGRADEABLE_ID}"
+        )));
+    }
+    match decode_program_data_account(&pd_bytes) {
+        Ok(obs) => Ok(ProgramDataLeg::Present(obs)),
+        Err(reason) => Ok(ProgramDataLeg::Invalid(reason)),
+    }
+}
+
 /// Reads and verifies one adapter's BPF Loader Upgradeable `Program` and
 /// `ProgramData` accounts from a standard Solana RPC.
 pub fn fetch_adapter_program_data(
     rpc: &dyn StandardSolanaRpc,
     program_id_b58: &str,
 ) -> Result<ObservedProgramData, String> {
-    let (prog_owner, prog_bytes) = rpc
-        .get_account_info_raw(program_id_b58)?
-        .ok_or_else(|| format!("adapter Program account '{program_id_b58}' missing"))?;
-    if prog_owner != BPF_LOADER_UPGRADEABLE_ID {
-        return Err(format!(
-            "adapter '{program_id_b58}' owner '{prog_owner}' != {BPF_LOADER_UPGRADEABLE_ID}"
-        ));
+    match fetch_adapter_program_data_leg(rpc, program_id_b58)? {
+        ProgramDataLeg::Present(obs) => Ok(obs),
+        ProgramDataLeg::Invalid(reason) => Err(reason),
     }
-    let pdata_b58 = decode_program_account_to_program_data(&prog_bytes)?;
-    let (pd_owner, pd_bytes) = rpc
-        .get_account_info_raw(&pdata_b58)?
-        .ok_or_else(|| format!("adapter ProgramData account '{pdata_b58}' missing"))?;
-    if pd_owner != BPF_LOADER_UPGRADEABLE_ID {
-        return Err(format!(
-            "ProgramData '{pdata_b58}' owner '{pd_owner}' != {BPF_LOADER_UPGRADEABLE_ID}"
-        ));
-    }
-    decode_program_data_account(&pd_bytes)
 }
 
 /// Fetches all finalized transactions for `registered_adapters` over
@@ -224,6 +369,11 @@ pub fn fetch_adapter_transactions(
                 }
                 if !seen_sigs.insert(info.signature.clone()) {
                     continue;
+                }
+                if seen_sigs.len() > MAX_REPLAY_SIGNATURES {
+                    return Err(format!(
+                        "replay exceeded {MAX_REPLAY_SIGNATURES} distinct signatures for {adapter_pid}"
+                    ));
                 }
                 if let Some(raw_tx) = rpc.get_transaction_raw(&info.signature)?
                     && let Ok(parsed) = parse_raw_solana_tx_json(&raw_tx, registered_adapters)
@@ -273,13 +423,21 @@ pub fn replay_verify_snapshot(
         ));
     }
 
+    // Wrap each RPC leg in a bounded cache so repeated finalized reads do not
+    // duplicate RPC traffic or grow memory unboundedly.
+    let cached_rpcs: Vec<BoundedCachedRpc<'_>> = rpcs
+        .iter()
+        .map(|&r| BoundedCachedRpc::new(r, MAX_REPLAY_CACHE_ENTRIES))
+        .collect();
+
     // 2. Enforce >= 2 distinct registrable host_keys!
     let mut seen_host_keys = BTreeSet::new();
     let mut seen_urls = BTreeSet::new();
-    for rpc in rpcs {
+    for rpc in &cached_rpcs {
         let url = rpc.endpoint_url();
+        let shown = redact_rpc_url(url);
         if !seen_urls.insert(url.to_string()) {
-            return Err(format!("duplicate RPC URL '{url}' in replay set"));
+            return Err(format!("duplicate RPC URL '{shown}' in replay set"));
         }
         let hk = host_key(url)?;
         if !seen_host_keys.insert(hk.clone()) {
@@ -290,21 +448,19 @@ pub fn replay_verify_snapshot(
     }
 
     // 3. Verify genesis hash & finalized blockhash across ALL RPCs!
-    for rpc in rpcs {
+    for rpc in &cached_rpcs {
+        let shown = redact_rpc_url(rpc.endpoint_url());
         let genesis = rpc.get_genesis_hash()?;
         if genesis != expected_genesis_hash {
             return Err(format!(
-                "RPC '{}' genesis hash '{genesis}' != expected '{expected_genesis_hash}'",
-                rpc.endpoint_url()
+                "RPC '{shown}' genesis hash '{genesis}' != expected '{expected_genesis_hash}'"
             ));
         }
         let bh = rpc.get_blockhash_at_slot(snapshot.finalized_slot)?;
         if bh != snapshot.finalized_blockhash {
             return Err(format!(
-                "RPC '{}' finalized_blockhash at slot {} is '{bh}' != signed snapshot '{}'",
-                rpc.endpoint_url(),
-                snapshot.finalized_slot,
-                snapshot.finalized_blockhash
+                "RPC '{shown}' finalized_blockhash at slot {} is '{bh}' != signed snapshot '{}'",
+                snapshot.finalized_slot, snapshot.finalized_blockhash
             ));
         }
     }
@@ -316,13 +472,14 @@ pub fn replay_verify_snapshot(
 
     for ad in &adapters_file.adapters {
         registered_adapters.insert(ad.program_id.clone(), ad.deployer_fee_bps);
-        let mut legs = Vec::with_capacity(rpcs.len());
-        for rpc in rpcs {
-            let obs = fetch_adapter_program_data(*rpc, &ad.program_id)?;
+        let mut legs = Vec::with_capacity(cached_rpcs.len());
+        for rpc in &cached_rpcs {
+            let obs = fetch_adapter_program_data_leg(rpc, &ad.program_id)?;
             legs.push(obs);
         }
         let clean_slot = ctx.last_verified_clean_slots.get(&ad.program_id).copied();
-        let mut health = evaluate_adapter_legs(ad, &legs, clean_slot, snapshot.finalized_slot);
+        let mut health =
+            evaluate_adapter_leg_outcomes(ad, &legs, clean_slot, snapshot.finalized_slot);
         if let Some(&prev_cutoff) = ctx.previously_quarantined_adapters.get(&ad.program_id)
             && health.status == crate::engine::AdapterRuntimeStatus::Quarantined
         {
@@ -341,9 +498,9 @@ pub fn replay_verify_snapshot(
         .unwrap_or(DEFAULT_INIT_LOOKBACK_SLOTS);
     let scan_start = snapshot.window_start_slot.saturating_sub(lookback);
     let mut baseline_txs: Option<Vec<FinalizedTx>> = None;
-    for rpc in rpcs {
+    for rpc in &cached_rpcs {
         let txs = fetch_adapter_transactions(
-            *rpc,
+            rpc,
             &registered_adapters,
             scan_start,
             snapshot.finalized_slot,
@@ -352,7 +509,7 @@ pub fn replay_verify_snapshot(
             if *base != txs {
                 return Err(format!(
                     "RPC '{}' finalized transaction set diverged from baseline RPC",
-                    rpc.endpoint_url()
+                    redact_rpc_url(rpc.endpoint_url())
                 ));
             }
         } else {
@@ -464,14 +621,58 @@ pub fn replay_verify_snapshot(
         .and_then(|s| s.parse::<u64>().ok());
     let pyth_slot = sol_usd_obj.get("pyth_slot").and_then(Value::as_u64);
 
+    let sol_usd_at_last_swap_e8 = match sol_usd_obj.get("sol_usd_at_last_swap_e8") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(
+            s.parse::<u64>()
+                .map_err(|_| "snapshot sol_usd.sol_usd_at_last_swap_e8 not u64 string".to_string())?,
+        ),
+        Some(_) => {
+            return Err("snapshot sol_usd.sol_usd_at_last_swap_e8 must be string or null".into());
+        }
+        None => ctx.sol_usd_at_last_swap_e8,
+    };
+    let max_feed_age_s = match sol_usd_obj.get("max_feed_age_s") {
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| "snapshot sol_usd.max_feed_age_s must be i64".to_string())?,
+        None => ctx.max_feed_age_s.unwrap_or(60),
+    };
+    let trade_time_sol_usd_by_slot = match sol_usd_obj.get("trade_time_sol_usd_by_slot") {
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let slot = k.parse::<u64>().map_err(|_| {
+                    "snapshot sol_usd.trade_time_sol_usd_by_slot key not u64".to_string()
+                })?;
+                let price = v
+                    .as_str()
+                    .ok_or_else(|| {
+                        "snapshot sol_usd.trade_time_sol_usd_by_slot value must be string"
+                            .to_string()
+                    })?
+                    .parse::<u64>()
+                    .map_err(|_| {
+                        "snapshot sol_usd.trade_time_sol_usd_by_slot value not u64".to_string()
+                    })?;
+                out.insert(slot, price);
+            }
+            out
+        }
+        Some(_) => {
+            return Err("snapshot sol_usd.trade_time_sol_usd_by_slot must be object".into());
+        }
+        None => ctx.trade_time_sol_usd_by_slot.clone(),
+    };
+
     let sol_usd_input = SolUsdInput {
         feeds,
         pyth_cluster,
         pyth_price_e8,
         pyth_slot,
-        sol_usd_at_last_swap_e8: ctx.sol_usd_at_last_swap_e8,
-        max_feed_age_s: ctx.max_feed_age_s.unwrap_or(60),
-        trade_time_sol_usd_by_slot: ctx.trade_time_sol_usd_by_slot.clone(),
+        sol_usd_at_last_swap_e8,
+        max_feed_age_s,
+        trade_time_sol_usd_by_slot,
     };
 
     let ttl_s = snapshot

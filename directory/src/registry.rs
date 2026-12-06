@@ -604,11 +604,15 @@ impl IsolatedDirectorySigner {
 }
 
 /// Verifies a signed `parnote-directory-ranking-v1` document strictly against
-/// `signer_pubkey`.
+/// `signer_pubkey`, enforcing domain, schema, bounds, and strict RFC 8032 Ed25519
+/// verification over `DIRECTORY_RANKING_DOMAIN || JCS(payload)`.
 pub fn verify_ranking_document(doc: &Value, signer_pubkey: &Pubkey) -> Result<(), String> {
     let payload = doc
         .get("payload")
         .ok_or_else(|| "ranking doc missing payload".to_string())?;
+    let pay_obj = payload
+        .as_object()
+        .ok_or_else(|| "ranking doc payload must be JSON object".to_string())?;
     let sig_hex = doc
         .get("signature")
         .and_then(Value::as_str)
@@ -622,6 +626,89 @@ pub fn verify_ranking_document(doc: &Value, signer_pubkey: &Pubkey) -> Result<()
         .map_err(|_| "ranking signature must be 64 bytes".to_string())?;
     if !verify_strict(signer_pubkey, &preimage, &sig) {
         return Err("ranking document strict Ed25519 verification failed".into());
+    }
+
+    if pay_obj.get("domain").and_then(Value::as_str) != Some("parnote-directory-ranking-v1") {
+        return Err("ranking doc invalid domain".into());
+    }
+    let env = pay_obj
+        .get("env")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "ranking doc missing env".to_string())?;
+    if env != "dev" && env != "prod" {
+        return Err(format!("ranking doc invalid env '{env}'"));
+    }
+    let seq = pay_obj
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "ranking doc missing sequence".to_string())?;
+    if seq == 0 {
+        return Err("ranking doc sequence must be >= 1".into());
+    }
+    let reg_sha = pay_obj
+        .get("registry_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "ranking doc missing registry_sha256".to_string())?;
+    if reg_sha.len() != 64 || !reg_sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("ranking doc registry_sha256 must be 64 lowercase hex chars".into());
+    }
+    let generated_at = pay_obj
+        .get("generated_at")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "ranking doc missing generated_at".to_string())?;
+    let expires_at = pay_obj
+        .get("expires_at")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "ranking doc missing expires_at".to_string())?;
+    let ttl = expires_at
+        .checked_sub(generated_at)
+        .ok_or_else(|| "ranking doc TTL overflow".to_string())?;
+    if ttl <= 0 || ttl > MAX_FRESHNESS_WINDOW_S {
+        return Err(format!(
+            "ranking doc TTL {ttl}s outside 1..={MAX_FRESHNESS_WINDOW_S}s"
+        ));
+    }
+    if !pay_obj.get("entries").is_some_and(Value::is_array) {
+        return Err("ranking doc missing entries array".into());
+    }
+    Ok(())
+}
+
+/// Full policy verification for a signed `parnote-directory-ranking-v1` document,
+/// binding `env`, `registry_sha256`, expiry, and future-timestamp skew (`<= 60 s`).
+pub fn verify_ranking_document_strict(
+    doc: &Value,
+    signer_pubkey: &Pubkey,
+    expected_env: DirectoryEnv,
+    expected_registry_sha256: &str,
+    now_utc: i64,
+) -> Result<(), String> {
+    verify_ranking_document(doc, signer_pubkey)?;
+    let pay_obj = doc["payload"].as_object().expect("validated object");
+    let env = pay_obj["env"].as_str().expect("validated env");
+    if env != expected_env.as_str() {
+        return Err(format!(
+            "ranking doc env '{env}' != expected '{}'",
+            expected_env.as_str()
+        ));
+    }
+    let reg_sha = pay_obj["registry_sha256"].as_str().expect("validated sha");
+    if reg_sha != expected_registry_sha256 {
+        return Err(format!(
+            "ranking doc registry_sha256 '{reg_sha}' != expected '{expected_registry_sha256}'"
+        ));
+    }
+    let generated_at = pay_obj["generated_at"].as_i64().expect("validated i64");
+    if generated_at > now_utc.saturating_add(60) {
+        return Err(format!(
+            "ranking doc generated_at {generated_at} exceeds future skew bound"
+        ));
+    }
+    let expires_at = pay_obj["expires_at"].as_i64().expect("validated i64");
+    if now_utc >= expires_at {
+        return Err(format!(
+            "ranking doc expired ({now_utc} >= {expires_at})"
+        ));
     }
     Ok(())
 }

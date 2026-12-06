@@ -13,6 +13,7 @@ use parnote_oracle_verify::{
     engine::CuratedAdaptersFile,
     replay::{ReplayContext, RpcSignatureInfo, StandardSolanaRpc, replay_verify_snapshot},
     snapshot::{OracleEnv, PrevSnapshotState, VerificationPolicy, verify_snapshot_raw},
+    solana_tx::redact_rpc_url,
 };
 use serde_json::{Value, json};
 
@@ -95,42 +96,99 @@ enum Cmd {
 
 struct HttpSolanaReplayRpc {
     url: String,
+    redacted: String,
+    bearer: Option<String>,
     agent: ureq::Agent,
 }
 
 impl HttpSolanaReplayRpc {
-    fn new(url: String) -> Self {
+    fn new(raw_url: String) -> Result<Self, String> {
+        let trimmed = raw_url.trim();
+        let (wire, bearer) = match trimmed.split_once('#') {
+            Some((b, f)) => {
+                let tok = f.strip_prefix("bearer=").ok_or_else(|| {
+                    format!(
+                        "RPC URL {}: unsupported URL fragment (only #bearer=<token> is accepted)",
+                        redact_rpc_url(b)
+                    )
+                })?;
+                if tok.is_empty() || !tok.bytes().all(|c| c.is_ascii_graphic()) {
+                    return Err(format!(
+                        "RPC URL {}: #bearer= token must be non-empty visible ASCII",
+                        redact_rpc_url(b)
+                    ));
+                }
+                (b.to_string(), Some(tok.to_string()))
+            }
+            None => (trimmed.to_string(), None),
+        };
+        let redacted = redact_rpc_url(&wire);
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
             .timeout(Duration::from_secs(45))
             .build();
-        Self { url, agent }
+        Ok(Self {
+            url: wire,
+            redacted,
+            bearer,
+            agent,
+        })
+    }
+
+    fn scrub(&self, msg: &str) -> String {
+        let mut out = msg.replace(self.url.as_str(), &self.redacted);
+        if let Some(t) = &self.bearer {
+            out = out.replace(t.as_str(), "<redacted>");
+        }
+        out
     }
 
     fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
-        let resp = self
+        let mut req = self
             .agent
             .post(&self.url)
-            .set("content-type", "application/json")
+            .set("content-type", "application/json");
+        if let Some(tok) = &self.bearer {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
             .send_json(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": method,
                 "params": params,
             }))
-            .map_err(|e| format!("RPC {} {method} error: {e}", self.url))?;
+            .map_err(|e| match e {
+                ureq::Error::Status(code, _) => {
+                    format!("RPC {} {method} returned HTTP {code}", self.redacted)
+                }
+                ureq::Error::Transport(t) => match t.message() {
+                    Some(m) => format!(
+                        "RPC {} {method} transport error ({}): {}",
+                        self.redacted,
+                        t.kind(),
+                        self.scrub(m)
+                    ),
+                    None => format!(
+                        "RPC {} {method} transport error ({})",
+                        self.redacted,
+                        t.kind()
+                    ),
+                },
+            })?;
         let mut buf = Vec::new();
         resp.into_reader()
             .take(MAX_RPC_BODY_BYTES)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("RPC {} {method} read error: {e}", self.url))?;
+            .map_err(|e| format!("RPC {} {method} read error: {e}", self.redacted))?;
         let v: Value = serde_json::from_slice(&buf)
-            .map_err(|e| format!("RPC {} {method} JSON error: {e}", self.url))?;
+            .map_err(|e| format!("RPC {} {method} JSON error: {e}", self.redacted))?;
         if let Some(err) = v.get("error")
             && !err.is_null()
         {
-            return Err(format!("RPC {} {method} returned error: {err}", self.url));
+            return Err(format!("RPC {} {method} returned error: {err}", self.redacted));
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -145,7 +203,7 @@ impl StandardSolanaRpc for HttpSolanaReplayRpc {
         self.rpc_call("getGenesisHash", json!([]))?
             .as_str()
             .map(ToString::to_string)
-            .ok_or_else(|| format!("RPC {} getGenesisHash missing string result", self.url))
+            .ok_or_else(|| format!("RPC {} getGenesisHash missing string result", self.redacted))
     }
 
     fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
@@ -162,7 +220,7 @@ impl StandardSolanaRpc for HttpSolanaReplayRpc {
         res.get("blockhash")
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .ok_or_else(|| format!("RPC {} getBlock({slot}) missing blockhash", self.url))
+            .ok_or_else(|| format!("RPC {} getBlock({slot}) missing blockhash", self.redacted))
     }
 
     fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String> {
@@ -176,17 +234,17 @@ impl StandardSolanaRpc for HttpSolanaReplayRpc {
         let owner = val
             .get("owner")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("RPC {} getAccountInfo missing owner", self.url))?
+            .ok_or_else(|| format!("RPC {} getAccountInfo missing owner", self.redacted))?
             .to_string();
         let data_b64 = val
             .get("data")
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("RPC {} getAccountInfo missing base64 data", self.url))?;
+            .ok_or_else(|| format!("RPC {} getAccountInfo missing base64 data", self.redacted))?;
         let raw = base64::engine::general_purpose::STANDARD
             .decode(data_b64)
-            .map_err(|e| format!("RPC {} getAccountInfo base64 decode: {e}", self.url))?;
+            .map_err(|e| format!("RPC {} getAccountInfo base64 decode: {e}", self.redacted))?;
         Ok(Some((owner, raw)))
     }
 
@@ -208,7 +266,7 @@ impl StandardSolanaRpc for HttpSolanaReplayRpc {
         )?;
         let arr = res
             .as_array()
-            .ok_or_else(|| format!("RPC {} getSignaturesForAddress not an array", self.url))?;
+            .ok_or_else(|| format!("RPC {} getSignaturesForAddress not an array", self.redacted))?;
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let signature = item
@@ -359,8 +417,10 @@ fn run(cli: Cli) -> Result<Value, String> {
                 (None, ReplayContext::default())
             };
             let verified = verify_snapshot_raw(&raw, &policy, prev_state.as_ref(), now_utc)?;
-            let clients: Vec<HttpSolanaReplayRpc> =
-                rpcs.into_iter().map(HttpSolanaReplayRpc::new).collect();
+            let clients: Vec<HttpSolanaReplayRpc> = rpcs
+                .into_iter()
+                .map(HttpSolanaReplayRpc::new)
+                .collect::<Result<_, _>>()?;
             let refs: Vec<&dyn StandardSolanaRpc> = clients
                 .iter()
                 .map(|c| c as &dyn StandardSolanaRpc)

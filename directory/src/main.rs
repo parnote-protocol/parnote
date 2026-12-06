@@ -15,14 +15,14 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use parnote_directory::{
     prober::{
         IndicativeQuotePolicy, OperatorMirrorConfig, PoolStateRpc, ProbedMaker, ProbedMirror,
         UreqDirectoryTransport, UreqPoolStateRpc, fetch_quorum_pool_state, probe_maker,
-        probe_mirror,
+        probe_mirror_with_quorum_refresh,
     },
     registry::{
         DirectoryEnv, IsolatedDirectorySigner, MAX_FRESHNESS_WINDOW_S,
@@ -31,7 +31,9 @@ use parnote_directory::{
     },
     rpc_auth::read_rpc_file,
 };
-use parnote_sdk_core::{pins::ProgramPin, solana::pubkey::Pubkey};
+use parnote_sdk_core::{
+    mirror::registry::MakerAnnouncement, pins::ProgramPin, solana::pubkey::Pubkey,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,9 +138,9 @@ fn run_probe(
         .collect::<Result<_, _>>()?;
     let rpc_refs: Vec<&dyn PoolStateRpc> =
         rpc_clients.iter().map(|c| c as &dyn PoolStateRpc).collect();
-    let quorum_pool = fetch_quorum_pool_state(&rpc_refs, &pool_id)?;
 
-    let transport = UreqDirectoryTransport::new(anon_proxy, anon_proxy.is_some())?;
+    let transport =
+        UreqDirectoryTransport::new_with_policy(anon_proxy, anon_proxy.is_some(), allow_private_urls)?;
     let quote_policy = IndicativeQuotePolicy {
         expected_env: env.as_str().to_string(),
         expected_cluster_genesis_hash: cfg.cluster_genesis_hash.clone(),
@@ -155,9 +157,22 @@ fn run_probe(
         }
     }
 
+    // Fetch quorum PoolState right before probing mirrors (not before slow maker
+    // probes) and tolerate normal pool activity via quorum refresh + short retry.
+    let mut quorum_pool = fetch_quorum_pool_state(&rpc_refs, &pool_id)?;
     let mut mirrors = Vec::new();
     for mcfg in &cfg.mirrors {
-        match probe_mirror(&transport, mcfg, &quorum_pool, now_utc, allow_private_urls) {
+        match probe_mirror_with_quorum_refresh(
+            &transport,
+            mcfg,
+            &rpc_refs,
+            &pool_id,
+            &mut quorum_pool,
+            now_utc,
+            allow_private_urls,
+            2,
+            Duration::from_millis(500),
+        ) {
             Ok(pm) => mirrors.push(pm),
             Err(e) => eprintln!("warn: mirror probe '{}' rejected: {e}", mcfg.id),
         }
@@ -170,6 +185,71 @@ fn run_probe(
     })
 }
 
+const MAX_PROBED_FUTURE_SKEW_S: i64 = 60;
+
+/// Enforces `--probed-file` freshness and re-verifies signed maker announcements
+/// offline before `sign` commits them into a signed registry.
+fn validate_probed_bundle(
+    probed: &ProbedBundleFile,
+    cfg: &DirectoryConfigFile,
+    now_utc: i64,
+    allow_private_urls: bool,
+) -> Result<(), String> {
+    if probed.probed_at > now_utc.saturating_add(MAX_PROBED_FUTURE_SKEW_S) {
+        return Err(format!(
+            "probed bundle timestamp {} is too far in the future relative to now_utc {now_utc}",
+            probed.probed_at
+        ));
+    }
+    let age = now_utc.saturating_sub(probed.probed_at);
+    if age > MAX_FRESHNESS_WINDOW_S {
+        return Err(format!(
+            "probed bundle is stale ({age}s old > max {MAX_FRESHNESS_WINDOW_S}s)"
+        ));
+    }
+    let escrow_id = Pubkey::from_base58(&cfg.escrow_program_id)
+        .map_err(|e| format!("invalid escrow_program_id: {e}"))?;
+    for pm in &probed.makers {
+        if pm.probe_discriminating || !pm.healthy {
+            continue;
+        }
+        let ann = MakerAnnouncement::verify_with(
+            &pm.raw_announcement,
+            &escrow_id,
+            cfg.deployer_fee_bps,
+            now_utc,
+            allow_private_urls,
+        )
+        .map_err(|e| format!("probed maker '{}' announcement re-verify failed: {e}", pm.endpoint))?;
+        if ann.maker_key.to_base58() != pm.maker_key_b58 {
+            return Err(format!(
+                "probed maker '{}' maker_key_b58 does not match signed announcement",
+                pm.endpoint
+            ));
+        }
+        let norm_ep = pm.endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !ann
+            .endpoints
+            .iter()
+            .any(|e| e.trim().trim_end_matches('/').to_ascii_lowercase() == norm_ep)
+        {
+            return Err(format!(
+                "probed maker '{}' endpoint is not bound in signed announcement",
+                pm.endpoint
+            ));
+        }
+    }
+    for m in &probed.mirrors {
+        if m.checked_at > now_utc.saturating_add(MAX_PROBED_FUTURE_SKEW_S) {
+            return Err(format!(
+                "probed mirror '{}' checked_at {} is too far in the future",
+                m.id, m.checked_at
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sign(
     env: DirectoryEnv,
@@ -179,11 +259,13 @@ fn run_sign(
     state_path: PathBuf,
     expected_pubkey: Option<&Pubkey>,
     allow_genesis_init: bool,
+    allow_private_urls: bool,
     ttl_s: i64,
     now_utc: i64,
     out_registry: &Path,
     out_ranking: &Path,
 ) -> Result<(), String> {
+    validate_probed_bundle(probed, cfg, now_utc, allow_private_urls)?;
     let pins = parse_pins(&cfg.pinned_programs)?;
     let sk = read_directory_key_file_strict(key_path)?;
     let mut signer = IsolatedDirectorySigner::open_persistent(
@@ -498,6 +580,7 @@ fn main() -> ExitCode {
                         s_path,
                         expected_pubkey.as_ref(),
                         allow_genesis_init,
+                        allow_private_urls,
                         ttl_s,
                         now_utc,
                         &o_reg,
@@ -530,6 +613,7 @@ fn main() -> ExitCode {
                     s_path,
                     expected_pubkey.as_ref(),
                     allow_genesis_init,
+                    allow_private_urls,
                     ttl_s,
                     now_utc,
                     &o_reg,

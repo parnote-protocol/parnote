@@ -20,7 +20,7 @@ use crate::{
     snapshot::{OracleEnv, SNAPSHOT_DOMAIN, SNAPSHOT_VERSION},
     solana_tx::{
         EscrowTxEvent, FinalizedTx, MIN_CLAIM_DELAY_SLOTS, ObservedProgramData,
-        extract_escrow_event_with_malformed_memo_fallback,
+        extract_escrow_events_for_accounting,
     },
 };
 
@@ -121,26 +121,45 @@ pub struct AdapterHealth {
     pub last_verified_clean_slot: Option<u64>,
 }
 
-/// Pure evaluation of one curated adapter's `ProgramData` legs (used by both
-/// `AdapterMonitor` and stateless replay verification).
-pub fn evaluate_adapter_legs(
+/// Finalized on-chain `Program`/`ProgramData` observation from one RPC leg,
+/// distinguishing deterministic on-chain anomalies (closed/missing `ProgramData`,
+/// wrong owner, corrupted header) from transient RPC transport failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramDataLeg {
+    Present(ObservedProgramData),
+    Invalid(String),
+}
+
+/// Pure evaluation of one curated adapter's `ProgramData` leg outcomes (used by
+/// both `AdapterMonitor` and stateless replay verification).
+///
+/// - `< 2` non-transient RPC legs or any disagreement across legs -> `Unverified`
+///   (non-sticky, weight 0 for current cycle only, no retroactive cutoff).
+/// - `>= 2` legs agreeing on `ProgramDataLeg::Invalid(reason)` (e.g., closed
+///   `ProgramData` account) -> deterministic `Quarantined` with cutoff
+///   `last_verified_clean_slot + 1` (or `0` if never verified clean).
+/// - `>= 2` legs agreeing on `ProgramDataLeg::Present(obs)` -> full ELF,
+///   trailing slack, `upgrade_authority`, and `pinned_deploy_slot` checks.
+pub fn evaluate_adapter_leg_outcomes(
     adapter: &CuratedAdapter,
-    observed_legs: &[ObservedProgramData],
+    observed_legs: &[ProgramDataLeg],
     last_verified_clean_slot: Option<u64>,
     current_finalized_slot: u64,
 ) -> AdapterHealth {
+    let first_present = observed_legs.iter().find_map(|l| match l {
+        ProgramDataLeg::Present(o) => Some(o),
+        ProgramDataLeg::Invalid(_) => None,
+    });
+
     // O-05: Transient < 2 RPC legs or RPC disagreement -> UNVERIFIED (NOT sticky quarantine!)
     if observed_legs.len() < 2 {
         return AdapterHealth {
             status: AdapterRuntimeStatus::Unverified,
-            observed_deploy_slot: observed_legs.first().map(|o| o.deploy_slot).unwrap_or(0),
-            observed_elf_sha256: observed_legs
-                .first()
+            observed_deploy_slot: first_present.map(|o| o.deploy_slot).unwrap_or(0),
+            observed_elf_sha256: first_present
                 .map(|o| compute_elf_sha256(o, adapter.elf_len))
                 .unwrap_or_else(|| "00".repeat(32)),
-            observed_upgrade_authority: observed_legs
-                .first()
-                .and_then(|o| o.upgrade_authority.clone()),
+            observed_upgrade_authority: first_present.and_then(|o| o.upgrade_authority.clone()),
             quarantine_reason: Some(
                 "transient: insufficient finalized RPC legs (< 2) for ProgramData verification"
                     .into(),
@@ -152,13 +171,15 @@ pub fn evaluate_adapter_legs(
         };
     }
 
-    let first = &observed_legs[0];
-    if observed_legs.iter().skip(1).any(|l| l != first) {
+    let first_leg = &observed_legs[0];
+    if observed_legs.iter().skip(1).any(|l| l != first_leg) {
         return AdapterHealth {
             status: AdapterRuntimeStatus::Unverified,
-            observed_deploy_slot: first.deploy_slot,
-            observed_elf_sha256: compute_elf_sha256(first, adapter.elf_len),
-            observed_upgrade_authority: first.upgrade_authority.clone(),
+            observed_deploy_slot: first_present.map(|o| o.deploy_slot).unwrap_or(0),
+            observed_elf_sha256: first_present
+                .map(|o| compute_elf_sha256(o, adapter.elf_len))
+                .unwrap_or_else(|| "00".repeat(32)),
+            observed_upgrade_authority: first_present.and_then(|o| o.upgrade_authority.clone()),
             quarantine_reason: Some("transient: RPC disagreement on finalized ProgramData".into()),
             quarantine_since_slot: None,
             pinned_deploy_slot_at_quarantine: None,
@@ -166,6 +187,24 @@ pub fn evaluate_adapter_legs(
             last_verified_clean_slot,
         };
     }
+
+    let first = match first_leg {
+        ProgramDataLeg::Invalid(reason) => {
+            let cutoff = last_verified_clean_slot.map_or(0, |clean| clean.saturating_add(1));
+            return AdapterHealth {
+                status: AdapterRuntimeStatus::Quarantined,
+                observed_deploy_slot: 0,
+                observed_elf_sha256: "00".repeat(32),
+                observed_upgrade_authority: None,
+                quarantine_reason: Some(reason.clone()),
+                quarantine_since_slot: Some(cutoff),
+                pinned_deploy_slot_at_quarantine: Some(adapter.pinned_deploy_slot),
+                newly_quarantined: true,
+                last_verified_clean_slot,
+            };
+        }
+        ProgramDataLeg::Present(obs) => obs,
+    };
 
     let obs_sha = compute_elf_sha256(first, adapter.elf_len);
     // O-04: Intra-cycle flip-flop cutoff = min(observed_program_data_slot, last_verified_clean_slot + 1)
@@ -248,6 +287,27 @@ pub fn evaluate_adapter_legs(
     }
 }
 
+/// Pure evaluation of one curated adapter's present `ProgramData` legs (used by
+/// both `AdapterMonitor` and stateless replay verification).
+pub fn evaluate_adapter_legs(
+    adapter: &CuratedAdapter,
+    observed_legs: &[ObservedProgramData],
+    last_verified_clean_slot: Option<u64>,
+    current_finalized_slot: u64,
+) -> AdapterHealth {
+    let legs: Vec<ProgramDataLeg> = observed_legs
+        .iter()
+        .cloned()
+        .map(ProgramDataLeg::Present)
+        .collect();
+    evaluate_adapter_leg_outcomes(
+        adapter,
+        &legs,
+        last_verified_clean_slot,
+        current_finalized_slot,
+    )
+}
+
 pub fn compute_elf_sha256(obs: &ObservedProgramData, elf_len: usize) -> String {
     let slice = if obs.elf_with_slack.len() >= elf_len {
         &obs.elf_with_slack[..elf_len]
@@ -305,42 +365,40 @@ pub fn index_window_with_assets(
         if tx.slot > finalized_slot {
             continue;
         }
-        match extract_escrow_event_with_malformed_memo_fallback(tx, registered_adapters) {
-            Some((ex, had_malformed_memo)) => {
-                if had_malformed_memo {
-                    rejected_tx_count += 1;
-                }
-                match ex.event {
-                    EscrowTxEvent::Init { terms } => {
-                        let key = (ex.adapter_program_id, terms.state_pda_b58.clone());
-                        let lc = lifecycles.entry(key).or_default();
-                        lc.init_slot = Some(ex.slot);
+        let (events, rejected) = extract_escrow_events_for_accounting(tx, registered_adapters);
+        if rejected {
+            rejected_tx_count += 1;
+        }
+        for ex in events {
+            match ex.event {
+                EscrowTxEvent::Init { terms } => {
+                    let key = (ex.adapter_program_id, terms.state_pda_b58.clone());
+                    let lc = lifecycles.entry(key).or_default();
+                    lc.init_slot = Some(lc.init_slot.map_or(ex.slot, |prev| prev.min(ex.slot)));
+                    if lc.terms.is_none() {
                         lc.terms = Some(terms);
                     }
-                    EscrowTxEvent::SetReady {
-                        state_pda_b58,
-                        signer_b58,
-                    } => {
-                        let key = (ex.adapter_program_id, state_pda_b58);
-                        let lc = lifecycles.entry(key).or_default();
-                        lc.set_ready_memo = ex.memo;
-                        lc.set_ready_signer = signer_b58;
-                    }
-                    EscrowTxEvent::Claim {
-                        state_pda_b58,
-                        signer_b58,
-                    } => {
-                        let key = (ex.adapter_program_id, state_pda_b58);
-                        let lc = lifecycles.entry(key).or_default();
-                        lc.claim_slot = Some(ex.slot);
-                        lc.claim_memo = ex.memo;
-                        lc.claim_signer = signer_b58;
-                    }
-                    EscrowTxEvent::Other { .. } => {}
                 }
-            }
-            None => {
-                rejected_tx_count += 1;
+                EscrowTxEvent::SetReady {
+                    state_pda_b58,
+                    signer_b58,
+                } => {
+                    let key = (ex.adapter_program_id, state_pda_b58);
+                    let lc = lifecycles.entry(key).or_default();
+                    lc.set_ready_memo = ex.memo;
+                    lc.set_ready_signer = signer_b58;
+                }
+                EscrowTxEvent::Claim {
+                    state_pda_b58,
+                    signer_b58,
+                } => {
+                    let key = (ex.adapter_program_id, state_pda_b58);
+                    let lc = lifecycles.entry(key).or_default();
+                    lc.claim_slot = Some(ex.slot);
+                    lc.claim_memo = ex.memo;
+                    lc.claim_signer = signer_b58;
+                }
+                EscrowTxEvent::Other { .. } => {}
             }
         }
     }
@@ -798,13 +856,22 @@ pub fn combine_sol_usd(
         })
         .collect();
 
+    let trade_time_sol_usd_by_slot: serde_json::Map<String, Value> = input
+        .trade_time_sol_usd_by_slot
+        .iter()
+        .map(|(slot, price)| (slot.to_string(), json!(price.to_string())))
+        .collect();
+
     let obj = json!({
         "feeds_used": feeds_used,
+        "max_feed_age_s": max_age,
         "price_e8": median.map(|p| p.to_string()),
         "pyth_cluster": input.pyth_cluster,
         "pyth_price_e8": validated_pyth_price_e8.map(|p| p.to_string()),
         "pyth_slot": if has_fresh_pyth { input.pyth_slot } else { None },
+        "sol_usd_at_last_swap_e8": input.sol_usd_at_last_swap_e8.map(|p| p.to_string()),
         "status": status,
+        "trade_time_sol_usd_by_slot": Value::Object(trade_time_sol_usd_by_slot),
     });
     (median, status, obj)
 }

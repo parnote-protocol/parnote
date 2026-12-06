@@ -1109,3 +1109,336 @@ fn d04_d05_d06_response_cap_ttl_clamp_expiring_drop_and_cli_persisted_sequence()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn t3_2_ssrf_redirects_public_ip_resolver_socks5_deadline_and_chunked() {
+    use parnote_directory::prober::{
+        decode_chunked_body, is_disallowed_public_ip, parse_socks5_http_response,
+        socks5_http_request_with_timeout,
+    };
+    use std::{
+        io::{Read, Write},
+        net::{IpAddr, TcpListener},
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    // 1. Public IP predicate covers private, loopback, CGNAT, benchmark, link-local, ULA, v4-mapped.
+    for blocked in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "198.18.0.1",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(is_disallowed_public_ip(ip), "{blocked} must be blocked");
+    }
+    for allowed in ["93.184.216.34", "1.1.1.1", "2606:2800:220:1:248:1893:25c8:1946"] {
+        let ip: IpAddr = allowed.parse().unwrap();
+        assert!(!is_disallowed_public_ip(ip), "{allowed} must be allowed");
+    }
+
+    // 2. Clearnet transport blocks private IP via PublicIpResolver AND blocks 302 redirects!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for _ in 0..1 {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    // Default (allow_private = false) blocks 127.0.0.1 before connecting!
+    let tr_public = UreqDirectoryTransport::new(None, false).unwrap();
+    let err_priv = tr_public
+        .get_indicative_quote(&format!("http://127.0.0.1:{port}"), false)
+        .unwrap_err();
+    assert!(
+        err_priv.contains("SSRF") || err_priv.contains("non-public") || err_priv.contains("PermissionDenied") || err_priv.contains("Dns"),
+        "expected PublicIpResolver block, got: {err_priv}"
+    );
+    // Even with allow_private = true, 302 redirect is strictly forbidden!
+    let tr_priv = UreqDirectoryTransport::new_with_policy(None, false, true).unwrap();
+    let err_redir = tr_priv
+        .get_indicative_quote(&format!("http://127.0.0.1:{port}"), false)
+        .unwrap_err();
+    assert!(
+        err_redir.contains("redirects forbidden") || err_redir.contains("302"),
+        "expected redirect rejection, got: {err_redir}"
+    );
+    server.join().unwrap();
+
+    // .onion refused on clearnet transport!
+    let err_onion = tr_public
+        .get_indicative_quote("http://example1234567890.onion", false)
+        .unwrap_err();
+    assert!(err_onion.contains(".onion"), "{err_onion}");
+
+    // 3. HTTP/1.1 chunked decoding & HTTP/1.0 response parsing
+    let chunked_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7;ext=1\r\n{\"ok\":t\r\n5\r\nrue}\n\r\n0\r\nX-Trailer: 1\r\n\r\n";
+    let decoded = parse_socks5_http_response(chunked_raw, "http://maker.test/quote").unwrap();
+    assert_eq!(decoded, b"{\"ok\":true}\n");
+    let http10_raw = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}";
+    assert_eq!(
+        parse_socks5_http_response(http10_raw, "http://maker.test/quote").unwrap(),
+        b"{\"a\":1}"
+    );
+    assert!(decode_chunked_body(b"zz\r\nabc\r\n0\r\n\r\n", 1024).is_err());
+
+    // 4. SOCKS5 single total Instant deadline kills slowloris trickle server promptly!
+    let socks_slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = socks_slow.local_addr().unwrap().port();
+    let slow_h = thread::spawn(move || {
+        let (mut s, _) = socks_slow.accept().unwrap();
+        let mut g = [0u8; 3];
+        let _ = s.read_exact(&mut g);
+        let _ = s.write_all(&[0x05, 0x00]);
+        let mut req = [0u8; 64];
+        let _ = s.read(&mut req);
+        let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+        let _ = s.read(&mut req);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(40));
+            if s.write_all(b" ").is_err() {
+                break;
+            }
+        }
+    });
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+    );
+    let started = Instant::now();
+    let slow_res = socks5_http_request_with_timeout(
+        &format!("127.0.0.1:{slow_port}"),
+        &tls_cfg,
+        "GET",
+        "http://maker.example/quote",
+        "Mozilla/5.0",
+        None,
+        Duration::from_millis(220),
+    );
+    assert!(slow_res.is_err(), "slowloris SOCKS5 response must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "deadline took too long: {:?}",
+        started.elapsed()
+    );
+    let _ = slow_h.join();
+
+    // 5. SOCKS5 proxy serving HTTP/1.1 chunked JSON succeeds end-to-end!
+    let socks_chunked = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ch_port = socks_chunked.local_addr().unwrap().port();
+    let ch_h = thread::spawn(move || {
+        let (mut s, _) = socks_chunked.accept().unwrap();
+        let mut g = [0u8; 3];
+        s.read_exact(&mut g).unwrap();
+        s.write_all(&[0x05, 0x00]).unwrap();
+        let mut req = [0u8; 256];
+        let _ = s.read(&mut req).unwrap();
+        s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let n = s.read(&mut req).unwrap();
+        let req_str = String::from_utf8_lossy(&req[..n]);
+        assert!(req_str.starts_with("GET /quote HTTP/1.0\r\n"), "{req_str}");
+        assert!(req_str.contains("Host: maker.example\r\n"), "{req_str}");
+        s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n{\"ok\":true\r\n1\r\n}\r\n0\r\n\r\n")
+            .unwrap();
+    });
+    let ch_body = socks5_http_request_with_timeout(
+        &format!("127.0.0.1:{ch_port}"),
+        &tls_cfg,
+        "GET",
+        "http://maker.example/quote",
+        "Mozilla/5.0",
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(ch_body, b"{\"ok\":true}");
+    ch_h.join().unwrap();
+}
+
+#[test]
+fn t3_2_probed_file_freshness_ranking_strict_and_mirror_pool_activity() {
+    use parnote_directory::{
+        prober::probe_mirror_with_quorum_refresh,
+        registry::verify_ranking_document_strict,
+    };
+    use std::{sync::Mutex, time::Duration};
+
+    let pool_id = Pubkey([0x41; 32]);
+    let esc_id = Pubkey([0x42; 32]);
+    let pool_pda = pool_state_pda(&pool_id).0.to_base58();
+
+    // 1. Honest mirror advancing ahead of initial quorum snapshot due to pool activity is NOT dropped!
+    let acc_old = [0x11u8; 32];
+    let acc_new = [0x22u8; 32];
+    let mut initial_quorum = QuorumPoolState {
+        pool_program_id: pool_id,
+        sync_accumulator: acc_old,
+        next_leaf_index: 100,
+    };
+    struct DynamicPoolRpc {
+        url: String,
+        pool_pda: String,
+        pool_id: Pubkey,
+        state: Mutex<(u64, [u8; 32])>,
+    }
+    impl PoolStateRpc for DynamicPoolRpc {
+        fn endpoint_url(&self) -> &str { &self.url }
+        fn get_account_info_raw(&self, pk: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+            if pk != self.pool_pda {
+                return Ok(None);
+            }
+            let (idx, acc) = *self.state.lock().unwrap();
+            Ok(Some((self.pool_id.to_base58(), build_valid_pool_state_bytes(idx, acc))))
+        }
+    }
+    let rpc1 = DynamicPoolRpc {
+        url: "https://rpc1.alpha.example".into(),
+        pool_pda: pool_pda.clone(),
+        pool_id,
+        state: Mutex::new((102, acc_new)),
+    };
+    let rpc2 = DynamicPoolRpc {
+        url: "https://rpc2.beta.org".into(),
+        pool_pda: pool_pda.clone(),
+        pool_id,
+        state: Mutex::new((102, acc_new)),
+    };
+    let mut mirrors = BTreeMap::new();
+    mirrors.insert(
+        "https://honest-mirror.example.org".into(),
+        MirrorHealthSample {
+            version: 1,
+            slot: 300_100,
+            next_leaf_index: 102,
+            pool_program_id: pool_id.to_base58(),
+            sync_accumulator_hex: hex::encode(acc_new),
+            rps_avg_60s: 3,
+            rps_cap: 50,
+            budget_remaining_pct: 99,
+            checked_at: NOW_UTC,
+        },
+    );
+    let tr = MockProbeTransport {
+        env: "dev".into(),
+        genesis: DEVNET_GENESIS.into(),
+        escrow_program: esc_id,
+        deployer_fee_bps: 50,
+        makers: BTreeMap::new(),
+        mirrors,
+    };
+    let op_cfg = OperatorMirrorConfig {
+        id: "m-active".into(),
+        operator_id: "op-active".into(),
+        kind: "chunks".into(),
+        url: "https://honest-mirror.example.org".into(),
+        capabilities: vec!["bulk".into()],
+    };
+    let probed = probe_mirror_with_quorum_refresh(
+        &tr,
+        &op_cfg,
+        &[&rpc1, &rpc2],
+        &pool_id,
+        &mut initial_quorum,
+        NOW_UTC,
+        false,
+        2,
+        Duration::from_millis(1),
+    )
+    .expect("honest mirror ahead due to pool activity must succeed after quorum refresh");
+    assert_eq!(probed.next_leaf_index, 102);
+    assert_eq!(initial_quorum.next_leaf_index, 102);
+
+    // 2. Strict ranking verification enforces env, registry_sha256, expiry, and skew!
+    let sk = SigningKey::from_bytes(&[0x97; 32]);
+    let pk = Pubkey(sk.verifying_key().to_bytes());
+    let mut signer = IsolatedDirectorySigner::new(DirectoryEnv::Dev, sk);
+    let out = signer
+        .build_and_sign(&[], &[probed], &[], false, NOW_UTC, 600)
+        .unwrap();
+    verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &out.registry_sha256, NOW_UTC + 10).unwrap();
+    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Prod, &out.registry_sha256, NOW_UTC + 10).is_err());
+    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &"00".repeat(32), NOW_UTC + 10).is_err());
+    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &out.registry_sha256, NOW_UTC + 600).is_err());
+    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &out.registry_sha256, NOW_UTC - 61).is_err());
+
+    // 3. `parnote-directory sign --probed-file` rejects stale and future probed bundles!
+    let dir = temp_dir("probed_freshness");
+    let key_path = dir.join("dir.key");
+    let state_path = dir.join("dir.state.json");
+    let cfg_path = dir.join("config.json");
+    let probed_stale = dir.join("probed_stale.json");
+    let probed_future = dir.join("probed_future.json");
+    let out_reg = dir.join("reg.json");
+    let out_rank = dir.join("rank.json");
+    let dir_sk = SigningKey::from_bytes(&[0x98; 32]);
+    let dir_pk = Pubkey(dir_sk.verifying_key().to_bytes());
+    fs::write(&key_path, hex::encode(dir_sk.to_bytes())).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        &cfg_path,
+        serde_json::to_string(&json!({
+            "cluster_genesis_hash": DEVNET_GENESIS,
+            "pool_program_id": pool_id.to_base58(),
+            "escrow_program_id": esc_id.to_base58(),
+            "deployer_fee_bps": 50,
+            "external_adapters_enabled": false,
+            "maker_endpoints": [],
+            "mirrors": [],
+            "pinned_programs": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &probed_stale,
+        serde_json::to_string(&json!({"probed_at": NOW_UTC - 3601, "makers": [], "mirrors": []}))
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &probed_future,
+        serde_json::to_string(&json!({"probed_at": NOW_UTC + 120, "makers": [], "mirrors": []}))
+            .unwrap(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_parnote-directory");
+    for bad in [&probed_stale, &probed_future] {
+        let res = Command::new(bin)
+            .args([
+                "sign",
+                "--env", "dev",
+                "--config", cfg_path.to_str().unwrap(),
+                "--probed-file", bad.to_str().unwrap(),
+                "--key-file", key_path.to_str().unwrap(),
+                "--state-file", state_path.to_str().unwrap(),
+                "--out-registry", out_reg.to_str().unwrap(),
+                "--out-ranking", out_rank.to_str().unwrap(),
+                "--expected-pubkey", &dir_pk.to_base58(),
+                "--init-genesis",
+                "--now-utc", &NOW_UTC.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "must reject stale/future probed file {}", bad.display());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

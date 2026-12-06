@@ -18,7 +18,7 @@ use base64::Engine as _;
 use parnote_oracle_verify::{
     replay::{
         DEFAULT_INIT_LOOKBACK_SLOTS, RpcSignatureInfo, StandardSolanaRpc,
-        fetch_adapter_program_data, fetch_adapter_transactions,
+        fetch_adapter_program_data_leg, fetch_adapter_transactions,
     },
     snapshot::OracleEnv,
     solana_tx::host_key,
@@ -48,6 +48,7 @@ impl LiveSolanaRpc {
     pub fn new(url: &str) -> Result<Self, String> {
         let endpoint = RpcEndpoint::parse(url)?;
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
             .timeout(Duration::from_secs(45))
@@ -318,11 +319,16 @@ pub fn run_collector_cycle(
         registered_adapters.insert(ad.program_id.clone(), ad.deployer_fee_bps);
         let mut legs = Vec::new();
         for rpc in rpcs {
-            if let Ok(obs) = fetch_adapter_program_data(*rpc, &ad.program_id) {
+            // Transport/RPC errors are skipped (transient -> UNVERIFIED if < 2 legs),
+            // whereas deterministic on-chain anomalies (closed/missing ProgramData,
+            // wrong owner, corrupted header) are kept as `ProgramDataLeg::Invalid`
+            // so >= 2 agreeing legs deterministically quarantine the adapter.
+            if let Ok(obs) = fetch_adapter_program_data_leg(*rpc, &ad.program_id) {
                 legs.push(obs);
             }
         }
-        let health = monitor.evaluate_at(ad, &registry_sha256, &legs, cfg.finalized_slot);
+        let health =
+            monitor.evaluate_observations_at(ad, &registry_sha256, &legs, cfg.finalized_slot);
         if let Some(cutoff) = health.quarantine_since_slot {
             quarantine_cutoffs.insert(ad.program_id.clone(), cutoff);
         }

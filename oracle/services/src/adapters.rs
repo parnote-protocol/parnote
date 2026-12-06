@@ -23,7 +23,7 @@ use std::{
 pub use parnote_oracle_verify::{
     engine::{
         AdapterHealth, AdapterRuntimeStatus, AdapterTier, CuratedAdapter, CuratedAdaptersFile,
-        compute_elf_sha256, evaluate_adapter_legs,
+        ProgramDataLeg, compute_elf_sha256, evaluate_adapter_leg_outcomes, evaluate_adapter_legs,
     },
     solana_tx::ObservedProgramData,
 };
@@ -43,6 +43,11 @@ struct PersistedMonitorState {
     quarantined: BTreeMap<String, PersistedQuarantineEntry>,
     /// Keyed by `program_id`: last finalized slot verified clean.
     last_verified_clean_slot: BTreeMap<String, u64>,
+    /// Keyed by `program_id`: `(registry_sha256, pinned_deploy_slot)` under which
+    /// `last_verified_clean_slot` was recorded so pin/registry updates never carry
+    /// over a stale clean slot from an older pin.
+    #[serde(default)]
+    last_verified_clean_pin: BTreeMap<String, (String, u64)>,
 }
 
 /// Continuous adapter verifier maintaining disk-persisted quarantine across
@@ -98,28 +103,43 @@ impl AdapterMonitor {
     }
 
     /// Evaluates one curated adapter at `current_finalized_slot` under `registry_sha256`
-    /// (`OR-03`, `O-04`, `O-05`).
-    pub fn evaluate_at(
+    /// using full [`ProgramDataLeg`] outcomes so closed/missing/corrupted `ProgramData`
+    /// agreed upon by `>= 2` RPCs is quarantined deterministically (`OR-03`, `O-04`, `O-05`).
+    pub fn evaluate_observations_at(
         &mut self,
         adapter: &CuratedAdapter,
         registry_sha256: &str,
-        observed_legs: &[ObservedProgramData],
+        observed_legs: &[ProgramDataLeg],
         current_finalized_slot: u64,
     ) -> AdapterHealth {
+        let cur_pin = (registry_sha256.to_string(), adapter.pinned_deploy_slot);
+        let mut dirty = false;
+
+        // Invalidate any clean slot carried over from a different registry/pin.
+        if let Some(prev_pin) = self.state.last_verified_clean_pin.get(&adapter.program_id)
+            && *prev_pin != cur_pin
+        {
+            self.state.last_verified_clean_slot.remove(&adapter.program_id);
+            self.state.last_verified_clean_pin.remove(&adapter.program_id);
+            dirty = true;
+        }
+
+        let first_present = observed_legs.iter().find_map(|l| match l {
+            ProgramDataLeg::Present(o) => Some(o),
+            ProgramDataLeg::Invalid(_) => None,
+        });
+
         // Check if previously quarantined under the SAME (program_id, registry_sha256, pinned_deploy_slot).
         if let Some(prev) = self.state.quarantined.get(&adapter.program_id).cloned() {
             if prev.registry_sha256 == registry_sha256
                 && prev.pinned_deploy_slot == adapter.pinned_deploy_slot
             {
-                let obs_slot = observed_legs
-                    .first()
-                    .map(|o| o.deploy_slot)
-                    .unwrap_or(prev.quarantine_since_slot);
-                let obs_auth = observed_legs
-                    .first()
-                    .and_then(|o| o.upgrade_authority.clone());
-                let obs_sha = observed_legs
-                    .first()
+                if dirty {
+                    let _ = self.persist();
+                }
+                let obs_slot = first_present.map(|o| o.deploy_slot).unwrap_or(0);
+                let obs_auth = first_present.and_then(|o| o.upgrade_authority.clone());
+                let obs_sha = first_present
                     .map(|o| compute_elf_sha256(o, adapter.elf_len))
                     .unwrap_or_else(|| "00".repeat(32));
                 return AdapterHealth {
@@ -135,19 +155,28 @@ impl AdapterMonitor {
                     last_verified_clean_slot: self.last_verified_clean_slot(&adapter.program_id),
                 };
             } else {
-                // Pin / registry_sha256 explicitly updated -> clear sticky quarantine & re-evaluate fresh!
+                // Pin / registry_sha256 explicitly updated -> clear sticky quarantine & stale clean slot!
                 self.state.quarantined.remove(&adapter.program_id);
-                let _ = self.persist();
+                self.state.last_verified_clean_slot.remove(&adapter.program_id);
+                self.state.last_verified_clean_pin.remove(&adapter.program_id);
+                dirty = true;
             }
         }
 
         let prev_clean = self.last_verified_clean_slot(&adapter.program_id);
-        let health =
-            evaluate_adapter_legs(adapter, observed_legs, prev_clean, current_finalized_slot);
+        let health = evaluate_adapter_leg_outcomes(
+            adapter,
+            observed_legs,
+            prev_clean,
+            current_finalized_slot,
+        );
 
         match health.status {
             AdapterRuntimeStatus::Unverified => {
                 // O-05: Transient RPC failure -> DO NOT persist quarantine, DO NOT advance clean slot!
+                if dirty {
+                    let _ = self.persist();
+                }
             }
             AdapterRuntimeStatus::Quarantined => {
                 let cutoff = health
@@ -175,11 +204,33 @@ impl AdapterMonitor {
                     self.state
                         .last_verified_clean_slot
                         .insert(adapter.program_id.clone(), clean);
+                    self.state
+                        .last_verified_clean_pin
+                        .insert(adapter.program_id.clone(), cur_pin);
+                    let _ = self.persist();
+                } else if dirty {
                     let _ = self.persist();
                 }
             }
         }
         health
+    }
+
+    /// Evaluates one curated adapter at `current_finalized_slot` under `registry_sha256`
+    /// (`OR-03`, `O-04`, `O-05`).
+    pub fn evaluate_at(
+        &mut self,
+        adapter: &CuratedAdapter,
+        registry_sha256: &str,
+        observed_legs: &[ObservedProgramData],
+        current_finalized_slot: u64,
+    ) -> AdapterHealth {
+        let legs: Vec<ProgramDataLeg> = observed_legs
+            .iter()
+            .cloned()
+            .map(ProgramDataLeg::Present)
+            .collect();
+        self.evaluate_observations_at(adapter, registry_sha256, &legs, current_finalized_slot)
     }
 
     /// Convenience wrapper when caller does not supply an explicit `registry_sha256`

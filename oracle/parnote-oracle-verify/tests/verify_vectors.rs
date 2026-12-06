@@ -734,3 +734,305 @@ fn o01_and_o08_real_raw_solana_json_replay_catches_tampered_spot_ma_and_strict_v
     let pinned_prod = VerificationPolicy::pinned(OracleEnv::Prod);
     assert!(verify_snapshot_raw(&snap1_raw, &pinned_prod, None, ts + 30).is_err());
 }
+
+#[test]
+fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
+    use parnote_oracle_verify::{
+        engine::{AdapterRuntimeStatus, ProgramDataLeg, evaluate_adapter_leg_outcomes},
+        replay::{BoundedCachedRpc, fetch_adapter_program_data_leg},
+        solana_tx::{host_key, redact_rpc_url},
+    };
+    use std::cell::Cell;
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let genesis = DEVNET_GENESIS_HASH;
+    let adapter_pid = "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2";
+    let alice_auth = bs58::encode([0xA1u8; 32]).into_string();
+    let bob_auth = bs58::encode([0xB2u8; 32]).into_string();
+    let elf = b"parnote-escrow-50bps-audited-elf";
+
+    let adapter = CuratedAdapter {
+        adapter_id: "parnote-escrow-50bps".into(),
+        program_id: adapter_pid.into(),
+        deployer_fee_bps: 50,
+        upgrade_authority: None,
+        elf_sha256: hex::encode(Sha256::digest(elf)),
+        elf_len: elf.len(),
+        pinned_deploy_slot: 1_000,
+        tier: AdapterTier::Established,
+    };
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![adapter.clone()],
+    };
+    let policy_dev = VerificationPolicy {
+        env: OracleEnv::Dev,
+        dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
+        prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
+        expected_cluster_genesis_hash: genesis.into(),
+    };
+
+    // 1. Closed ProgramData on both RPCs -> deterministic QUARANTINED (not UNVERIFIED) and replays!
+    let pdata_pda = program_data_pda_b58(adapter_pid).unwrap();
+    let mut closed_accounts = BTreeMap::new();
+    closed_accounts.insert(
+        adapter_pid.to_string(),
+        (
+            BPF_LOADER_UPGRADEABLE_ID.to_string(),
+            encode_program_account(&pdata_pda).unwrap(),
+        ),
+    );
+    // Intentionally omit `pdata_pda` to simulate closed ProgramData!
+    let bh = "BlockhashFinalized25000011111111111111111111";
+    let blockhashes = BTreeMap::from([(250_000u64, bh.to_string())]);
+    let rpc_closed_1 = MockStandardRpc {
+        url: "https://rpc1.alpha.example/v1?api-key=SECRET_KEY_ONE".into(),
+        genesis: genesis.into(),
+        blockhashes: blockhashes.clone(),
+        accounts: closed_accounts.clone(),
+        sigs_by_addr: BTreeMap::new(),
+        txs_by_sig: BTreeMap::new(),
+    };
+    let rpc_closed_2 = MockStandardRpc {
+        url: "https://rpc2.beta.example/v1?api-key=SECRET_KEY_TWO".into(),
+        genesis: genesis.into(),
+        blockhashes: blockhashes.clone(),
+        accounts: closed_accounts,
+        sigs_by_addr: BTreeMap::new(),
+        txs_by_sig: BTreeMap::new(),
+    };
+    let leg1 = fetch_adapter_program_data_leg(&rpc_closed_1, adapter_pid).unwrap();
+    let leg2 = fetch_adapter_program_data_leg(&rpc_closed_2, adapter_pid).unwrap();
+    assert!(matches!(leg1, ProgramDataLeg::Invalid(_)));
+    let h_closed = evaluate_adapter_leg_outcomes(&adapter, &[leg1, leg2], Some(240_000), 250_000);
+    assert_eq!(h_closed.status, AdapterRuntimeStatus::Quarantined);
+    assert_eq!(h_closed.quarantine_since_slot, Some(240_001));
+    assert!(h_closed.newly_quarantined);
+
+    // 2. Commit ALL SolUsdInput fields (sol_usd_at_last_swap_e8, max_feed_age_s,
+    //    trade_time_sol_usd_by_slot) so ReplayContext::default() replays byte-for-byte!
+    let obs_pd = ObservedProgramData {
+        deploy_slot: 1_000,
+        upgrade_authority: None,
+        elf_with_slack: elf.to_vec(),
+    };
+    let mut open_accounts = BTreeMap::new();
+    open_accounts.insert(
+        adapter_pid.to_string(),
+        (
+            BPF_LOADER_UPGRADEABLE_ID.to_string(),
+            encode_program_account(&pdata_pda).unwrap(),
+        ),
+    );
+    open_accounts.insert(
+        pdata_pda,
+        (
+            BPF_LOADER_UPGRADEABLE_ID.to_string(),
+            encode_program_data_account(&obs_pd).unwrap(),
+        ),
+    );
+    let (_pda, fixtures) = build_raw_solana_swap_fixtures(
+        adapter_pid,
+        &alice_auth,
+        &bob_auth,
+        200_000,
+        200_300,
+        2 * LAMPORTS_PER_SOL,
+        100_000_000_000_000,
+        4_991_055_603,
+        5_041_090_935,
+        7,
+    );
+    let reg_map = BTreeMap::from([(adapter_pid.to_string(), 50u16)]);
+    let mut parsed_txs = Vec::new();
+    let mut sigs = Vec::new();
+    let mut txs_by_sig = BTreeMap::new();
+    for (si, raw_tx) in fixtures {
+        parsed_txs.push(parse_raw_solana_tx_json(&raw_tx, &reg_map).unwrap());
+        txs_by_sig.insert(si.signature.clone(), raw_tx);
+        sigs.push(si);
+    }
+    let indexed = index_window(&parsed_txs, &reg_map, &BTreeMap::new(), 200_000, 250_000, 500_000_000);
+    let health_map = BTreeMap::from([(
+        adapter_pid.to_string(),
+        evaluate_adapter_legs(&adapter, &[obs_pd.clone(), obs_pd], None, 250_000),
+    )]);
+    let avg_7d = BTreeMap::from([(adapter_pid.to_string(), 10 * LAMPORTS_PER_SOL)]);
+    let ts = 1_800_000_000i64;
+    let payload_full_sol = build_snapshot_payload(&SnapshotBuildInput {
+        env: OracleEnv::Dev,
+        cluster_genesis_hash: genesis,
+        finalized_slot: 250_000,
+        finalized_blockhash: bh,
+        window_start_slot: 200_000,
+        timestamp: ts,
+        ttl_s: 240,
+        sequence: 1,
+        prev_snapshot_sha256: GENESIS_PREV_SNAPSHOT_SHA256,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        adapter_health: &health_map,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &["ZPH".into()],
+        ever_observed_assets: &BTreeSet::from(["ZPH".into()]),
+        indexed: &indexed,
+        sol_usd: &SolUsdInput {
+            feeds: vec![
+                SolUsdSample { source: "coinbase".into(), price_e8: 16_000_000_000, timestamp: ts - 5 },
+                SolUsdSample { source: "kraken".into(), price_e8: 16_010_000_000, timestamp: ts - 4 },
+                SolUsdSample { source: "pyth".into(), price_e8: 15_995_000_000, timestamp: ts - 2 },
+            ],
+            pyth_cluster: "devnet".into(),
+            pyth_price_e8: Some(15_995_000_000),
+            pyth_slot: Some(249_990),
+            sol_usd_at_last_swap_e8: Some(14_000_000_000),
+            max_feed_age_s: 30,
+            trade_time_sol_usd_by_slot: BTreeMap::from([(200_300u64, 15_500_000_000u64)]),
+        },
+    })
+    .unwrap();
+    assert_eq!(payload_full_sol["sol_usd"]["sol_usd_at_last_swap_e8"], json!("14000000000"));
+    assert_eq!(payload_full_sol["sol_usd"]["max_feed_age_s"], json!(30));
+    assert_eq!(payload_full_sol["sol_usd"]["trade_time_sol_usd_by_slot"]["200300"], json!("15500000000"));
+
+    let raw_snap = sign_payload_envelope(&dev_root, &del_sk, OracleEnv::Dev, genesis, ts, &payload_full_sol);
+    let verified = verify_snapshot_raw(&raw_snap, &policy_dev, None, ts + 10).unwrap();
+    let sigs_by_addr = BTreeMap::from([(adapter_pid.to_string(), sigs)]);
+    let rpc_ok_1 = MockStandardRpc {
+        url: "https://rpc1.alpha.example/v1?api-key=SECRET_KEY_ONE".into(),
+        genesis: genesis.into(),
+        blockhashes: blockhashes.clone(),
+        accounts: open_accounts.clone(),
+        sigs_by_addr: sigs_by_addr.clone(),
+        txs_by_sig: txs_by_sig.clone(),
+    };
+    let rpc_ok_2 = MockStandardRpc {
+        url: "https://rpc2.beta.example/v1?api-key=SECRET_KEY_TWO".into(),
+        genesis: genesis.into(),
+        blockhashes: blockhashes.clone(),
+        accounts: open_accounts.clone(),
+        sigs_by_addr: sigs_by_addr.clone(),
+        txs_by_sig: txs_by_sig.clone(),
+    };
+    let rep = replay_verify_snapshot(
+        &verified,
+        &adapters_file,
+        &[&rpc_ok_1, &rpc_ok_2],
+        genesis,
+        &ReplayContext::default(),
+    )
+    .expect("committed SolUsdInput fields must replay cleanly with empty ReplayContext");
+    assert!(rep.exact_payload_match);
+
+    // 3. Keyed RPC URLs are redacted in error messages!
+    assert_eq!(
+        redact_rpc_url("https://user:pass@rpc1.alpha.example/v1?api-key=SECRET#bearer=TOK"),
+        "https://rpc1.alpha.example/<redacted>"
+    );
+    let dup_err = replay_verify_snapshot(
+        &verified,
+        &adapters_file,
+        &[&rpc_ok_1, &rpc_ok_1],
+        genesis,
+        &ReplayContext::default(),
+    )
+    .unwrap_err();
+    assert!(!dup_err.contains("SECRET_KEY_ONE"), "leaked secret: {dup_err}");
+    let bad_genesis_err = replay_verify_snapshot(
+        &verified,
+        &adapters_file,
+        &[&rpc_ok_1, &rpc_ok_2],
+        "WrongGenesis1111111111111111111111111111111",
+        &ReplayContext::default(),
+    )
+    .unwrap_err();
+    assert!(!bad_genesis_err.contains("SECRET_KEY_ONE"), "leaked secret: {bad_genesis_err}");
+    let bad_url_err = host_key("https://bad host/v1?api-key=SUPERSECRET").unwrap_err();
+    assert!(!bad_url_err.contains("SUPERSECRET"), "leaked secret: {bad_url_err}");
+
+    // 4. Multi-escrow tx still counts in eligible_swap_count without accepting memos!
+    let t1 = encode_swap_terms_v3_minimal("zephyr:ZPH", &alice_auth, &bob_auth, LAMPORTS_PER_SOL, 20_000_000, 50_000_000_000_000, 11).unwrap();
+    let t2 = encode_swap_terms_v3_minimal("zephyr:ZPH", &alice_auth, &bob_auth, LAMPORTS_PER_SOL, 20_000_000, 50_000_000_000_000, 22).unwrap();
+    let d1 = decode_swap_terms_v3(&t1, adapter_pid).unwrap();
+    let d2 = decode_swap_terms_v3(&t2, adapter_pid).unwrap();
+    let mut open1 = vec![0x00u8];
+    open1.extend_from_slice(&t1);
+    let mut open2 = vec![0x00u8];
+    open2.extend_from_slice(&t2);
+    let multi_init_json = json!({
+        "slot": 200_000,
+        "meta": { "err": null, "innerInstructions": [], "logMessages": [] },
+        "transaction": {
+            "signatures": ["sigMultiInit"],
+            "message": {
+                "header": { "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 1 },
+                "accountKeys": [alice_auth, d1.expected_state_pda_b58, d2.expected_state_pda_b58, adapter_pid],
+                "instructions": [
+                    { "programIdIndex": 3, "accounts": [0, 1], "data": bs58::encode(&open1).into_string() },
+                    { "programIdIndex": 3, "accounts": [0, 2], "data": bs58::encode(&open2).into_string() },
+                ],
+            }
+        }
+    });
+    let mut claim_data = vec![0x02u8];
+    claim_data.extend_from_slice(&[0x55u8; 32]);
+    let memo1 = format!("PNQ1:ZPH:{}:4991055603:5041090935", d1.expected_state_pda_b58);
+    let multi_claim_json = json!({
+        "slot": 200_400,
+        "meta": { "err": null, "innerInstructions": [], "logMessages": [] },
+        "transaction": {
+            "signatures": ["sigMultiClaim"],
+            "message": {
+                "header": { "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 2 },
+                "accountKeys": [bob_auth, d1.expected_state_pda_b58, d2.expected_state_pda_b58, adapter_pid, SPL_MEMO_V2_PROGRAM_ID],
+                "instructions": [
+                    { "programIdIndex": 3, "accounts": [1, 0], "data": bs58::encode(&claim_data).into_string() },
+                    { "programIdIndex": 3, "accounts": [2, 0], "data": bs58::encode(&claim_data).into_string() },
+                    { "programIdIndex": 4, "accounts": [], "data": bs58::encode(memo1.as_bytes()).into_string() },
+                ],
+            }
+        }
+    });
+    let multi_txs = vec![
+        parse_raw_solana_tx_json(&multi_init_json, &reg_map).unwrap(),
+        parse_raw_solana_tx_json(&multi_claim_json, &reg_map).unwrap(),
+    ];
+    let multi_indexed = index_window(&multi_txs, &reg_map, &BTreeMap::new(), 200_000, 250_000, 500_000_000);
+    assert!(multi_indexed.bilateral_claims.is_empty(), "multi-escrow memos must never be accepted");
+    assert_eq!(
+        multi_indexed.eligible_swaps_by_adapter.get(&(adapter_pid.to_string(), "ZPH".to_string())),
+        Some(&2),
+        "both swaps in multi-escrow txs must count in eligible_swap_count"
+    );
+
+    // 5. BoundedCachedRpc deduplicates repeated reads and stays bounded!
+    struct CountingRpc<'a> {
+        inner: &'a MockStandardRpc,
+        tx_calls: Cell<usize>,
+    }
+    impl StandardSolanaRpc for CountingRpc<'_> {
+        fn endpoint_url(&self) -> &str { self.inner.endpoint_url() }
+        fn get_genesis_hash(&self) -> Result<String, String> { self.inner.get_genesis_hash() }
+        fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> { self.inner.get_blockhash_at_slot(slot) }
+        fn get_account_info_raw(&self, pk: &str) -> Result<Option<(String, Vec<u8>)>, String> { self.inner.get_account_info_raw(pk) }
+        fn get_signatures_for_address(&self, a: &str, b: Option<&str>, l: usize) -> Result<Vec<RpcSignatureInfo>, String> {
+            self.inner.get_signatures_for_address(a, b, l)
+        }
+        fn get_transaction_raw(&self, sig: &str) -> Result<Option<Value>, String> {
+            self.tx_calls.set(self.tx_calls.get() + 1);
+            self.inner.get_transaction_raw(sig)
+        }
+    }
+    let counting = CountingRpc { inner: &rpc_ok_1, tx_calls: Cell::new(0) };
+    let cached = BoundedCachedRpc::new(&counting, 2);
+    let _ = cached.get_transaction_raw("sigInit7").unwrap();
+    let _ = cached.get_transaction_raw("sigInit7").unwrap();
+    assert_eq!(counting.tx_calls.get(), 1, "cached tx should hit cache");
+    let _ = cached.get_transaction_raw("sigSetReady7").unwrap();
+    let _ = cached.get_transaction_raw("sigClaim7").unwrap();
+    // Cap = 2 evicted sigInit7, so re-querying it fetches again (proving bounded eviction).
+    let _ = cached.get_transaction_raw("sigInit7").unwrap();
+    assert_eq!(counting.tx_calls.get(), 4);
+}

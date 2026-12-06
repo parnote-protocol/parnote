@@ -81,10 +81,34 @@ const SHARED_SUFFIXES: &[&str] = &[
     "dynu.net",
 ];
 
+/// Reduces an endpoint URL to `scheme://host[:port]/<redacted>` (stripping
+/// userinfo, path, query string, and fragment) so keyed RPC URLs never leak in
+/// error strings or logs.
+pub fn redact_rpc_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.trim().split_once("://") else {
+        return "<redacted-url>".into();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if scheme.is_empty()
+        || hostport.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+    {
+        return "<redacted-url>".into();
+    }
+    format!("{}://{}/<redacted>", scheme.to_ascii_lowercase(), hostport)
+}
+
 /// Anti-Sybil registrable host key matching `parnote_sdk_core::rpc::host_key`.
 pub fn host_key(raw_url: &str) -> Result<String, String> {
+    let shown = redact_rpc_url(raw_url);
     let u = url::Url::parse(raw_url)
-        .map_err(|e| format!("endpoint URL '{raw_url}' does not parse: {e}"))?;
+        .map_err(|e| format!("endpoint URL '{shown}' does not parse: {e}"))?;
     if !matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
         return Err(format!("endpoint URL scheme '{}' not allowed", u.scheme()));
     }
@@ -132,7 +156,7 @@ pub fn host_key(raw_url: &str) -> Result<String, String> {
             };
             Ok(labels[labels.len().saturating_sub(keep)..].join("."))
         }
-        None => Err(format!("endpoint URL '{raw_url}' has no host")),
+        None => Err(format!("endpoint URL '{shown}' has no host")),
     }
 }
 
@@ -800,4 +824,91 @@ pub fn extract_escrow_event_with_malformed_memo_fallback(
         }
         Err(_) => None,
     }
+}
+
+/// Extracts finalized escrow lifecycle events for `eligible_swaps` denominator
+/// accounting (`O-11`), including multi-escrow transactions (`escrow_count > 1`)
+/// whose memos are strictly rejected (`OR-02`).
+///
+/// Returns `(events, rejected_memo_or_structure)`:
+/// - Single-escrow valid transactions return `(vec![ex], false)` with any valid memo.
+/// - Single-escrow malformed-memo transactions return `(vec![ex_no_memo], true)`.
+/// - Multi-escrow finalized transactions (`meta_err.is_none()`) NEVER contribute
+///   memos (`memo = None`, `rejected = true`) but STILL yield every decodable
+///   top-level `Init`/`SetReady`/`Claim` event so batching swaps into one
+///   transaction cannot evade `eligible_swap_count` or inflate `memo_coverage_bps`.
+pub fn extract_escrow_events_for_accounting(
+    tx: &FinalizedTx,
+    registered_adapters: &BTreeMap<String, u16>,
+) -> (Vec<ExtractedTx>, bool) {
+    if tx.meta_err.is_some() {
+        return (Vec::new(), true);
+    }
+    if let Some((ex, had_malformed_memo)) =
+        extract_escrow_event_with_malformed_memo_fallback(tx, registered_adapters)
+    {
+        return (vec![ex], had_malformed_memo);
+    }
+
+    let escrow_indices: Vec<usize> = tx
+        .instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ix)| registered_adapters.contains_key(&ix.program_id).then_some(idx))
+        .collect();
+    if escrow_indices.len() <= 1 {
+        return (Vec::new(), true);
+    }
+
+    let mut events = Vec::new();
+    for idx in escrow_indices {
+        let ix = &tx.instructions[idx];
+        let decoded_event = match ix.data.first().copied() {
+            Some(0x00 | 0x09)
+                if ix.data.len() == 1 + SWAP_TERMS_V3_LEN && ix.accounts.len() >= 2 =>
+            {
+                decode_swap_terms_v3(&ix.data[1..], &ix.program_id)
+                    .ok()
+                    .filter(|d| ix.accounts[1] == d.expected_state_pda_b58)
+                    .map(|decoded| EscrowTxEvent::Init {
+                        terms: IndexedSwapTerms {
+                            asset_chain_tag: decoded.asset_chain_tag,
+                            state_pda_b58: decoded.expected_state_pda_b58,
+                            payout_amount: decoded.payout_amount,
+                            target_amount: decoded.target_amount,
+                            alice_refund_auth_b58: Some(decoded.alice_refund_auth_b58),
+                            bob_claim_auth_b58: Some(decoded.bob_claim_auth_b58),
+                        },
+                    })
+            }
+            Some(0x01) if ix.data.len() == 1 && ix.accounts.len() >= 2 => {
+                Some(EscrowTxEvent::SetReady {
+                    state_pda_b58: ix.accounts[0].clone(),
+                    signer_b58: Some(ix.accounts[1].clone()),
+                })
+            }
+            Some(0x02) if ix.data.len() == 33 && ix.accounts.len() >= 2 => {
+                Some(EscrowTxEvent::Claim {
+                    state_pda_b58: ix.accounts[0].clone(),
+                    signer_b58: Some(ix.accounts[1].clone()),
+                })
+            }
+            _ => tx
+                .decoded_escrow
+                .as_ref()
+                .filter(|(pid, eidx, _)| *eidx == idx && pid == &ix.program_id)
+                .map(|(_, _, ev)| ev.clone()),
+        };
+
+        if let Some(event) = decoded_event {
+            events.push(ExtractedTx {
+                slot: tx.slot,
+                adapter_program_id: ix.program_id.clone(),
+                event,
+                memo: None,
+            });
+        }
+    }
+
+    (events, true)
 }

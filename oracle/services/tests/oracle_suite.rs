@@ -2561,3 +2561,235 @@ fn g3_f15_from_prev_snapshot_clean_slot_rules() {
     assert!(ctx.last_verified_clean_slots.is_empty());
     assert!(ctx.previously_quarantined_adapters.is_empty());
 }
+
+#[test]
+fn t3_1_oracle_api_bounded_store_and_expired_chain_gap_recovery() {
+    let dir = temp_dir("api_gap_recovery");
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+    let t0 = 1_800_000_000i64;
+    let cert = issue_delegation_certificate(
+        &dev_root,
+        &del_pk,
+        OracleEnv::Dev,
+        GENESIS,
+        "gap-key",
+        t0 - 3600,
+        t0 + 86_400,
+    )
+    .unwrap();
+    let mut signer =
+        IsolatedOracleSigner::new(del_sk, cert, OracleEnv::Dev, GENESIS.into()).unwrap();
+    let policy = VerificationPolicy {
+        env: OracleEnv::Dev,
+        dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
+        prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
+        expected_cluster_genesis_hash: GENESIS.into(),
+    };
+
+    let make_snap = |signer: &mut IsolatedOracleSigner, seq: u64, prev_sha: &str, ts: i64| {
+        let p = json!({
+            "domain": "parnote-oracle-v1",
+            "version": 1,
+            "env": "dev",
+            "cluster_genesis_hash": GENESIS,
+            "sequence": seq,
+            "prev_snapshot_sha256": prev_sha,
+            "timestamp": ts,
+            "expires_at": ts + 240,
+            "window_start_slot": 200_000,
+            "finalized_slot": 210_000 + seq * 10,
+            "finalized_blockhash": "11111111111111111111111111111111",
+            "claims_root_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+            "registry_sha256": GENESIS_PREV_SNAPSHOT_SHA256,
+            "assets": []
+        });
+        let (sha, env) = signer.sign_snapshot_at(&p, ts).unwrap();
+        (sha, serde_json::to_string(&env).unwrap())
+    };
+
+    let (sha1, s1) = make_snap(&mut signer, 1, GENESIS_PREV_SNAPSHOT_SHA256, t0);
+    let (sha2, s2) = make_snap(&mut signer, 2, &sha1, t0 + 100);
+    let (sha3, s3) = make_snap(&mut signer, 3, &sha2, t0 + 200);
+    let (sha4, s4) = make_snap(&mut signer, 4, &sha3, t0 + 600);
+    let (sha5, s5) = make_snap(&mut signer, 5, &sha4, t0 + 700);
+    let (_sha6, s6) = make_snap(&mut signer, 6, &sha5, t0 + 1_200);
+
+    // 1. Store bounded to capacity = 3, loads seq 1 at t0 + 10.
+    let store = Arc::new(RwLock::new(SnapshotStore::with_capacity(3)));
+    fs::write(dir.join("snapshot_1.json"), &s1).unwrap();
+    assert_eq!(
+        SnapshotStore::reload_verified_dir_locked(&store, &dir, &policy, t0 + 10),
+        1
+    );
+    assert_eq!(store.read().unwrap().latest_sequence(), Some(1));
+
+    // 2. Write seq 2, 3 (expired at t0 + 650) and seq 4 (fresh at t0 + 650):
+    //    reload_verified_dir_locked MUST cryptographically bridge expired 2->3 and publish 4!
+    fs::write(dir.join("snapshot_2.json"), &s2).unwrap();
+    fs::write(dir.join("snapshot_3.json"), &s3).unwrap();
+    fs::write(dir.join("snapshot_4.json"), &s4).unwrap();
+    assert!(SnapshotStore::reload_verified_dir_locked(&store, &dir, &policy, t0 + 650) >= 1);
+    {
+        let g = store.read().unwrap();
+        assert_eq!(g.latest_sequence(), Some(4));
+        assert!(g.stored_count() <= 3, "by_seq must stay bounded at capacity 3");
+        assert!(g.get(1).is_none(), "oldest seq 1 must have been evicted");
+        assert!(g.get(4).is_some(), "latest seq 4 must remain present");
+    }
+
+    // 3. While seq 4 is still fresh (t0 + 700 < t0 + 840), a gap (missing seq 5, only seq 6 if fresh)
+    //    MUST NOT skip; once seq 4 has expired (t0 + 1250 >= t0 + 840) and seq 5 is absent,
+    //    re-anchoring to fresh valid seq 6 succeeds!
+    let _ = fs::remove_file(dir.join("snapshot_5.json"));
+    fs::write(dir.join("snapshot_6.json"), &s6).unwrap();
+    // At t0 + 1250, seq 4 is expired (expires at t0 + 840) and seq 6 is fresh (expires at t0 + 1440).
+    assert_eq!(
+        SnapshotStore::reload_verified_dir_locked(&store, &dir, &policy, t0 + 1_250),
+        1
+    );
+    assert_eq!(store.read().unwrap().latest_sequence(), Some(6));
+    // Unused variable silence
+    let _ = s5;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t3_1_collector_closed_program_data_quarantines_and_pin_update_resets_clean_slot() {
+    let dir = temp_dir("closed_pd_collector");
+    let esc_bytes = [0x81u8; 32];
+    let esc_pid = bs58::encode(esc_bytes).into_string();
+    let pd_bytes = [0x82u8; 32];
+    let elf = b"parnote-escrow-closed-pd-test-v3";
+    let mut adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "closed-pd-test".into(),
+            program_id: esc_pid.clone(),
+            deployer_fee_bps: 50,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf)),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Established,
+        }],
+    };
+    const F1: u64 = 210_000;
+    const F2: u64 = 210_500;
+    let blockhashes = BTreeMap::from([
+        (F1, "BlockhashClosed111111111111111111111111111".to_string()),
+        (F2, "BlockhashClosed222222222222222222222222222".to_string()),
+    ]);
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+    let now = 1_800_000_000i64;
+    let cert = issue_delegation_certificate(
+        &dev_root,
+        &del_pk,
+        OracleEnv::Dev,
+        GENESIS,
+        "closed-pd-key",
+        now - 10_000,
+        now + 86_400,
+    )
+    .unwrap();
+    let mut monitor = AdapterMonitor::open_persistent(dir.join("monitor.state.json")).unwrap();
+    let mut signer = IsolatedOracleSigner::open_persistent(
+        del_sk,
+        cert,
+        OracleEnv::Dev,
+        GENESIS.into(),
+        dir.join("signer.state.json"),
+        true,
+    )
+    .unwrap();
+    let policy = VerificationPolicy {
+        env: OracleEnv::Dev,
+        dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
+        prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
+        expected_cluster_genesis_hash: GENESIS.into(),
+    };
+    let avg_7d = BTreeMap::from([(esc_pid.clone(), 10 * LAMPORTS_PER_SOL)]);
+    let enabled = BTreeSet::from(["ZPH".into()]);
+    let tracked = vec!["ZPH".into()];
+
+    // Cycle 1: adapter is clean at F1.
+    let sol_usd_1 = sol_usd_3_feeds(15_000_000_000, now, F1 - 5);
+    let (a1, b1) = g3_f15_rpcs(esc_bytes, pd_bytes, elf, 1_000, &blockhashes);
+    let cfg1 = CollectorCycleConfig {
+        env: OracleEnv::Dev,
+        expected_genesis_hash: GENESIS,
+        window_start_slot: F1 - 10_000,
+        finalized_slot: F1,
+        timestamp: Some(now),
+        sign_now_utc: Some(now),
+        clock: None,
+        ttl_s: 240,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &tracked,
+        enabled_assets: &enabled,
+        ever_observed_assets: &enabled,
+        sol_usd: &sol_usd_1,
+        sol_usd_source: None,
+    };
+    let out1 = run_collector_cycle(&[&a1, &b1], &mut monitor, &mut signer, &cfg1, None).unwrap();
+    assert_eq!(monitor.last_verified_clean_slot(&esc_pid), Some(F1));
+
+    // Cycle 2: ProgramData is CLOSED (removed) on both RPCs -> MUST quarantine deterministically (NOT UNVERIFIED)!
+    let mut a2 = a1;
+    let mut b2 = b1;
+    let pd_b58 = bs58::encode(pd_bytes).into_string();
+    a2.accounts.remove(&pd_b58);
+    b2.accounts.remove(&pd_b58);
+    let now2 = now + 60;
+    let sol_usd_2 = sol_usd_3_feeds(15_000_000_000, now2, F2 - 5);
+    let cfg2 = CollectorCycleConfig {
+        window_start_slot: F2 - 10_000,
+        finalized_slot: F2,
+        timestamp: Some(now2),
+        sign_now_utc: Some(now2),
+        sol_usd: &sol_usd_2,
+        ..cfg1
+    };
+    let out2 = run_collector_cycle(&[&a2, &b2], &mut monitor, &mut signer, &cfg2, None).unwrap();
+    let src2 = &out2.signed_envelope["payload"]["assets"][0]["sources"][0];
+    assert_eq!(src2["status"], json!("QUARANTINED"));
+    assert_eq!(src2["quarantine_since_slot"], json!(F1 + 1));
+
+    // Replay cycle 2 chained to cycle 1 MUST match byte-for-byte!
+    let prev_v = verify_snapshot_raw(&out1.signed_json, &policy, None, now + 5).unwrap();
+    let cur_v = verify_snapshot_raw(&out2.signed_json, &policy, None, now2 + 5).unwrap();
+    let ctx = ReplayContext::from_prev_snapshot(&prev_v, &adapters_file);
+    let rep = replay_verify_snapshot(&cur_v, &adapters_file, &[&a2, &b2], GENESIS, &ctx)
+        .expect("closed ProgramData quarantine cycle must replay byte-for-byte");
+    assert!(rep.exact_payload_match);
+
+    // Updating the adapter pin MUST clear the stale clean slot from the old pin!
+    adapters_file.adapters[0].pinned_deploy_slot = F2 + 100;
+    let new_reg_sha = adapters_file.registry_sha256().unwrap();
+    let h_after_pin_bump = monitor.evaluate_observations_at(
+        &adapters_file.adapters[0],
+        &new_reg_sha,
+        &[
+            parnote_oracle_services::adapters::ProgramDataLeg::Invalid("closed".into()),
+            parnote_oracle_services::adapters::ProgramDataLeg::Invalid("closed".into()),
+        ],
+        F2 + 200,
+    );
+    assert_eq!(h_after_pin_bump.status, AdapterRuntimeStatus::Quarantined);
+    assert_eq!(
+        h_after_pin_bump.quarantine_since_slot,
+        Some(0),
+        "stale clean slot from old pin must not leak into new pin's cutoff"
+    );
+    assert!(monitor.last_verified_clean_slot(&esc_pid).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
