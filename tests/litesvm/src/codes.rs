@@ -35,6 +35,7 @@ pub mod pool {
     pub const ARITHMETIC_OVERFLOW: u32 = 0x501A;
     pub const HASH_FAILED: u32 = 0x501B;
     pub const VAULT_BALANCE_MISMATCH: u32 = 0x501C;
+    pub const PAYEE_BELOW_RENT: u32 = 0x501D;
 }
 
 /// `parnote_escrow_ed25519::error::EscrowError`.

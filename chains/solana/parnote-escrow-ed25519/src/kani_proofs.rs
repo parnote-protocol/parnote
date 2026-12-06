@@ -346,12 +346,13 @@ fn assert_absorbing(st: &EscrowState, g: &ModelGroup) {
     let now: i64 = kani::any();
     let s: [u8; 32] = kani::any();
     let mut c = *st;
-    assert!(c.set_ready(now, kani::any(), kani::any()).is_err() && c == *st);
+    assert!(c.set_ready(now, kani::any(), kani::any(), kani::any()).is_err() && c == *st);
     assert!(c.claim(g, now, &s).is_err() && c == *st);
     assert!(c.refund(g, now, &s).is_err() && c == *st);
     assert!(c.punish(now).is_err() && c == *st);
     assert!(c.cancel_mutual(now).is_err() && c == *st);
     assert!(fund_ix(&mut c, now, &any_fund_request(), kani::any()).is_err() && c == *st);
+    assert!(c.fund_unfunded_public_check(now) == Err(EscrowError::StateAlreadyExists));
     assert!(c.close_unfunded_check(now).is_err());
     assert_fund_finish_rejects(st);
 }
@@ -394,20 +395,39 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
     assert!(!st.can_set_ready(now) && !st.can_claim(now) && !st.can_refund(now));
     assert!(!st.can_punish(now) && !st.can_cancel(now) && !st.can_settle());
     assert!(st.can_fund(now) != st.can_close_unfunded(now));
+    let fp = st.fund_unfunded_public_check(now);
+    assert_eq!(fp.is_ok(), now < st.t0);
+    assert!(fp.is_ok() != st.can_close_unfunded(now));
+    if now >= st.t0 {
+        assert_eq!(fp, Err(EscrowError::WindowClosed));
+    }
     if now <= later {
         assert!(!st.can_close_unfunded(now) || st.can_close_unfunded(later));
         assert!(!st.can_fund(later) || st.can_fund(now));
     }
 
-    // Open (fund_swap_from_pool or open_swap_public).
-    if kani::any() {
-        let r = fund_ix(&mut st, kani::any(), &any_fund_request(), kani::any());
-        // Assumption `fund`: fund_swap_from_pool succeeded.
-        kani::assume(r.is_ok());
-    } else {
-        st.mark_open();
+    // Open (fund_swap_from_pool, open_swap_public over Unfunded, or fresh open_swap_public).
+    let mut funded_via_public_over_unfunded = false;
+    match kani::any::<u8>() % 3 {
+        0 => {
+            let r = fund_ix(&mut st, kani::any(), &any_fund_request(), kani::any());
+            // Assumption `fund`: fund_swap_from_pool succeeded.
+            kani::assume(r.is_ok());
+        }
+        1 => {
+            let pub_now: i64 = kani::any();
+            let r = st.fund_unfunded_public_check(pub_now);
+            // Assumption `fund`: open_swap_public over Unfunded succeeded.
+            kani::assume(r.is_ok());
+            st.mark_open();
+            funded_via_public_over_unfunded = true;
+        }
+        _ => {
+            st.mark_open();
+        }
     }
     assert_eq!(st.status, Status::Open);
+    assert_eq!(st.fund_unfunded_public_check(now), Err(EscrowError::StateAlreadyExists));
     assert_fund_finish_rejects(&st);
     assert!(!st.can_claim(now));
     assert!(!(st.can_refund(now) && st.can_punish(now)));
@@ -422,9 +442,21 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
     if kani::any() {
         // Ready.
         let ready_ts: i64 = kani::any();
-        let r = st.set_ready(ready_ts, kani::any(), rent);
+        let bob_bal: u64 = kani::any();
+        let bob_rent_min: u64 = kani::any();
+        let bob_unpayable: bool = kani::any();
+        let r = st.set_ready(ready_ts, bob_bal, bob_rent_min, bob_unpayable);
         // Assumption `ready`: set_ready succeeded.
         kani::assume(r.is_ok());
+        let Ok(stipend_paid) = r else { unreachable!() };
+        let expect_disburse = st.claim_stipend > 0
+            && !bob_unpayable
+            && (bob_bal as u128 + st.claim_stipend as u128 >= bob_rent_min as u128);
+        if bob_unpayable {
+            assert_eq!(stipend_paid, 0, "stipend must not be disbursed to unpayable bob_claim_auth");
+        }
+        assert_eq!(st.stipend_disbursed, expect_disburse);
+        assert_eq!(stipend_paid, if expect_disburse { st.claim_stipend } else { 0 });
         assert_eq!(st.status, Status::Ready);
         assert_fund_finish_rejects(&st);
         let tcd = st.t_claim_deadline;
@@ -488,6 +520,10 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
     assert_absorbing(&st, &g);
     kani::cover!(st.status == Status::Claimed, "claim reachable");
     kani::cover!(st.status == Status::Refunded && live.status == Status::Ready, "refund from Ready reachable");
+    kani::cover!(
+        funded_via_public_over_unfunded && st.status == Status::Claimed,
+        "front-run Unfunded state recovered via open_swap_public and claimed"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +553,7 @@ struct SettleModel {
     bal: [RefCell<u64>; N_ACC],
     dest: usize,
     dfr: usize,
+    dfr_unpayable: bool,
     fee_payer: usize,
     log: [Move; 3],
     moves: usize,
@@ -550,7 +587,11 @@ impl SettleLedger for SettleModel {
     fn deployer_fee_recipient_lamports(&self) -> u64 {
         *self.bal[self.dfr].borrow()
     }
+    fn deployer_fee_recipient_unpayable(&self) -> bool {
+        self.dfr_unpayable
+    }
     fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), EscrowError> {
+        assert!(!self.dfr_unpayable, "attempted transfer to unpayable deployer_fee_recipient");
         self.mv(A_VAULT, self.dfr, amount)
     }
     fn vault_lamports(&self) -> u64 {
@@ -617,21 +658,37 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     let cu = st.close_unfunded_check(now_f);
     assert_eq!(cu.is_ok(), now_f >= st.t0);
     assert!(!(fc.is_ok() && cu.is_ok()));
+    let fp = st.fund_unfunded_public_check(now_f);
+    assert_eq!(fp.is_ok(), now_f < st.t0);
+    assert!(!(fp.is_ok() && cu.is_ok()));
 
     // Open, with the vault holding at least vault_required (plus any dust).
     let mut vault: u64 = kani::any();
-    if kani::any() {
-        // fund_swap_from_pool: the live balance after the CPI.
-        // Assumption `fund`: the instruction succeeded.
-        let r = fund_ix(&mut st, now_f, &req, vault);
-        kani::assume(r.is_ok());
-    } else {
-        // open_swap_public: pre-existing dust plus exactly vault_required.
-        let Some(v) = vault.checked_add(plan.vault_required) else {
-            return;
-        };
-        vault = v;
-        st.mark_open();
+    match kani::any::<u8>() % 3 {
+        0 => {
+            // fund_swap_from_pool: the live balance after the CPI.
+            // Assumption `fund`: the instruction succeeded.
+            let r = fund_ix(&mut st, now_f, &req, vault);
+            kani::assume(r.is_ok());
+        }
+        1 => {
+            // open_swap_public over pre-existing Unfunded state before t0.
+            let r = st.fund_unfunded_public_check(now_f);
+            kani::assume(r.is_ok());
+            let Some(v) = vault.checked_add(plan.vault_required) else {
+                return;
+            };
+            vault = v;
+            st.mark_open();
+        }
+        _ => {
+            // fresh open_swap_public: pre-existing dust plus exactly vault_required.
+            let Some(v) = vault.checked_add(plan.vault_required) else {
+                return;
+            };
+            vault = v;
+            st.mark_open();
+        }
     }
     assert!(vault >= st.vault_required());
     assert_fund_finish_rejects(&st);
@@ -652,24 +709,33 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     };
     honest(&st, st.t0);
 
+    let mut stipend_paid_on_ready: u64 = 0;
     if kani::any() {
-        // set_ready: the stipend leaves the vault.
+        // set_ready: the stipend leaves the vault iff claim_stipend > 0, payable, and rent-sufficient.
         let ready_ts: i64 = kani::any();
         let bob: u64 = kani::any();
-        let stipend = st.set_ready(ready_ts, bob, rent);
+        let bob_rent_min: u64 = kani::any();
+        let bob_unpayable: bool = kani::any();
+        let stipend = st.set_ready(ready_ts, bob, bob_rent_min, bob_unpayable);
         // Assumption `ready`: set_ready succeeded.
         kani::assume(stipend.is_ok());
         let Ok(stipend) = stipend else { unreachable!() };
-        assert_eq!(stipend, st.claim_stipend);
+        let expect_disburse =
+            st.claim_stipend > 0 && !bob_unpayable && (bob as u128 + st.claim_stipend as u128 >= bob_rent_min as u128);
+        assert_eq!(st.stipend_disbursed, expect_disburse, "stipend_disbursed must match disburse predicate");
+        assert_eq!(stipend, if expect_disburse { st.claim_stipend } else { 0 });
+        stipend_paid_on_ready = stipend;
         // The stipend transfer never fails on the vault, never leaves Bob below rent.
         assert!(vault >= stipend);
         if stipend > 0 {
-            assert!(bob as u128 + stipend as u128 >= rent as u128);
+            assert!(!bob_unpayable);
+            assert!(bob as u128 + stipend as u128 >= bob_rent_min as u128);
         }
         vault -= stipend;
         // E-4: vault >= payout_amount >= rent_min_0 after set_ready.
         assert!(vault as u128 >= st.payout_amount as u128 + st.deployer_fee as u128);
         assert!(vault >= st.payout_amount && st.payout_amount >= rent);
+        assert!(vault >= st.vault_floor_owed());
         vault = add_dust(vault);
         honest(&st, st.t_claim_deadline);
     }
@@ -693,7 +759,7 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     assert!(st.status.is_terminal() && !st.vault_settled);
     assert!(fits_u64(&st));
     assert!(vault >= st.vault_floor_owed());
-    assert!(st.status != Status::Claimed || st.stipend_disbursed);
+    assert!(st.status != Status::Claimed || st.stipend_disbursed == (stipend_paid_on_ready > 0));
 
     // Part 2 (settlement) starts from an arbitrary unsettled terminal state
     // with independent symbolic inputs; settlement liveness is asserted under
@@ -730,18 +796,22 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
         SettleRoute::Public { destination_is_escrow_pda: dest_id < 2, destination_system_owned: system_owned(dest_id) }
     };
     let dfr_writable: bool = kani::any();
+    let dfr_unpayable: bool = kani::any();
+    let dfr_rent_min: u64 = kani::any();
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: fee_payer_id < 2,
         deployer_fee_recipient_writable: dfr_writable,
+        deployer_fee_recipient_unpayable: dfr_unpayable,
         route,
     };
     let sc = st.settle_check(&checks);
-    // DEPLOYER_FEE_RECIPIENT writability matters iff deployer_fee > 0.
+    // DEPLOYER_FEE_RECIPIENT writability matters iff Claimed && deployer_fee > 0 && !dfr_unpayable.
+    let dfr_must_be_writable = st.status == Status::Claimed && st.deployer_fee > 0 && !dfr_unpayable;
     let flipped = st.settle_check(&SettleChecks { deployer_fee_recipient_writable: !dfr_writable, ..checks });
-    if st.deployer_fee == 0 {
-        assert_eq!(sc, flipped);
+    if !dfr_must_be_writable {
+        assert_eq!(sc, flipped, "dfr writability must not gate non-Claimed, zero-fee, or unpayable settlements");
     } else if !dfr_writable {
-        assert!(sc.is_err());
+        assert!(sc.is_err(), "payable Claimed fee must reject read-only deployer_fee_recipient");
     }
     let Ok(win) = sc else {
         return;
@@ -778,11 +848,12 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
         bal: before.map(RefCell::new),
         dest,
         dfr: dfr_id,
+        dfr_unpayable,
         fee_payer: fee_payer_id,
         log: [(0, 0, 0); 3],
         moves: 0,
     };
-    let out = st.settle_flows(&mut ledger, win, rent);
+    let out = st.settle_flows(&mut ledger, win, dfr_rent_min);
     // Liveness: settlement never fails while no credited balance can exceed
     // u64 (every account holds less than the total SOL supply, far below 2^64).
     let mut room = true;
@@ -798,10 +869,12 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     let after = ledger.balances();
     // Zero-dust sweep: the vault is empty for every terminal state and dust.
     assert_eq!(after[A_VAULT], 0);
-    // Success-only, rent-gated deployer fee.
+    // Success-only, payable, rent-gated deployer fee.
     let dfr_live = before[dfr_id] as u128 + if dfr_id == dest { win as u128 } else { 0 };
-    let fee_due =
-        st.status == Status::Claimed && st.deployer_fee > 0 && dfr_live + st.deployer_fee as u128 >= rent as u128;
+    let fee_due = st.status == Status::Claimed
+        && st.deployer_fee > 0
+        && !dfr_unpayable
+        && dfr_live + st.deployer_fee as u128 >= dfr_rent_min as u128;
     assert_eq!(out.deployer_fee_paid, fee_due);
     let paid_fee = if fee_due { st.deployer_fee as u128 } else { 0 };
     assert_eq!(out.swept as u128, vault as u128 - win as u128 - paid_fee);
@@ -841,8 +914,23 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
         assert_eq!(close, Err(EscrowError::NotSettled));
     }
     kani::cover!(st.status == Status::Claimed && out.deployer_fee_paid, "Claimed pays a rent-payable fee");
-    kani::cover!(st.status == Status::Claimed && st.deployer_fee > 0 && !out.deployer_fee_paid, "sub-rent fee swept");
+    kani::cover!(
+        st.status == Status::Claimed && st.deployer_fee > 0 && !dfr_unpayable && !out.deployer_fee_paid,
+        "sub-rent fee swept"
+    );
     kani::cover!(dest == fee_payer_id && dfr_id == dest && out.swept > 0, "destination = fee_payer = DFR");
+    kani::cover!(
+        st.status == Status::Claimed && st.deployer_fee > 0 && dfr_unpayable && !dfr_writable && !out.deployer_fee_paid,
+        "Claimed settles with read-only unpayable deployer_fee_recipient"
+    );
+    kani::cover!(
+        st.status == Status::Refunded && st.deployer_fee > 0 && !dfr_unpayable && !dfr_writable,
+        "Refunded settles with read-only payable deployer_fee_recipient"
+    );
+    kani::cover!(
+        st.status == Status::Claimed && st.claim_stipend > 0 && !st.stipend_disbursed && after[A_VAULT] == 0,
+        "Claimed sweeps undisbursed stipend when bob_claim_auth was unpayable"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -217,6 +217,8 @@ pub struct SettleChecks {
     pub fee_payer_is_escrow_pda: bool,
     /// `DEPLOYER_FEE_RECIPIENT` was passed writable.
     pub deployer_fee_recipient_writable: bool,
+    /// `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || owner == Sysvar111...`).
+    pub deployer_fee_recipient_unpayable: bool,
     /// The chosen route.
     pub route: SettleRoute,
 }
@@ -233,6 +235,10 @@ pub trait SettleLedger {
     fn pay_winner(&mut self, amount: u64) -> Result<(), Self::Error>;
     /// Live lamports of `DEPLOYER_FEE_RECIPIENT` (read after step 1).
     fn deployer_fee_recipient_lamports(&self) -> u64;
+    /// `true` iff `DEPLOYER_FEE_RECIPIENT` is unpayable (executable or sysvar-owned).
+    fn deployer_fee_recipient_unpayable(&self) -> bool {
+        false
+    }
     /// Step 2: pay `amount` from the vault to `DEPLOYER_FEE_RECIPIENT`.
     fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), Self::Error>;
     /// Live lamports of `escrow_vault_pda`.
@@ -477,6 +483,22 @@ impl EscrowState {
         Ok(())
     }
 
+    /// `open_swap_public` over an existing `Unfunded` state (Section 5.5):
+    /// requires `Unfunded` and `now < t0`, returning `vault_required`.
+    ///
+    /// Rejects any non-`Unfunded` status with [`EscrowError::StateAlreadyExists`]
+    /// and `now >= t0` with [`EscrowError::WindowClosed`] (strictly disjoint from
+    /// `close_unfunded`).
+    pub fn fund_unfunded_public_check(&self, now: i64) -> Result<u64, EscrowError> {
+        if self.status != Status::Unfunded {
+            return Err(EscrowError::StateAlreadyExists);
+        }
+        if now >= self.t0 {
+            return Err(EscrowError::WindowClosed);
+        }
+        Ok(self.vault_required())
+    }
+
     /// `close_unfunded` (Section 5.4): `Unfunded` and `now >= t0`.
     pub fn close_unfunded_check(&self, now: i64) -> Result<(), EscrowError> {
         if self.status != Status::Unfunded {
@@ -489,20 +511,27 @@ impl EscrowState {
     }
 
     /// `set_ready`: `Open -> Ready`, `t_claim_deadline = now + claim_window`.
-    /// Returns the stipend to transfer from the vault to `bob_claim_auth` (`0`: none).
-    pub fn set_ready(&mut self, now: i64, bob_lamports: u64, rent_min_0: u64) -> Result<u64, EscrowError> {
+    /// Disburses `claim_stipend` iff `claim_stipend > 0`, `!bob_unpayable`, and
+    /// `bob_lamports + claim_stipend >= bob_rent_min`; otherwise skips transfer
+    /// (`stipend_disbursed = false`) and returns `0`.
+    pub fn set_ready(
+        &mut self,
+        now: i64,
+        bob_lamports: u64,
+        bob_rent_min: u64,
+        bob_unpayable: bool,
+    ) -> Result<u64, EscrowError> {
         if !self.can_set_ready(now) {
             return Err(if self.status == Status::Open { EscrowError::WindowClosed } else { EscrowError::WrongStatus });
         }
         let tcd = now.checked_add(self.claim_window as i64).ok_or(EscrowError::Overflow)?;
-        let stipend = self.claim_stipend;
-        if stipend > 0 && (bob_lamports as u128) + (stipend as u128) < rent_min_0 as u128 {
-            return Err(EscrowError::RecipientRent);
-        }
+        let disburse = self.claim_stipend > 0
+            && !bob_unpayable
+            && (bob_lamports as u128) + (self.claim_stipend as u128) >= bob_rent_min as u128;
         self.t_claim_deadline = tcd;
-        self.stipend_disbursed = true;
+        self.stipend_disbursed = disburse;
         self.status = Status::Ready;
-        Ok(stipend)
+        Ok(if disburse { self.claim_stipend } else { 0 })
     }
 
     fn check_reveal<G: Ed25519Group>(g: &G, s: &[u8; 32], big: &[u8; 32]) -> Result<(), EscrowError> {
@@ -571,7 +600,11 @@ impl EscrowState {
         if acc.fee_payer_is_escrow_pda {
             return Err(EscrowError::ForbiddenAlias);
         }
-        if self.deployer_fee > 0 && !acc.deployer_fee_recipient_writable {
+        if self.status == Status::Claimed
+            && self.deployer_fee > 0
+            && !acc.deployer_fee_recipient_unpayable
+            && !acc.deployer_fee_recipient_writable
+        {
             return Err(EscrowError::FeeRecipientNotWritable);
         }
         let win = self.winner_amount();
@@ -600,20 +633,21 @@ impl EscrowState {
     }
 
     /// Section 7.4 steps 1 to 3 on live balances: (1) pay the winner, (2) pay the
-    /// deployer fee iff `Claimed`, `deployer_fee > 0` and
-    /// `DEPLOYER_FEE_RECIPIENT.lamports() + deployer_fee >= rent_min_0` (Section 7.3),
+    /// deployer fee iff `Claimed`, `deployer_fee > 0`, `!deployer_fee_recipient_unpayable`,
+    /// and `DEPLOYER_FEE_RECIPIENT.lamports() + deployer_fee >= dfr_rent_min` (Section 7.3),
     /// (3) sweep the entire remaining vault balance to `fee_payer`.
     pub fn settle_flows<L: SettleLedger>(
         &self,
         ledger: &mut L,
         winner_amount: u64,
-        rent_min_0: u64,
+        dfr_rent_min: u64,
     ) -> Result<SettleOutcome, L::Error> {
         ledger.pay_winner(winner_amount)?;
         let fee = self.deployer_fee;
         let deployer_fee_paid = self.status == Status::Claimed
             && fee > 0
-            && (ledger.deployer_fee_recipient_lamports() as u128) + (fee as u128) >= rent_min_0 as u128;
+            && !ledger.deployer_fee_recipient_unpayable()
+            && (ledger.deployer_fee_recipient_lamports() as u128) + (fee as u128) >= dfr_rent_min as u128;
         if deployer_fee_paid {
             ledger.pay_deployer_fee(fee)?;
         }

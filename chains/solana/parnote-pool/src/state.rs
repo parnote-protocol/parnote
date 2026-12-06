@@ -27,7 +27,9 @@
 use parnote_cpi::TransactView;
 
 use crate::{
-    constants::{FLAG_HAS_ADAPTER_DATA_HASH, FLAGS_DEFINED, ROOT_HISTORY_LEN, TREE_DEPTH},
+    constants::{
+        FLAG_HAS_ADAPTER_DATA_HASH, FLAGS_DEFINED, POOL_STATE_KIND, POOL_STATE_VERSION, ROOT_HISTORY_LEN, TREE_DEPTH,
+    },
     error::PoolError,
     layout::{PoolStateAccount, RootHistory},
     math::{all_canonical, check_commitments, next_root_head, pack_amounts, rent_shortfall, solvency},
@@ -144,6 +146,15 @@ pub struct TransactPlan {
     pub new_tvl: u64,
     /// Expected `pool_vault` balance after step 13.
     pub new_vault: u64,
+}
+
+/// Validates the `PoolState` header (`kind`, `version`, and zero reserved padding).
+#[inline]
+pub fn check_pool_state_header(state: &PoolStateAccount) -> Result<(), PoolError> {
+    if state.kind != POOL_STATE_KIND || state.version != POOL_STATE_VERSION || !state.reserved_is_zero() {
+        return Err(PoolError::InvalidPoolState);
+    }
+    Ok(())
 }
 
 /// `PROTOCOL_POOL.md` Section 5.2.3 steps 2 to 12, in the mandated order

@@ -48,12 +48,12 @@ LOGS="${KANI_LOGS:-target/kani-logs}"
 mkdir -p "${LOGS}"
 
 HARNESSES=(
-    "parnote-pool devnet-test-vk kani_pool_solvency_and_rent_floor"
-    "parnote-pool devnet-test-vk kani_bn254_scalar_and_packing_bijection"
-    "parnote-pool devnet-test-vk kani_tvl_ramp_unix_timestamp"
-    "parnote-pool devnet-test-vk kani_root_history_4096"
-    "parnote-pool devnet-test-vk kani_terminal_exit_boundary"
-    "parnote-pool devnet-test-vk kani_aliasing_flags_and_adapter_signer"
+    "parnote-pool devnet-test-vk,devnet-test-id kani_pool_solvency_and_rent_floor"
+    "parnote-pool devnet-test-vk,devnet-test-id kani_bn254_scalar_and_packing_bijection"
+    "parnote-pool devnet-test-vk,devnet-test-id kani_tvl_ramp_unix_timestamp"
+    "parnote-pool devnet-test-vk,devnet-test-id kani_root_history_4096"
+    "parnote-pool devnet-test-vk,devnet-test-id kani_terminal_exit_boundary"
+    "parnote-pool devnet-test-vk,devnet-test-id kani_aliasing_flags_and_adapter_signer"
     "parnote-escrow-ed25519 devnet-test-id kani_escrow_disjoint_windows_and_monotonicity"
     "parnote-escrow-ed25519 devnet-test-id kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep"
     "parnote-escrow-ed25519 devnet-test-id kani_ed25519_scalar_and_canonical_point_checks"
@@ -159,7 +159,7 @@ PY
 
 # Exhaustive companion tests.
 if [[ $# -eq 0 ]]; then
-    for t in "parnote-pool devnet-test-vk tvl_cap_exhaustive" "parnote-escrow-ed25519 devnet-test-id deployer_fee_exhaustive"; do
+    for t in "parnote-pool devnet-test-vk,devnet-test-id tvl_cap_exhaustive" "parnote-escrow-ed25519 devnet-test-id deployer_fee_exhaustive"; do
         read -r pkg feat name <<<"${t}"
         printf '\n== %s (%s, exhaustive test)\n' "${name}" "${pkg}"
         if ! cargo test -p "${pkg}" --features "${feat}" --test "${name}" >"${LOGS}/${name}.log" 2>&1 \

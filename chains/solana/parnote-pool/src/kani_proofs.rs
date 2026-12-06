@@ -43,7 +43,7 @@ use core::cell::RefCell;
 use parnote_cpi::{TransactView, hash::truncate248_msb};
 
 use crate::{
-    constants::{ROOT_HISTORY_ACCOUNT_LEN, TREE_DEPTH},
+    constants::{POOL_STATE_LEN, ROOT_HISTORY_ACCOUNT_LEN, TREE_DEPTH},
     crypto::ZEROS,
     error::PoolError,
     layout::{PoolStateAccount, RootHistory, root_history_mut},
@@ -53,7 +53,8 @@ use crate::{
     },
     state::{
         InitParams, LamportLedger, NfAccount, NullifierAccounts, Payee, PoolCrypto, Trace, TransactEnv, TransactKeys,
-        TransactPlan, commit_transact, execute_lamport_flows, initialize_state, push_root, validate_transact,
+        TransactPlan, check_pool_state_header, commit_transact, execute_lamport_flows, initialize_state, push_root,
+        validate_transact,
     },
 };
 
@@ -625,6 +626,9 @@ fn kani_tvl_ramp_unix_timestamp() {
         assert!(r != Err(PoolError::TvlCapExceeded));
     }
     kani::cover!(r == Err(PoolError::TvlCapExceeded), "a net deposit above the cap is rejected");
+
+    // PoolState header & reserved-bytes validation (OC-N3, M32).
+    check_state_header_corruption();
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +714,7 @@ fn check_initialize() {
     assert_eq!((state.kind, state.version), (0x01, 3));
     assert_eq!((state.state_bump, state.vault_bump), (p.state_bump, p.vault_bump));
     assert!(state.reserved_is_zero());
+    assert_eq!(check_pool_state_header(&state), Ok(()));
     assert_eq!(state.deploy_ts(), p.deploy_ts);
     assert_eq!(state.next_leaf_index(), 0);
     assert_eq!(state.tracked_tvl(), 0);
@@ -729,6 +734,34 @@ fn check_initialize() {
     let last = history[4095];
     assert_eq!(first, ZEROS[32]);
     assert_eq!((second, last), ([0u8; 32], [0u8; 32]));
+}
+
+/// Validates `check_pool_state_header` against arbitrary 1,144-byte account data:
+/// accepts iff `kind == 0x01`, `version == 3`, and both reserved ranges (`4..8`, `74..80`) are zero.
+fn check_state_header_corruption() {
+    let raw: [u8; POOL_STATE_LEN] = kani::any();
+    let Some(s) = PoolStateAccount::from_bytes(&raw) else { unreachable!() };
+    let reserved_zero = raw[4] == 0
+        && raw[5] == 0
+        && raw[6] == 0
+        && raw[7] == 0
+        && raw[74] == 0
+        && raw[75] == 0
+        && raw[76] == 0
+        && raw[77] == 0
+        && raw[78] == 0
+        && raw[79] == 0;
+    let header_ok = raw[0] == 0x01 && raw[1] == 3 && reserved_zero;
+    let res = check_pool_state_header(s);
+    assert_eq!(
+        res.is_ok(),
+        header_ok,
+        "PoolState header must reject invalid kind, version, or non-zero reserved bytes"
+    );
+    if !header_ok {
+        assert_eq!(res, Err(PoolError::InvalidPoolState));
+    }
+    kani::cover!(raw[0] == 0x01 && raw[1] == 3 && !reserved_zero, "non-zero PoolState reserved bytes rejected");
 }
 
 /// P-6: O(1) lookup; `root_index >= 4096` or a zero root always rejects;

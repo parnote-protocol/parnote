@@ -56,7 +56,11 @@ fn open_public(w: Win, sa: ToyPoint, sb: ToyPoint, ua: ToyPoint, ub: ToyPoint, l
 }
 
 const PUBLIC: Settlement = Settlement::Public { destination: Acct::Wallet };
-const ACC: SettleAccounts = SettleAccounts { fee_payer: Acct::FeePayer, deployer_fee_recipient_writable: true };
+const ACC: SettleAccounts = SettleAccounts {
+    fee_payer: Acct::FeePayer,
+    deployer_fee_recipient_writable: true,
+    deployer_fee_recipient_unpayable: false,
+};
 
 fn boundary_times(w: &Win, tcd: Option<i64>) -> Vec<i64> {
     let mut v = vec![i64::MIN, i64::MAX, 0];
@@ -112,7 +116,7 @@ proptest! {
             prop_assert!(u.can_fund(now) != u.can_close_unfunded(now));
             prop_assert_eq!(u.can_fund(now), now < w.t0);
         }
-        prop_assert_eq!(u.set_ready(w.open_ts, RENT, &mut l), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(u.set_ready(w.open_ts, RENT, false, &mut l), Err(EscrowError::WrongStatus));
         prop_assert_eq!(u.punish(i64::MAX), Err(EscrowError::WrongStatus));
         prop_assert_eq!(u.cancel_mutual(w.open_ts), Err(EscrowError::WrongStatus));
         prop_assert_eq!(u.settle(w.open_ts, PUBLIC, ACC, RENT, &mut l), Err(EscrowError::WrongStatus));
@@ -138,7 +142,7 @@ proptest! {
         // Ready, at an arbitrary valid set_ready time.
         let sr = (w.open_ts + 1).saturating_add(sr_off).min(w.trd);
         let mut l = rich().with(Acct::Vault, 10_000_000_000);
-        e.set_ready(sr, RENT, &mut l).unwrap();
+        e.set_ready(sr, RENT, false, &mut l).unwrap();
         let tcd = e.t_claim_deadline;
         for now in nows.iter().copied().chain(boundary_times(&w, Some(tcd))) {
             prop_assert!(!(e.can_claim(now) && e.can_refund(now)), "claim/refund overlap at {now}");
@@ -218,9 +222,14 @@ struct Money {
     fee_rcpt0: u64,
     bob0: u64,
     shielded: bool,
+    frontrun_public: bool,
     to_pool: bool,
     pool_reject_first: bool,
     pool_fee: u64,
+    bob_unpayable: bool,
+    bob_rent_mult: u64,
+    dfr_unpayable: bool,
+    dfr_rent_mult: u64,
 }
 
 fn any_money() -> impl Strategy<Value = Money> {
@@ -233,12 +242,11 @@ fn any_money() -> impl Strategy<Value = Money> {
         (prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000], prop_oneof![Just(0u64), Just(1u64), 0u64..10_000_000_000]),
         prop_oneof![Just(0u64), 0u64..2_000_000],
         prop_oneof![Just(0u64), 0u64..2_000_000],
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-        prop_oneof![Just(0u64), 0u64..20_000],
+        (any::<bool>(), any::<bool>()),
+        (any::<bool>(), any::<bool>(), prop_oneof![Just(0u64), 0u64..20_000]),
+        (any::<bool>(), prop_oneof![Just(1u64), Just(2u64), Just(4u64)], any::<bool>(), prop_oneof![Just(1u64), Just(2u64), Just(4u64)]),
     )
-        .prop_map(|(rent, bps, payout, stipend, (pre_dust, dust_mid), (dust_late, dust_post), fee_rcpt0, bob0, shielded, to_pool, pool_reject_first, pool_fee)| Money {
+        .prop_map(|(rent, bps, payout, stipend, (pre_dust, dust_mid), (dust_late, dust_post), fee_rcpt0, bob0, (shielded, frontrun_public), (to_pool, pool_reject_first, pool_fee), (bob_unpayable, bob_rent_mult, dfr_unpayable, dfr_rent_mult))| Money {
             rent,
             bps,
             payout: payout.max(rent).max(20_000),
@@ -250,9 +258,14 @@ fn any_money() -> impl Strategy<Value = Money> {
             fee_rcpt0,
             bob0,
             shielded,
+            frontrun_public,
             to_pool,
             pool_reject_first,
             pool_fee,
+            bob_unpayable,
+            bob_rent_mult,
+            dfr_unpayable,
+            dfr_rent_mult,
         })
 }
 
@@ -308,6 +321,15 @@ proptest! {
             prop_assert_eq!(e.fund_swap_from_pool(w.t0 - 1, wd, &mut l), Err(EscrowError::WrongStatus));
             prop_assert_eq!(e.close_unfunded(w.t0, &mut l), Err(EscrowError::WrongStatus));
             e
+        } else if m.frontrun_public {
+            // Front-run create_swap followed by open_swap_public over Unfunded.
+            let mut e = E::create_swap(&g, t, w.open_ts, m.bps, m.rent, STATE_RENT, &mut l).unwrap();
+            prop_assert_eq!(e.status, Status::Unfunded);
+            prop_assert_eq!(e.fund_unfunded_public(w.t0, STATE_RENT, &mut l), Err(EscrowError::WindowClosed));
+            prop_assert_eq!(e.fund_unfunded_public(w.t0 - 1, STATE_RENT, &mut l), Ok(required));
+            prop_assert_eq!(e.open_ts, w.open_ts);
+            prop_assert_eq!(e.fund_unfunded_public(w.t0 - 1, STATE_RENT, &mut l), Err(EscrowError::WrongStatus));
+            e
         } else {
             E::open_swap_public(&g, t, w.open_ts, m.bps, m.rent, STATE_RENT, &mut l).unwrap()
         };
@@ -319,10 +341,15 @@ proptest! {
         prop_assert_eq!(l.total(), total0);
 
         let ready = matches!(path, Path::Claim | Path::RefundReady | Path::PunishReady | Path::CancelReady);
+        let bob_rent_min = m.rent.saturating_mul(m.bob_rent_mult);
+        let dfr_rent_min = m.rent.saturating_mul(m.dfr_rent_mult);
         if ready {
             let bob_before = l.get(Acct::BobClaimAuth);
-            e.set_ready(w.t0.min(w.trd), m.rent, &mut l).unwrap();
-            prop_assert_eq!(l.get(Acct::BobClaimAuth) - bob_before, m.stipend);
+            let paid_st = e.set_ready(w.t0.min(w.trd), bob_rent_min, m.bob_unpayable, &mut l).unwrap();
+            let expect_disburse = m.stipend > 0 && !m.bob_unpayable && (bob_before as u128 + m.stipend as u128 >= bob_rent_min as u128);
+            prop_assert_eq!(e.stipend_disbursed, expect_disburse);
+            prop_assert_eq!(paid_st, if expect_disburse { m.stipend } else { 0 });
+            prop_assert_eq!(l.get(Acct::BobClaimAuth) - bob_before, paid_st);
             prop_assert!(l.get(Acct::Vault) >= m.payout && l.get(Acct::Vault) >= m.rent);
         }
         let tcd = e.t_claim_deadline;
@@ -339,32 +366,37 @@ proptest! {
         prop_assert!(e.claim(&g, tcd - 1, sb_s).is_err());
         prop_assert!(e.refund(&g, w.t2 - 1, sa_s).is_err());
         prop_assert!(e.punish(w.t2).is_err() && e.cancel_mutual(w.t0).is_err());
-        prop_assert!(e.set_ready(w.t0, m.rent, &mut l).is_err());
+        prop_assert!(e.set_ready(w.t0, bob_rent_min, m.bob_unpayable, &mut l).is_err());
         prop_assert!(e.close_unfunded(w.t2, &mut l).is_err());
         prop_assert_eq!(e.revealed, revealed);
         prop_assert_eq!(e.status, st);
 
         donate(&mut l, m.dust_late);
         let before = l;
-        let acc = SettleAccounts { fee_payer, deployer_fee_recipient_writable: true };
+        let acc = SettleAccounts {
+            fee_payer,
+            deployer_fee_recipient_writable: true,
+            deployer_fee_recipient_unpayable: m.dfr_unpayable,
+        };
         let win = e.winner_amount();
         let pool_fee = m.pool_fee.min(win);
         let to_pool = Settlement::ToPool { deposit_accepted: true, pool_fee, pool_fee_recipient: relayer, has_adapter_data_hash: false };
         // A rejected pool deposit reverts atomically and leaves everything unchanged.
         if m.to_pool && m.pool_reject_first {
             let rej = Settlement::ToPool { deposit_accepted: false, pool_fee, pool_fee_recipient: relayer, has_adapter_data_hash: false };
-            prop_assert_eq!(e.settle(w.t2 + 10, rej, acc, m.rent, &mut l), Err(EscrowError::DepositRejected));
+            prop_assert_eq!(e.settle(w.t2 + 10, rej, acc, dfr_rent_min, &mut l), Err(EscrowError::DepositRejected));
             prop_assert_eq!(l, before);
             prop_assert!(!e.vault_settled);
         }
-        // DEPLOYER_FEE_RECIPIENT must be writable iff deployer_fee > 0.
+        // DEPLOYER_FEE_RECIPIENT must be writable iff Claimed && deployer_fee > 0 && !dfr_unpayable.
         let ro = SettleAccounts { deployer_fee_recipient_writable: false, ..acc };
-        if fee > 0 {
-            prop_assert_eq!(e.settle(w.t2 + 10, Settlement::Public { destination }, ro, m.rent, &mut l), Err(EscrowError::FeeRecipientNotWritable));
+        let need_writable = matches!(path, Path::Claim) && fee > 0 && !m.dfr_unpayable;
+        if need_writable {
+            prop_assert_eq!(e.settle(w.t2 + 10, Settlement::Public { destination }, ro, dfr_rent_min, &mut l), Err(EscrowError::FeeRecipientNotWritable));
             prop_assert_eq!(l, before);
         }
         let how = if m.to_pool { to_pool } else { Settlement::Public { destination } };
-        e.settle(w.t2 + 10, how, if fee > 0 { acc } else { ro }, m.rent, &mut l).unwrap();
+        e.settle(w.t2 + 10, how, if need_writable { acc } else { ro }, dfr_rent_min, &mut l).unwrap();
         prop_assert_eq!(l.get(Acct::Vault), 0, "escrow_vault_pda must end at exactly 0 lamports");
         prop_assert_eq!(l.total(), total0);
 
@@ -372,10 +404,10 @@ proptest! {
         // every aliasing is covered. The fee condition uses the LIVE balance after the winner
         // payment (Section 7.4 step order).
         let dust = m.pre_dust + m.dust_mid + m.dust_late;
+        let undisbursed_stipend = if e.stipend_disbursed { 0 } else { m.stipend };
         let expect_win = match path {
             Path::Claim => m.payout,
-            Path::RefundOpen | Path::PunishOpen | Path::CancelOpen => m.payout + fee + m.stipend,
-            Path::RefundReady | Path::PunishReady | Path::CancelReady => m.payout + fee,
+            _ => m.payout + fee + undisbursed_stipend,
         };
         prop_assert_eq!(win, expect_win);
         let mut exp = before;
@@ -386,16 +418,24 @@ proptest! {
         } else {
             *exp.at(destination) += win;
         }
-        let payable = matches!(path, Path::Claim) && fee > 0 && exp.get(Acct::DeployerFeeRecipient) as u128 + fee as u128 >= m.rent as u128;
+        let payable = matches!(path, Path::Claim)
+            && fee > 0
+            && !m.dfr_unpayable
+            && exp.get(Acct::DeployerFeeRecipient) as u128 + fee as u128 >= dfr_rent_min as u128;
         if payable {
             *exp.at(Acct::DeployerFeeRecipient) += fee;
         }
         let residue = before.get(Acct::Vault) - win - if payable { fee } else { 0 };
-        prop_assert_eq!(residue, dust + if matches!(path, Path::Claim) && !payable { fee } else { 0 });
+        let claim_extra = if matches!(path, Path::Claim) {
+            (if !payable { fee } else { 0 }) + undisbursed_stipend
+        } else {
+            0
+        };
+        prop_assert_eq!(residue, dust + claim_extra);
         *exp.at(fee_payer) += residue;
         prop_assert_eq!(l, exp);
         // No double settlement.
-        prop_assert_eq!(e.settle(w.t2 + 20, PUBLIC, acc, m.rent, &mut l), Err(EscrowError::AlreadySettled));
+        prop_assert_eq!(e.settle(w.t2 + 20, PUBLIC, acc, dfr_rent_min, &mut l), Err(EscrowError::AlreadySettled));
 
         // Settled layout (216 B): counterparty_S matches the revealed scalar, chain tag retained.
         let rec = e.settled_record().unwrap();
@@ -447,7 +487,11 @@ proptest! {
         } else {
             Settlement::Public { destination }
         };
-        let acc = SettleAccounts { fee_payer, deployer_fee_recipient_writable: true };
+        let acc = SettleAccounts {
+            fee_payer,
+            deployer_fee_recipient_writable: false,
+            deployer_fee_recipient_unpayable: false,
+        };
         let expect = if fee_payer.is_escrow_pda() {
             Err(EscrowError::ForbiddenAlias)
         } else if to_pool {
@@ -564,7 +608,7 @@ proptest! {
         prop_assert_eq!(e.refund(&g, w.t0, 0), Err(EscrowError::BadScalar));
         prop_assert_eq!(e.refund(&g, w.t0, Q), Err(EscrowError::BadScalar));
         prop_assert_eq!(e.refund(&g, w.t0, sb), Err(EscrowError::ScalarMismatch));
-        e.set_ready(w.t0, RENT, &mut l).unwrap();
+        e.set_ready(w.t0, RENT, false, &mut l).unwrap();
         prop_assert_eq!(e.claim(&g, w.t0, 0), Err(EscrowError::BadScalar));
         prop_assert_eq!(e.claim(&g, w.t0, sa), Err(EscrowError::ScalarMismatch));
         prop_assert!(e.revealed.is_none());
@@ -635,9 +679,9 @@ fn amounts_guards() {
     // set_ready after the deadline is rejected; Open never exposes claim.
     let mut lg = rich();
     let mut e = open(890_880, 0, 0, &mut lg).unwrap();
-    assert_eq!(e.set_ready(301, RENT, &mut lg), Err(EscrowError::WindowClosed));
+    assert_eq!(e.set_ready(301, RENT, false, &mut lg), Err(EscrowError::WindowClosed));
     assert_eq!(e.claim(&g, 150, 6), Err(EscrowError::WrongStatus));
     assert_eq!(e.refund(&g, 199, 5), Err(EscrowError::WindowClosed));
-    assert!(e.set_ready(300, RENT, &mut lg).is_ok());
+    assert!(e.set_ready(300, RENT, false, &mut lg).is_ok());
     assert_eq!(e.t_claim_deadline, 1_500);
 }

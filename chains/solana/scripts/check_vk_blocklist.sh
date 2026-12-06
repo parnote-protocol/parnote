@@ -57,6 +57,7 @@ expect_failure generator '--cfg parnote_vk_blocklist_selftest="generator"' "delt
 ID_MSG="the mainnet parnote-pool program ID is not provisioned yet"
 expect_failure cpi-default "" "${ID_MSG}" -p parnote-cpi
 expect_failure pool-default "" "${ID_MSG}" -p parnote-pool
+expect_failure pool-vk-decoupled "" "${ID_MSG}" -p parnote-pool --features devnet-test-vk
 PARNOTE_POOL_PROGRAM_ID="not-a-program-id" expect_failure cpi-bad-override "" "PARNOTE_POOL_PROGRAM_ID" \
     -p parnote-cpi --features devnet-test-id
 
@@ -74,7 +75,7 @@ for spelling in "${KS1_B58}" "${KS1_HEX}"; do
     fi
 done
 
-for build in "-p parnote-pool --features devnet-test-vk" "-p parnote-cpi --features devnet-test-id"; do
+for build in "-p parnote-pool --features devnet-test-vk,parnote-cpi/devnet-test-id" "-p parnote-cpi --features devnet-test-id"; do
     # shellcheck disable=SC2086
     if cargo check -q ${build} --target-dir "${TARGET_DIR}"; then
         echo "PASS  ${build}: the devnet build compiles"

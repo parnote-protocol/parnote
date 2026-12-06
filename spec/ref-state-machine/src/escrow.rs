@@ -82,6 +82,7 @@ pub enum EscrowError {
     AlreadySettled,
     NotSettled,
     RetentionActive,
+    /// Retired (kept for discriminant parity): `set_ready` skips sub-rent/unpayable stipend disbursement.
     RecipientRent,
     DepositRejected,
     WithdrawalRejected,
@@ -89,7 +90,7 @@ pub enum EscrowError {
     ForbiddenAlias,
     /// `settle_public` destination is not a system-owned account.
     DestinationNotSystemOwned,
-    /// `deployer_fee > 0` but `DEPLOYER_FEE_RECIPIENT` was not passed writable.
+    /// `Claimed` with `deployer_fee > 0` and payable `DEPLOYER_FEE_RECIPIENT`, not passed writable.
     FeeRecipientNotWritable,
     /// `settle_to_pool` must carry `has_adapter_data_hash = 0`.
     AdapterFlagForbidden,
@@ -169,8 +170,11 @@ impl Ledger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettleAccounts {
     pub fee_payer: Acct,
-    /// Whether `DEPLOYER_FEE_RECIPIENT` was passed writable (required iff `deployer_fee > 0`).
+    /// Whether `DEPLOYER_FEE_RECIPIENT` was passed writable (required iff
+    /// `Claimed && deployer_fee > 0 && !deployer_fee_recipient_unpayable`).
     pub deployer_fee_recipient_writable: bool,
+    /// Whether `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || owner == Sysvar111...`).
+    pub deployer_fee_recipient_unpayable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +440,34 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         Ok(())
     }
 
+    /// `open_swap_public` over an existing `Unfunded` state (ESCROW_ED25519.md Section 5.5):
+    /// requires `Unfunded` and `now < t0`, tops up any state rent shortfall, transfers
+    /// `vault_required` from `payer` to `escrow_vault_pda`, and transitions `Unfunded -> Open`
+    /// (preserving `open_ts`). Atomic: any failure leaves the ledger unchanged.
+    pub fn fund_unfunded_public(
+        &mut self,
+        now: i64,
+        state_rent_min: u64,
+        l: &mut Ledger,
+    ) -> Result<u64, EscrowError> {
+        if self.status != Status::Unfunded || self.closed {
+            return Err(EscrowError::WrongStatus);
+        }
+        if now >= self.terms.t0 {
+            return Err(EscrowError::WindowClosed);
+        }
+        let shortfall = state_rent_min.saturating_sub(l.get(Acct::State));
+        let needed = self.vault_required();
+        let total = shortfall.checked_add(needed).ok_or(EscrowError::Overflow)?;
+        if l.get(Acct::Payer) < total {
+            return Err(EscrowError::PayerFunds);
+        }
+        assert!(l.transfer(Acct::Payer, Acct::State, shortfall));
+        assert!(l.transfer(Acct::Payer, Acct::Vault, needed));
+        self.status = Status::Open;
+        Ok(needed)
+    }
+
     /// `close_unfunded`: permissionless once `now >= t0`. Closes the state and sweeps the
     /// vault (only griefer dust can be there) to `state_rent_dest = alice_refund_auth`.
     pub fn close_unfunded(&mut self, now: i64, l: &mut Ledger) -> Result<(), EscrowError> {
@@ -452,22 +484,27 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         Ok(())
     }
 
-    pub fn set_ready(&mut self, now: i64, rent_min_0: u64, l: &mut Ledger) -> Result<(), EscrowError> {
+    pub fn set_ready(
+        &mut self,
+        now: i64,
+        bob_rent_min: u64,
+        bob_unpayable: bool,
+        l: &mut Ledger,
+    ) -> Result<u64, EscrowError> {
         if !self.can_set_ready(now) {
             return Err(if self.status == Status::Open { EscrowError::WindowClosed } else { EscrowError::WrongStatus });
         }
         let tcd = now.checked_add(self.terms.claim_window as i64).ok_or(EscrowError::Overflow)?;
         let st = self.terms.claim_stipend;
-        if st > 0 {
-            if l.get(Acct::BobClaimAuth) as u128 + (st as u128) < rent_min_0 as u128 {
-                return Err(EscrowError::RecipientRent);
-            }
+        let disburse =
+            st > 0 && !bob_unpayable && (l.get(Acct::BobClaimAuth) as u128 + st as u128 >= bob_rent_min as u128);
+        if disburse {
             assert!(l.transfer(Acct::Vault, Acct::BobClaimAuth, st), "vault invariant");
         }
         self.t_claim_deadline = tcd;
-        self.stipend_disbursed = true;
+        self.stipend_disbursed = disburse;
         self.status = Status::Ready;
-        Ok(())
+        Ok(if disburse { st } else { 0 })
     }
 
     fn check_reveal<G: EscrowGroup<Point = P, Scalar = S>>(g: &G, s: &S, big: &P) -> Result<(), EscrowError> {
@@ -519,7 +556,7 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
     /// `settle_public` / `settle_to_pool` (ESCROW_ED25519.md Section 7). Deadline-free and
     /// atomic. Step order against live balances: (1) winner, (2) deployer fee if payable,
     /// (3) the entire remaining vault balance to `fee_payer`.
-    pub fn settle(&mut self, now: i64, how: Settlement, acc: SettleAccounts, rent_min_0: u64, l: &mut Ledger) -> Result<(), EscrowError> {
+    pub fn settle(&mut self, now: i64, how: Settlement, acc: SettleAccounts, dfr_rent_min: u64, l: &mut Ledger) -> Result<(), EscrowError> {
         if self.vault_settled || self.closed {
             return Err(EscrowError::AlreadySettled);
         }
@@ -529,7 +566,11 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         if acc.fee_payer.is_escrow_pda() {
             return Err(EscrowError::ForbiddenAlias);
         }
-        if self.deployer_fee > 0 && !acc.deployer_fee_recipient_writable {
+        if self.status == Status::Claimed
+            && self.deployer_fee > 0
+            && !acc.deployer_fee_recipient_unpayable
+            && !acc.deployer_fee_recipient_writable
+        {
             return Err(EscrowError::FeeRecipientNotWritable);
         }
         let win = self.winner_amount();
@@ -559,10 +600,11 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
                 assert!(l.transfer(Acct::PoolVault, pool_fee_recipient, pool_fee));
             }
         }
-        // (2) Rent-exempt fee condition on the LIVE balance (after the winner was paid).
+        // (2) Payable & rent-exempt fee condition on the LIVE balance (after the winner was paid).
         if self.status == Status::Claimed
             && self.deployer_fee > 0
-            && l.get(Acct::DeployerFeeRecipient) as u128 + self.deployer_fee as u128 >= rent_min_0 as u128
+            && !acc.deployer_fee_recipient_unpayable
+            && l.get(Acct::DeployerFeeRecipient) as u128 + self.deployer_fee as u128 >= dfr_rent_min as u128
         {
             assert!(l.transfer(Acct::Vault, Acct::DeployerFeeRecipient, self.deployer_fee), "vault invariant: vault >= owed");
         }

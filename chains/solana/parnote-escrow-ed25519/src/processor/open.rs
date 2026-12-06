@@ -19,7 +19,10 @@
 use pinocchio::{AccountView, Address, ProgramResult, cpi::Signer};
 
 use super::{
-    accounts::{now, rent_min, require_signer, require_system_program, require_writable, state_seeds, store_full},
+    accounts::{
+        check_vault, load_full, now, rent_min, require_signer, require_system_program, require_writable, state_seeds,
+        store_full,
+    },
     system,
 };
 use crate::{
@@ -27,7 +30,7 @@ use crate::{
     constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SEED, ESCROW_VAULT_SEED, SWAP_TERMS_LEN},
     curve::SyscallCurve,
     error::EscrowError,
-    state::{EscrowState, state_rent_shortfall, validate_open},
+    state::{EscrowState, Status, state_rent_shortfall, validate_open},
     terms::{SwapTerms, terms_hash},
 };
 
@@ -56,12 +59,42 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8], 
     if state.address() != &state_pda {
         return Err(EscrowError::InvalidEscrowState.into());
     }
+
+    // Section 5.5: if `escrow_state` already exists in `Status::Unfunded` for
+    // the same `terms_hash` (e.g. front-run by `create_swap`), `open_swap_public`
+    // funds it before `t0` instead of failing with `StateAlreadyExists`.
+    if state.owned_by(program_id) {
+        let Some(vault) = vault else {
+            return Err(EscrowError::StateAlreadyExists.into());
+        };
+        let mut escrow = load_full(program_id, state, EscrowError::StateAlreadyExists)?;
+        if escrow.status != Status::Unfunded {
+            return Err(EscrowError::StateAlreadyExists.into());
+        }
+        if escrow.terms_hash != th {
+            return Err(EscrowError::InvalidEscrowState.into());
+        }
+        let needed = escrow.fund_unfunded_public_check(now()?)?;
+        check_vault(program_id, vault, &th, escrow.vault_bump)?;
+        let shortfall = state_rent_shortfall(rent_min(ESCROW_STATE_FULL_LEN)?, state.lamports());
+        let total = shortfall.checked_add(needed).ok_or(EscrowError::Overflow)?;
+        if payer.lamports() < total {
+            return Err(EscrowError::PayerFunds.into());
+        }
+        if shortfall > 0 {
+            system::transfer(payer, state, shortfall, &[])?;
+        }
+        system::transfer(payer, vault, needed, &[])?;
+        if !system::is_empty_system_account(vault) {
+            return Err(EscrowError::InvalidEscrowVault.into());
+        }
+        escrow.mark_open();
+        return store_full(state, &escrow);
+    }
+
     let (vault_pda, vault_bump) = Address::find_program_address(&[ESCROW_VAULT_SEED, &th], program_id);
 
     // Section 5.3: the state must not exist yet; pre-funded dust is accepted.
-    if state.owned_by(program_id) {
-        return Err(EscrowError::StateAlreadyExists.into());
-    }
     if !system::is_empty_system_account(state) {
         return Err(EscrowError::InvalidAccountState.into());
     }

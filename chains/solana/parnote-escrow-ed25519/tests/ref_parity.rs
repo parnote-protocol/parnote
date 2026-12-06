@@ -134,6 +134,7 @@ struct ModelSettle<'a> {
     l: &'a mut Ledger,
     how: r::Settlement,
     fee_payer: Acct,
+    dfr_unpayable: bool,
 }
 
 impl SettleLedger for ModelSettle<'_> {
@@ -158,6 +159,9 @@ impl SettleLedger for ModelSettle<'_> {
     fn deployer_fee_recipient_lamports(&self) -> u64 {
         self.l.get(Acct::DeployerFeeRecipient)
     }
+    fn deployer_fee_recipient_unpayable(&self) -> bool {
+        self.dfr_unpayable
+    }
     fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), EscrowError> {
         assert!(self.l.transfer(Acct::Vault, Acct::DeployerFeeRecipient, amount), "vault invariant");
         Ok(())
@@ -176,12 +180,12 @@ enum Op {
     Create { now: i64, public: bool },
     Fund { now: i64, w: r::PoolWithdrawal },
     CloseUnfunded { now: i64 },
-    SetReady { now: i64, rent: u64 },
+    SetReady { now: i64, bob_rent_min: u64, bob_unpayable: bool },
     Claim { now: i64, s: u64 },
     Refund { now: i64, s: u64 },
     Punish { now: i64 },
     Cancel { now: i64 },
-    Settle { now: i64, how: r::Settlement, acc: r::SettleAccounts, rent: u64 },
+    Settle { now: i64, how: r::Settlement, acc: r::SettleAccounts, dfr_rent_min: u64 },
     Close { now: i64, both_signed: bool },
     Donate { amount: u64 },
 }
@@ -218,6 +222,19 @@ impl World {
         match op {
             Op::Create { now, public } => match self.ours {
                 Ours::None => self.ours_create(now, public),
+                Ours::Full(mut s) if public => {
+                    let needed = s.fund_unfunded_public_check(now)?;
+                    let shortfall = state_rent_shortfall(STATE_RENT, self.lo.get(Acct::State));
+                    let total = shortfall.checked_add(needed).ok_or(EscrowError::Overflow)?;
+                    if self.lo.get(Acct::Payer) < total {
+                        return Err(EscrowError::PayerFunds);
+                    }
+                    assert!(self.lo.transfer(Acct::Payer, Acct::State, shortfall));
+                    assert!(self.lo.transfer(Acct::Payer, Acct::Vault, needed));
+                    s.mark_open();
+                    self.ours = Ours::Full(s);
+                    Ok(())
+                }
                 _ => Err(EscrowError::StateAlreadyExists),
             },
             Op::Fund { now, w } => {
@@ -250,9 +267,9 @@ impl World {
                 self.ours = Ours::Closed;
                 Ok(())
             }
-            Op::SetReady { now, rent } => {
+            Op::SetReady { now, bob_rent_min, bob_unpayable } => {
                 let mut s = self.ours_full(EscrowError::WrongStatus)?;
-                let stipend = s.set_ready(now, self.lo.get(Acct::BobClaimAuth), rent)?;
+                let stipend = s.set_ready(now, self.lo.get(Acct::BobClaimAuth), bob_rent_min, bob_unpayable)?;
                 if stipend > 0 {
                     assert!(self.lo.transfer(Acct::Vault, Acct::BobClaimAuth, stipend), "vault invariant");
                 }
@@ -283,7 +300,7 @@ impl World {
                 self.ours = Ours::Full(s);
                 Ok(())
             }
-            Op::Settle { now, how, acc, rent } => {
+            Op::Settle { now, how, acc, dfr_rent_min } => {
                 let mut s = self.ours_full(EscrowError::AlreadySettled)?;
                 let route = match how {
                     r::Settlement::Public { destination } => SettleRoute::Public {
@@ -300,10 +317,20 @@ impl World {
                 let checks = SettleChecks {
                     fee_payer_is_escrow_pda: acc.fee_payer.is_escrow_pda(),
                     deployer_fee_recipient_writable: acc.deployer_fee_recipient_writable,
+                    deployer_fee_recipient_unpayable: acc.deployer_fee_recipient_unpayable,
                     route,
                 };
                 let win = s.settle_check(&checks)?;
-                s.settle_flows(&mut ModelSettle { l: &mut self.lo, how, fee_payer: acc.fee_payer }, win, rent)?;
+                s.settle_flows(
+                    &mut ModelSettle {
+                        l: &mut self.lo,
+                        how,
+                        fee_payer: acc.fee_payer,
+                        dfr_unpayable: acc.deployer_fee_recipient_unpayable,
+                    },
+                    win,
+                    dfr_rent_min,
+                )?;
                 assert_eq!(self.lo.get(Acct::Vault), 0, "zero-dust sweep");
                 s.mark_settled(now);
                 self.ours = Ours::Settled(s.settled_state());
@@ -333,14 +360,21 @@ impl World {
         let g = ToyGroup;
         match op {
             Op::Create { now, public } => {
-                assert!(self.reference.is_none());
-                let e = if public {
-                    E::open_swap_public(&g, self.rterms, now, self.bps, self.rent, STATE_RENT, &mut self.lr)?
+                if let Some(e) = self.reference.as_mut() {
+                    if public {
+                        e.fund_unfunded_public(now, STATE_RENT, &mut self.lr).map(|_| ())
+                    } else {
+                        Err(r::EscrowError::WrongStatus)
+                    }
                 } else {
-                    E::create_swap(&g, self.rterms, now, self.bps, self.rent, STATE_RENT, &mut self.lr)?
-                };
-                self.reference = Some(e);
-                Ok(())
+                    let e = if public {
+                        E::open_swap_public(&g, self.rterms, now, self.bps, self.rent, STATE_RENT, &mut self.lr)?
+                    } else {
+                        E::create_swap(&g, self.rterms, now, self.bps, self.rent, STATE_RENT, &mut self.lr)?
+                    };
+                    self.reference = Some(e);
+                    Ok(())
+                }
             }
             Op::Donate { amount } => {
                 assert!(self.lr.transfer(Acct::Griefer, Acct::Vault, amount));
@@ -352,12 +386,14 @@ impl World {
                 match op {
                     Op::Fund { now, w } => e.fund_swap_from_pool(now, w, l),
                     Op::CloseUnfunded { now } => e.close_unfunded(now, l),
-                    Op::SetReady { now, rent } => e.set_ready(now, rent, l),
+                    Op::SetReady { now, bob_rent_min, bob_unpayable } => {
+                        e.set_ready(now, bob_rent_min, bob_unpayable, l).map(|_| ())
+                    }
                     Op::Claim { now, s } => e.claim(&g, now, s),
                     Op::Refund { now, s } => e.refund(&g, now, s),
                     Op::Punish { now } => e.punish(now),
                     Op::Cancel { now } => e.cancel_mutual(now),
-                    Op::Settle { now, how, acc, rent } => e.settle(now, how, acc, rent, l),
+                    Op::Settle { now, how, acc, dfr_rent_min } => e.settle(now, how, acc, dfr_rent_min, l),
                     Op::Close { now, both_signed } => e.close(now, both_signed, l),
                     Op::Create { .. } | Op::Donate { .. } => unreachable!(),
                 }
@@ -370,6 +406,7 @@ impl World {
         let (snap_o, snap_r) = (self.lo, self.lr);
         let exists_before = self.reference.is_some();
         let closed_before = self.reference.as_ref().is_some_and(|e| e.closed);
+        let unfunded_before = matches!(self.ours, Ours::Full(s) if s.status == Status::Unfunded);
         let ours_before = self.ours;
 
         let ro = self.ours_apply(op);
@@ -377,9 +414,10 @@ impl World {
             self.lo = snap_o;
             self.ours = ours_before;
         }
-        // Operations on a state that does not exist (yet, or any more) have no reference call.
+        // Operations on a state that does not exist (yet, or any more) have no reference call,
+        // except `open_swap_public` over an existing state which calls `fund_unfunded_public`.
         let no_reference_call = if exists_before {
-            matches!(op, Op::Create { .. })
+            matches!(op, Op::Create { public: false, .. })
         } else {
             !matches!(op, Op::Create { .. } | Op::Donate { .. })
         };
@@ -389,7 +427,32 @@ impl World {
         }
 
         match (&ro, &rr) {
-            (Ok(()), Ok(())) => stats.ok += 1,
+            (Ok(()), Ok(())) => {
+                stats.ok += 1;
+                if unfunded_before && matches!(op, Op::Create { public: true, .. }) {
+                    stats.public_over_unfunded_ok += 1;
+                }
+                if let Op::SetReady { bob_unpayable: true, .. } = op {
+                    stats.unpayable_bob_ready_ok += 1;
+                }
+                if let Op::Settle { acc, .. } = op {
+                    if acc.deployer_fee_recipient_unpayable {
+                        stats.unpayable_dfr_settle_ok += 1;
+                    }
+                    if !acc.deployer_fee_recipient_writable
+                        && matches!(ours_before, Ours::Full(s) if s.status != Status::Claimed && s.deployer_fee > 0)
+                    {
+                        stats.ro_dfr_non_claimed_ok += 1;
+                    }
+                }
+            }
+            (Err(EscrowError::StateAlreadyExists), Err(Some(r::EscrowError::WrongStatus)))
+                if exists_before && matches!(op, Op::Create { public: true, .. }) && !closed_before =>
+            {
+                // On-chain `open_swap_public` rejects non-Unfunded or Settled states with
+                // `StateAlreadyExists`; the reference model uses `WrongStatus`.
+                stats.gone += 1;
+            }
             (Err(a), Err(Some(b))) if !closed_before => {
                 assert_eq!(format!("{a:?}"), format!("{b:?}"), "error variant differs on {op:?}");
                 assert!((*a as u32) < EscrowError::InvalidInstructionData as u32, "reference-model error expected");
@@ -509,6 +572,10 @@ struct Stats {
     err: [u64; 22],
     sequences: u64,
     reached: [u64; 8],
+    public_over_unfunded_ok: u64,
+    unpayable_bob_ready_ok: u64,
+    unpayable_dfr_settle_ok: u64,
+    ro_dfr_non_claimed_ok: u64,
 }
 
 fn gen_world(rng: &mut Rng) -> World {
@@ -682,8 +749,12 @@ fn gen_op(rng: &mut Rng, w: &World) -> Op {
             }
         }
         2 => Op::CloseUnfunded { now },
-        // The rent parameters may change between instructions (a sysvar update).
-        3 | 4 => Op::SetReady { now, rent: pick!(rng, [w.rent, w.rent, w.rent, w.rent.saturating_mul(3)]) },
+        // The rent parameters and unpayable status may vary (data-laden, executable, or sysvar accounts).
+        3 | 4 => Op::SetReady {
+            now,
+            bob_rent_min: pick!(rng, [w.rent, w.rent, w.rent, w.rent.saturating_mul(3)]),
+            bob_unpayable: rng.chance(1, 4),
+        },
         5 => Op::Claim { now, s: scalar(rng, w.sb) },
         6 => Op::Refund { now, s: scalar(rng, w.sa) },
         7 => Op::Punish { now },
@@ -700,8 +771,12 @@ fn gen_op(rng: &mut Rng, w: &World) -> Op {
                 }
             };
             let fee_payer = if rng.chance(1, 10) { pick!(rng, [Acct::Vault, Acct::State]) } else { gen_acct(rng) };
-            let acc = r::SettleAccounts { fee_payer, deployer_fee_recipient_writable: !rng.chance(1, 5) };
-            Op::Settle { now, how, acc, rent: pick!(rng, [w.rent, w.rent, w.rent.saturating_mul(3)]) }
+            let acc = r::SettleAccounts {
+                fee_payer,
+                deployer_fee_recipient_writable: !rng.chance(1, 3),
+                deployer_fee_recipient_unpayable: rng.chance(1, 4),
+            };
+            Op::Settle { now, how, acc, dfr_rent_min: pick!(rng, [w.rent, w.rent, w.rent.saturating_mul(3)]) }
         }
         11 => Op::Close { now, both_signed: rng.chance(1, 3) },
         _ => Op::Donate { amount: pick!(rng, [1, rng.below(10_000_000_000)]) },
@@ -732,13 +807,23 @@ fn differential_random_sequences() {
     );
     eprintln!("ref_parity: reference errors hit (in variant order): {:?}", stats.err);
     eprintln!("ref_parity: steps per reached status [closed, Open..Unfunded]: {:?}", stats.reached);
-    // Every reference-model error variant and every status is exercised.
+    // Every active reference-model error variant and every status is exercised.
+    // Variant #15 (RecipientRent) is retired (kept for discriminant stability).
+    let retired_recipient_rent = EscrowError::RecipientRent as usize - EscrowError::WindowGuard as usize;
     for (i, n) in stats.err.iter().enumerate() {
-        assert!(*n > 0, "reference error variant #{i} never exercised");
+        if i == retired_recipient_rent {
+            assert_eq!(*n, 0, "retired RecipientRent variant should never fire");
+        } else {
+            assert!(*n > 0, "reference error variant #{i} never exercised");
+        }
     }
     for (i, n) in stats.reached.iter().enumerate() {
         assert!(*n > 0, "status #{i} never reached");
     }
+    assert!(stats.public_over_unfunded_ok > 0, "open_swap_public over Unfunded never exercised");
+    assert!(stats.unpayable_bob_ready_ok > 0, "unpayable bob set_ready never exercised");
+    assert!(stats.unpayable_dfr_settle_ok > 0, "unpayable DFR settle never exercised");
+    assert!(stats.ro_dfr_non_claimed_ok > 0, "read-only DFR non-Claimed settle never exercised");
 }
 
 /// Opening with `bps > 200` is a compile-time error on chain; the pure layer

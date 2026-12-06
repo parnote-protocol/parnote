@@ -43,7 +43,7 @@ pub enum EscrowError {
     NotSettled,
     /// `close_settled_state` before `settled_at + RETENTION` without both auth signatures.
     RetentionActive,
-    /// `set_ready` cannot credit `claim_stipend` to `bob_claim_auth` without violating rent.
+    /// Retired (`0x600F`, kept for discriminant stability): `set_ready` now skips sub-rent/unpayable stipend disbursement.
     RecipientRent,
     /// `settle_to_pool`: the deposit is not exactly the winner amount, or the pool rejected it.
     DepositRejected,
@@ -53,7 +53,7 @@ pub enum EscrowError {
     ForbiddenAlias,
     /// `settle_public` destination is not a system-owned account.
     DestinationNotSystemOwned,
-    /// `deployer_fee > 0` but `DEPLOYER_FEE_RECIPIENT` was not passed writable.
+    /// `Claimed` with `deployer_fee > 0` and payable `DEPLOYER_FEE_RECIPIENT`, but it was not passed writable.
     FeeRecipientNotWritable,
     /// `settle_to_pool` must carry `has_adapter_data_hash = 0`.
     AdapterFlagForbidden,

@@ -25,13 +25,13 @@ use pinocchio::{
 
 use super::system;
 use crate::{
-    constants::{NULLIFIER_SEED, POOL_STATE_KIND, POOL_STATE_SEED, POOL_STATE_VERSION, POOL_VAULT_SEED},
+    constants::{NULLIFIER_SEED, POOL_STATE_SEED, POOL_VAULT_SEED},
     crypto::ChainCrypto,
     error::PoolError,
     layout::{PoolStateAccount, root_history, root_history_mut},
     state::{
-        LamportLedger, NfAccount, NullifierAccounts, Payee, Trace, TransactEnv, TransactKeys, commit_transact,
-        execute_lamport_flows, validate_transact,
+        LamportLedger, NfAccount, NullifierAccounts, Payee, Trace, TransactEnv, TransactKeys, check_pool_state_header,
+        commit_transact, execute_lamport_flows, validate_transact,
     },
     vk::EMBEDDED_VK,
 };
@@ -67,7 +67,8 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
     check_pool_accounts(program_id, &pool_state, &root_history_acc, &pool_vault, &nf_0, &nf_1, system_program)?;
 
     let clock = Clock::get()?;
-    let rent_min_0 = Rent::get()?.try_minimum_balance(0)?;
+    let rent = Rent::get()?;
+    let rent_min_0 = rent.try_minimum_balance(0)?;
     let crypto = ChainCrypto { program_id: program_id.as_array(), vk: &EMBEDDED_VK };
     let mut chain = ChainAccounts {
         program_id,
@@ -79,6 +80,8 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         recipient,
         fee_recipient,
         vault: pool_vault,
+        rent,
+        fee: input.fee,
     };
 
     // Steps 2 to 12 (pure, no state change).
@@ -162,9 +165,7 @@ fn check_pool_accounts(
     }
     let data = pool_state.try_borrow()?;
     let state = PoolStateAccount::from_bytes(&data).ok_or(PoolError::InvalidPoolState)?;
-    if state.kind != POOL_STATE_KIND || state.version != POOL_STATE_VERSION {
-        return Err(PoolError::InvalidPoolState.into());
-    }
+    check_pool_state_header(state)?;
     // The bumps were found canonically by `initialize` and are stored by the
     // pool itself, so re-deriving with them (no curve check) is sound.
     if Address::derive_address(&[POOL_STATE_SEED], Some(state.state_bump), program_id) != *pool_state.address() {
@@ -193,6 +194,8 @@ struct ChainAccounts<'a> {
     recipient: AccountView,
     fee_recipient: AccountView,
     vault: AccountView,
+    rent: Rent,
+    fee: u64,
 }
 
 impl NullifierAccounts for ChainAccounts<'_> {
@@ -241,14 +244,25 @@ impl LamportLedger for ChainAccounts<'_> {
     }
 
     fn pay_from_vault(&mut self, to: Payee, amount: u64) -> Result<(), ProgramError> {
-        let vault = self.vault.lamports().checked_sub(amount).ok_or(PoolError::Insolvent)?;
-        self.vault.set_lamports(vault);
+        if amount == 0 {
+            return Ok(());
+        }
+        let defer_aliased_rent =
+            matches!(to, Payee::Recipient) && self.fee > 0 && self.recipient.address() == self.fee_recipient.address();
         let dst = match to {
             Payee::Recipient => &mut self.recipient,
             Payee::FeeRecipient => &mut self.fee_recipient,
         };
-        let credited = dst.lamports().checked_add(amount).ok_or(PoolError::ArithmeticOverflow)?;
-        dst.set_lamports(credited);
+        let post = dst.lamports().checked_add(amount).ok_or(PoolError::ArithmeticOverflow)?;
+        if !defer_aliased_rent {
+            let min_bal = self.rent.try_minimum_balance(dst.data_len())?;
+            if post < min_bal {
+                return Err(PoolError::PayeeBelowRent.into());
+            }
+        }
+        let vault = self.vault.lamports().checked_sub(amount).ok_or(PoolError::Insolvent)?;
+        self.vault.set_lamports(vault);
+        dst.set_lamports(post);
         Ok(())
     }
 }

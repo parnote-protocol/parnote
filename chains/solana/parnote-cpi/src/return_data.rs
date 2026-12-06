@@ -23,7 +23,9 @@ pub fn parse_return_data(data: &[u8]) -> Result<(u64, [u8; 32]), CpiError> {
 
 /// Reads the return data after a `transact` CPI with `sol_get_return_data`,
 /// checking that it was set by [`POOL_PROGRAM_ID`] and is exactly 40 bytes.
+#[inline(never)]
 pub fn read_transact_return_data() -> Result<(u64, [u8; 32]), CpiError> {
+    crate::program_id::retain_devnet_sentinel();
     let rd = pinocchio::cpi::get_return_data().ok_or(CpiError::ReturnDataWrongProgram)?;
     if rd.program_id() != &POOL_PROGRAM_ID {
         return Err(CpiError::ReturnDataWrongProgram);

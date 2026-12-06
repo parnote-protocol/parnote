@@ -445,6 +445,22 @@ fn escrow_authority_and_signer_matrix() {
     }
 
     // set_ready: unsigned Alice, wrong Alice, wrong bob_claim_auth, read-only Bob.
+    // On a zero-stipend swap (tc), read-only bob_claim_auth is permitted and
+    // stipend_disbursed stays false; on a positive-stipend swap with a payable
+    // bob_claim_auth, read-only bob_claim_auth fails with ACCOUNT_NOT_WRITABLE.
+    let mut ts = swap(0xb5);
+    ts.stipend = 1_000_000;
+    open(&mut env, &ts);
+    let sr_stipend = escrow::set_ready(&ts);
+    env.expect_custom(
+        &[read_only(&sr_stipend, 3)],
+        e::ACCOUNT_NOT_WRITABLE,
+        "set_ready: read-only payable bob_claim_auth with stipend > 0",
+    );
+    env.send(std::slice::from_ref(&sr_stipend)).expect("set_ready with stipend");
+    assert_eq!(status(&env, &ts), READY);
+    assert_eq!(env.data(&ts.state())[3] & 0x01, 0x01, "stipend_disbursed == true when stipend > 0");
+
     let sr = escrow::set_ready(&tc);
     env.expect_custom(&[unsigned(&sr, 1)], e::MISSING_SIGNATURE, "set_ready: unsigned Alice");
     env.expect_custom(
@@ -462,9 +478,9 @@ fn escrow_authority_and_signer_matrix() {
         e::WRONG_AUTHORITY,
         "set_ready: wrong bob_claim_auth",
     );
-    env.expect_custom(&[read_only(&sr, 3)], e::ACCOUNT_NOT_WRITABLE, "set_ready: read-only bob_claim_auth");
-    env.send(std::slice::from_ref(&sr)).expect("set_ready");
+    env.send(&[read_only(&sr, 3)]).expect("set_ready with zero stipend and read-only bob_claim_auth");
     assert_eq!(status(&env, &tc), READY);
+    assert_eq!(env.data(&tc.state())[3] & 0x01, 0x00, "stipend_disbursed == false when stipend == 0");
 
     // claim (Ready), refund (Open), punish (Open).
     let cl = escrow::claim(&tc, &s_b());
@@ -821,4 +837,110 @@ fn escrow_vault_program_system_writability_and_count_guards() {
     open(&mut env, &tq);
     assert_eq!(status(&env, &tq), OPEN);
     assert!(NOW0 < tq.t0);
+}
+
+#[test]
+fn pool_payee_below_rent_rejected_and_aliased_payee_accepted() {
+    let mut env = Env::prefixed(BUILD, Opts::default());
+    let rh = env.root_history();
+    let wd = pool::proof("wd4"); // public_out = 4.5 SOL to X, open fee = 10,000
+    let dep = pool::proof("dep_b"); // public_in = 0.5 SOL, open fee = 10,000
+    let x = key(seed::RECIPIENT);
+    let fresh_zero = key(0xe1);
+    assert_eq!(env.lamports(&fresh_zero), 0);
+
+    // 1. fee_recipient at 0 lamports receiving fee = 10,000 < rent_min_0 -> PAYEE_BELOW_RENT.
+    let k_fee_sub = Keys { fee_recipient: fresh_zero, ..wd4_keys() };
+    env.expect_custom(&[pool::transact(wd, &rh, &k_fee_sub)], pe::PAYEE_BELOW_RENT, "wd4: fee_recipient below rent");
+    assert!(!spent(&env, wd.nf0()) && !spent(&env, wd.nf1()), "nullifiers unspent on fee_recipient below rent");
+
+    let k_dep_sub = Keys {
+        depositor: key(seed::DEPOSITOR),
+        depositor_signs: true,
+        fee_recipient: fresh_zero,
+        ..Keys::payer_only(key(seed::PAYER))
+    };
+    env.expect_custom(&[pool::transact(dep, &rh, &k_dep_sub)], pe::PAYEE_BELOW_RENT, "dep_b: fee_recipient below rent");
+    assert!(!spent(&env, dep.nf0()) && !spent(&env, dep.nf1()));
+
+    // 2. recipient below rent for its data_len (non-aliased) -> PAYEE_BELOW_RENT.
+    //    Use a data-laden account whose rent floor exceeds public_out (4.5 SOL) + fee (10,000).
+    let data_len = 900_000usize;
+    let min_bal = rent(&env, data_len);
+    assert!(min_bal > wd.public_out + wd.fee, "min_bal ({min_bal}) must exceed public_out + fee");
+    let non_system_owner = key(0xef);
+    let start_aliased_ok = min_bal - wd.public_out - (wd.fee / 2);
+    put(&mut env, x, start_aliased_ok, vec![0u8; data_len], non_system_owner);
+    env.expect_custom(&[pool::transact(wd, &rh, &wd4_keys())], pe::PAYEE_BELOW_RENT, "wd4: recipient below rent");
+    assert!(!spent(&env, wd.nf0()) && !spent(&env, wd.nf1()));
+
+    // 3. Aliased recipient == fee_recipient still below rent after both credits -> PAYEE_BELOW_RENT.
+    let k_aliased = Keys { recipient: x, fee_recipient: x, ..wd4_keys() };
+    put(&mut env, x, min_bal - wd.public_out - wd.fee - 1, vec![0u8; data_len], non_system_owner);
+    env.expect_custom(
+        &[pool::transact(wd, &rh, &k_aliased)],
+        pe::PAYEE_BELOW_RENT,
+        "wd4: aliased recipient == fee_recipient 1 lamport below rent",
+    );
+    assert!(!spent(&env, wd.nf0()) && !spent(&env, wd.nf1()));
+
+    // 4. Aliased recipient == fee_recipient below rent after public_out alone,
+    //    but >= min_bal after public_out + fee -> deferred check accepts!
+    put(&mut env, x, start_aliased_ok, vec![0u8; data_len], non_system_owner);
+    env.send(&[pool::transact(wd, &rh, &k_aliased)]).expect("wd4: aliased payee meets rent after public_out + fee");
+    assert_eq!(env.lamports(&x), start_aliased_ok + wd.public_out + wd.fee);
+    assert!(spent(&env, wd.nf0()) && spent(&env, wd.nf1()));
+
+    // And dep_b succeeds once fee_recipient meets rent_min_0.
+    env.set_lamports(&fresh_zero, env.rent0 - dep.fee);
+    env.send(&[pool::transact(dep, &rh, &k_dep_sub)]).expect("dep_b: fee_recipient at exact rent boundary");
+    assert_eq!(env.lamports(&fresh_zero), env.rent0);
+}
+
+#[test]
+fn pool_state_nonzero_reserved_rejected() {
+    let mut env = Env::prefixed(BUILD, Opts::default());
+    let rh = env.root_history();
+    let p = pool::proof("wd4");
+    let base = pool::transact(p, &rh, &wd4_keys());
+    let ps = pool::pool_state();
+    let ps_orig = env.account(&ps);
+
+    // PoolState reserved_0 occupies bytes 4..8; reserved_1 occupies bytes 74..80.
+    for (label, offset) in [
+        ("PoolState._reserved_0[0] = 1", 4usize),
+        ("PoolState._reserved_0[3] = 1", 7usize),
+        ("PoolState._reserved_1[0] = 1", 74usize),
+        ("PoolState._reserved_1[5] = 1", 79usize),
+    ] {
+        let mut a = ps_orig.clone().expect("pool_state");
+        a.data[offset] = 1;
+        env.svm.set_account(ps, a).expect("corrupt reserved byte");
+        env.expect_custom(std::slice::from_ref(&base), pe::INVALID_POOL_STATE, label);
+        restore(&mut env, ps, ps_orig.clone());
+    }
+    env.send(&[base]).expect("honest transact succeeds with zero reserved bytes");
+}
+
+#[test]
+fn pool_groth16_infinity_proof_rejected() {
+    let mut env = Env::prefixed(BUILD, Opts::default());
+    let rh = env.root_history();
+    let p = pool::proof("wd4");
+    let k = wd4_keys();
+    let (nf0, nf1) = p.nf_pdas();
+
+    // Byte 0 is discriminator 0x01; proof is bytes 1..129: -A (1..33), B (33..97), C (97..129).
+    for (label, range) in [
+        ("compressed infinity in -A", 1usize..33usize),
+        ("compressed infinity in B", 33usize..97usize),
+        ("compressed infinity in C", 97usize..129usize),
+    ] {
+        let mut d = p.data();
+        d[range.clone()].fill(0);
+        d[range.start] = 0x40;
+        env.expect_custom(&[pool::transact_raw(d, &rh, nf0, nf1, &k)], pe::INVALID_PROOF, label);
+    }
+    assert!(!spent(&env, p.nf0()) && !spent(&env, p.nf1()));
+    env.send(&[pool::transact(p, &rh, &k)]).expect("honest proof succeeds");
 }

@@ -44,6 +44,9 @@ pub fn verify(vk: &VerifyingKey, proof: &[u8; 128], publics: &[[u8; 32]; NUM_PUB
     else {
         return false;
     };
+    if neg_a == [0u8; 64] || b == [0u8; 128] || c == [0u8; 64] {
+        return false;
+    }
     // (-A, B), (alpha, beta), (vk_x, gamma), (C, delta).
     for (k, (g1, g2)) in
         [(&neg_a, &b), (&vk.alpha_g1, &vk.beta_g2), (&vk_x, &vk.gamma_g2), (&c, &vk.delta_g2)].into_iter().enumerate()

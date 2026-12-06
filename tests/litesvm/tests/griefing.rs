@@ -11,13 +11,17 @@
 
 use parnote_litesvm_tests::{
     codes::{escrow as ee, pool as pe},
-    consts::{FeeBuild, S_B_SECRET, SYSTEM, escrow_id, key, pool_id, seed},
-    escrow::{self, CLAIMED, OPEN, Terms, fixture_swap},
+    consts::{FeeBuild, NOW0, S_A_SECRET, S_B_SECRET, SYSTEM, escrow_id, key, pool_elf_path, pool_id, read_elf, seed},
+    escrow::{self, CANCELLED, CLAIMED, OPEN, PUNISHED, REFUNDED, Terms, fixture_swap},
     hex32,
     pool::{self, Keys},
     svm::{Env, Opts},
 };
+use solana_account::Account;
+use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
 
 #[test]
 fn pool_one_lamport_griefing_and_final_drain_to_zero_tvl() {
@@ -409,4 +413,324 @@ fn same_transaction_create_fund_and_claim_settle_to_pool() {
         let residue = f.public_out - t.payout - fee;
         assert_eq!(env.lamports(&fee_payer) + 2 * env.rent0, fp0 + residue, "{build:?}: fee_payer");
     }
+}
+
+#[test]
+fn deployer_fee_recipient_executable_or_sysvar_settles_all_paths() {
+    let build = FeeBuild::Bps5;
+    let dfr = build.deployer_fee_recipient();
+    let sysvar_owner: Address = "Sysvar1111111111111111111111111111111111111".parse().expect("sysvar owner");
+    let (payer, fee_payer, relayer) = (key(seed::PAYER), key(seed::FEE_PAYER), key(seed::RELAYER));
+
+    let make_swap = |salt: u8| -> Terms {
+        let mut t = fixture_swap(0);
+        t.alice_salt = [salt; 16];
+        t.payout = 1_000_000_000;
+        t.stipend = 1_000_000;
+        t
+    };
+
+    // Part 1: Normal payable DEPLOYER_FEE_RECIPIENT — read-only fails on Claimed
+    // (fee > 0) with FEE_RECIPIENT_NOT_WRITABLE, and succeeds on Refunded /
+    // Punished / Cancelled.
+    for (idx, target_status) in [CLAIMED, REFUNDED, PUNISHED, CANCELLED].into_iter().enumerate() {
+        let mut env = Env::fresh(build, Opts::default());
+        env.set_lamports(&dfr, env.rent0 + 1_000_000);
+        let t = make_swap(0x40 + idx as u8);
+        let fee = build.fee(t.payout);
+        assert!(fee > 0);
+        env.send(&[escrow::open_public(&payer, &t)]).expect("open");
+        match target_status {
+            CLAIMED => {
+                env.send(&[escrow::set_ready(&t)]).expect("set_ready");
+                env.send(&[escrow::claim(&t, &hex32(S_B_SECRET))]).expect("claim");
+            }
+            REFUNDED => {
+                env.warp(t.t0);
+                env.send(&[escrow::refund(&t, &hex32(S_A_SECRET))]).expect("refund");
+            }
+            PUNISHED => {
+                env.warp(t.t2);
+                env.send(&[escrow::punish(&t)]).expect("punish");
+            }
+            CANCELLED => {
+                env.send(&[escrow::cancel(&t)]).expect("cancel");
+            }
+            _ => unreachable!(),
+        }
+        let winner = if matches!(target_status, CLAIMED | PUNISHED) { t.bob } else { t.alice };
+        let dest = Keypair::new_from_array([0x50 + idx as u8; 32]).pubkey();
+        let ro = AccountMeta::new_readonly(dfr, false);
+        let d0 = env.lamports(&dfr);
+        if target_status == CLAIMED {
+            env.expect_custom(
+                &[escrow::settle_public(&t, &winner, &dest, &fee_payer, ro)],
+                ee::FEE_RECIPIENT_NOT_WRITABLE,
+                "payable dfr read-only on Claimed",
+            );
+            env.send(&[escrow::settle_public(&t, &winner, &dest, &fee_payer, AccountMeta::new(dfr, false))])
+                .expect("payable dfr writable on Claimed");
+            assert_eq!(env.lamports(&dfr), d0 + fee);
+        } else {
+            env.send(&[escrow::settle_public(&t, &winner, &dest, &fee_payer, ro)])
+                .expect("payable dfr read-only on non-Claimed");
+            assert_eq!(env.lamports(&dfr), d0);
+            assert_eq!(env.lamports(&dest), t.payout + fee + t.stipend);
+        }
+        assert_eq!(env.lamports(&t.vault()), 0);
+    }
+
+    // Part 2: Unpayable DEPLOYER_FEE_RECIPIENT (executable, or owned by Sysvar)
+    // settles cleanly when passed read-only across all four terminal states for
+    // settle_public, and for settle_to_pool on Claimed and Refunded.
+    let dummy_elf = read_elf(&pool_elf_path());
+    let setup_unpayable_dfr = |env: &mut Env, mode: &str| -> u64 {
+        if mode == "executable" {
+            env.svm.add_program(dfr, &dummy_elf).expect("deploy executable dfr");
+            assert!(env.account(&dfr).expect("dfr").executable, "dfr must be executable");
+            env.lamports(&dfr)
+        } else {
+            let acc = Account {
+                lamports: 10_000_000,
+                data: vec![0u8; 32],
+                owner: sysvar_owner,
+                executable: false,
+                rent_epoch: 0,
+            };
+            env.svm.set_account(dfr, acc).expect("set sysvar-owned dfr");
+            10_000_000
+        }
+    };
+
+    for mode in ["executable", "sysvar-owned"] {
+        let ro = AccountMeta::new_readonly(dfr, false);
+
+        for (idx, target_status) in [CLAIMED, REFUNDED, PUNISHED, CANCELLED].into_iter().enumerate() {
+            let mut env = Env::fresh(build, Opts::default());
+            let dfr_start = setup_unpayable_dfr(&mut env, mode);
+            let t = make_swap(0x60 + idx as u8);
+            let fee = build.fee(t.payout);
+            env.send(&[escrow::open_public(&payer, &t)]).expect("open");
+            match target_status {
+                CLAIMED => {
+                    env.send(&[escrow::set_ready(&t)]).expect("set_ready");
+                    env.send(&[escrow::claim(&t, &hex32(S_B_SECRET))]).expect("claim");
+                }
+                REFUNDED => {
+                    env.warp(t.t0);
+                    env.send(&[escrow::refund(&t, &hex32(S_A_SECRET))]).expect("refund");
+                }
+                PUNISHED => {
+                    env.warp(t.t2);
+                    env.send(&[escrow::punish(&t)]).expect("punish");
+                }
+                CANCELLED => {
+                    env.send(&[escrow::cancel(&t)]).expect("cancel");
+                }
+                _ => unreachable!(),
+            }
+            let winner = if matches!(target_status, CLAIMED | PUNISHED) { t.bob } else { t.alice };
+            let dest = Keypair::new_from_array([0x70 + idx as u8; 32]).pubkey();
+            let fp0 = env.lamports(&fee_payer);
+            env.send(&[escrow::settle_public(&t, &winner, &dest, &fee_payer, ro.clone())])
+                .unwrap_or_else(|e| panic!("{mode} settle_public status {target_status}: {:?}", e.err));
+            assert_eq!(env.lamports(&t.vault()), 0, "{mode}: vault empty");
+            assert_eq!(env.lamports(&dfr), dfr_start, "{mode}: unpayable dfr untouched");
+            if target_status == CLAIMED {
+                assert_eq!(env.lamports(&dest), t.payout, "{mode}: Claimed winner gets payout");
+                assert_eq!(env.lamports(&fee_payer), fp0 + fee, "{mode}: Claimed fee swept to fee_payer");
+            } else {
+                assert_eq!(env.lamports(&dest), t.payout + fee + t.stipend, "{mode}: winner gets payout+fee+stipend");
+                assert_eq!(env.lamports(&fee_payer), fp0, "{mode}: fee_payer unchanged on non-Claimed");
+            }
+        }
+
+        // settle_to_pool on Claimed (SW0) and Refunded (SW1) with read-only unpayable dfr.
+        let mut env = Env::prefixed(build, Opts::default());
+        let dfr_start = setup_unpayable_dfr(&mut env, mode);
+        let rh = env.root_history();
+        let (t0, t1) = (fixture_swap(0), fixture_swap(1));
+        for (t, f) in [(&t0, "fund0"), (&t1, "fund1")] {
+            env.send(&[escrow::create(&payer, t)]).expect("create");
+            env.send(&[escrow::fund(t, &payer, pool::proof(f), &rh, &relayer)]).expect("fund");
+        }
+        env.warp(t0.t0);
+        env.send(&[escrow::set_ready(&t0)]).expect("set_ready SW0");
+        env.send(&[escrow::claim(&t0, &hex32(S_B_SECRET))]).expect("claim SW0");
+        let pv0 = env.lamports(&pool::pool_vault());
+        let fp0 = env.lamports(&fee_payer);
+        let f0 = pool::proof("fund0");
+        env.send(&[escrow::settle_to_pool(
+            &t0,
+            &t0.bob,
+            &fee_payer,
+            ro.clone(),
+            pool::proof("settle0"),
+            &rh,
+            &relayer,
+        )])
+        .unwrap_or_else(|e| panic!("{mode} settle_to_pool Claimed: {:?}", e.err));
+        assert_eq!(env.lamports(&t0.vault()), 0);
+        assert_eq!(env.lamports(&dfr), dfr_start);
+        assert_eq!(env.lamports(&pool::pool_vault()), pv0 + t0.payout);
+        assert_eq!(
+            env.lamports(&fee_payer) + 2 * env.rent0,
+            fp0 + (f0.public_out - t0.payout),
+            "{mode}: Claimed settle_to_pool sweeps unpaid fee + excess to fee_payer"
+        );
+
+        env.warp(t1.t0);
+        env.send(&[escrow::set_ready(&t1)]).expect("set_ready SW1");
+        env.warp(env.now() + t1.claim_window as i64);
+        env.send(&[escrow::refund(&t1, &hex32(S_A_SECRET))]).expect("refund SW1");
+        let pv1 = env.lamports(&pool::pool_vault());
+        env.send(&[escrow::settle_to_pool(&t1, &t1.alice, &fee_payer, ro, pool::proof("settle1_f5"), &rh, &relayer)])
+            .unwrap_or_else(|e| panic!("{mode} settle_to_pool Refunded: {:?}", e.err));
+        assert_eq!(env.lamports(&t1.vault()), 0);
+        assert_eq!(env.lamports(&dfr), dfr_start);
+        assert_eq!(env.lamports(&pool::pool_vault()), pv1 + t1.payout + build.fee(t1.payout));
+    }
+}
+
+#[test]
+fn bob_claim_auth_executable_or_data_laden_set_ready_succeeds() {
+    let build = FeeBuild::Bps5;
+    let dfr = build.deployer_fee_recipient();
+    let (payer, fee_payer) = (key(seed::PAYER), key(seed::FEE_PAYER));
+    let dummy_elf = read_elf(&pool_elf_path());
+
+    for mode in ["executable", "data-laden-sub-rent"] {
+        for outcome in ["refund", "claim"] {
+            let mut env = Env::fresh(build, Opts::default());
+            env.set_lamports(&dfr, env.rent0 + 1_000_000);
+            let mut t = fixture_swap(0);
+            t.alice_salt = [if mode == "executable" { 0x81 } else { 0x82 }; 16];
+            t.payout = 1_000_000_000;
+            t.stipend = env.rent0; // 650,240: valid >= rent_min_0, and 890,880 + 650,240 < rent(200)
+            let fee = build.fee(t.payout);
+
+            let bob_start = if mode == "executable" {
+                env.svm.add_program(t.bob, &dummy_elf).expect("deploy executable bob");
+                assert!(env.account(&t.bob).expect("bob").executable, "bob must be executable");
+                env.lamports(&t.bob)
+            } else {
+                let rent_200 = env.svm.minimum_balance_for_rent_exemption(200);
+                let lamports = 890_880u64;
+                assert!(lamports + t.stipend < rent_200, "200-byte account must remain below rent after stipend");
+                env.svm
+                    .set_account(
+                        t.bob,
+                        Account { lamports, data: vec![0u8; 200], owner: key(0xee), executable: false, rent_epoch: 0 },
+                    )
+                    .expect("set data-laden bob");
+                lamports
+            };
+
+            env.send(&[escrow::open_public(&payer, &t)]).expect("open_swap_public");
+            let mut sr = escrow::set_ready(&t);
+            if mode == "executable" {
+                // Unpayable bob_claim_auth must be accepted read-only even with stipend > 0.
+                sr.accounts[3].is_writable = false;
+            }
+            env.send(&[sr]).unwrap_or_else(|e| panic!("{mode} {outcome} set_ready: {:?}", e.err));
+            assert_eq!(env.data(&t.state())[3] & 0x01, 0, "{mode}: stipend_disbursed must be false");
+            assert_eq!(env.lamports(&t.bob), bob_start, "{mode}: bob balance unchanged");
+            assert_eq!(env.lamports(&t.vault()), t.vault_required(build), "{mode}: stipend stays in vault");
+
+            let dest = Keypair::new_from_array([0x88; 32]).pubkey();
+            let fp0 = env.lamports(&fee_payer);
+            let d0 = env.lamports(&dfr);
+            if outcome == "refund" {
+                env.warp((env.now() + t.claim_window as i64).max(t.t0));
+                env.send(&[escrow::refund(&t, &hex32(S_A_SECRET))]).expect("refund");
+                env.send(&[escrow::settle_public(
+                    &t,
+                    &t.alice,
+                    &dest,
+                    &fee_payer,
+                    AccountMeta::new_readonly(dfr, false),
+                )])
+                .unwrap_or_else(|e| panic!("{mode} refund settle_public: {:?}", e.err));
+                assert_eq!(env.lamports(&t.vault()), 0);
+                assert_eq!(
+                    env.lamports(&dest),
+                    t.payout + fee + t.stipend,
+                    "{mode}: Alice recovers payout+fee+stipend"
+                );
+                assert_eq!(env.lamports(&dfr), d0);
+                assert_eq!(env.lamports(&fee_payer), fp0);
+            } else {
+                env.send(&[escrow::claim(&t, &hex32(S_B_SECRET))]).expect("claim");
+                env.send(&[escrow::settle_public(&t, &t.bob, &dest, &fee_payer, escrow::dfr_meta(build))])
+                    .unwrap_or_else(|e| panic!("{mode} claim settle_public: {:?}", e.err));
+                assert_eq!(env.lamports(&t.vault()), 0);
+                assert_eq!(env.lamports(&dest), t.payout, "{mode}: Bob claims payout");
+                assert_eq!(env.lamports(&dfr), d0 + fee, "{mode}: deployer fee paid");
+                assert_eq!(env.lamports(&fee_payer), fp0 + t.stipend, "{mode}: undisbursed stipend swept to fee_payer");
+            }
+        }
+    }
+}
+
+#[test]
+fn create_swap_frontrun_of_open_swap_public_recovers() {
+    let build = FeeBuild::Bps5;
+    let mut env = Env::fresh(build, Opts::default());
+    let (griefer, payer, fee_payer) = (key(seed::GRIEFER), key(seed::PAYER), key(seed::FEE_PAYER));
+
+    let mut t = fixture_swap(0);
+    t.alice_salt = [0xa1; 16];
+    t.payout = 1_000_000_000;
+    t.stipend = 1_000_000;
+
+    // 1. Attacker front-runs with create_swap(terms) before Alice's open_swap_public.
+    env.send(&[escrow::create(&griefer, &t)]).expect("attacker create_swap");
+    let open_ts_created = escrow::i64_at(&env.data(&t.state()), 296);
+
+    // 2. Alice's open_swap_public before t0 recovers cleanly (Unfunded -> Open),
+    //    preserving open_ts and paying only vault_required (zero state rent shortfall).
+    env.warp(NOW0 + 5);
+    assert!(env.now() < t.t0);
+    let p0 = env.lamports(&payer);
+    env.send(&[escrow::open_public(&payer, &t)]).expect("open_swap_public recovers over front-run Unfunded state");
+    assert_eq!(env.data(&t.state())[2], OPEN);
+    assert_eq!(escrow::i64_at(&env.data(&t.state()), 296), open_ts_created, "open_ts preserved");
+    assert_eq!(env.lamports(&t.vault()), t.vault_required(build));
+    assert_eq!(p0 - env.lamports(&payer), t.vault_required(build), "payer pays only vault_required");
+
+    // 3. A second open_swap_public on the now-Open state fails with STATE_ALREADY_EXISTS.
+    env.expect_custom(
+        &[escrow::open_public(&payer, &t)],
+        ee::STATE_ALREADY_EXISTS,
+        "duplicate open_swap_public on Open",
+    );
+
+    // 4. After settlement (216-byte SettledEscrow tombstone), open_swap_public fails with STATE_ALREADY_EXISTS.
+    env.send(&[escrow::cancel(&t)]).expect("cancel_mutual");
+    env.send(&[escrow::settle_public(
+        &t,
+        &t.alice,
+        &key(seed::WALLET),
+        &fee_payer,
+        AccountMeta::new_readonly(build.deployer_fee_recipient(), false),
+    )])
+    .expect("settle_public");
+    env.expect_custom(
+        &[escrow::open_public(&payer, &t)],
+        ee::STATE_ALREADY_EXISTS,
+        "open_swap_public on settled tombstone",
+    );
+
+    // 5. On a second front-run Unfunded swap at now >= t0, open_swap_public fails with WINDOW_CLOSED,
+    //    while close_unfunded succeeds.
+    let mut t2 = t.clone();
+    t2.alice_salt = [0xa2; 16];
+    env.send(&[escrow::create(&griefer, &t2)]).expect("attacker create_swap #2");
+    env.warp(t2.t0);
+    env.expect_custom(
+        &[escrow::open_public(&payer, &t2)],
+        ee::WINDOW_CLOSED,
+        "open_swap_public on Unfunded at now >= t0",
+    );
+    env.send(&[escrow::close_unfunded(&t2, &t2.alice)]).expect("close_unfunded at t0");
 }

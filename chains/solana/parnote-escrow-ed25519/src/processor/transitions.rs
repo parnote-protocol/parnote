@@ -3,7 +3,7 @@
 //!
 //! | Disc | Instruction | Accounts | Data after the discriminator |
 //! | :--- | :--- | :--- | :--- |
-//! | `0x01` | `set_ready` | `escrow_state` (w), `alice_refund_auth` (s), `escrow_vault` (w), `bob_claim_auth` (w), System program | none |
+//! | `0x01` | `set_ready` | `escrow_state` (w), `alice_refund_auth` (s), `escrow_vault` (w), `bob_claim_auth` (w iff `claim_stipend > 0` and payable), System program | none |
 //! | `0x02` | `claim` | `escrow_state` (w), `bob_claim_auth` (s) | `s_b` (32 B LE) |
 //! | `0x03` | `refund` | `escrow_state` (w), `alice_refund_auth` (s) | `s_a` (32 B LE) |
 //! | `0x04` | `punish` | `escrow_state` (w), `bob_claim_auth` (s) | none |
@@ -17,8 +17,8 @@ use pinocchio::{AccountView, Address, ProgramResult, cpi::Signer};
 
 use super::{
     accounts::{
-        check_vault, load_full, now, rent_min, require_auth, require_key, require_system_program, require_writable,
-        store_full, vault_seeds,
+        check_vault, is_unpayable, load_full, now, rent_min, require_auth, require_key, require_system_program,
+        require_writable, store_full, vault_seeds,
     },
     system,
 };
@@ -42,10 +42,14 @@ pub fn set_ready(program_id: &Address, accounts: &mut [AccountView], data: &[u8]
     let mut escrow = load_full(program_id, state, EscrowError::WrongStatus)?;
     require_auth(alice, &escrow.alice_refund_auth)?;
     require_key(bob, &escrow.bob_claim_auth)?;
-    require_writable(bob)?;
+    let bob_unpayable = is_unpayable(bob);
+    if escrow.claim_stipend > 0 && !bob_unpayable && !bob.is_writable() {
+        return Err(EscrowError::AccountNotWritable.into());
+    }
     check_vault(program_id, vault, &escrow.terms_hash, escrow.vault_bump)?;
 
-    let stipend = escrow.set_ready(now()?, bob.lamports(), rent_min(0)?)?;
+    let bob_rent_min = rent_min(bob.data_len())?;
+    let stipend = escrow.set_ready(now()?, bob.lamports(), bob_rent_min, bob_unpayable)?;
     if stipend > 0 {
         let bump = [escrow.vault_bump];
         let seeds = vault_seeds(&escrow.terms_hash, &bump);
