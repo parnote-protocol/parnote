@@ -138,7 +138,7 @@ async function startWorker() {
   };
 }
 
-const view = { status: null, quote: null, plan: null, vaultExists: false, address: null, kind: null, swapLoaded: false };
+const view = { status: null, quote: null, plan: null, vaultExists: false, address: null, kind: null, swapLoaded: false, oracle: null };
 
 function onWorkerMessage(m) {
   if (m.type === "reply") {
@@ -654,6 +654,7 @@ function wire() {
   $("fund-btn").addEventListener("click", () => act(fundFromWallet));
   $("ext-btn").addEventListener("click", () => act(deriveFromWallet));
   $("quotes-btn").addEventListener("click", () => act(fetchQuotes));
+  $("swap-asset").addEventListener("change", () => act(fetchQuotes));
   $("memo-toggle").addEventListener("change", () => act(renderMemoOutcome));
   $("swap-amt").addEventListener("change", () => act(renderPlan));
   $("ics-btn").addEventListener("click", () => act(downloadIcs));
@@ -794,14 +795,47 @@ async function fundFromWallet() {
 
 // ----------------------------------------------------------------- swap ---
 
+/** The selected swap asset tag (`zephyr:ZPH`, `zephyr:ZSD`, ...) and its ticker. */
+function selectedAsset() {
+  const tag = $("swap-asset").value;
+  return { tag, ticker: tag.replace(/^zephyr:/, "") };
+}
+
+/** Shows the maker status of the selected asset: `OK`, a widened spread with
+ *  its reserve ratio, or a non-OK notice (paused, stale feed, unserved). */
+function renderAssetStatus(text, ok) {
+  $("q-status").textContent = text;
+  $("q-status-row").className = ok ? "meta-row" : "meta-row row-alert";
+}
+
+function reserveRatioText(bps) {
+  if (bps === undefined || bps === null) return "";
+  const n = Number(bps);
+  return `, reserve ratio ${Math.floor(n / 100)}.${String(n % 100).padStart(2, "0")}%`;
+}
+
 async function fetchQuotes() {
-  const q = await call("quotes", { api: svc("/maker") });
+  const { tag, ticker } = selectedAsset();
+  $("q-asset").textContent = tag;
+  view.quote = null;
+  $("q-best").textContent = "-";
+  const q = await call("quotes", { api: svc("/maker"), asset: tag });
+  if ($("swap-asset").value !== tag) return; // the selection moved on meanwhile
+  if (!q.ok) {
+    renderAssetStatus(`${q.code}: ${q.notice}`, false);
+    view.profile = null;
+    await renderPlan();
+    await renderMemoOutcome();
+    return;
+  }
   view.quote = q;
   const ann = q.announcement_summary || q;
   const profiles = (ann.timelock_profiles || q.timelock_profiles || []).slice();
   profiles.sort((a, b) => b.t2_offset - a.t2_offset);
   view.profile = profiles[0] || null;
-  $("q-best").textContent = q.bid_e8 && q.ask_e8 ? `bid ${q.bid_e8} / ask ${q.ask_e8} (ZPH per SOL x 1e8, indicative)` : JSON.stringify(q).slice(0, 120);
+  $("q-best").textContent = `bid ${q.bid_e8} / ask ${q.ask_e8} (${ticker} per SOL x 1e8, indicative)`;
+  renderAssetStatus(`${q.asset_status}${reserveRatioText(q.reserve_ratio_bps)}`, q.asset_status === "OK");
+  renderOracleLine();
   await renderPlan();
   await renderMemoOutcome();
 }
@@ -874,6 +908,21 @@ function downloadIcs() {
 
 // --------------------------------------------------------------- oracle ---
 
+/** The verified oracle line for the selected asset. A snapshot without an
+ *  entry for it (the Devnet oracle indexes `ZPH` only unless configured) or
+ *  with a non-OK status is shown as an alert. */
+function renderOracleLine() {
+  const v = view.oracle;
+  if (!v || !v.verified) return;
+  const { ticker } = selectedAsset();
+  const a = v.assets.find((x) => x.asset === ticker);
+  const line = a
+    ? `${ticker} ${a.status}${a.spot_sol_e8 ? `, spot ${a.spot_sol_e8} per SOL x 1e8` : ""}`
+    : `no ${ticker} entry in the oracle snapshot`;
+  $("swap-oracle").textContent = `sequence ${v.sequence}, ${line}${v.alerts.length ? ` (non-OK: ${v.alerts.length})` : ""}`;
+  $("swap-oracle").parentElement.className = a && a.status === "OK" ? "meta-row" : "meta-row row-alert";
+}
+
 async function refreshOracle() {
   let v;
   try {
@@ -890,8 +939,8 @@ async function refreshOracle() {
     return;
   }
   alertBox("oracle-alert", v.alerts.length ? `Non-OK status: ${v.alerts.join("; ")}` : "");
-  const zph = v.assets.find((a) => /ZPH/.test(a.asset));
-  $("swap-oracle").textContent = `sequence ${v.sequence}, ${zph ? `ZPH ${zph.status}${zph.spot_sol_e8 ? `, spot ${zph.spot_sol_e8} per SOL x 1e8` : ""}` : "no ZPH entry"}${v.alerts.length ? ` (non-OK: ${v.alerts.length})` : ""}`;
+  view.oracle = v;
+  renderOracleLine();
   box.replaceChildren(
     metaRow("Sequence", String(v.sequence)),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, "Signed at"), el("span", { class: "meta-val" }, timeVal(v.timestamp))),

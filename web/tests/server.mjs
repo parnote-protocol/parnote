@@ -175,7 +175,15 @@ const services = createServer(async (req, res) => {
     json(res, 204, {});
     return;
   }
-  const p = url.pathname;
+  // Phase 3.5b: `/mode/<name>/...` selects a mock maker behaviour per page
+  // (the page's `?services=` base), so tests stay stateless.
+  let p = url.pathname;
+  let mockMode = "ok";
+  const m = /^\/mode\/([a-z0-9-]{1,32})(\/.*)$/.exec(p);
+  if (m) {
+    mockMode = m[1];
+    p = m[2];
+  }
   try {
     if (p === "/control/leg" && req.method === "POST") {
       legs[url.searchParams.get("leg")] = url.searchParams.get("mode");
@@ -227,17 +235,37 @@ const services = createServer(async (req, res) => {
       }
       json(res, 200, { ok: true, message: "Starter Pack queued (mock)", zephyr_address: b.zephyr_address });
     } else if (p === "/maker/quote/indicative") {
-      json(res, 200, {
-        asset: "zephyr:ZPH",
-        bid_e8: 76008493934,
-        ask_e8: 77927803654,
+      const asset = url.searchParams.get("asset") || "zephyr:ZPH";
+      const prices = {
+        "zephyr:ZPH": [76008493934, 77927803654],
+        "zephyr:ZSD": [6428000000, 6590000000],
+        "zephyr:ZRS": [130200000000, 133500000000],
+        "zephyr:ZYS": [3080000000, 3158000000],
+      };
+      if (!prices[asset] || (mockMode === "zph-only" && asset !== "zephyr:ZPH")) {
+        json(res, 400, { error: { code: "INVALID_REQUEST", message: "invalid request parameters", correlation_id: "mk-0" } });
+        return;
+      }
+      if (mockMode === "multi" && asset === "zephyr:ZYS") {
+        json(res, 503, {
+          error: { code: "PAUSED", message: "asset paused: Zephyr reserve ratio below the maker threshold or unavailable", correlation_id: "mk-1" },
+        });
+        return;
+      }
+      const payload = {
+        asset: mockMode === "zrs-mismatch" && asset === "zephyr:ZRS" ? "zephyr:ZPH" : asset,
+        asset_status: mockMode === "multi" && asset === "zephyr:ZSD" ? "RESERVE_RATIO_WIDENED" : "OK",
+        bid_e8: prices[asset][0],
+        ask_e8: prices[asset][1],
         deployer_fee_bps: 50,
         include_oracle_memo: url.searchParams.get("memo") !== "off",
         timelock_profiles: [
           { direction: 1, t0_offset: 3600, claim_window: 1800, t2_offset: 604800 },
           { direction: 1, t0_offset: 3600, claim_window: 1800, t2_offset: 259200 },
         ],
-      });
+      };
+      if (asset !== "zephyr:ZPH") payload.reserve_ratio_bps = mockMode === "multi" && asset === "zephyr:ZSD" ? "42150" : "54959";
+      json(res, 200, mockMode === "signed" ? { payload, signature: "00".repeat(64) } : payload);
     } else if (p === "/oracle/latest") {
       json(res, 200, JSON.parse(readFileSync(join(here, "../../sdk/parnote-sdk-wasm/tests/fixtures/oracle_dev_snapshot_seq147.json"), "utf8")));
     } else {

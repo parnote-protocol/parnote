@@ -430,7 +430,7 @@ test("Section 8.1: an off-chain envelope signer falls back to a local seed", asy
   expect((await call(page, "status")).unlocked).toBe(false);
 });
 
-test("swap UX: memo default on, non-ZPH assets disabled, closed-tab warning, swaps blocked with reasons", async ({ page }) => {
+test("swap UX: memo default on, all four Zephyr assets selectable, closed-tab warning, swaps blocked with reasons", async ({ page }) => {
   await booted(page);
   await page.fill("#new-pass", PASSWORD);
   await page.click("#create-btn");
@@ -438,7 +438,9 @@ test("swap UX: memo default on, non-ZPH assets disabled, closed-tab warning, swa
   await expect(page.locator("#swap")).toBeVisible();
   await expect(page.locator("#memo-toggle")).toBeChecked();
   expect((await call(page, "memo-default")).include_oracle_memo).toBe(true);
-  for (const v of ["ZSD", "ZRS", "ZYS"]) await expect(page.locator(`#swap-asset option[value=${v}]`)).toBeDisabled();
+  for (const v of ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]) await expect(page.locator(`#swap-asset option[value="${v}"]`)).toBeEnabled();
+  expect(await page.locator("#swap-asset option").count()).toBe(4);
+  expect((await call(page, "swap-assets")).assets).toEqual(["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]);
   await expect(page.locator("#swap")).toContainText("A closed tab cannot claim or refund");
   await expect(page.locator("#swap")).toContainText("t2");
   await expect(page.locator("#swap-btn")).toBeDisabled();

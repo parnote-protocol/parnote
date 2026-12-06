@@ -4,7 +4,7 @@
 // binding, the auto-lock race, WAL durability across reloads in the probe
 // namespace, the local wipe, and loopback-only service overrides.
 import { test, expect } from "./fixtures.mjs";
-import { E2E, PASSWORD, PROD, booted, call, callErr } from "./helpers.mjs";
+import { E2E, PASSWORD, PROD, SVC, booted, call, callErr, tab } from "./helpers.mjs";
 
 const lockedMessages = (page) => page.evaluate(() => window.__pwMessages.filter((m) => m.includes('"type":"locked"')));
 
@@ -84,6 +84,69 @@ test("auto-lock never fires mid-job or while a swap secret is in flight", async 
   await expect(page.locator("#secret-banner")).toBeHidden();
   await expect.poll(async () => (await lockedMessages(page)).join(), { timeout: 15000, intervals: [500] }).toContain("inactivity");
   expect(await callErr(page, "export-phrase", { password: PASSWORD })).toContain("LOCKED");
+});
+
+// ------------------------------------------ Phase 3.5b multi-asset swap UI
+
+test("multi-asset quotes: each Zephyr asset shows its tag, quote and status; non-OK notices and asset spoofing", async ({ page }) => {
+  test.setTimeout(480_000);
+  const open = async (mode, first) => {
+    await booted(page, `${E2E}?services=${encodeURIComponent(`${SVC}/mode/${mode}`)}`);
+    if (first) {
+      await page.fill("#new-pass", PASSWORD);
+      await page.click("#create-btn");
+    } else {
+      await page.fill("#unlock-pass", PASSWORD);
+      await page.click("#unlock-btn");
+    }
+    await tab(page, "swap");
+  };
+  // Mode "multi": ZSD quotes with a widened reserve-ratio spread, ZYS is paused.
+  await open("multi", true);
+  // First opening quotes the default asset.
+  await expect(page.locator("#q-asset")).toHaveText("zephyr:ZPH");
+  await expect(page.locator("#q-best")).toContainText("bid 76008493934 / ask 77927803654 (ZPH per SOL x 1e8");
+  await expect(page.locator("#q-status")).toHaveText("OK");
+  await page.selectOption("#swap-asset", "zephyr:ZRS");
+  await expect(page.locator("#q-asset")).toHaveText("zephyr:ZRS");
+  await expect(page.locator("#q-best")).toContainText("bid 130200000000 /");
+  await expect(page.locator("#q-best")).toContainText("(ZRS per SOL x 1e8, indicative)");
+  await expect(page.locator("#q-status")).toHaveText("OK, reserve ratio 549.59%");
+  await expect(page.locator("#q-status-row")).not.toHaveClass(/row-alert/);
+  // A widened reserve-ratio spread is flagged with the ratio.
+  await page.selectOption("#swap-asset", "zephyr:ZSD");
+  await expect(page.locator("#q-best")).toContainText("bid 6428000000 /");
+  await expect(page.locator("#q-best")).toContainText("(ZSD per SOL x 1e8, indicative)");
+  await expect(page.locator("#q-status")).toHaveText("RESERVE_RATIO_WIDENED, reserve ratio 421.50%");
+  await expect(page.locator("#q-status-row")).toHaveClass(/row-alert/);
+  await expect(page.locator("#swap-btn")).toBeDisabled();
+  // A paused asset shows the maker's PAUSED notice and no price.
+  await page.selectOption("#swap-asset", "zephyr:ZYS");
+  await expect(page.locator("#q-asset")).toHaveText("zephyr:ZYS");
+  await expect(page.locator("#q-status")).toHaveText("PAUSED: asset paused: Zephyr reserve ratio below the maker threshold or unavailable");
+  await expect(page.locator("#q-status-row")).toHaveClass(/row-alert/);
+  await expect(page.locator("#q-best")).toHaveText("-");
+  await page.selectOption("#swap-asset", "zephyr:ZPH");
+  await expect(page.locator("#q-status")).toHaveText("OK");
+
+  // Neg-2 in the UI: a quote echoing another asset is never shown as this asset's price.
+  await open("zrs-mismatch", false);
+  await page.selectOption("#swap-asset", "zephyr:ZRS");
+  await expect(page.locator("#status-line")).toContainText('MAKER: quote is for "zephyr:ZPH", not zephyr:ZRS');
+  await expect(page.locator("#q-best")).toHaveText("-");
+
+  const api = (mode) => `${SVC}/mode/${mode}/maker`;
+  // A maker that serves only ZPH answers INVALID_REQUEST for the others: a notice, not a price.
+  const unserved = await call(page, "quotes", { api: api("zph-only"), asset: "zephyr:ZSD" });
+  expect([unserved.ok, unserved.code, unserved.notice]).toEqual([false, "INVALID_REQUEST", "invalid request parameters"]);
+  // The live maker's signed `{payload, signature}` form is unwrapped and checked the same way.
+  const signed = await call(page, "quotes", { api: api("signed"), asset: "zephyr:ZYS" });
+  expect([signed.ok, signed.asset, signed.bid_e8, signed.reserve_ratio_bps]).toEqual([true, "zephyr:ZYS", "3080000000", "54959"]);
+  expect(await callErr(page, "quotes", { api: api("zrs-mismatch"), asset: "zephyr:ZRS" })).toContain("not zephyr:ZRS");
+  // The Worker accepts only the SDK profile's swap assets, never a page string.
+  for (const bad of ["ZSD", "zephyr:zsd", "monero:XMR", "zephyr:ZEPH", ""]) {
+    expect(await callErr(page, "quotes", { api: api("multi"), asset: bad })).toContain("not a swap asset");
+  }
 });
 
 test("service overrides are loopback-only even in the e2e-local build", async ({ page }) => {

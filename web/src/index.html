@@ -218,7 +218,7 @@
 
         <section id="swap" class="tab-panel" role="tabpanel" aria-labelledby="tab-swap" hidden>
           <div class="frame">
-            <h3>SOL and ZPH</h3>
+            <h3>SOL and Zephyr assets</h3>
             <div class="swap-pair">
               <div>
                 <label for="swap-amt">Payout (SOL, Devnet cap applies)</label>
@@ -227,21 +227,23 @@
               <div>
                 <label for="swap-asset">Asset</label>
                 <select id="swap-asset">
-                  <option value="zephyr:ZPH">ZPH (swap)</option>
-                  <option value="ZSD" disabled>ZSD (view and transfer only)</option>
-                  <option value="ZRS" disabled>ZRS (view and transfer only)</option>
-                  <option value="ZYS" disabled>ZYS (view and transfer only)</option>
+                  <option value="zephyr:ZPH">ZPH (Zephyr)</option>
+                  <option value="zephyr:ZSD">ZSD (Zephyr stable dollar)</option>
+                  <option value="zephyr:ZRS">ZRS (Zephyr reserve share)</option>
+                  <option value="zephyr:ZYS">ZYS (Zephyr yield share)</option>
                 </select>
               </div>
             </div>
             <div class="meta-grid single">
+              <div class="meta-row"><span class="meta-key">Selected asset</span><span id="q-asset" class="meta-val">zephyr:ZPH</span></div>
               <div class="meta-row"><span class="meta-key">Indicative quote</span><span id="q-best" class="meta-val">-</span></div>
+              <div id="q-status-row" class="meta-row"><span class="meta-key">Maker status</span><span id="q-status" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Oracle (verified in the Worker)</span><span id="swap-oracle" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Profile (longest t2)</span><span id="q-profile" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Latest safe return</span><span id="q-return" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Devnet cap</span><span id="q-cap" class="meta-val">-</span></div>
             </div>
-            <p class="note">The maker quote is indicative only: the binding price is fixed in the signed escrow terms of a swap.</p>
+            <p class="note">The maker quote is indicative only: the binding price is fixed in the signed escrow terms of a swap. A swap locks exactly the selected asset: the wallet accepts only an output of that asset at the swap address and rejects any other Zephyr asset sent there.</p>
             <div class="row-actions">
               <button id="quotes-btn" type="button" class="ghost">Refresh quote</button>
               <button id="ics-btn" class="ghost" type="button" disabled>Download calendar reminder (.ics)</button>

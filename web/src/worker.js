@@ -956,8 +956,22 @@ function swapBlockers() {
   if (state.idbStrict !== true) {
     b.push("this browser's IndexedDB does not grant strict durability (durability: \"strict\"); the vault and device key could be lost on a crash");
   }
-  b.push("this build has no pinned Zephyr WASM wallet layer for locking and sweeping ZPH (open item before audit)");
+  b.push("this build has no pinned Zephyr WASM wallet layer for locking and sweeping ZPH, ZSD, ZRS or ZYS (open item before audit)");
   return b;
+}
+
+/** The swap assets of this build: the SDK profile's enabled Zephyr rows. */
+function swapAssets() {
+  const t = state.profile && state.profile.asset_tags;
+  return t && Array.isArray(t.swap_enabled) ? t.swap_enabled.slice() : [];
+}
+
+/** A swap asset tag from the page, accepted only if it is exactly one of the
+ *  SDK profile's swap assets (`zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS`, `zephyr:ZYS`). */
+function swapAsset(v) {
+  const a = String(v === undefined ? "zephyr:ZPH" : v);
+  if (!swapAssets().includes(a)) throw new Error(`ASSET: ${JSON.stringify(a).slice(0, 40)} is not a swap asset of this build`);
+  return a;
 }
 
 /** Amounts cross into Rust as decimal `u64` strings: a JavaScript number is
@@ -1311,11 +1325,53 @@ const HANDLERS = {
     return { blockers: swapBlockers() };
   },
 
+  // Indicative maker quote for one swap asset (Phase 3.5b). The asset must be
+  // a swap asset of the SDK profile (never a free page string), and the
+  // maker's answer must echo exactly that asset (`Neg-2` in the UI: a quote
+  // for another Zephyr asset is never shown as this asset's price). A non-OK
+  // answer comes back as a notice, not an exception, so the page can show it.
   async quotes(msg) {
+    const asset = swapAsset(msg.asset);
     const base = serviceBase("maker_api", msg.api);
-    const r = await fetch(`${base}/quote/indicative?asset=zephyr:ZPH`, { credentials: "omit", cache: "no-store", signal: netSignal() });
-    if (!r.ok) throw new Error(`MAKER: ${r.status}`);
-    return r.json();
+    const r = await fetch(`${base}/quote/indicative?asset=${encodeURIComponent(asset)}`, {
+      credentials: "omit",
+      cache: "no-store",
+      signal: netSignal(),
+    });
+    let doc = null;
+    try {
+      doc = await r.json();
+    } catch (_) {
+      doc = null;
+    }
+    if (!r.ok) {
+      const e = doc && typeof doc.error === "object" && doc.error ? doc.error : {};
+      return {
+        asset,
+        ok: false,
+        status: r.status,
+        code: typeof e.code === "string" ? e.code.slice(0, 40) : `HTTP_${r.status}`,
+        notice: typeof e.message === "string" ? e.message.slice(0, 200) : `maker answered ${r.status}`,
+      };
+    }
+    if (!doc || typeof doc !== "object") throw new Error("MAKER: the quote is not a JSON object");
+    // The live maker signs `{payload, signature}`; the local harness serves the flat payload.
+    const q = doc.payload && typeof doc.payload === "object" ? { ...doc.payload, signature: doc.signature } : { ...doc };
+    if (q.asset !== asset) throw new Error(`MAKER: quote is for ${JSON.stringify(q.asset)}, not ${asset}`);
+    for (const k of ["bid_e8", "ask_e8"]) {
+      if (!/^[1-9]\d{0,18}$/.test(String(q[k]))) throw new Error(`MAKER: malformed ${k}`);
+      q[k] = String(q[k]);
+    }
+    q.ok = true;
+    q.asset_status = typeof q.asset_status === "string" ? q.asset_status : "OK";
+    if (q.reserve_ratio_bps !== undefined && !/^\d{1,12}$/.test(String(q.reserve_ratio_bps))) {
+      throw new Error("MAKER: malformed reserve_ratio_bps");
+    }
+    return q;
+  },
+
+  "swap-assets"() {
+    return { assets: swapAssets() };
   },
 
   async "faucet-info"(msg) {
@@ -1472,7 +1528,18 @@ const E2E_HANDLERS = {
 
   "lock-verdict"(msg) {
     return JSON.parse(
-      sdk.lockVerdictDual(msg.incoming, msg.aTxs, msg.bTxs, msg.aHeaders, msg.bHeaders, msg.split, msg.viewKey, amountArg(msg.target), Number(msg.minConf)),
+      sdk.lockVerdictDual(
+        swapAsset(msg.asset),
+        msg.incoming,
+        msg.aTxs,
+        msg.bTxs,
+        msg.aHeaders,
+        msg.bHeaders,
+        msg.split,
+        msg.viewKey,
+        amountArg(msg.target),
+        Number(msg.minConf),
+      ),
     );
   },
 
