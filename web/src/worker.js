@@ -20,6 +20,8 @@ import init, * as sdk from "./pkg/parnote_sdk_wasm.js";
 import { TransactWitness } from "./lib/witness.js";
 import { createAutoLock, createScheduler } from "./lib/jobs.js";
 import { SlotFile, pickSlots, readAll, walAppendVerified } from "./lib/storage.js";
+import { MAX_WALLETS, cleanName, defaultName, findByAddress, isWalletKey, newWalletId, pickWallet, publicIndex, reconcileIndex } from "./lib/wallets.js";
+import { assetEvent, readWithProgress } from "./lib/progress.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -47,6 +49,10 @@ const MAX_WALLET_FILE_BYTES = 65536;
 const LOOPBACK_SERVICE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//;
 // `asset_status` values of a maker quote (`spec/MAKER_API.md`, Section 4.1).
 const ASSET_STATUSES = new Set(["OK", "RESERVE_RATIO_WIDENED", "UNAVAILABLE"]);
+// Large artifacts whose download the page shows with a progress indicator
+// (`asset` messages). The key is the indicator name the page uses.
+const TRACKED_ASSETS = { "prover/transact_pk.ark": "prover" };
+const ARTIFACT_CACHE = "parnote-artifacts-v1";
 
 const state = {
   ready: false,
@@ -61,6 +67,8 @@ const state = {
   ephemeralReason: null,
   wallet: null,
   walletAddr: null,
+  // The vault record id of the unlocked wallet (multi-wallet vault).
+  walletId: null,
   client: null,
   witnessModule: null,
   witness: null,
@@ -84,6 +92,12 @@ const state = {
   memState: new Map(),
   walBroken: new Set(),
   wtnsToWipe: [],
+  // Download state of the tracked large artifacts (`TRACKED_ASSETS`).
+  assets: { prover: assetEvent("idle") },
+  // One in-flight download per artifact path (a prefetch and a spend share it).
+  artifactInflight: new Map(),
+  // Inline step of the running shielded spend: "download", "prove", "submit".
+  spendStage: null,
 };
 
 // ------------------------------------------------------------- messaging --
@@ -195,16 +209,36 @@ async function sriFetch(url, integrity) {
   return new Uint8Array(await r.arrayBuffer());
 }
 
+/** Records and posts the state of a tracked artifact (the page's red /
+ *  amber / green indicator). */
+function setAsset(name, ev) {
+  if (!name) return;
+  state.assets[name] = ev;
+  post("asset", { name, ...ev });
+}
+
 /** Loads a large artifact through the Cache API, verifying its SHA-256
- *  against the signed manifest on every load (cache hits included). */
-async function artifact(path) {
+ *  against the signed manifest on every load (cache hits included). A
+ *  tracked artifact streams its download (`ReadableStream`) and reports its
+ *  progress; concurrent loads of one path share a single download. */
+function artifact(path) {
+  const inflight = state.artifactInflight.get(path);
+  if (inflight) return inflight;
+  const p = loadArtifact(path).finally(() => state.artifactInflight.delete(path));
+  state.artifactInflight.set(path, p);
+  return p;
+}
+
+async function loadArtifact(path) {
   const entry = state.manifest.files[path];
   if (!entry) throw new Error(`MANIFEST: ${path} is not in the signed manifest`);
+  const tracked = TRACKED_ASSETS[path] || null;
+  const total = Number.isSafeInteger(entry.bytes) ? entry.bytes : null;
   const url = `${path}?v=${entry.sha256.slice(0, 16)}`;
   let bytes = null;
   let cache = null;
   try {
-    cache = await caches.open("parnote-artifacts-v1");
+    cache = await caches.open(ARTIFACT_CACHE);
     const hit = await cache.match(url);
     if (hit) bytes = new Uint8Array(await hit.arrayBuffer());
   } catch (_) {
@@ -213,6 +247,7 @@ async function artifact(path) {
   if (bytes) {
     try {
       sdk.checkArtifact(state.manifestBytes, state.manifestSig, path, bytes);
+      setAsset(tracked, assetEvent("ready", { loadedBytes: bytes.length, totalBytes: bytes.length, cached: true }));
       return { bytes, cached: true };
     } catch (e) {
       // A tampered or stale cache entry is discarded and fetched again.
@@ -220,18 +255,47 @@ async function artifact(path) {
       if (cache) await cache.delete(url);
     }
   }
-  const r = await fetch(url, { cache: "no-cache", credentials: "omit" });
-  if (!r.ok) throw new Error(`MANIFEST: ${path} answered ${r.status}`);
-  bytes = new Uint8Array(await r.arrayBuffer());
-  sdk.checkArtifact(state.manifestBytes, state.manifestSig, path, bytes);
+  try {
+    setAsset(tracked, assetEvent("downloading", { loadedBytes: 0, totalBytes: total }));
+    const r = await fetch(url, { cache: "no-cache", credentials: "omit" });
+    if (!r.ok) throw new Error(`MANIFEST: ${path} answered ${r.status}`);
+    bytes = await readWithProgress(r, {
+      totalBytes: total,
+      maxBytes: total ? total : undefined,
+      onProgress: (loaded, t) => setAsset(tracked, assetEvent("downloading", { loadedBytes: loaded, totalBytes: t })),
+    });
+    sdk.checkArtifact(state.manifestBytes, state.manifestSig, path, bytes);
+  } catch (e) {
+    setAsset(tracked, assetEvent("error", { totalBytes: total, message: errText(e) }));
+    throw e;
+  }
+  let cached = false;
   if (cache) {
     try {
       await cache.put(url, new Response(bytes, { headers: { "content-type": "application/octet-stream" } }));
+      cached = true;
     } catch (_) {
       /* quota: keep going without caching */
     }
   }
+  setAsset(tracked, assetEvent("ready", { loadedBytes: bytes.length, totalBytes: bytes.length, cached }));
   return { bytes, cached: false };
+}
+
+/** At boot: is the proving key already in the Cache API? Only presence is
+ *  checked here; the bytes are verified against the manifest on use. */
+async function probeCachedAssets() {
+  for (const [path, name] of Object.entries(TRACKED_ASSETS)) {
+    const entry = state.manifest.files[path];
+    if (!entry) continue;
+    try {
+      const cache = await caches.open(ARTIFACT_CACHE);
+      const hit = await cache.match(`${path}?v=${entry.sha256.slice(0, 16)}`);
+      state.assets[name] = hit ? assetEvent("ready", { loadedBytes: entry.bytes, totalBytes: entry.bytes, cached: true }) : assetEvent("idle", { totalBytes: entry.bytes });
+    } catch (_) {
+      state.assets[name] = assetEvent("idle", { totalBytes: entry.bytes });
+    }
+  }
 }
 
 // --------------------------------------------------------------- storage --
@@ -315,6 +379,43 @@ async function idbDelete(store, key) {
   }
 }
 
+/** Every key of a store (one read-only transaction). */
+async function idbKeys(store) {
+  const db = await idb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(store, "readonly");
+      const rq = tx.objectStore(store).getAllKeys();
+      rq.onsuccess = () => resolve(rq.result || []);
+      rq.onerror = () => reject(rq.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/** Several puts in ONE strict-durability transaction (all or nothing), then
+ *  an independent read-back of each. A new wallet's vault record and the
+ *  index that lists it are written together. */
+async function idbPutMany(store, entries) {
+  const db = await idb();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = strictTx(db, store);
+      for (const [key, value] of entries) tx.objectStore(store).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("STORAGE: IndexedDB write failed"));
+      tx.onabort = () => reject(tx.error || new Error("STORAGE: IndexedDB transaction aborted"));
+    });
+  } finally {
+    db.close();
+  }
+  for (const [key, value, compare] of entries) {
+    const back = await idbGet(store, key);
+    if (compare && !compare(back, value)) throw new Error("STORAGE: read-back after a strict write did not match");
+  }
+}
+
 function sameBytes(a, b) {
   if (!a || !b || a.byteLength !== b.byteLength) return false;
   const x = new Uint8Array(a);
@@ -345,18 +446,50 @@ async function unwrap(rec) {
   return new Uint8Array(pt);
 }
 
-async function saveVault(sealed) {
+const sameRecord = (b, rec) => !!b && sameBytes(b.ct, rec.ct) && sameBytes(b.iv, rec.iv);
+
+/** The wallet index, reconciled with the wallet records that really exist
+ *  (lib/wallets.js). A legacy single-vault store (key `main`) is adopted as
+ *  "Wallet 1"; nothing is written until the next wallet change. */
+async function loadIndex() {
+  const keys = await idbKeys("vault");
+  let raw = null;
+  if (keys.includes("index")) {
+    try {
+      raw = JSON.parse(new TextDecoder().decode(await unwrap(await idbGet("vault", "index"))));
+    } catch (_) {
+      // An unreadable index (for example after the device key was lost) is
+      // rebuilt from the records themselves: no wallet record is ever lost.
+      raw = null;
+    }
+  }
+  return reconcileIndex(raw, keys);
+}
+
+async function indexRecord(index) {
+  return wrap(new TextEncoder().encode(JSON.stringify(index)));
+}
+
+async function saveIndex(index) {
+  requireWriter();
+  const rec = await indexRecord(index);
+  await idbPutMany("vault", [["index", rec, sameRecord]]);
+}
+
+/** Stores a new wallet record and the index listing it in one transaction. */
+async function saveNewWallet(index, id, sealed) {
+  requireWriter();
   const rec = await wrap(sealed);
-  await idbPut("vault", "main", rec, (b) => b && sameBytes(b.ct, rec.ct) && sameBytes(b.iv, rec.iv));
+  await idbPutMany("vault", [
+    [id, rec, sameRecord],
+    ["index", await indexRecord(index), sameRecord],
+  ]);
 }
 
-async function loadVault() {
-  const rec = await idbGet("vault", "main");
+async function loadVault(id) {
+  if (!isWalletKey(id)) throw new Error("NO_VAULT: that wallet is not saved in this browser");
+  const rec = await idbGet("vault", id);
   return rec ? unwrap(rec) : null;
-}
-
-async function vaultExists() {
-  return !!(await idbGet("vault", "main"));
 }
 
 async function saveEndpoints(list) {
@@ -547,7 +680,28 @@ function paceLeg(url) {
   }
 }
 
+/** Inline step of the running spend, posted to the page while the Worker is
+ *  inside the synchronous Rust call (postMessage needs no yield). */
+function spendStep(stage) {
+  if (state.spendStage === null || state.spendStage === stage) return;
+  state.spendStage = stage;
+  post("progress", { what: "step", step: stage });
+}
+
+const SEND_TX = new TextEncoder().encode('"sendTransaction"');
+
+function bodyHas(body, needle) {
+  if (!body || body.length < needle.length || body.length > 262144) return false;
+  outer: for (let i = 0; i + needle.length <= body.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (body[i + j] !== needle[j]) continue outer;
+    return true;
+  }
+  return false;
+}
+
 function xhr(method, url, headers, body) {
+  // The first `sendTransaction` after the proof marks the submission step.
+  if (state.spendStage === "prove" && method === "POST" && bodyHas(body, SEND_TX)) spendStep("submit");
   const x = new XMLHttpRequest();
   x.open(method, url, false);
   x.responseType = "arraybuffer";
@@ -619,6 +773,7 @@ function makeHost(logName = walName) {
     },
     witness: (inputJson) => {
       if (!state.witness) throw new Error("PROVER: witness generator not loaded");
+      spendStep("prove");
       const wtns = state.witness.wtns(JSON.parse(inputJson));
       // Rust copies the bytes at once; this copy is wiped when the job ends.
       state.wtnsToWipe.push(wtns);
@@ -787,9 +942,26 @@ function requireClient() {
   return state.client;
 }
 
-function walletInfo() {
+/** The unlocked wallet as the page sees it: kind, address and its index
+ *  entry (id, name, whether the Step 2 backup was confirmed). */
+async function walletInfo() {
   const w = state.wallet;
-  return w ? { kind: w.kind(), solana_address: w.solanaAddress() } : null;
+  if (!w) return null;
+  const info = { kind: w.kind(), solana_address: w.solanaAddress(), id: state.walletId, name: null, backed_up: null };
+  try {
+    const e = (await loadIndex()).wallets.find((x) => x.id === state.walletId);
+    if (e) Object.assign(info, { name: e.name, backed_up: e.backed_up });
+  } catch (_) {
+    /* index unreadable: the page shows the address only */
+  }
+  return info;
+}
+
+/** "5 minutes", "1 minute", "45 seconds" (lock messages and settings). */
+function durationText(seconds) {
+  const s = Math.floor(Number(seconds) || 0);
+  if (s >= 60 && s % 60 === 0) return `${s / 60} ${s === 60 ? "minute" : "minutes"}`;
+  return `${s} ${s === 1 ? "second" : "seconds"}`;
 }
 
 function dropClient() {
@@ -821,6 +993,7 @@ function lockWallet(reason) {
   }
   state.wallet = null;
   state.walletAddr = null;
+  state.walletId = null;
   // The witness instance's linear memory held the last witness (spending
   // secrets): drop it; the next spend instantiates a fresh one.
   state.witness = null;
@@ -834,25 +1007,53 @@ const autoLock = createAutoLock({
   secretInFlight: () => state.secretInFlight || state.secretHolds > 0,
   idleMs: () => Date.now() - state.lastActivity,
   timeoutMs: () => state.autoLockS * 1000,
-  lock: () => lockWallet(`locked after ${state.autoLockS} s of inactivity`),
+  lock: () => lockWallet(`${durationText(state.autoLockS)} of inactivity`),
 });
 setInterval(() => autoLock.tick(), 1000);
 
-async function guardOverwrite(msg) {
-  if ((await vaultExists()) && msg.confirmOverwrite !== true) {
-    throw new Error(
-      "VAULT_EXISTS: a wallet is already stored in this browser; replacing it needs the explicit confirmation under Replace or import another wallet (back up its recovery phrase or wallet file first)",
-    );
+/** Every new wallet is added to the vault: a saved wallet is never replaced.
+ *  A wallet that is already saved (same Solana address) is refused, so it
+ *  is unlocked instead of stored twice under two passwords. */
+async function addWallet(w, msg, backedUp) {
+  requireWriter();
+  let keep = false;
+  try {
+    const index = await loadIndex();
+    const address = w.solanaAddress();
+    const dup = findByAddress(index, address);
+    if (dup) throw new Error(`WALLET_EXISTS: this wallet is already saved in this browser as "${dup.name}"; unlock it instead`);
+    if (index.wallets.length >= MAX_WALLETS) throw new Error(`WALLET_LIMIT: at most ${MAX_WALLETS} wallets can be saved in one browser`);
+    const id = newWalletId();
+    index.wallets.push({
+      id,
+      name: cleanName(msg.name) || defaultName(index.wallets),
+      address,
+      kind: w.kind(),
+      created_at: Math.floor(Date.now() / 1000),
+      backed_up: backedUp,
+    });
+    index.last_used = id;
+    await saveNewWallet(index, id, w.sealed());
+    keep = true;
+    return installWallet(w, id);
+  } finally {
+    if (!keep) freeWallet(w);
   }
 }
 
-async function installWallet(w, persistVault) {
-  if (state.wallet) lockWallet("replaced");
-  if (persistVault) {
-    requireWriter();
-    await saveVault(w.sealed());
+function freeWallet(w) {
+  try {
+    w.lock();
+    w.free();
+  } catch (_) {
+    /* already freed */
   }
+}
+
+async function installWallet(w, id) {
+  if (state.wallet) lockWallet("switched wallets");
   state.wallet = w;
+  state.walletId = id;
   state.lastActivity = Date.now();
   return walletInfo();
 }
@@ -906,7 +1107,7 @@ async function ensureProver() {
   }
   if (state.proverLoaded) return;
   requireClient();
-  post("progress", { what: "prover", message: "loading the 10.3 MB proving key (verified against the signed manifest)" });
+  spendStep("download");
   const { bytes } = await artifact("prover/transact_pk.ark");
   // Re-read the client after the await: it may have been replaced.
   requireClient().loadProver(bytes, state.manifestBytes, state.manifestSig);
@@ -929,12 +1130,13 @@ function spendGateNow() {
  *  A leg revoked during the call turns its failure into `QUORUM_BLOCKED`. */
 async function spend(run) {
   spendGateNow();
-  await recheckLiveLegs();
-  spendGateNow();
-  await ensureProver();
-  const c = spendGateNow();
-  post("progress", { what: "prove", message: "proving in the Worker (single-threaded)" });
+  state.spendStage = "check";
   try {
+    await recheckLiveLegs();
+    spendGateNow();
+    await ensureProver();
+    const c = spendGateNow();
+    spendStep("prove");
     return JSON.parse(run(c));
   } catch (e) {
     if (state.gate && !state.gate.shielded_spends_allowed && errCode(e) !== "QUORUM_BLOCKED") {
@@ -942,6 +1144,7 @@ async function spend(run) {
     }
     throw e;
   } finally {
+    state.spendStage = null;
     wipeWitnessBuffers();
     applyGate();
   }
@@ -958,7 +1161,7 @@ function swapBlockers() {
   if (state.idbStrict !== true) {
     b.push("this browser's IndexedDB does not grant strict durability (durability: \"strict\"); the vault and device key could be lost on a crash");
   }
-  b.push("this build has no pinned Zephyr WASM wallet layer for locking and sweeping ZPH, ZSD, ZRS or ZYS (open item before audit)");
+  b.push("this build cannot lock or sweep ZPH, ZSD, ZRS or ZYS in the browser yet (no pinned Zephyr WASM wallet layer)");
   return b;
 }
 
@@ -1062,8 +1265,16 @@ const HANDLERS = {
     // Published builds ignore a boot-time auto-lock value (a link must not
     // stretch the unlock window); they change it only through
     // `set-autolock` after unlock.
+    // The user's own choice (set after unlock) is kept in IndexedDB `meta`.
+    try {
+      const saved = await idbGet("meta", "auto-lock-s");
+      if (Number.isSafeInteger(saved)) state.autoLockS = clampAutoLock(saved);
+    } catch (_) {
+      /* keep the default */
+    }
     if (E2E && msg.autoLockS) state.autoLockS = clampAutoLock(msg.autoLockS);
     await probeStorage();
+    await probeCachedAssets();
     if (navigator.locks) {
       await new Promise((resolve) => {
         navigator.locks.request(WRITER_LOCK, { ifAvailable: true }, (lock) => {
@@ -1085,7 +1296,34 @@ const HANDLERS = {
   status: () => status(),
 
   async "vault-status"() {
-    return { exists: await vaultExists() };
+    const index = await loadIndex();
+    return { exists: index.wallets.length > 0, ...publicIndex(index) };
+  },
+
+  // Renames a saved wallet (the index only; no secret is touched).
+  async "rename-wallet"(msg) {
+    requireWriter();
+    const name = cleanName(msg.name);
+    if (!name) throw new Error("NAME: enter a wallet name");
+    const index = await loadIndex();
+    const e = index.wallets.find((w) => w.id === String(msg.walletId || state.walletId || ""));
+    if (!e) throw new Error("NO_VAULT: that wallet is not saved in this browser");
+    e.name = name;
+    await saveIndex(index);
+    return { ...publicIndex(index), wallet: state.wallet ? await walletInfo() : null };
+  },
+
+  // Step 2 of Create wallet: the user confirmed a saved backup (wallet file
+  // or written-down phrase) of the unlocked wallet.
+  async "mark-backed-up"() {
+    requireWallet();
+    requireWriter();
+    const index = await loadIndex();
+    const e = index.wallets.find((w) => w.id === state.walletId);
+    if (!e) throw new Error("NO_VAULT: the unlocked wallet is not in the index");
+    e.backed_up = true;
+    await saveIndex(index);
+    return walletInfo();
   },
 
   async "request-persist"() {
@@ -1097,26 +1335,44 @@ const HANDLERS = {
     return { persisted: state.persisted };
   },
 
+  // A new wallet is always added (never replaces a saved one); its Step 2
+  // backup is still to be confirmed.
   async create(msg) {
     requireWriter();
-    await guardOverwrite(msg);
-    return installWallet(sdk.WasmWallet.create(String(msg.password || "")), true);
+    return addWallet(sdk.WasmWallet.create(String(msg.password || "")), msg, false);
   },
 
+  // A restored wallet comes from its own backup (the phrase).
   async restore(msg) {
     requireWriter();
-    await guardOverwrite(msg);
-    return installWallet(sdk.WasmWallet.restore(String(msg.phrase || ""), String(msg.password || "")), true);
+    return addWallet(sdk.WasmWallet.restore(String(msg.phrase || ""), String(msg.password || "")), msg, true);
   },
 
+  // Unlocks one saved wallet (`walletId`; default: the last used one).
   async unlock(msg) {
-    const sealed = await loadVault();
-    if (!sealed) throw new Error("NO_VAULT: no wallet is stored in this browser");
-    return installWallet(sdk.WasmWallet.unlock(sealed, String(msg.password || "")), false);
+    const index = await loadIndex();
+    const entry = pickWallet(index, msg.walletId);
+    const sealed = await loadVault(entry.id);
+    if (!sealed) throw new Error("NO_VAULT: no wallet is saved in this browser");
+    const w = sdk.WasmWallet.unlock(sealed, String(msg.password || ""));
+    // A legacy record learns its address and kind at its first unlock.
+    const address = w.solanaAddress();
+    const changed = entry.address !== address || entry.kind !== w.kind() || index.last_used !== entry.id;
+    entry.address = address;
+    entry.kind = w.kind();
+    index.last_used = entry.id;
+    if (changed && state.writer) {
+      try {
+        await saveIndex(index);
+      } catch (_) {
+        /* the index is a convenience: the unlock stands */
+      }
+    }
+    return installWallet(w, entry.id);
   },
 
   lock() {
-    lockWallet("locked by the user");
+    lockWallet("manual lock");
     return null;
   },
 
@@ -1126,7 +1382,6 @@ const HANDLERS = {
 
   async "external-finish"(msg) {
     requireWriter();
-    await guardOverwrite(msg);
     const sig1 = new Uint8Array(msg.sig1 || []);
     const sig2 = new Uint8Array(msg.sig2 || []);
     try {
@@ -1138,7 +1393,8 @@ const HANDLERS = {
         !!msg.allowSignatureOnly,
         String(msg.password || ""),
       );
-      return await installWallet(w, true);
+      // Recovered with the same Solana wallet and passphrase: no Step 2.
+      return await addWallet(w, msg, true);
     } finally {
       sig1.fill(0);
       sig2.fill(0);
@@ -1156,8 +1412,30 @@ const HANDLERS = {
   async "set-autolock"(msg) {
     requireWallet();
     state.autoLockS = clampAutoLock(msg.seconds);
-    return { seconds: state.autoLockS };
+    // Kept for the next visit (a read-only tab changes only its own Worker).
+    if (state.writer) await idbPut("meta", "auto-lock-s", state.autoLockS, (b) => b === state.autoLockS);
+    return { seconds: state.autoLockS, text: durationText(state.autoLockS) };
   },
+
+  // Network settings: back to the pinned default legs.
+  async "reset-endpoints"() {
+    requireWriter();
+    state.endpoints = defaultEndpoints();
+    await saveEndpoints(state.endpoints);
+    return endpointsChanged();
+  },
+
+  // Settings, Security: download and verify the proving key ahead of the
+  // first spend. Detached (it only orchestrates; the download shares one
+  // in-flight promise with a spend); it touches no secret.
+  "prefetch-prover": Object.assign(
+    async () => {
+      if (!state.ready) throw new Error("NOT_READY: the wallet is still starting");
+      const r = await artifact("prover/transact_pk.ark");
+      return { bytes: r.bytes.length, asset: state.assets.prover };
+    },
+    { detached: true },
+  ),
 
   async "add-endpoint"(msg) {
     requireWriter();
@@ -1486,25 +1764,9 @@ const HANDLERS = {
     if (buf.byteLength > MAX_WALLET_FILE_BYTES) throw new Error("FILE_TOO_LARGE: the wallet file is larger than 64 KiB");
     return withSecretHold(async () => {
       const w = sdk.WasmWallet.importFile(buf, String(msg.password || ""));
-      let keep = false;
-      try {
-        const address = w.solanaAddress();
-        if ((await vaultExists()) && msg.confirmOverwrite !== true) {
-          return { needs_confirmation: true, address };
-        }
-        await guardOverwrite(msg);
-        keep = true;
-        return { ...(await installWallet(w, true)), imported: true };
-      } finally {
-        if (!keep) {
-          try {
-            w.lock();
-            w.free();
-          } catch (_) {
-            /* already freed */
-          }
-        }
-      }
+      // The file is its own backup: no Step 2. `addWallet` frees the
+      // decrypted wallet on any refusal (an already saved wallet, the limit).
+      return { ...(await addWallet(w, msg, true)), imported: true };
     });
   },
 };
@@ -1556,9 +1818,9 @@ const E2E_HANDLERS = {
     lockWallet("local data wiped");
     for (const name of [...state.opfsHandles.keys()]) opfsClose(name);
     state.slotFiles.clear();
-    await idbDelete("vault", "main");
-    await idbDelete("vault", "endpoints");
+    for (const key of await idbKeys("vault")) await idbDelete("vault", key);
     await idbDelete("meta", "device-key");
+    await idbDelete("meta", "auto-lock-s");
     try {
       const dir = await navigator.storage.getDirectory();
       for await (const name of dir.keys()) await dir.removeEntry(name);
@@ -1636,7 +1898,7 @@ async function solvePow(nonce, bits, alive = () => {}) {
   throw new Error("FAUCET: proof of work exceeded its budget");
 }
 
-function status() {
+async function status() {
   return {
     ready: state.ready,
     features: BUILD.features,
@@ -1648,11 +1910,14 @@ function status() {
     idb_strict: state.idbStrict === true,
     ephemeral_reason: state.ephemeralReason,
     unlocked: !!state.wallet,
-    wallet: walletInfo(),
+    wallet: await walletInfo(),
     connected: !!state.client,
     endpoints: publicEndpoints(),
     gate: state.gate,
     auto_lock_s: state.autoLockS,
+    auto_lock_text: durationText(state.autoLockS),
     secret_in_flight: state.secretInFlight,
+    syncing: state.syncing,
+    assets: state.assets,
   };
 }

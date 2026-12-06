@@ -73,3 +73,40 @@ export async function action(page, name) {
   const btn = name === "receive" ? "#receive-btn" : `#act-${name}`;
   if ((await page.getAttribute(btn, "aria-expanded")) !== "true") await page.click(btn);
 }
+
+/** Fills the new-wallet password and its confirmation. */
+export async function newPass(page, password = PASSWORD) {
+  await page.fill("#new-pass", password);
+  await page.fill("#new-pass2", password);
+}
+
+/** Step 2 of Create wallet: saves the backup (`file`: the encrypted wallet
+ *  file download, which keeps the phrase out of every Worker message;
+ *  `phrase`: reveal the 24 words), confirms it and enters the dashboard. */
+export async function finishBackup(page, { password = PASSWORD, backup = "file" } = {}) {
+  await page.locator("#wallet-backup").waitFor({ state: "visible" });
+  await page.fill("#bk-pass", password);
+  if (backup === "file") {
+    await Promise.all([page.waitForEvent("download"), page.click("#bk-file-btn")]);
+  } else {
+    await page.click("#bk-phrase-btn");
+    await page.locator("#bk-words li").nth(23).waitFor();
+  }
+  await page.check("#bk-ack");
+  await page.click("#bk-continue");
+  await page.locator("#wallet-open").waitFor({ state: "visible" });
+}
+
+/** Creates a wallet through the UI, including the mandatory Step 2. */
+export async function createViaUi(page, { password = PASSWORD, name = null, backup = "file" } = {}) {
+  await mode(page, "create");
+  if (name) await page.fill("#new-name", name);
+  await newPass(page, password);
+  await page.click("#create-btn");
+  await finishBackup(page, { password, backup });
+}
+
+/** The 24 words shown by an export (the numbered grid). */
+export async function exportedPhrase(page) {
+  return (await page.locator("#export-words .word").allTextContents()).join(" ");
+}

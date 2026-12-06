@@ -4,7 +4,7 @@
 // binding, the auto-lock race, WAL durability across reloads in the probe
 // namespace, the local wipe, and loopback-only service overrides.
 import { test, expect } from "./fixtures.mjs";
-import { E2E, PASSWORD, PROD, SVC, booted, call, callErr, tab } from "./helpers.mjs";
+import { E2E, PASSWORD, PROD, SVC, booted, call, callErr, createViaUi, tab } from "./helpers.mjs";
 
 const lockedMessages = (page) => page.evaluate(() => window.__pwMessages.filter((m) => m.includes('"type":"locked"')));
 
@@ -24,7 +24,7 @@ test("the e2e-local build pins its own manifest key and features; a foreign mani
     try {
       await page.goto(url);
       await page.waitForFunction(() => /failed/.test(document.getElementById("pill-integrity").textContent), null, { timeout: 60000 });
-      await expect(page.locator("#status-line")).toContainText("MANIFEST");
+      await expect(page.locator("#status-line")).toHaveAttribute("data-code", "MANIFEST");
     } finally {
       await request.post(`${base}__test/tamper`);
     }
@@ -93,8 +93,7 @@ test("multi-asset quotes: each Zephyr asset shows its tag, quote and status; non
   const open = async (mode, first) => {
     await booted(page, `${E2E}?services=${encodeURIComponent(`${SVC}/mode/${mode}`)}`);
     if (first) {
-      await page.fill("#new-pass", PASSWORD);
-      await page.click("#create-btn");
+      await createViaUi(page);
     } else {
       await page.fill("#unlock-pass", PASSWORD);
       await page.click("#unlock-btn");
@@ -105,18 +104,39 @@ test("multi-asset quotes: each Zephyr asset shows its tag, quote and status; non
   await open("multi", true);
   // First opening quotes the default asset.
   await expect(page.locator("#q-asset")).toHaveText("zephyr:ZPH");
-  await expect(page.locator("#q-best")).toContainText("bid 76008493934 / ask 77927803654 (ZPH per SOL x 1e8");
+  // Readable decimals from the 1e8 integers (BigInt), the raw values in the title.
+  await expect(page.locator("#q-best")).toHaveText("Bid 760.08 / ask 779.28 ZPH per SOL (indicative)");
+  await expect(page.locator("#q-best")).toHaveAttribute("title", "bid_e8 76008493934, ask_e8 77927803654 (ZPH per SOL x 1e8)");
   await expect(page.locator("#q-status")).toHaveText("OK");
+  // Direction, plain roles, the indicative receive amount and readable timelocks.
+  await expect(page.locator("#q-direction")).toHaveText("You send SOL and receive ZPH (you are the SOL sender)");
+  await expect(page.locator("#q-receive")).toHaveText("About 380.04 ZPH for 0.5 SOL (at the bid, before the escrow fee)");
+  await expect(page.locator("#q-profile")).toHaveText("t0 +1 h (3600 s), claim window 30 min (1800 s), t2 +7 d (604800 s)");
+  await expect(page.locator("#q-return")).toContainText("As the SOL sender: refund before t2");
+  await expect(page.locator("#q-return")).toHaveText(/ local · \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC \(\d+\)/);
+  await expect(page.locator("#q-return")).not.toContainText("alice");
+  await page.fill("#swap-amt", "1.25");
+  await expect(page.locator("#q-receive")).toHaveText("About 950.11 ZPH for 1.25 SOL (at the bid, before the escrow fee)");
+  // Never coerced: an invalid amount clears the estimate and blocks the plan.
+  await page.fill("#swap-amt", "abc");
+  await expect(page.locator("#q-receive")).toHaveText("-");
+  await expect(page.locator("#swap-amt-msg")).toHaveAttribute("data-code", "AMOUNT");
+  await expect(page.locator("#swap-blockers")).toContainText("enter a valid SOL amount");
+  await expect(page.locator("#ics-btn")).toBeDisabled();
+  await page.fill("#swap-amt", "0.5");
+  await expect(page.locator("#q-receive")).toContainText("380.04 ZPH");
+  // The calendar reminder stays disabled while any blocker remains.
+  await expect(page.locator("#swap-blockers li").first()).toBeVisible();
+  await expect(page.locator("#ics-btn")).toBeDisabled();
   await page.selectOption("#swap-asset", "zephyr:ZRS");
   await expect(page.locator("#q-asset")).toHaveText("zephyr:ZRS");
-  await expect(page.locator("#q-best")).toContainText("bid 130200000000 /");
-  await expect(page.locator("#q-best")).toContainText("(ZRS per SOL x 1e8, indicative)");
+  await expect(page.locator("#q-best")).toHaveText("Bid 1,302.00 / ask 1,335.00 ZRS per SOL (indicative)");
+  await expect(page.locator("#q-direction")).toContainText("receive ZRS");
   await expect(page.locator("#q-status")).toHaveText("OK, reserve ratio 549.59%");
   await expect(page.locator("#q-status-row")).not.toHaveClass(/row-alert/);
   // A widened reserve-ratio spread is flagged with the ratio.
   await page.selectOption("#swap-asset", "zephyr:ZSD");
-  await expect(page.locator("#q-best")).toContainText("bid 6428000000 /");
-  await expect(page.locator("#q-best")).toContainText("(ZSD per SOL x 1e8, indicative)");
+  await expect(page.locator("#q-best")).toHaveText("Bid 64.28 / ask 65.90 ZSD per SOL (indicative)");
   await expect(page.locator("#q-status")).toHaveText("RESERVE_RATIO_WIDENED, reserve ratio 421.50%");
   await expect(page.locator("#q-status-row")).toHaveClass(/row-alert/);
   await expect(page.locator("#swap-btn")).toBeDisabled();
@@ -133,11 +153,12 @@ test("multi-asset quotes: each Zephyr asset shows its tag, quote and status; non
   await open("zrs-mismatch", false);
   await expect(page.locator("#q-status")).toHaveText("OK");
   await page.selectOption("#swap-asset", "zephyr:ZRS");
-  await expect(page.locator("#status-line")).toContainText('MAKER: quote is for "zephyr:ZPH", not zephyr:ZRS');
+  // A refused quote is shown in the maker status row (never swallowed), and
+  // no price or status of the previous asset survives it.
+  await expect(page.locator("#q-status")).toHaveText('Quote refused: quote is for "zephyr:ZPH", not zephyr:ZRS.');
+  await expect(page.locator("#q-status-row")).toHaveClass(/row-alert/);
   await expect(page.locator("#q-best")).toHaveText("-");
-  // A failed fetch never leaves the previous asset's status behind.
-  await expect(page.locator("#q-status")).toHaveText("-");
-  await expect(page.locator("#q-status-row")).not.toHaveClass(/row-alert/);
+  await expect(page.locator("#q-receive")).toHaveText("-");
 
   // asset_status is allowlisted to the spec values: "UNAVAILABLE" and any
   // unknown value show a fixed notice and no price, never the raw string.
@@ -258,13 +279,11 @@ test("a lock aborts in-flight network requests at once", async ({ page }) => {
 
 test("auto-connect on unlock never blocks the unlocked view, is not user activity, and a failed import leaves WAL and OPFS slots byte-identical", async ({ page }) => {
   await booted(page, `${E2E}?autolock=5`);
-  await page.fill("#new-pass", PASSWORD);
-  await page.click("#create-btn");
-  await expect(page.locator("#wallet-open")).toBeVisible();
+  await createViaUi(page);
   // The background connection reports to the sync strip (connected with a
   // local validator, else below the quorum), never over the status line.
-  await expect(page.locator("#b-sync")).toHaveText(/connected: pins verified|not connected: /, { timeout: 60_000 });
-  await expect(page.locator("#status-line")).toContainText("Wallet created.");
+  await expect(page.locator("#b-sync")).toHaveText(/Connected \(pins verified\)|Not connected: /, { timeout: 60_000 });
+  await expect(page.locator("#status-line")).toHaveText("Backup confirmed. Your wallet is ready.");
   // Background work never keeps the wallet unlocked: idle 5 s locks it
   // (watched through the page's message tap: a Worker call would count as
   // activity).
@@ -284,8 +303,10 @@ test("auto-connect on unlock never blocks the unlocked view, is not user activit
         new Promise((resolve) => {
           const rq = indexedDB.open("parnote-wallet");
           rq.onsuccess = () => {
-            const g = rq.result.transaction("vault").objectStore("vault").get("main");
-            g.onsuccess = () => resolve([...new Uint8Array(g.result.ct)].join(","));
+            const st = rq.result.transaction("vault").objectStore("vault");
+            const keys = st.getAllKeys();
+            const vals = st.getAll();
+            vals.onsuccess = () => resolve(keys.result.map((k, i) => `${k}:${[...new Uint8Array(vals.result[i].ct)].join(",")}`).join("|"));
           };
         }),
     ),

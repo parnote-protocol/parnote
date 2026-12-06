@@ -20,13 +20,11 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
 
-  <div id="devnet-band" class="dev-banner">Devnet · valueless test tokens only · not for real funds</div>
-  <div id="secret-banner" class="secret-banner" role="alert" hidden>A swap secret is in flight: keep this tab open until it lands. A closed tab cannot claim or refund.</div>
-
   <header class="site-header">
     <div class="wrap header-inner">
-      <a class="brand" href="https://parnote.org/" aria-label="Parnote">
-        <svg class="lockup" viewBox="13 11 235 42" width="157" height="28" aria-hidden="true" focusable="false">
+      <div class="brand-group">
+        <a class="brand" href="https://parnote.org/" aria-label="Parnote, home">
+          <svg class="lockup" viewBox="13 11 235 42" width="157" height="28" aria-hidden="true" focusable="false">
             <path d="M13 11 H41 A14 14 0 0 1 55 25 H47 A6 6 0 0 0 41 19 H21 V53 H13 Z"/>
             <rect class="bar" x="27" y="31" width="28" height="8"/>
             <rect class="bar" x="27" y="45" width="28" height="8"/>
@@ -44,110 +42,187 @@
               <path fill-rule="evenodd" d="M246.82 34 A11 11 0 1 0 244.43 39.07 L241.36 36.5 A7 7 0 0 1 229.29 34 H246.82 Z M229.29 30 A7 7 0 0 1 242.71 30 Z"/>
             </g>
           </svg>
-      </a>
-      <span id="network-badge" class="net-badge" title="Connected to the Devnet profile">DEVNET</span>
-      <button id="pill-quorum" class="pill quorum-pill" type="button" title="RPC quorum (Settings, Network)">RPC quorum</button>
+        </a>
+        <span id="network-badge" class="badge" title="Devnet: test networks, no real value">Devnet</span>
+      </div>
       <nav class="nav" aria-label="Primary">
         <ul>
           <li><a href="https://parnote.org/">Home</a></li>
+          <li><a href="https://parnote.org/docs/">Docs</a></li>
+          <li><a href="https://wallet-dev.parnote.org/" aria-current="page">Wallet</a></li>
+          <li><a href="https://faucet.parnote.org/">Faucet</a></li>
+          <li><a href="https://oracle-dev.parnote.org/">Oracle</a></li>
+          <li><a href="https://explorer-dev.parnote.org/">Explorer</a></li>
           <li><a href="https://github.com/parnote-protocol" rel="noopener">GitHub</a></li>
         </ul>
       </nav>
-      <button id="lock-btn" class="ghost small top-lock" type="button" hidden>Lock</button>
-      <button class="theme-toggle" type="button" aria-label="Switch to dark theme" aria-pressed="false" hidden>
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" focusable="false">
-          <circle cx="10" cy="10" r="7.25" class="ring"/>
-          <path d="M10 2.75 A7.25 7.25 0 0 1 10 17.25 Z" class="half"/>
-        </svg>
-      </button>
+      <div class="header-actions">
+        <button id="lock-btn" class="ghost small top-lock" type="button" aria-label="Lock wallet" hidden>Lock</button>
+        <button class="theme-toggle" type="button" aria-label="Switch to dark theme" aria-pressed="false" hidden>
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" focusable="false">
+            <circle cx="10" cy="10" r="7.25" class="ring"/>
+            <path d="M10 2.75 A7.25 7.25 0 0 1 10 17.25 Z" class="half"/>
+          </svg>
+        </button>
+      </div>
     </div>
+    <div id="secret-banner" class="secret-banner" role="alert" hidden>A swap secret is in flight: keep this tab open until it lands. A closed tab cannot claim or refund.</div>
   </header>
 
   <main id="main" class="app">
-    <div class="trust-strip" aria-label="Wallet integrity">
-      <span id="pill-integrity" class="pill pill-warn">Verifying build</span>
-      <span id="pill-worker" class="pill">Worker</span>
-      <span id="pill-storage" class="pill">Storage</span>
-      <span id="pill-tab" class="pill">Tab</span>
+    <div id="tab-banner" class="tab-banner" role="alert" hidden>
+      <p><strong>This tab is read-only.</strong> Another Parnote Wallet tab is open in this browser, and only one tab can change the wallet at a time. Switch to the other tab, or close it and reload this one.</p>
+      <button id="tab-reload" class="ghost small" type="button">Reload this tab</button>
     </div>
-    <p id="status-line" class="status-line" role="status" aria-live="polite">Starting.</p>
+    <div class="app-bar">
+      <p id="status-line" class="status-line" role="status" aria-live="polite">Starting.</p>
+      <button id="pill-quorum" class="pill quorum-pill" type="button" title="RPC quorum (Settings, Network)">RPC quorum</button>
+    </div>
 
     <section id="wallet" aria-label="Wallet">
       <!-- Locked or onboarding: one centered card -->
       <div id="wallet-locked" class="card-surface">
-        <div id="unlock-card" hidden>
-          <h1 class="card-title">Unlock your wallet</h1>
-          <label for="unlock-pass">Wallet password</label>
-          <input id="unlock-pass" type="password" autocomplete="current-password">
-          <button id="unlock-btn" class="wide" type="button">Unlock</button>
-          <div id="replace-frame" class="replace" hidden>
-            <button id="replace-toggle" class="link-button" type="button" aria-expanded="false" aria-controls="wallet-new">Replace or import another wallet...</button>
-            <div id="replace-warn" hidden>
-              <p class="note warn">A wallet is already stored in this browser. Creating, restoring or importing another one replaces it: without its recovery phrase or wallet file, its funds are lost.</p>
-              <label id="replace-ack-row" class="check" hidden><input id="replace-ack" type="checkbox"> I have backed up the recovery phrase of the stored wallet. Replace it.</label>
-            </div>
-          </div>
+        <h1 id="onboard-title" class="card-title" tabindex="-1">Welcome to Parnote</h1>
+        <p class="dev-note">Devnet: valueless test tokens only, not for real funds.</p>
+        <div class="segmented" role="tablist" aria-label="Choose how to start">
+          <button id="ob-tab-unlock" class="seg" type="button" role="tab" aria-selected="false" aria-controls="ob-unlock" data-mode="unlock" hidden>Unlock</button>
+          <button id="ob-tab-create" class="seg" type="button" role="tab" aria-selected="true" aria-controls="ob-create" data-mode="create">Create new wallet</button>
+          <button id="ob-tab-import" class="seg" type="button" role="tab" aria-selected="false" aria-controls="ob-import" data-mode="import">Open wallet file</button>
+          <button id="ob-tab-restore" class="seg" type="button" role="tab" aria-selected="false" aria-controls="ob-restore" data-mode="restore">Restore from phrase</button>
         </div>
 
-        <div id="wallet-new">
-          <h1 id="onboard-title" class="card-title">Get started</h1>
-          <div class="segmented" role="tablist" aria-label="Choose how to start">
-            <button id="ob-tab-create" class="seg" type="button" role="tab" aria-selected="true" aria-controls="ob-create" data-mode="create">Create wallet</button>
-            <button id="ob-tab-restore" class="seg" type="button" role="tab" aria-selected="false" aria-controls="ob-restore" data-mode="restore">Restore from phrase</button>
-            <button id="ob-tab-import" class="seg" type="button" role="tab" aria-selected="false" aria-controls="ob-import" data-mode="import">Import wallet file</button>
+        <form id="ob-unlock" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-unlock" novalidate hidden>
+          <div id="unlock-wallet-row">
+            <label for="unlock-wallet">Wallet</label>
+            <select id="unlock-wallet"></select>
           </div>
-          <div id="new-pass-row">
-            <label for="new-pass">New wallet password (10+ characters)</label>
-            <input id="new-pass" type="password" autocomplete="new-password">
-          </div>
-          <div id="ob-create" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-create">
-            <button id="create-btn" class="wide" type="button">Create wallet</button>
-          </div>
-          <div id="ob-restore" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-restore" hidden>
-            <label for="restore-phrase">Recovery phrase (24 words)</label>
-            <input id="restore-phrase" type="password" autocomplete="off" spellcheck="false">
-            <button id="restore-btn" class="wide" type="button">Restore from phrase</button>
-          </div>
-          <div id="ob-import" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-import" hidden>
-            <label for="import-file">Encrypted wallet file (.json, up to 64 KiB)</label>
-            <input id="import-file" class="file" type="file" accept=".json,application/json">
-            <label for="import-pass">Wallet file password</label>
-            <input id="import-pass" type="password" autocomplete="off">
-            <button id="import-btn" class="wide" type="button">Import wallet file</button>
-            <p class="note">The file password becomes this browser's wallet password. Balance and notes reappear after chain sync.</p>
-          </div>
-          <div id="ob-external" class="ob-panel" hidden>
-            <p class="note">Derives your Parnote keys from a <code>signMessage</code> signature plus a passphrase (Section 8.1). The wallet is asked twice; a wallet that signs differently, or wraps the message in the off-chain envelope, is refused and you get a local recovery phrase instead.</p>
-            <label for="ext-wallets">Detected wallets</label>
-            <select id="ext-wallets"></select>
-            <label for="ext-pass">Derivation passphrase</label>
-            <input id="ext-pass" type="password" autocomplete="off">
-            <label for="ext-pass2">Repeat the derivation passphrase</label>
-            <input id="ext-pass2" type="password" autocomplete="off">
-            <label class="check"><input id="ext-sigonly" type="checkbox"> Allow a signature-only root (phishable: any site that obtains the same signature controls the funds)</label>
-            <button id="ext-btn" class="wide" type="button">Derive from wallet</button>
-          </div>
-          <button id="ob-tab-external" class="link-button subtle" type="button" aria-controls="ob-external" data-mode="external">Connect Solana wallet</button>
+          <label for="unlock-pass">Wallet password</label>
+          <input id="unlock-pass" type="password" autocomplete="current-password">
+          <p id="unlock-msg" class="form-msg" role="status" aria-live="polite"></p>
+          <button id="unlock-btn" class="wide" type="submit" data-busy="Unlocking...">Unlock</button>
+        </form>
+
+        <!-- The new-wallet fields move into the active form (create, restore, external). -->
+        <div id="new-pass-row" class="new-pass-row">
+          <label for="new-name">Wallet name (optional)</label>
+          <input id="new-name" type="text" autocomplete="off" spellcheck="false" maxlength="40" placeholder="Wallet 1">
+          <label for="new-pass">New wallet password (10+ characters)</label>
+          <input id="new-pass" type="password" autocomplete="new-password" aria-describedby="new-pass-hint">
+          <label for="new-pass2">Confirm password</label>
+          <input id="new-pass2" type="password" autocomplete="new-password">
+          <p id="new-pass-hint" class="field-hint" aria-live="polite">The password encrypts this wallet in this browser. It cannot be recovered.</p>
         </div>
+
+        <form id="ob-create" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-create" novalidate>
+          <p class="note">A new wallet with a 24-word recovery phrase. Step 2 saves its backup.</p>
+          <div class="form-slot"></div>
+          <p id="create-msg" class="form-msg" role="status" aria-live="polite"></p>
+          <button id="create-btn" class="wide" type="submit" data-busy="Creating wallet...">Create wallet</button>
+        </form>
+
+        <form id="ob-restore" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-restore" novalidate hidden>
+          <div class="label-row">
+            <label for="restore-phrase">Recovery phrase (24 words)</label>
+            <span id="restore-count" class="counter" aria-live="polite">0 / 24 words</span>
+          </div>
+          <textarea id="restore-phrase" rows="3" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="restore-count"></textarea>
+          <label class="check"><input id="restore-mask" type="checkbox"> Mask words</label>
+          <div class="form-slot"></div>
+          <p id="restore-msg" class="form-msg" role="status" aria-live="polite"></p>
+          <button id="restore-btn" class="wide" type="submit" data-busy="Restoring...">Restore wallet</button>
+        </form>
+
+        <form id="ob-import" class="ob-panel" role="tabpanel" aria-labelledby="ob-tab-import" novalidate hidden>
+          <label for="import-file">Encrypted wallet file (.parnote, up to 64 KiB)</label>
+          <input id="import-file" class="file" type="file" accept=".parnote,.json,application/json,application/octet-stream">
+          <label for="import-name">Wallet name (optional)</label>
+          <input id="import-name" type="text" autocomplete="off" spellcheck="false" maxlength="40">
+          <label for="import-pass">Wallet file password</label>
+          <input id="import-pass" type="password" autocomplete="off">
+          <p class="note">The file password becomes this wallet's password in this browser. Balance and notes reappear after chain sync.</p>
+          <p id="import-msg" class="form-msg" role="status" aria-live="polite"></p>
+          <button id="import-btn" class="wide" type="submit" data-busy="Opening file...">Open wallet file</button>
+        </form>
+
+        <form id="ob-external" class="ob-panel" novalidate hidden>
+          <p class="note">Derives your Parnote keys from a wallet signature plus a passphrase. Your Solana wallet is asked to sign the same message twice; a wallet that signs differently, or wraps the message in an off-chain envelope, is refused, and you can create a wallet with a recovery phrase instead.</p>
+          <label for="ext-wallets">Detected wallets</label>
+          <select id="ext-wallets"></select>
+          <label for="ext-pass">Derivation passphrase</label>
+          <input id="ext-pass" type="password" autocomplete="off">
+          <label for="ext-pass2">Repeat the derivation passphrase</label>
+          <input id="ext-pass2" type="password" autocomplete="off">
+          <label class="check"><input id="ext-sigonly" type="checkbox"> Allow a signature-only root (phishable: any site that obtains the same signature controls the funds)</label>
+          <div class="form-slot"></div>
+          <p id="ext-msg" class="form-msg" role="status" aria-live="polite"></p>
+          <button id="ext-btn" class="wide" type="submit" data-busy="Waiting for the wallet...">Derive from wallet</button>
+        </form>
+        <button id="ob-tab-external" class="link-button subtle" type="button" aria-controls="ob-external" aria-expanded="false" data-mode="external">Connect a Solana wallet instead</button>
+      </div>
+
+      <!-- Step 2 of Create wallet: the backup, before the dashboard -->
+      <div id="wallet-backup" class="card-surface" hidden>
+        <p class="overline">Step 2 of 2</p>
+        <h1 id="backup-title" class="card-title" tabindex="-1">Save your backup</h1>
+        <p class="note">This wallet exists only in this browser. If the browser data is cleared or the device is lost, a backup is the only way back to its funds. Choose one:</p>
+        <form id="bk-form" novalidate>
+          <label for="bk-pass">Wallet password</label>
+          <input id="bk-pass" type="password" autocomplete="current-password" aria-describedby="bk-pass-hint">
+          <p id="bk-pass-hint" class="field-hint">Type the password you just chose. It confirms you remember it: the wallet file is useless without it.</p>
+          <div class="choice-grid">
+            <div class="choice">
+              <p class="choice-title">1. Encrypted wallet file</p>
+              <p class="note">A small <code>.parnote</code> file, protected by your password. Keep it somewhere safe, apart from the password.</p>
+              <button id="bk-file-btn" type="submit" data-busy="Encrypting...">Download encrypted wallet file (.parnote)</button>
+            </div>
+            <div class="choice">
+              <p class="choice-title">2. Recovery phrase</p>
+              <p class="note">24 words to write down on paper, in order. Anyone who sees them controls the wallet.</p>
+              <button id="bk-phrase-btn" class="ghost" type="button" data-busy="Revealing...">Reveal and confirm your 24-word recovery phrase</button>
+            </div>
+          </div>
+          <p id="bk-msg" class="form-msg" role="status" aria-live="polite"></p>
+        </form>
+        <div id="bk-phrase" class="phrase-box" hidden>
+          <ol id="bk-words" class="word-grid" aria-label="Recovery phrase"></ol>
+          <div class="phrase-foot">
+            <span id="bk-timer" class="note">Hides automatically in 60s</span>
+            <button id="bk-hide" class="ghost small" type="button">Hide now</button>
+          </div>
+        </div>
+        <label class="check confirm-check"><input id="bk-ack" type="checkbox" disabled> <span id="bk-ack-text">I have saved my backup.</span></label>
+        <button id="bk-continue" class="wide" type="button" disabled>Continue to wallet</button>
       </div>
 
       <!-- Unlocked: the wallet app -->
       <div id="wallet-open" hidden>
         <div class="tabs" role="tablist" aria-label="Wallet sections">
           <button id="tab-wallet" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-wallet" data-tab="wallet">Wallet</button>
-          <button id="tab-swap" class="tab" type="button" role="tab" aria-selected="false" aria-controls="swap" data-tab="swap">Swap</button>
-          <button id="tab-faucet" class="tab" type="button" role="tab" aria-selected="false" aria-controls="faucet" data-tab="faucet">Faucet</button>
-          <button id="tab-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings">Settings</button>
+          <button id="tab-swap" class="tab" type="button" role="tab" aria-selected="false" aria-controls="swap" data-tab="swap" tabindex="-1">Swap</button>
+          <button id="tab-faucet" class="tab" type="button" role="tab" aria-selected="false" aria-controls="faucet" data-tab="faucet" tabindex="-1">Faucet</button>
+          <button id="tab-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">Settings</button>
         </div>
 
         <section id="panel-wallet" class="tab-panel" role="tabpanel" aria-labelledby="tab-wallet">
+          <div id="backup-reminder" class="hint-box warn-box" hidden>
+            <p>This wallet has no confirmed backup yet.</p>
+            <button id="backup-reminder-btn" class="ghost small" type="button">Save backup</button>
+          </div>
           <div id="balances" class="balance-card">
-            <p class="overline">Shielded SOL</p>
+            <div class="balance-head">
+              <p class="overline">Shielded SOL</p>
+              <p id="w-name" class="wallet-name"></p>
+            </div>
             <p id="b-shielded" class="balance-main">-</p>
+            <p id="b-shielded-hint" class="note quiet" hidden>No shielded SOL yet.</p>
             <div class="balance-sub">
               <div><span class="meta-key">Public SOL</span> <span id="b-public" class="meta-val">-</span></div>
-              <div><span class="meta-key">ZPH</span> <span id="b-zph" class="meta-val">in-browser Zephyr arrives with W-1</span></div>
+              <div><span class="meta-key">ZPH</span> <span id="b-zph" class="meta-val quiet">browser Zephyr wallet not available yet</span></div>
             </div>
+          </div>
+          <div id="wallet-hint" class="hint-box" hidden>
+            <p id="wallet-hint-text"></p>
+            <button id="wallet-hint-btn" class="ghost small" type="button"></button>
           </div>
           <div class="action-row">
             <button id="receive-btn" class="ghost" type="button" aria-expanded="false" aria-controls="receive-panel">Receive</button>
@@ -156,51 +231,77 @@
             <button id="act-unshield" class="action" type="button" aria-expanded="false" aria-controls="panel-unshield">Unshield</button>
             <button id="act-swap" class="action" type="button">Swap</button>
           </div>
-          <div id="spend-blocked" class="alert" role="alert" hidden></div>
+          <div id="spend-blocked-row" class="alert alert-row" role="alert" hidden>
+            <span id="spend-blocked"></span>
+            <button id="reconnect-btn" class="ghost small" type="button" data-busy="Reconnecting...">Reconnect</button>
+          </div>
 
           <div id="receive-panel" class="frame" hidden>
             <h3>Receive</h3>
             <div class="addr-row">
               <span class="meta-key">Public address (SOL)</span>
               <span id="w-address" class="addr"></span>
-              <button id="copy-public" class="ghost small" type="button">Copy</button>
+              <button id="copy-public" class="ghost small" type="button" aria-label="Copy public address">Copy</button>
             </div>
             <div class="addr-row">
               <span class="meta-key">Shielded address</span>
               <span id="w-shielded" class="addr">connect first</span>
-              <button id="copy-shielded" class="ghost small" type="button">Copy</button>
+              <button id="copy-shielded" class="ghost small" type="button" aria-label="Copy shielded address" disabled>Copy</button>
             </div>
             <div id="fund-frame" class="sub-frame">
               <h4>Fund from a connected Solana wallet</h4>
-              <p class="note">The connected wallet signs only this plain transfer to your derived account; the wallet never sends it (no <code>signAndSendTransaction</code>), the SDK broadcasts it.</p>
-              <label for="fund-amt">Amount (SOL)</label>
-              <input id="fund-amt" type="text" inputmode="decimal" value="0.1">
-              <button id="fund-btn" class="ghost" type="button">Sign funding transfer</button>
+              <p id="fund-none" class="note">No Solana browser wallet detected.</p>
+              <form id="fund-form" novalidate hidden>
+                <p class="note">Your browser wallet signs one plain transfer to this wallet's public address. Parnote sends it; your browser wallet never broadcasts anything.</p>
+                <label for="fund-wallet">Browser wallet</label>
+                <select id="fund-wallet"></select>
+                <label for="fund-amt">Amount (SOL)</label>
+                <input id="fund-amt" type="text" inputmode="decimal" autocomplete="off" value="0.1">
+                <p id="fund-msg" class="form-msg" role="status" aria-live="polite"></p>
+                <button id="fund-btn" class="ghost" type="submit" data-busy="Waiting for the wallet...">Sign funding transfer</button>
+              </form>
             </div>
           </div>
-          <div id="panel-shield" class="frame" hidden>
+          <form id="panel-shield" class="frame spend-card" novalidate hidden>
             <h3>Shield</h3>
             <p class="note">Move public SOL into your shielded balance.</p>
-            <label for="shield-amt">Amount (SOL)</label>
-            <input id="shield-amt" type="text" inputmode="decimal" value="0.05">
-            <button id="shield-btn" type="button" class="spend wide">Shield</button>
-          </div>
-          <div id="panel-send" class="frame" hidden>
+            <div class="label-row">
+              <label for="shield-amt">Amount (SOL)</label>
+              <span id="shield-avail" class="counter">Available: -</span>
+            </div>
+            <input id="shield-amt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.05">
+            <p class="field-hint">Keep ~0.005 SOL public for Solana network fees.</p>
+            <div id="shield-progress" class="spend-progress" hidden></div>
+            <p id="shield-msg" class="form-msg" role="status" aria-live="polite"></p>
+            <button id="shield-btn" type="submit" class="spend wide" data-busy="Shielding...">Shield</button>
+          </form>
+          <form id="panel-send" class="frame spend-card" novalidate hidden>
             <h3>Send privately</h3>
-            <label for="xfer-to">Shielded address</label>
-            <input id="xfer-to" type="text" autocomplete="off" spellcheck="false">
-            <label for="xfer-amt">Amount (SOL)</label>
-            <input id="xfer-amt" type="text" inputmode="decimal" value="0.01">
-            <button id="xfer-btn" type="button" class="spend wide">Send privately</button>
-          </div>
-          <div id="panel-unshield" class="frame" hidden>
+            <label for="xfer-to">To</label>
+            <input id="xfer-to" type="text" autocomplete="off" spellcheck="false" placeholder="Parnote shielded address">
+            <div class="label-row">
+              <label for="xfer-amt">Amount (SOL)</label>
+              <span id="xfer-avail" class="counter">Available: -</span>
+            </div>
+            <input id="xfer-amt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.01">
+            <div id="xfer-progress" class="spend-progress" hidden></div>
+            <p id="xfer-msg" class="form-msg" role="status" aria-live="polite"></p>
+            <button id="xfer-btn" type="submit" class="spend wide" data-busy="Sending...">Send privately</button>
+          </form>
+          <form id="panel-unshield" class="frame spend-card" novalidate hidden>
             <h3>Unshield</h3>
-            <label for="unshield-to">Solana address</label>
-            <input id="unshield-to" type="text" autocomplete="off" spellcheck="false">
-            <label for="unshield-amt">Amount (SOL)</label>
-            <input id="unshield-amt" type="text" inputmode="decimal" value="0.01">
-            <button id="unshield-btn" type="button" class="spend wide">Unshield</button>
-          </div>
+            <p class="note">Move shielded SOL to a public Solana address.</p>
+            <label for="unshield-to">To</label>
+            <input id="unshield-to" type="text" autocomplete="off" spellcheck="false" placeholder="Base58 Solana address">
+            <div class="label-row">
+              <label for="unshield-amt">Amount (SOL)</label>
+              <span id="unshield-avail" class="counter">Available: -</span>
+            </div>
+            <input id="unshield-amt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.01">
+            <div id="unshield-progress" class="spend-progress" hidden></div>
+            <p id="unshield-msg" class="form-msg" role="status" aria-live="polite"></p>
+            <button id="unshield-btn" type="submit" class="spend wide" data-busy="Unshielding...">Unshield</button>
+          </form>
 
           <div class="sync-strip" aria-label="Notes and sync">
             <div class="sync-meta">
@@ -213,16 +314,21 @@
               <button id="sync-btn" class="ghost small" type="button">Sync notes</button>
             </div>
           </div>
-          <ul id="tx-log" class="tx-log"></ul>
+          <div class="activity">
+            <h3 class="activity-title">Recent session activity</h3>
+            <p id="tx-empty" class="note quiet">No transactions in this session yet.</p>
+            <ul id="tx-log" class="tx-log"></ul>
+          </div>
         </section>
 
         <section id="swap" class="tab-panel" role="tabpanel" aria-labelledby="tab-swap" hidden>
           <div class="frame">
-            <h3>SOL and Zephyr assets</h3>
+            <h3>Swap SOL and Zephyr assets</h3>
             <div class="swap-pair">
               <div>
-                <label for="swap-amt">Payout (SOL, Devnet cap applies)</label>
-                <input id="swap-amt" type="text" inputmode="decimal" value="0.5">
+                <label for="swap-amt">SOL amount (Devnet cap applies)</label>
+                <input id="swap-amt" type="text" inputmode="decimal" autocomplete="off" value="0.5" aria-describedby="swap-amt-msg">
+                <p id="swap-amt-msg" class="form-msg" role="status" aria-live="polite"></p>
               </div>
               <div>
                 <label for="swap-asset">Asset</label>
@@ -235,76 +341,108 @@
               </div>
             </div>
             <div class="meta-grid single">
+              <div class="meta-row"><span class="meta-key">Direction</span><span id="q-direction" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Selected asset</span><span id="q-asset" class="meta-val">zephyr:ZPH</span></div>
-              <div class="meta-row"><span class="meta-key">Indicative quote</span><span id="q-best" class="meta-val">-</span></div>
+              <div class="meta-row"><span class="meta-key">Indicative price</span><span id="q-best" class="meta-val">-</span></div>
+              <div class="meta-row"><span class="meta-key">You would receive</span><span id="q-receive" class="meta-val">-</span></div>
               <div id="q-status-row" class="meta-row"><span class="meta-key">Maker status</span><span id="q-status" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Oracle (verified in the Worker)</span><span id="swap-oracle" class="meta-val">-</span></div>
-              <div class="meta-row"><span class="meta-key">Profile (longest t2)</span><span id="q-profile" class="meta-val">-</span></div>
+              <div class="meta-row"><span class="meta-key">Timelocks (longest)</span><span id="q-profile" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Latest safe return</span><span id="q-return" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Devnet cap</span><span id="q-cap" class="meta-val">-</span></div>
             </div>
-            <p class="note">The maker quote is indicative only: the binding price is fixed in the signed escrow terms of a swap. A swap locks exactly the selected asset: the wallet accepts only an output of that asset at the swap address and rejects any other Zephyr asset sent there.</p>
+            <p class="note">The maker price is indicative only: the binding price is fixed in the signed escrow terms of a swap. A swap locks exactly the selected asset; any other Zephyr asset sent to the swap address is rejected.</p>
             <div class="row-actions">
-              <button id="quotes-btn" type="button" class="ghost">Refresh quote</button>
+              <button id="quotes-btn" type="button" class="ghost" data-busy="Refreshing...">Refresh quote</button>
               <button id="ics-btn" class="ghost" type="button" disabled>Download calendar reminder (.ics)</button>
               <button id="swap-btn" type="button" disabled>Start swap</button>
             </div>
-            <p class="note">In-browser Zephyr swaps arrive with W-1 (a pinned Zephyr WASM wallet layer). Until then the swap stays disabled.</p>
-            <ul id="swap-blockers" class="blockers"></ul>
+            <p class="note">Swaps in the browser need a Zephyr wallet inside this page. Until it ships, Start swap stays disabled.</p>
+            <ul id="swap-blockers" class="blockers" aria-label="Why swaps are blocked"></ul>
           </div>
           <div class="frame">
-            <p class="warn">A closed tab cannot claim or refund. If you are the SOL side, leaving the swap past <code>t2</code> lets the counterparty punish and take your SOL. Keep the tab open, or come back before the latest safe return time.</p>
-            <label class="check"><input id="memo-toggle" type="checkbox" checked> Publish an oracle quote memo (ADR-005, on by default)</label>
-            <p class="note">When both sides opt in, each side attaches the same signed <code>PNQ1</code> memo (asset, escrow state, bid and ask) to its <code>set_ready</code> or <code>claim</code>. It reveals nothing beyond the swap ratio already public in the escrow terms. If either side opts out, neither publishes. The memo is dropped automatically within 15 minutes of the claim deadline and on every re-sign.</p>
-            <p class="note">Negotiated outcome: <strong id="memo-outcome">not negotiated yet</strong></p>
+            <p class="warn">A closed tab cannot claim or refund. If you are the SOL sender, leaving the swap past <code>t2</code> lets the counterparty punish and take your SOL. Keep the tab open, or come back before the latest safe return time.</p>
+            <details class="advanced">
+              <summary>Advanced: Oracle quote memo</summary>
+              <label class="check"><input id="memo-toggle" type="checkbox" checked> Publish an oracle quote memo (on by default)</label>
+              <p class="note">When both sides opt in, each side attaches the same signed quote memo (asset, escrow state, bid and ask) to its on-chain swap step. It reveals nothing beyond the swap ratio already public in the escrow terms. If either side opts out, neither publishes. The memo is dropped automatically within 15 minutes of the claim deadline and on every re-sign.</p>
+              <p class="note">Negotiated outcome: <strong id="memo-outcome">not negotiated yet</strong></p>
+            </details>
           </div>
         </section>
 
         <section id="faucet" class="tab-panel" role="tabpanel" aria-labelledby="tab-faucet" hidden>
-          <div class="frame">
+          <form id="faucet-sol-form" class="frame" novalidate>
             <h3>Devnet SOL</h3>
-            <p class="note">Valueless Devnet SOL from <code>faucet.parnote.org</code>. The proof of work runs in the Worker.</p>
+            <p class="note">Free, valueless Devnet SOL from <code>faucet.parnote.org</code>. A short proof of work runs in the wallet Worker first.</p>
             <label for="faucet-addr">Solana address</label>
-            <input id="faucet-addr" type="text" autocomplete="off" spellcheck="false">
+            <input id="faucet-addr" type="text" autocomplete="off" spellcheck="false" placeholder="Base58 Solana address">
             <div class="row-actions">
               <button id="faucet-use-mine" class="ghost" type="button">Use my address</button>
-              <button id="faucet-sol" type="button">Request Devnet SOL</button>
+              <button id="faucet-sol" type="submit" data-busy="Solving proof of work...">Request Devnet SOL</button>
             </div>
-          </div>
+          </form>
           <div class="frame">
             <h3>Devnet ZPH</h3>
-            <label for="faucet-zaddr">Zephyr address</label>
-            <input id="faucet-zaddr" type="text" autocomplete="off" spellcheck="false">
-            <div class="row-actions">
-              <button id="faucet-zph" class="ghost" type="button">Request Devnet ZPH</button>
-            </div>
-            <label for="faucet-code">Starter Pack redeem code</label>
-            <input id="faucet-code" type="text" autocomplete="off" spellcheck="false" placeholder="PF-ZPH-XXXX-XXXX">
-            <div class="row-actions">
-              <button id="faucet-redeem" class="ghost" type="button">Redeem Starter Pack</button>
-            </div>
+            <p class="note">Needs an address from an external Devnet Zephyr wallet until this wallet supports Zephyr.</p>
+            <form id="faucet-zph-form" novalidate>
+              <label for="faucet-zaddr">Zephyr address</label>
+              <input id="faucet-zaddr" type="text" autocomplete="off" spellcheck="false" placeholder="ZEPHYR...">
+              <div class="row-actions">
+                <button id="faucet-zph" class="ghost" type="submit" data-busy="Solving proof of work...">Request Devnet ZPH</button>
+              </div>
+            </form>
+            <form id="faucet-redeem-form" novalidate>
+              <label for="faucet-code">Starter Pack redeem code</label>
+              <input id="faucet-code" type="text" autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="PF-ZPH-XXXX-XXXX">
+              <div class="row-actions">
+                <button id="faucet-redeem" class="ghost" type="submit" data-busy="Solving proof of work...">Redeem Starter Pack</button>
+              </div>
+            </form>
           </div>
-          <p id="faucet-out" class="note" role="status"></p>
+          <p id="faucet-out" class="form-msg faucet-out" role="status" aria-live="polite"></p>
         </section>
 
         <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
           <div id="backup" class="frame">
-            <h3>Backup and export</h3>
+            <h3>This wallet</h3>
+            <form id="rename-form" class="inline-form" novalidate>
+              <div>
+                <label for="wallet-name">Wallet name</label>
+                <input id="wallet-name" type="text" autocomplete="off" spellcheck="false" maxlength="40">
+              </div>
+              <button id="rename-btn" class="ghost" type="submit">Rename</button>
+            </form>
+            <p id="rename-msg" class="form-msg" role="status" aria-live="polite"></p>
             <p class="meta-line"><span class="meta-key">Wallet kind</span> <span id="w-kind" class="meta-val"></span></p>
+            <h4>Backup and export</h4>
             <p class="note">Exports need your password again. Nothing is ever copied to the clipboard for you.</p>
-            <label for="export-pass">Wallet password</label>
-            <input id="export-pass" type="password" autocomplete="current-password">
-            <div id="backup-local" class="row-actions">
-              <button id="export-file-btn" class="ghost" type="button">Download encrypted wallet file</button>
-              <button id="export-phrase-btn" class="ghost" type="button">Show recovery phrase</button>
-            </div>
-            <div class="row-actions">
-              <button id="export-zph-btn" class="ghost" type="button">Export Zephyr spend key</button>
-            </div>
+            <form id="export-form" novalidate>
+              <label for="export-pass">Wallet password</label>
+              <input id="export-pass" type="password" autocomplete="current-password">
+              <div id="backup-local" class="row-actions">
+                <button id="export-file-btn" class="ghost" type="submit" data-busy="Encrypting...">Download encrypted wallet file</button>
+                <button id="export-phrase-btn" class="ghost" type="button" data-busy="Revealing...">Show recovery phrase</button>
+              </div>
+              <p id="export-msg" class="form-msg" role="status" aria-live="polite"></p>
+            </form>
             <p id="backup-file-warn" class="note warn">The wallet file is protected only by this password (it carries no browser device key): anyone with the file and the password controls the wallet. It holds keys only; balance and notes reappear after chain sync.</p>
             <p id="backup-external" class="note" hidden>This wallet is derived from a Solana wallet: recover it with the same Solana wallet and derivation passphrase. It has no recovery phrase or wallet file.</p>
-            <p class="note warn">The Zephyr key export is one-way (ADR-004, tag <code>ZPH</code>, not the escrow tag <code>zephyr:ZPH</code>): importing it into a Zephyr wallet never leads back to this Parnote wallet.</p>
-            <pre id="export-out" class="code-block secret-out" hidden></pre>
+            <div id="export-out" class="phrase-box secret-out" hidden>
+              <ol id="export-words" class="word-grid" aria-label="Recovery phrase"></ol>
+              <pre id="export-key" class="code-block" hidden></pre>
+              <div class="phrase-foot">
+                <span id="export-timer" class="note">Hides automatically in 60s</span>
+                <button id="export-hide" class="ghost small" type="button">Hide now</button>
+              </div>
+            </div>
+            <details class="advanced">
+              <summary>Advanced: Zephyr spend key</summary>
+              <p class="note warn">The Zephyr key export is one-way: importing the key into a Zephyr wallet never leads back to this Parnote wallet. It is not a backup of this wallet.</p>
+              <div class="row-actions">
+                <button id="export-zph-btn" class="ghost" type="button" data-busy="Exporting...">Export Zephyr spend key</button>
+              </div>
+            </details>
           </div>
 
           <div id="network" class="frame">
@@ -312,18 +450,22 @@
             <p class="note">Safety reads need at least 2 Solana RPC legs run by distinct operators on distinct registrable domains. With fewer, viewing stays available and every swap and shielded spend is blocked.</p>
             <div id="quorum-alert" class="alert" role="alert" hidden></div>
             <table class="data-table" id="ep-table">
-              <thead><tr><th scope="col">Endpoint</th><th scope="col">Operator</th><th scope="col">Token</th><th scope="col">Status</th><th scope="col"></th></tr></thead>
+              <thead><tr><th scope="col">Endpoint</th><th scope="col">Operator</th><th scope="col">Token</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
               <tbody id="ep-body"></tbody>
             </table>
-            <label for="ep-url">RPC URL (HTTPS; a token as <code>#bearer=...</code> is sent as a header)</label>
-            <input id="ep-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://rpc.example.org#bearer=token">
-            <label for="ep-op">Operator label</label>
-            <input id="ep-op" type="text" autocomplete="off" spellcheck="false" placeholder="my-operator">
-            <div class="row-actions">
-              <button id="ep-add" type="button">Add RPC endpoint</button>
-              <button id="probe-btn" class="ghost" type="button">Re-check endpoints</button>
-              <button id="connect-btn" class="ghost" type="button">Connect and verify pins</button>
-            </div>
+            <form id="ep-form" novalidate>
+              <label for="ep-url">RPC URL (HTTPS; a token as <code>#bearer=...</code> is sent as a header)</label>
+              <input id="ep-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://rpc.example.org#bearer=token">
+              <label for="ep-op">Operator label</label>
+              <input id="ep-op" type="text" autocomplete="off" spellcheck="false" placeholder="my-operator">
+              <p id="ep-msg" class="form-msg" role="status" aria-live="polite"></p>
+              <div class="row-actions">
+                <button id="ep-add" type="submit" data-busy="Adding...">Add RPC endpoint</button>
+                <button id="probe-btn" class="ghost" type="button" data-busy="Checking...">Re-check endpoints</button>
+                <button id="connect-btn" class="ghost" type="button" data-busy="Connecting...">Connect and verify pins</button>
+                <button id="ep-defaults" class="ghost" type="button" data-busy="Restoring...">Restore default RPCs</button>
+              </div>
+            </form>
             <label for="autolock-sel">Auto-lock after inactivity</label>
             <select id="autolock-sel">
               <option value="60">1 minute</option>
@@ -336,38 +478,42 @@
           </div>
 
           <div id="security" class="frame">
-            <h3>Security and oracle</h3>
-            <div id="integrity-meta" class="meta-grid single"></div>
+            <h3>Security</h3>
+            <p id="integrity-summary" class="summary-line">Verifying the signed build.</p>
+            <ul class="check-list" aria-label="Wallet integrity">
+              <li><span id="pill-integrity" class="pill pill-warn">Verifying build</span></li>
+              <li><span id="pill-worker" class="pill">Worker</span></li>
+              <li><span id="pill-storage" class="pill">Storage</span></li>
+              <li><span id="pill-tab" class="pill">Tab</span></li>
+            </ul>
             <div class="row-actions">
               <button id="persist-btn" class="ghost" type="button">Request persistent storage</button>
             </div>
-            <h4>Parnote Oracle</h4>
-            <p class="note">Every price is verified inside the Worker (pinned root, delegation, <code>env</code>, genesis hash, TTL, hash chain). Any status other than <code>OK</code> is shown in red.</p>
-            <div id="oracle-alert" class="alert" role="alert" hidden></div>
-            <div id="oracle-meta" class="meta-grid single"></div>
+            <h4>Downloads in this browser</h4>
+            <div id="prover-status" class="asset-status" data-asset="prover"></div>
             <div class="row-actions">
-              <button id="oracle-btn" class="ghost" type="button">Refresh oracle snapshot</button>
+              <button id="prefetch-btn" class="ghost" type="button">Download proving key now</button>
+            </div>
+            <details class="advanced">
+              <summary>Inspect pinned build and program hashes</summary>
+              <div id="integrity-meta" class="meta-grid single"></div>
+            </details>
+            <h4>Parnote Oracle</h4>
+            <p class="note">Every price is verified inside the Worker (pinned root key, delegation, network, genesis hash, expiry and hash chain). Any status other than <code>OK</code> is shown in red.</p>
+            <div id="oracle-alert" class="alert" role="alert" hidden></div>
+            <div id="oracle-meta" class="meta-grid single"><p class="note quiet">No oracle snapshot fetched yet.</p></div>
+            <div class="row-actions">
+              <button id="oracle-btn" class="ghost" type="button" data-busy="Fetching...">Refresh oracle snapshot</button>
             </div>
           </div>
         </section>
       </div>
     </section>
-
-    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
-      <h2 id="confirm-title">Replace the stored wallet?</h2>
-      <p id="confirm-text" class="note"></p>
-      <p class="meta-key">Verified address in the file</p>
-      <p id="confirm-address" class="addr"></p>
-      <div class="row-actions">
-        <button id="confirm-no" class="ghost" type="button">Cancel</button>
-        <button id="confirm-yes" type="button">Replace stored wallet</button>
-      </div>
-    </dialog>
   </main>
 
   <footer class="site-footer">
     <div class="wrap footer-inner">
-      <p>Parnote Wallet · Devnet</p>
+      <p>Parnote Wallet · Devnet · valueless test tokens only, not for real funds</p>
       <p><a href="https://parnote.org/">parnote.org</a> <span aria-hidden="true">·</span> <a href="https://github.com/parnote-protocol" rel="noopener">GitHub</a></p>
     </div>
   </footer>
