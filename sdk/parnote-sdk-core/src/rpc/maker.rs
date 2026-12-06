@@ -49,20 +49,21 @@ impl MakerBook {
         let s = self.makers.entry(*maker).or_default();
         match outcome {
             MakerOutcome::Completed => {
-                s.completed += 1;
+                s.completed = s.completed.saturating_add(1);
                 if s.bad > 0 {
                     s.bad -= 1;
                 }
             }
             _ => {
-                if utc - s.last_bad_utc > window {
+                if utc.saturating_sub(s.last_bad_utc) > window {
                     s.bad = 0;
                 }
-                s.bad += 1;
+                s.bad = s.bad.saturating_add(1);
                 s.last_bad_utc = utc;
                 if s.bad >= threshold {
-                    s.trips += 1;
-                    s.penalty_until_utc = utc + base * (1i64 << (s.trips - 1).min(10));
+                    s.trips = s.trips.saturating_add(1);
+                    let mult = 1i64 << (s.trips - 1).min(10);
+                    s.penalty_until_utc = utc.saturating_add(base.saturating_mul(mult));
                     s.bad = 0;
                 }
             }

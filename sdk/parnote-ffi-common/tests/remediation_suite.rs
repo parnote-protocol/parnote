@@ -958,3 +958,112 @@ fn inline_runtime_fails_closed_without_host_clock_and_refuses_reentrancy() {
     });
     assert!(r.unwrap());
 }
+
+/// Carbon S2 H-01: verifies all multi-persona & gap-extension key-burn vectors:
+/// 1. Switching `view_account` (even with 0 new tail records) rescans `records[0..]`
+///    and discovers earlier notes belonging to the new persona.
+/// 2. Gap-window extension + out-of-order pool records run as a fixed-point loop
+///    so a high-index note near the tail extends the scan window over earlier records.
+/// 3. `rescan_for_origin_receipt` discovers unspent notes on explicit high key indices
+///    and across all known personas before `check_disclosable` can burn `sk_j`.
+#[test]
+fn carbon_s2_h01_wallet_state_rescan_view_accounts_gap_extension_and_out_of_order() {
+    use parnote_sdk_core::{
+        keys::WalletRoot,
+        mirror::{chunk::{ReplayHead, SyncRecord}, tail::Verified},
+        note::{commitment, encryption, owner_pk, receipt::check_disclosable},
+        pool::sync_step_raw,
+    };
+
+    let root = WalletRoot::from_bytes([0x5Au8; 64]);
+    let mut rng = rand_core::OsRng;
+
+    let mut acc = ReplayHead::genesis().acc;
+    let mut leaf_cursor = 0u64;
+    let mut make_note_rec = |key_index: u32, view_account: u32, amount: u64, slot: u64, sig_byte: u8| -> SyncRecord {
+        let sk = root.pool_sk(key_index).unwrap();
+        let pk = owner_pk(&sk).unwrap();
+        let mut blind = [0u8; 32];
+        blind[1] = sig_byte;
+        blind[2] = key_index as u8;
+        let cm = commitment(amount, &pk, &blind).unwrap();
+        let view_sec = root.note_view_secret_for(view_account);
+        let view_pub = encryption::view_public(&view_sec);
+        let ct = encryption::encrypt(&mut rng, &view_pub, amount, &blind).unwrap();
+        let cm_1 = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sig_byte.max(1)];
+        let nf_0 = [sig_byte.wrapping_add(100); 32];
+        let nf_1 = [sig_byte.wrapping_add(150); 32];
+        acc = sync_step_raw(&acc, true, &cm, &cm_1, &nf_0, &nf_1, &ct, &[0u8; 89]);
+        let leaf_idx = leaf_cursor;
+        leaf_cursor += 2;
+        SyncRecord {
+            slot,
+            signature: [sig_byte; 64],
+            inserted: true,
+            leaf_idx,
+            cm_0: cm,
+            cm_1,
+            nf_0,
+            nf_1,
+            ct_0: ct,
+            ct_1: [0u8; 89],
+            acc_after: acc,
+        }
+    };
+
+    // Record 0: persona 1 note at key_index = 25 (out-of-order: initially above 0 + DEFAULT_GAP_LIMIT = 20!)
+    // Record 1: persona 0 note at key_index = 15 (within 0..=20 -> extends highest_used_key to 16 -> window 0..=36)
+    // Record 2: persona 1 note at key_index = 1 (different view_account from [0])
+    // Record 3: persona 0 note at key_index = 55 (far above gap window, tested via rescan_for_origin_receipt)
+    let r0 = make_note_rec(25, 1, 100_000, 10, 1);
+    let r1 = make_note_rec(15, 0, 200_000, 11, 2);
+    let r2 = make_note_rec(1, 1, 300_000, 12, 3);
+    let r3 = make_note_rec(55, 0, 400_000, 13, 4);
+    let recs = vec![r0.clone(), r1.clone(), r2.clone(), r3.clone()];
+
+    let start_head = ReplayHead::genesis();
+    let mut new_head = start_head;
+    for r in &recs {
+        new_head.apply(r).unwrap();
+    }
+
+    let mut ws = WalletState::new(None, None).unwrap();
+
+    // Sync ONLY view_account = [0]: should discover r1 (key_index = 15, persona 0),
+    // advancing highest_used_key to 16. Persona 1's r0 & r2 are not yet scanned.
+    let (applied, found0, _) = ws
+        .apply_authenticated_records(&root, start_head, new_head, &recs, Verified::Head, &[0])
+        .unwrap();
+    assert_eq!(applied, 4);
+    assert_eq!(found0, 1);
+    assert_eq!(ws.highest_used_key, 16);
+
+    // Vector 1 + 2 + 3: Now switch to view_account = [1] with ZERO new tail records!
+    // Must rescan records[0..], discover r2 (key_index=1) AND out-of-order r0 (key_index=25)
+    // via gap-extension fixed-point rescan, advancing highest_used_key to 26!
+    let (applied2, found1, _) = ws
+        .apply_authenticated_records(&root, new_head, new_head, &[], Verified::Head, &[1])
+        .unwrap();
+    assert_eq!(applied2, 0);
+    assert_eq!(found1, 2, "must discover both persona-1 notes including out-of-order key_index=25");
+    assert_eq!(ws.highest_used_key, 26);
+
+    // Vector 4 / Origin Receipt safety: key_index=55 is far above gap window 26+20=46,
+    // so rescan_for_origin_receipt(&root, &[0, 1], &[55]) MUST discover r3 before check_disclosable!
+    ws.rescan_for_origin_receipt(&root, &[0, 1], &[55]).unwrap();
+    assert!(
+        ws.notes.iter().any(|tn| tn.note.key_index == 55 && tn.note.cm == r3.cm_0),
+        "rescan_for_origin_receipt must discover out-of-gap note on key_index 55"
+    );
+    let notes_55: Vec<([u8; 32], bool)> = ws
+        .notes
+        .iter()
+        .filter(|tn| tn.note.key_index == 55)
+        .map(|tn| (tn.note.cm, ws.spent_nfs.contains(&tn.nullifier)))
+        .collect();
+    let mut staged_burned = ws.burned.clone();
+    assert!(
+        check_disclosable(55, &r3.cm_0, &notes_55, &mut staged_burned).is_err(),
+        "unspent note on key_index 55 must block burning sk_55"
+    );
+}

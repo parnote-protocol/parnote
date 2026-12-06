@@ -131,7 +131,7 @@ pub fn run_wallet_init_with_io<R: BufRead, W: Write>(
     }
 
     let mut rng = OsRng;
-    let mnemonic = Zeroizing::new(generate_mnemonic(&mut rng));
+    let mnemonic = generate_mnemonic(&mut rng);
     if let Some(path) = out_secret_file {
         let mut line = Zeroizing::new(mnemonic.as_bytes().to_vec());
         line.push(b'\n');

@@ -13,6 +13,8 @@ use std::{
 
 use parnote_sdk_core::{consts::LAMPORTS_PER_SOL, escrow::deployer_fee};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     config::{MEMPOOL_WATCHDOG_S, MakerConfig},
     error::{HttpErrorCode, MakerError, OperatorAlert, Result},
@@ -21,6 +23,8 @@ use crate::{
 
 /// Conservative default EscrowState rent buffer included in `sol_required` (`~0.004 SOL`).
 pub const DEFAULT_STATE_RENT_BUFFER_LAMPORTS: u64 = 4_000_000;
+/// Hard ceiling on tracked griefing identities/buckets (`Fable S3 M5`).
+pub const MAX_GRIEF_ENTRIES: usize = 16_384;
 
 /// Process-wide async-signal-safe `SIGUSR1` kill-switch latch polled directly
 /// by [`RiskController::is_kill_switched`] (`M2-P1-01`).
@@ -34,6 +38,10 @@ pub fn reset_sigusr1_kill_switch() {
 #[derive(Clone, Debug, Default)]
 pub struct InventorySnapshot {
     pub sol_available_lamports: u64,
+    /// SOL lamports already committed/reserved across pending, unreflected active,
+    /// and pending-recovery `ZphToSol` swaps plus outstanding sponsored rent
+    /// (`Carbon S3 H-3`, `Carbon S3 M-2`, `SVC-D-06`).
+    pub sol_reserved_lamports: u64,
     /// True once real SOL balance has been observed (prevents false-latch reserve pause at boot, `R2-M2-P2-05`).
     pub sol_balance_observed: bool,
     /// Real unlocked target-asset balances (atomic units) keyed by
@@ -57,11 +65,12 @@ struct MempoolTrack {
     alerted: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-struct GriefingAccount {
-    strikes: u32,
-    cooldown_until_utc: i64,
-    active_sol_to_zph_lamports: u64,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GriefingAccount {
+    pub strikes: u32,
+    pub cooldown_until_utc: i64,
+    #[serde(default)]
+    pub active_sol_to_zph_lamports: u64,
 }
 
 /// Centralized risk, fee-reserve, kill-switch, and item 9 watchdog state.
@@ -204,7 +213,9 @@ impl RiskController {
     /// invariant for `open_swaps` (used continuously during background ticks).
     pub fn live_fee_reserve_healthy(&self, cfg: &MakerConfig, inv: &InventorySnapshot) -> bool {
         let needed = self.required_fee_reserve_lamports(cfg, inv.open_swaps);
-        inv.sol_available_lamports >= needed
+        inv.sol_available_lamports
+            .saturating_sub(inv.sol_reserved_lamports)
+            >= needed
     }
 
     /// Checks whether a new quote/init/confirm is allowed under kill-switch,
@@ -289,7 +300,7 @@ impl RiskController {
             ));
         }
 
-        // SOL fee-reserve invariant for open_swaps + 1 (including deployer_fee + state_rent!)
+        // SOL fee-reserve invariant for open_swaps + 1 (including deployer_fee + state_rent + prior reservations!)
         let needed_reserve =
             self.required_fee_reserve_lamports(cfg, inv.open_swaps.saturating_add(1));
         let df = deployer_fee(payout_lamports, cfg.deployer_fee_bps).unwrap_or(0);
@@ -300,8 +311,13 @@ impl RiskController {
                 .saturating_add(DEFAULT_STATE_RENT_BUFFER_LAMPORTS),
             SwapDirection::SolToZph => 0,
         };
-        let post_sol = inv.sol_available_lamports.saturating_sub(sol_required);
-        if post_sol < needed_reserve.saturating_add(cfg.sol_hot_floor_lamports) {
+        let free_sol = inv
+            .sol_available_lamports
+            .saturating_sub(inv.sol_reserved_lamports);
+        let post_sol = free_sol.saturating_sub(sol_required);
+        let sol_floor = needed_reserve
+            .saturating_add(cfg.sol_hot_floor_lamports.max(cfg.min_sol_reserve_lamports));
+        if post_sol < sol_floor {
             return Err(MakerError::http(
                 HttpErrorCode::CapacityExhausted,
                 "SOL balance would breach fee-reserve invariant or hot-wallet floor",
@@ -387,6 +403,26 @@ impl RiskController {
         Ok(())
     }
 
+    fn ensure_grief_capacity(&mut self, identity: &str, now_utc: i64) {
+        if self.griefing.contains_key(identity) || self.griefing.len() < MAX_GRIEF_ENTRIES {
+            return;
+        }
+        // First evict inactive entries whose cooldown has expired.
+        self.griefing
+            .retain(|_, g| g.active_sol_to_zph_lamports > 0 || now_utc < g.cooldown_until_utc);
+        // If still at cap, evict the inactive entry with the oldest cooldown.
+        if self.griefing.len() >= MAX_GRIEF_ENTRIES
+            && let Some(oldest) = self
+                .griefing
+                .iter()
+                .filter(|(_, g)| g.active_sol_to_zph_lamports == 0)
+                .min_by_key(|(_, g)| g.cooldown_until_utc)
+                .map(|(k, _)| k.clone())
+        {
+            self.griefing.remove(&oldest);
+        }
+    }
+
     /// Records notional upon swap acceptance.
     pub fn record_swap_accepted(
         &mut self,
@@ -406,6 +442,7 @@ impl RiskController {
                 self.daily_sol_to_zph_notional = self
                     .daily_sol_to_zph_notional
                     .saturating_add(payout_lamports);
+                self.ensure_grief_capacity(identity, now_utc);
                 let g = self.griefing.entry(identity.to_string()).or_default();
                 g.active_sol_to_zph_lamports =
                     g.active_sol_to_zph_lamports.saturating_add(payout_lamports);
@@ -420,10 +457,11 @@ impl RiskController {
         }
     }
 
-    /// Charges `strikes_to_add` griefing strikes (1 for abandoned / `NeverOpened`,
-    /// 2 for item 9 15-minute mempool stall) and applies escalating cooldown
-    /// (`60s * 2^strikes`, capped at `3600s`).
+    /// Charges `strikes_to_add` griefing strikes (1 for abandoned / `NeverOpened` /
+    /// invalid PoK, 2 for item 9 15-minute mempool stall, 3 for `BobNeverLocked`)
+    /// and applies escalating cooldown (`60s * 2^strikes`, capped at `3600s`).
     pub fn charge_griefing(&mut self, identity: &str, strikes_to_add: u32, now_utc: i64) {
+        self.ensure_grief_capacity(identity, now_utc);
         let g = self.griefing.entry(identity.to_string()).or_default();
         g.strikes = g.strikes.saturating_add(strikes_to_add);
         let shift = g.strikes.min(6);
@@ -433,6 +471,40 @@ impl RiskController {
 
     pub fn strikes_for(&self, identity: &str) -> u32 {
         self.griefing.get(identity).map(|g| g.strikes).unwrap_or(0)
+    }
+
+    pub fn griefing_len(&self) -> usize {
+        self.griefing.len()
+    }
+
+    /// Exports griefing state for atomic on-disk persistence (`Fable S3 L3`).
+    pub fn export_griefing(&self) -> BTreeMap<String, GriefingAccount> {
+        self.griefing
+            .iter()
+            .filter(|(_, g)| g.strikes > 0)
+            .map(|(k, g)| {
+                (
+                    k.clone(),
+                    GriefingAccount {
+                        strikes: g.strikes,
+                        cooldown_until_utc: g.cooldown_until_utc,
+                        active_sol_to_zph_lamports: 0,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Restores persisted griefing state across daemon restarts (`Fable S3 L3`).
+    pub fn import_griefing(&mut self, loaded: BTreeMap<String, GriefingAccount>, now_utc: i64) {
+        for (k, mut v) in loaded {
+            if v.strikes == 0 {
+                continue;
+            }
+            v.active_sol_to_zph_lamports = 0;
+            self.ensure_grief_capacity(&k, now_utc);
+            self.griefing.insert(k, v);
+        }
     }
 
     /// Non-urgent fee budget check. Secret-carrying retries (`claim` / `refund`

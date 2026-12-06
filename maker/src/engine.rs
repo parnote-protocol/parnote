@@ -8,11 +8,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
+    net::IpAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -37,7 +38,7 @@ use parnote_sdk_core::{
         SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_MAX_AGE, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB,
     },
     escrow::{
-        SwapTerms,
+        SwapTerms, deployer_fee,
         ix::{self as eix, EscrowDeployment},
     },
     keys::{WalletRoot, address},
@@ -59,7 +60,7 @@ use crate::{
     error::{HttpErrorCode, MakerError, OperatorAlert, Result},
     jcs::{reject_floats, to_jcs_string},
     lease::SingleWriterLease,
-    pow::{PowChallenge, PowGate, PowSolution},
+    pow::{PowChallenge, PowGate, PowSolution, parse_and_canonicalize_peer_bucket},
     pricing::{
         AssetQuoteStatus, FeedUpdate, PendingRegimeShift, ReferenceFeed, SignedQuoteEcho,
         SwapDirection, apply_reference_feed_sample, build_signed_announcement,
@@ -67,7 +68,10 @@ use crate::{
         reserve_ratio_gate, sign_quote, verify_signed_quote,
     },
     retention::RetentionSchedule,
-    risk::{GLOBAL_SIGUSR1_KILL_SWITCH, InventorySnapshot, RiskController},
+    risk::{
+        DEFAULT_STATE_RENT_BUFFER_LAMPORTS, GLOBAL_SIGUSR1_KILL_SWITCH, GriefingAccount,
+        InventorySnapshot, RiskController,
+    },
     sponsor::{
         AtomicBundleSubmitter, Groth16ProofVerifier, NullifierSpentChecker, SponsorChainContext,
         SponsorController, SponsorRequest, SponsorSubmission, UnavailableSponsorSubmitter,
@@ -209,8 +213,12 @@ pub struct HttpCosignRequest {
     pub max_fee_lamports: u64,
     #[serde(default)]
     pub conflicting_self_spend_confirmations: Option<u64>,
+    /// Counterparty wall-clock timestamp (UTC seconds, `+-60s` replay window, `Carbon S3 M-4`).
+    pub timestamp_secs: i64,
+    /// Strictly monotonic per-swap cosign sequence number (`Carbon S3 M-4`).
+    pub cosign_seq: u64,
     /// Strict Ed25519 signature by counterparty's `alice_refund_auth`/`bob_claim_auth`
-    /// over `b"parnote-cosign-auth-v1" || swap_id[32] || SHA256(message_bytes)`.
+    /// over `b"parnote-cosign-auth-v1" || swap_id[32] || SHA256(message_bytes) || timestamp_secs_le[8] || cosign_seq_le[8]`.
     pub counterparty_auth_sig_hex: String,
 }
 
@@ -255,6 +263,12 @@ pub struct SwapSidecar {
     pub terms_hex: String,
     pub created_at_utc: i64,
     pub terminal: bool,
+    /// Pinned `zephyr-wallet-rpc` worker ID persisted before lock send (`Fable S3 M7`).
+    #[serde(default)]
+    pub wallet_worker_id: Option<usize>,
+    /// Opening mode (`"open_swap_public"` or `"create_swap"`), used by `/swap/sponsor` (`Fable S3 M6`).
+    #[serde(default)]
+    pub opening: Option<String>,
 }
 
 impl SwapSidecar {
@@ -350,6 +364,18 @@ struct ActiveSwapEntry {
     /// per-entry lock is ever taken under the global `MakerState` mutex
     /// (audit R2 `R2-P1-01` AB-BA deadlock).
     lock_seen_epoch: AtomicU64,
+    /// SOL balance refresh epoch when the maker first saw this `ZphToSol` swap's
+    /// SOL escrow lock reflected on-chain (`Carbon S3 H-3`), lock-free `AtomicU64`
+    /// preserving the `R2-P1-01` zero-nested-lock invariant.
+    sol_lock_seen_epoch: AtomicU64,
+    /// Single-flight guard for `POST /swap/cosign` (`Carbon S3 M-4`).
+    cosign_in_flight: AtomicBool,
+    /// Last accepted monotonic `cosign_seq` (`Carbon S3 M-4`).
+    last_cosign_seq: AtomicU64,
+    /// Nearest deadline hint (`t_ready_deadline` / `t0`) for priority stepping (`Carbon S3 H-6`).
+    t_deadline_hint: i64,
+    /// Persisted wallet worker ID (`u64::MAX` when unset, `Fable S3 M7`).
+    wallet_worker_id: AtomicU64,
 }
 
 impl ActiveSwapEntry {
@@ -371,6 +397,15 @@ impl ActiveSwapEntry {
         if let Ok(amount) = session.target_amount() {
             sidecar.target_amount = amount;
         }
+        let t_deadline_hint = hex::decode(&sidecar.terms_hex)
+            .ok()
+            .and_then(|b| SwapTerms::from_bytes(&b).ok())
+            .map(|t| t.t_ready_deadline.min(t.t0))
+            .unwrap_or(i64::MAX);
+        let init_worker = sidecar
+            .wallet_worker_id
+            .map(|id| id as u64)
+            .unwrap_or(u64::MAX);
         ActiveSwapEntry {
             session: Mutex::new(session),
             sidecar,
@@ -384,6 +419,11 @@ impl ActiveSwapEntry {
             asset_chain_tag,
             wire_asset,
             lock_seen_epoch: AtomicU64::new(LOCK_SEEN_UNSET),
+            sol_lock_seen_epoch: AtomicU64::new(LOCK_SEEN_UNSET),
+            cosign_in_flight: AtomicBool::new(false),
+            last_cosign_seq: AtomicU64::new(0),
+            t_deadline_hint,
+            wallet_worker_id: AtomicU64::new(init_worker),
         }
     }
 
@@ -399,6 +439,15 @@ impl ActiveSwapEntry {
         match self.lock_seen_epoch.load(Ordering::Acquire) {
             LOCK_SEEN_UNSET => true,
             seen => current < seen.saturating_add(2),
+        }
+    }
+
+    /// `true` while this maker-Alice (`ZphToSol`) swap's SOL lock outflow may
+    /// still be unreflected in the latest polled SOL balance (`Carbon S3 H-3`).
+    fn sol_lock_unreflected(&self, current_sol_epoch: u64) -> bool {
+        match self.sol_lock_seen_epoch.load(Ordering::Acquire) {
+            LOCK_SEEN_UNSET => true,
+            seen => current_sol_epoch < seen.saturating_add(2),
         }
     }
 }
@@ -587,10 +636,31 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sub60ClaimExposure {
     payout_lamports: u64,
     matures_at_utc: i64,
+}
+
+/// Persisted risk state surviving daemon restarts (`Fable S3 L3`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedRiskState {
+    #[serde(default)]
+    griefing: BTreeMap<String, GriefingAccount>,
+    #[serde(default)]
+    recent_sub_60_claims: BTreeMap<String, Sub60ClaimExposure>,
+}
+
+/// Queued retention persistence retry when disk-full occurs at terminal settlement (`Fable S3 L6`).
+#[derive(Clone, Debug)]
+struct PendingRetentionRetry {
+    swap_id_hex: String,
+    state_pda: String,
+    maker_is_alice: bool,
+    key_index: u32,
+    alice_refund_auth: String,
+    bob_claim_auth: String,
+    settled_at_utc: i64,
 }
 
 /// Retry tracking for failed boot sidecar resumes or runtime WAL reopens (`R2-M2-P2-02`).
@@ -601,6 +671,12 @@ struct PendingRecoveryEntry {
     attempts: u32,
     last_error: String,
 }
+
+/// Maximum recovery retries before escalating to degraded recovery alert (`Carbon S3 H-5`).
+const MAX_RECOVERY_RETRIES: u32 = 20;
+
+/// Maximum concurrent in-flight `/swap/sponsor` verifications/submissions (`Fable S3 M2`).
+const MAX_CONCURRENT_SPONSORS: usize = 4;
 
 /// The exact wire asset (`ZPH`, `ZSD`, `ZRS`, `ZYS`) of a persisted swap,
 /// decoded from its `SwapTermsV3` bytes; `None` when the terms do not decode
@@ -615,13 +691,20 @@ fn swap_wire_asset(terms_hex: &str) -> Option<String> {
 }
 
 /// Builds the exact signing payload for `POST /swap/cosign` counterparty
-/// authentication (`b"parnote-cosign-auth-v1" || swap_id[32] || SHA256(message_bytes)`).
-pub fn cosign_auth_preimage(swap_id: &[u8; 32], message_bytes: &[u8]) -> Vec<u8> {
+/// authentication (`Carbon S3 M-4`: `b"parnote-cosign-auth-v1" || swap_id[32] || SHA256(message_bytes) || timestamp_secs_le[8] || cosign_seq_le[8]`).
+pub fn cosign_auth_preimage(
+    swap_id: &[u8; 32],
+    message_bytes: &[u8],
+    timestamp_secs: i64,
+    cosign_seq: u64,
+) -> Vec<u8> {
     let msg_hash: [u8; 32] = Sha256::digest(message_bytes).into();
-    let mut out = Vec::with_capacity(COSIGN_AUTH_DOMAIN.len() + 32 + 32);
+    let mut out = Vec::with_capacity(COSIGN_AUTH_DOMAIN.len() + 32 + 32 + 8 + 8);
     out.extend_from_slice(COSIGN_AUTH_DOMAIN);
     out.extend_from_slice(swap_id);
     out.extend_from_slice(&msg_hash);
+    out.extend_from_slice(&timestamp_secs.to_le_bytes());
+    out.extend_from_slice(&cosign_seq.to_le_bytes());
     out
 }
 
@@ -688,6 +771,10 @@ pub struct MakerState {
     /// Completed target balance refreshes per `asset_chain_tag` (audit R1
     /// `P1-04`).
     target_balance_epoch: BTreeMap<String, u64>,
+    /// Last successful target balance refresh timestamp per `asset_chain_tag` (`Fable S3 M3`).
+    last_target_balance_ok_utc: BTreeMap<String, i64>,
+    /// Completed SOL balance refreshes (`Carbon S3 H-3`).
+    sol_balance_epoch: u64,
     pub announcement_seq: u64,
     cached_announcement: Option<PersistedAnnouncement>,
     pending: BTreeMap<String, PendingNegotiation>,
@@ -695,6 +782,8 @@ pub struct MakerState {
     pending_recovery: BTreeMap<String, PendingRecoveryEntry>,
     completed_tombstones: BTreeMap<String, CommonSwapOutcome>,
     recent_sub_60_claims: BTreeMap<String, Sub60ClaimExposure>,
+    /// Deferred retention records awaiting retry after a disk error (`Fable S3 L6`).
+    pending_retention_retries: Vec<PendingRetentionRetry>,
     /// Step decision lines waiting for `drain_step_log` (`G3-F19`).
     step_log: Vec<String>,
     _data_lease: SingleWriterLease,
@@ -705,6 +794,14 @@ pub struct MakerState {
 pub struct MakerDaemon {
     inner: Mutex<MakerState>,
     kill_switch: Arc<AtomicBool>,
+    /// Lock-free immutable config snapshot for hot-path HTTP checks & quote signing (`Fable S3 L2`).
+    immutable_cfg: Arc<MakerConfig>,
+    /// Lock-free CORS allowlist snapshot (`Fable S3 L2`).
+    cors_origins: Arc<Vec<String>>,
+    /// Lock-free Ed25519 signing key for quote signing outside `MakerState` (`Fable S3 L2`).
+    maker_sk_arc: Arc<SigningKey>,
+    /// Bounded in-flight `/swap/sponsor` counter (`MAX_CONCURRENT_SPONSORS = 4`, `Fable S3 M2`).
+    sponsor_inflight: Arc<AtomicUsize>,
 }
 
 impl MakerDaemon {
@@ -778,6 +875,21 @@ impl MakerDaemon {
             });
         }
 
+        // Load persisted risk state (griefing + recent sub-60-conf exposure, `Fable S3 L3`).
+        let risk_path = cfg.data_dir.join("risk_state.json");
+        let now_boot = client
+            .shared_clock()
+            .checked_device_utc()
+            .unwrap_or(0);
+        let mut loaded_sub_60: BTreeMap<String, Sub60ClaimExposure> = BTreeMap::new();
+        if risk_path.exists()
+            && let Ok(raw) = fs::read_to_string(&risk_path)
+            && let Ok(persisted) = serde_json::from_str::<PersistedRiskState>(&raw)
+        {
+            risk.import_griefing(persisted.griefing, now_boot);
+            loaded_sub_60 = persisted.recent_sub_60_claims;
+        }
+
         // Load persisted announcement state (`M2-P2-06`).
         let ann_path = cfg.data_dir.join("announcement_state.json");
         let cached_announcement: Option<PersistedAnnouncement> = if ann_path.exists() {
@@ -797,6 +909,9 @@ impl MakerDaemon {
             .into_iter()
             .map(|a| (a.chain_tag, AssetFeedState::default()))
             .collect();
+        let immutable_cfg = Arc::new(cfg.clone());
+        let cors_origins = Arc::new(cfg.effective_cors_origins());
+        let maker_sk_arc = Arc::new(maker_sk.clone());
         let mut state = MakerState {
             cfg,
             client,
@@ -817,13 +932,16 @@ impl MakerDaemon {
             split_assets: Arc::new(SplitAssetRegistry::new()),
             inventory: InventorySnapshot::default(),
             target_balance_epoch: BTreeMap::new(),
+            last_target_balance_ok_utc: BTreeMap::new(),
+            sol_balance_epoch: 0,
             announcement_seq,
             cached_announcement,
             pending: BTreeMap::new(),
             active: BTreeMap::new(),
             pending_recovery: BTreeMap::new(),
             completed_tombstones: BTreeMap::new(),
-            recent_sub_60_claims: BTreeMap::new(),
+            recent_sub_60_claims: loaded_sub_60,
+            pending_retention_retries: Vec::new(),
             step_log: Vec::new(),
             _data_lease: data_lease,
             _head_lease: head_lease,
@@ -832,11 +950,56 @@ impl MakerDaemon {
         // M2-P1-02: Boot-time recovery of ALL non-terminal persisted swap sidecars
         // BEFORE binding HTTP or accepting any new swaps!
         Self::boot_recover_sidecars_locked(&mut state);
+        // Fable S3 L1: Cross-check `wals/*.wal` against `swaps/*.json` to alert on orphan WALs.
+        Self::boot_check_orphan_wals_locked(&mut state);
 
         Ok(MakerDaemon {
             inner: Mutex::new(state),
             kill_switch,
+            immutable_cfg,
+            cors_origins,
+            maker_sk_arc,
+            sponsor_inflight: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn persist_risk_state_locked(g: &MakerState) {
+        let state = PersistedRiskState {
+            griefing: g.risk.export_griefing(),
+            recent_sub_60_claims: g.recent_sub_60_claims.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+            let _ = atomic_write_0600(&g.cfg.data_dir.join("risk_state.json"), &bytes);
+        }
+    }
+
+    /// Cross-checks `<data_dir>/wals/*.wal` against `<data_dir>/swaps/*.json` at boot
+    /// so any orphan WAL left by a mid-confirm crash is surfaced immediately (`Fable S3 L1`).
+    fn boot_check_orphan_wals_locked(state: &mut MakerState) {
+        let wals_dir = state.cfg.data_dir.join("wals");
+        let Ok(entries) = fs::read_dir(&wals_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_none_or(|e| e != "wal") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.ends_with(".recovered") {
+                continue;
+            }
+            let sidecar_p = Self::sidecar_path(&state.cfg.data_dir, stem);
+            if !sidecar_p.exists() && !state.active.contains_key(stem) {
+                state.risk.push_alert(OperatorAlert::RecoveryRetryQueued {
+                    swap_id_hex: stem.to_string(),
+                    attempts: 1,
+                    reason: "orphan WAL found without matching swap sidecar at boot".into(),
+                });
+            }
+        }
     }
 
     fn sidecar_path(data_dir: &Path, swap_id_hex: &str) -> PathBuf {
@@ -907,64 +1070,59 @@ impl MakerDaemon {
         }
     }
 
-    fn build_replacement_entry_locked(
-        state: &mut MakerState,
+    /// Standalone recovery builder that performs all WAL/RPC I/O completely
+    /// OUTSIDE `MakerState`'s mutex (`Carbon S3 H-5`), returning either the
+    /// resumed/recovered `ActiveSwapEntry` or an error plus optional WAL rollback alert.
+    #[allow(clippy::too_many_arguments)]
+    fn build_replacement_entry_unlocked(
+        client: &CommonClient,
+        data_dir: &Path,
+        head_dir: &Path,
+        target_destination: &str,
+        settle_destination: &str,
+        head_store: Option<Arc<dyn HostWalHeadStore>>,
+        fee_payer_cb: Option<Arc<dyn HostFeePayerCallback>>,
         sidecar: SwapSidecar,
-    ) -> std::result::Result<(Arc<ActiveSwapEntry>, bool), MakerError> {
+    ) -> std::result::Result<(Arc<ActiveSwapEntry>, bool, Option<OperatorAlert>), (MakerError, Option<OperatorAlert>)>
+    {
         let swap_id_hex = sidecar.swap_id_hex.clone();
-        let wal_path = state
-            .cfg
-            .data_dir
-            .join("wals")
-            .join(format!("{swap_id_hex}.wal"));
-        let head_path = state.cfg.head_dir.join(format!("{swap_id_hex}.head"));
-        let head_path_opt = if state.head_store.is_some() {
+        let wal_path = data_dir.join("wals").join(format!("{swap_id_hex}.wal"));
+        let head_path = head_dir.join(format!("{swap_id_hex}.head"));
+        let head_path_opt = if head_store.is_some() {
             None
         } else {
             Some(head_path.to_string_lossy().into_owned())
         };
         let params = CommonResumeSwapParams {
             swap_id_hex: swap_id_hex.clone(),
-            target_destination: state.target_destination.clone(),
-            settle_destination: state.settle_destination.clone(),
+            target_destination: target_destination.to_string(),
+            settle_destination: settle_destination.to_string(),
             t0_profile: sidecar.common_t0_profile(),
             wal_path: wal_path.to_string_lossy().into_owned(),
             head_path: head_path_opt,
             settle_shielded: false,
             forbid_main_account_linkage: Some(false),
         };
-        match state.client.resume_swap_session(
-            params,
-            state.head_store.clone(),
-            state.fee_payer_cb.clone(),
-        ) {
+        match client.resume_swap_session(params, head_store, fee_payer_cb.clone()) {
             Ok(session) => Ok((
                 Arc::new(ActiveSwapEntry::new(
                     session, sidecar, wal_path, head_path, false,
                 )),
                 false,
+                None,
             )),
             Err(CommonError::Wal { message }) => {
-                // M2-P1-04: Typed CommonError::Wal rollback detection -> emit
-                // CRITICAL WalRollback AND attempt CommonClient::recover_swap_session
-                // keeping the swap in `active` in recovered-party mode!
-                state.risk.push_alert(OperatorAlert::WalRollback {
+                let alert = OperatorAlert::WalRollback {
                     swap_id_hex: swap_id_hex.clone(),
                     reason: message.clone(),
-                });
-                let recovered_wal = state
-                    .cfg
-                    .data_dir
+                };
+                let recovered_wal = data_dir
                     .join("wals")
                     .join(format!("{swap_id_hex}.recovered.wal"));
-                let recovered_head = state
-                    .cfg
-                    .head_dir
-                    .join(format!("{swap_id_hex}.recovered.head"));
+                let recovered_head = head_dir.join(format!("{swap_id_hex}.recovered.head"));
                 let scan_gap = sidecar.key_index.saturating_add(1).max(1);
-                if let Ok(found_list) = state
-                    .client
-                    .scan_seed_only_recovery(state.target_destination.clone(), Some(scan_gap))
+                if let Ok(found_list) =
+                    client.scan_seed_only_recovery(target_destination.to_string(), Some(scan_gap))
                     && let Some(found) = found_list.into_iter().find(|f| {
                         f.state_address == sidecar.state_pda && f.role == sidecar.common_role()
                     })
@@ -974,20 +1132,16 @@ impl MakerDaemon {
                         candidate_amounts: vec![sidecar.target_amount],
                         max_conf: sidecar.target_min_conf.max(200),
                         t0_profile: sidecar.common_t0_profile(),
-                        target_destination: state.target_destination.clone(),
-                        settle_destination: state.settle_destination.clone(),
+                        target_destination: target_destination.to_string(),
+                        settle_destination: settle_destination.to_string(),
                         wal_path: Some(recovered_wal.to_string_lossy().into_owned()),
                         head_path: Some(recovered_head.to_string_lossy().into_owned()),
                         settle_shielded: false,
                         forbid_main_account_linkage: Some(false),
                     };
-                    if let Ok(rec_sess) = state.client.recover_swap_session(
-                        rec_params,
-                        None,
-                        None,
-                        None,
-                        state.fee_payer_cb.clone(),
-                    ) {
+                    if let Ok(rec_sess) =
+                        client.recover_swap_session(rec_params, None, None, None, fee_payer_cb)
+                    {
                         return Ok((
                             Arc::new(ActiveSwapEntry::new(
                                 rec_sess,
@@ -997,15 +1151,48 @@ impl MakerDaemon {
                                 true,
                             )),
                             true,
+                            Some(alert),
                         ));
                     }
                 }
-                Err(MakerError::WalRollback {
-                    swap_id_hex,
-                    reason: message,
-                })
+                Err((
+                    MakerError::WalRollback {
+                        swap_id_hex,
+                        reason: message,
+                    },
+                    Some(alert),
+                ))
             }
-            Err(e) => Err(MakerError::from(e)),
+            Err(e) => Err((MakerError::from(e), None)),
+        }
+    }
+
+    fn build_replacement_entry_locked(
+        state: &mut MakerState,
+        sidecar: SwapSidecar,
+    ) -> std::result::Result<(Arc<ActiveSwapEntry>, bool), MakerError> {
+        match Self::build_replacement_entry_unlocked(
+            &state.client,
+            &state.cfg.data_dir,
+            &state.cfg.head_dir,
+            &state.target_destination,
+            &state.settle_destination,
+            state.head_store.clone(),
+            state.fee_payer_cb.clone(),
+            sidecar,
+        ) {
+            Ok((entry, is_rec, alert)) => {
+                if let Some(a) = alert {
+                    state.risk.push_alert(a);
+                }
+                Ok((entry, is_rec))
+            }
+            Err((err, alert)) => {
+                if let Some(a) = alert {
+                    state.risk.push_alert(a);
+                }
+                Err(err)
+            }
         }
     }
 
@@ -1038,32 +1225,103 @@ impl MakerDaemon {
     }
 
     /// Retries any swaps in `pending_recovery` whose exponential backoff elapsed
-    /// (`R2-M2-P2-02`), returning the count successfully restored to `active`.
+    /// (`R2-M2-P2-02`, `Carbon S3 H-5`) COMPLETELY OUTSIDE `MakerState`'s mutex
+    /// so `scan_seed_only_recovery` RPC calls never stall HTTP or active swaps.
     pub fn retry_pending_recoveries(&self, now_utc: i64) -> usize {
+        // 1. Snapshot due entries and client handles under Level 1, then drop Level 1!
+        let (due_entries, client, data_dir, head_dir, target_dest, settle_dest, head_store, fee_payer_cb) = {
+            let mut g = self.lock_state();
+            // Also retry any deferred retention writes (`Fable S3 L6`).
+            if !g.pending_retention_retries.is_empty() {
+                let queued = std::mem::take(&mut g.pending_retention_retries);
+                let mut still_failed = Vec::new();
+                for r in queued {
+                    if g.retention
+                        .record_settled_full(
+                            r.swap_id_hex.clone(),
+                            r.state_pda.clone(),
+                            r.maker_is_alice,
+                            r.key_index,
+                            r.alice_refund_auth.clone(),
+                            r.bob_claim_auth.clone(),
+                            r.settled_at_utc,
+                        )
+                        .is_err()
+                    {
+                        still_failed.push(r);
+                    }
+                }
+                g.pending_retention_retries = still_failed;
+            }
+            let due_ids: Vec<String> = g
+                .pending_recovery
+                .iter()
+                .filter(|(_, p)| p.attempts < MAX_RECOVERY_RETRIES && now_utc >= p.next_retry_utc)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut due = Vec::with_capacity(due_ids.len());
+            for id in due_ids {
+                if let Some(entry) = g.pending_recovery.remove(&id) {
+                    due.push((id, entry));
+                }
+            }
+            (
+                due,
+                Arc::clone(&g.client),
+                g.cfg.data_dir.clone(),
+                g.cfg.head_dir.clone(),
+                g.target_destination.clone(),
+                g.settle_destination.clone(),
+                g.head_store.clone(),
+                g.fee_payer_cb.clone(),
+            )
+        };
+        if due_entries.is_empty() {
+            return 0;
+        }
+
+        // 2. Run blocking WAL/RPC recovery completely OUTSIDE Level 1 (`Carbon S3 H-5`).
+        let mut outcomes = Vec::with_capacity(due_entries.len());
+        for (id, entry) in due_entries {
+            let res = Self::build_replacement_entry_unlocked(
+                &client,
+                &data_dir,
+                &head_dir,
+                &target_dest,
+                &settle_dest,
+                head_store.clone(),
+                fee_payer_cb.clone(),
+                entry.sidecar.clone(),
+            );
+            outcomes.push((id, entry, res));
+        }
+
+        // 3. Re-acquire Level 1 briefly to commit results.
         let mut g = self.lock_state();
-        let due_ids: Vec<String> = g
-            .pending_recovery
-            .iter()
-            .filter(|(_, p)| now_utc >= p.next_retry_utc)
-            .map(|(k, _)| k.clone())
-            .collect();
         let mut recovered = 0usize;
-        for id in due_ids {
-            let Some(mut entry) = g.pending_recovery.remove(&id) else {
-                continue;
-            };
-            match Self::resume_or_recover_sidecar_locked(&mut g, entry.sidecar.clone(), now_utc) {
-                Ok(_) => {
+        for (id, mut entry, res) in outcomes {
+            match res {
+                Ok((active_entry, _is_recovered, alert)) => {
+                    if let Some(a) = alert {
+                        g.risk.push_alert(a);
+                    }
+                    g.pow_gate
+                        .register_active_session_token(&entry.sidecar.session_token, now_utc);
+                    g.active.insert(id, active_entry);
                     recovered += 1;
                 }
-                Err(_) if g.active.contains_key(&id) => {
-                    recovered += 1;
-                }
-                Err(e) => {
+                Err((e, alert)) => {
+                    if let Some(a) = alert {
+                        g.risk.push_alert(a);
+                    }
                     entry.attempts = entry.attempts.saturating_add(1);
                     let backoff = (5i64 << entry.attempts.min(4)).min(60);
                     entry.next_retry_utc = now_utc.saturating_add(backoff);
-                    entry.last_error = e.to_string();
+                    entry.last_error = if entry.attempts >= MAX_RECOVERY_RETRIES {
+                        format!("degraded_recovery (cap {MAX_RECOVERY_RETRIES} reached): {e}")
+                    } else {
+                        e.to_string()
+                    };
                     g.risk.push_alert(OperatorAlert::RecoveryRetryQueued {
                         swap_id_hex: id.clone(),
                         attempts: entry.attempts,
@@ -1101,19 +1359,18 @@ impl MakerDaemon {
     }
 
     pub fn trust_cloudflare_headers(&self) -> bool {
-        self.lock_state().cfg.trust_cloudflare_headers
+        self.immutable_cfg.trust_cloudflare_headers
     }
 
-    /// `W-3`: whether a browser `Origin` is on the exact CORS allowlist.
+    /// Lock-free trusted proxy check (`Fable S3 H1`, `Fable S3 L2`).
+    pub fn is_trusted_proxy_peer(&self, peer_ip: IpAddr) -> bool {
+        self.immutable_cfg.is_trusted_proxy_peer(peer_ip)
+    }
+
+    /// `W-3` / `Fable S3 L2`: lock-free check whether a browser `Origin` is on the exact CORS allowlist.
     pub fn cors_origin_allowed(&self, origin: &str) -> bool {
         let origin = origin.trim();
-        !origin.is_empty()
-            && self
-                .lock_state()
-                .cfg
-                .effective_cors_origins()
-                .iter()
-                .any(|o| o == origin)
+        !origin.is_empty() && self.cors_origins.iter().any(|o| o == origin)
     }
 
     pub fn engage_kill_switch(&self, reason: &str) {
@@ -1284,6 +1541,7 @@ impl MakerDaemon {
     pub fn update_inventory(&self, sol_available_lamports: u64, zph_available_atomic: u64) {
         let mut g = self.lock_state();
         g.inventory.sol_available_lamports = sol_available_lamports;
+        g.sol_balance_epoch = g.sol_balance_epoch.saturating_add(1);
         g.inventory
             .target_available_atomic
             .insert(ZPH_ASSET.into(), zph_available_atomic);
@@ -1299,6 +1557,7 @@ impl MakerDaemon {
     pub fn update_sol_inventory(&self, sol_available_lamports: u64) {
         let mut g = self.lock_state();
         g.inventory.sol_available_lamports = sol_available_lamports;
+        g.sol_balance_epoch = g.sol_balance_epoch.saturating_add(1);
         g.inventory.sol_balance_observed = true;
         let inv = g.inventory.clone();
         if g.risk.auto_paused && g.risk.live_fee_reserve_healthy(&g.cfg, &inv) {
@@ -1319,6 +1578,20 @@ impl MakerDaemon {
             g.inventory
                 .target_available_atomic
                 .insert(asset.to_string(), available_atomic);
+            Self::bump_target_balance_epoch(&mut g, asset);
+        }
+    }
+
+    /// Updates the live unlocked balance of `asset` and records the poll timestamp
+    /// for staleness enforcement (`Fable S3 M3`).
+    pub fn update_target_inventory_at(&self, asset: &str, available_atomic: u64, now_utc: i64) {
+        let mut g = self.lock_state();
+        if g.cfg.serves_asset(asset) {
+            g.inventory
+                .target_available_atomic
+                .insert(asset.to_string(), available_atomic);
+            g.last_target_balance_ok_utc
+                .insert(asset.to_string(), now_utc);
             Self::bump_target_balance_epoch(&mut g, asset);
         }
     }
@@ -1433,8 +1706,25 @@ impl MakerDaemon {
         Value::Object(out)
     }
 
-    /// Computes live inventory snapshot across deduplicated active + pending swaps
-    /// + recent `< 60`-conf ZphToSol claims (`M2-P1-06`, `M2-P2-02`).
+    fn zph_to_sol_outflow_lamports(cfg: &MakerConfig, payout_lamports: u64) -> u64 {
+        let df = deployer_fee(payout_lamports, cfg.deployer_fee_bps).unwrap_or(0);
+        payout_lamports
+            .saturating_add(df)
+            .saturating_add(cfg.claim_stipend_lamports)
+            .saturating_add(DEFAULT_STATE_RENT_BUFFER_LAMPORTS)
+    }
+
+    fn sidecar_asset_tag(sidecar: &SwapSidecar) -> String {
+        hex::decode(&sidecar.terms_hex)
+            .ok()
+            .and_then(|b| SwapTerms::from_bytes(&b).ok())
+            .map(|t| t.asset_chain_tag.as_str().to_string())
+            .unwrap_or_else(|| ZPH_ASSET.to_string())
+    }
+
+    /// Computes live inventory snapshot across deduplicated active + pending +
+    /// pending_recovery swaps + sponsor rent + recent `< 60`-conf ZphToSol claims
+    /// (`M2-P1-06`, `M2-P2-02`, `Carbon S3 H-3`, `Carbon S3 M-2`, `SVC-D-06`).
     fn compute_live_inventory_locked(
         g: &mut MakerState,
         now_utc: i64,
@@ -1446,6 +1736,7 @@ impl MakerDaemon {
         let mut counted_ids: BTreeSet<String> = BTreeSet::new();
         let mut open_swaps: u32 = 0;
         let mut locked_sol: u64 = 0;
+        let mut sol_reserved: u64 = g.sponsor.outstanding_global_rent;
         let mut sub_60_exp: u64 = 0;
 
         let mut target_reserved: BTreeMap<String, u64> = BTreeMap::new();
@@ -1465,8 +1756,39 @@ impl MakerDaemon {
             }
             if entry.sidecar.direction == SwapDirection::ZphToSol {
                 locked_sol = locked_sol.saturating_add(entry.sidecar.payout_lamports);
+                // Carbon S3 H-3: keep ZphToSol SOL outflow reserved until reflected in SOL poll.
+                if entry.sol_lock_unreflected(g.sol_balance_epoch) {
+                    sol_reserved = sol_reserved.saturating_add(Self::zph_to_sol_outflow_lamports(
+                        &g.cfg,
+                        entry.sidecar.payout_lamports,
+                    ));
+                }
                 if entry.sidecar.target_min_conf < 60 {
                     sub_60_exp = sub_60_exp.saturating_add(entry.sidecar.payout_lamports);
+                }
+            }
+        }
+        // Carbon S3 M-2: include `pending_recovery` swaps in open_swaps, target_reserved,
+        // sol_reserved, locked_sol, and sub_60_conf_exposure!
+        for (id, rec) in &g.pending_recovery {
+            if counted_ids.contains(id) {
+                continue;
+            }
+            counted_ids.insert(id.clone());
+            open_swaps = open_swaps.saturating_add(1);
+            if rec.sidecar.direction == SwapDirection::SolToZph {
+                let asset = Self::sidecar_asset_tag(&rec.sidecar);
+                let r = target_reserved.entry(asset).or_default();
+                *r = r.saturating_add(rec.sidecar.target_amount);
+            }
+            if rec.sidecar.direction == SwapDirection::ZphToSol {
+                locked_sol = locked_sol.saturating_add(rec.sidecar.payout_lamports);
+                sol_reserved = sol_reserved.saturating_add(Self::zph_to_sol_outflow_lamports(
+                    &g.cfg,
+                    rec.sidecar.payout_lamports,
+                ));
+                if rec.sidecar.target_min_conf < 60 {
+                    sub_60_exp = sub_60_exp.saturating_add(rec.sidecar.payout_lamports);
                 }
             }
         }
@@ -1484,6 +1806,10 @@ impl MakerDaemon {
             }
             if pend.direction == SwapDirection::ZphToSol {
                 locked_sol = locked_sol.saturating_add(pend.payout_lamports);
+                sol_reserved = sol_reserved.saturating_add(Self::zph_to_sol_outflow_lamports(
+                    &g.cfg,
+                    pend.payout_lamports,
+                ));
                 if pend.target_min_conf < 60 {
                     sub_60_exp = sub_60_exp.saturating_add(pend.payout_lamports);
                 }
@@ -1499,6 +1825,7 @@ impl MakerDaemon {
 
         let inv = InventorySnapshot {
             sol_available_lamports: g.inventory.sol_available_lamports,
+            sol_reserved_lamports: sol_reserved,
             sol_balance_observed: g.inventory.sol_balance_observed,
             target_available_atomic: g.inventory.target_available_atomic.clone(),
             target_reserved_atomic: target_reserved,
@@ -1575,22 +1902,31 @@ impl MakerDaemon {
     }
 
     /// `GET /quote/indicative`: signed integer-scaled JSON for one served
-    /// asset (`zephyr:ZPH` when `asset` is absent). An asset this maker does
-    /// not serve is `400`; a stale feed of that asset is `503 PRICE_STALE`;
-    /// a reserve-ratio pause of that asset is `503 PAUSED` (Phase 3.5b).
+    /// asset (`zephyr:ZPH` when `asset` is absent). Ed25519 signing runs outside
+    /// `MakerState` mutex (`Fable S3 L2`).
     pub fn handle_indicative_quote(&self, asset: Option<&str>, now_utc: i64) -> Result<Value> {
         let asset = asset.unwrap_or(ZPH_ASSET);
-        let g = self.lock_state();
-        require_served_asset(&g.cfg, asset)?;
-        if g.risk.is_intake_paused() {
-            return Err(MakerError::http(
-                HttpErrorCode::Paused,
-                "maker quotes paused",
-            ));
-        }
-        let st = g.feeds.get(asset).copied().unwrap_or_default();
-        let status = reserve_ratio_gate(&g.cfg, asset, st.reserve_ratio_bps)?;
-        build_signed_indicative_quote(&g.cfg, &g.maker_sk, asset, st.feed, status, now_utc)
+        require_served_asset(&self.immutable_cfg, asset)?;
+        let (feed, status) = {
+            let g = self.lock_state();
+            if g.risk.is_intake_paused() {
+                return Err(MakerError::http(
+                    HttpErrorCode::Paused,
+                    "maker quotes paused",
+                ));
+            }
+            let st = g.feeds.get(asset).copied().unwrap_or_default();
+            let status = reserve_ratio_gate(&g.cfg, asset, st.reserve_ratio_bps)?;
+            (st.feed, status)
+        };
+        build_signed_indicative_quote(
+            &self.immutable_cfg,
+            &self.maker_sk_arc,
+            asset,
+            feed,
+            status,
+            now_utc,
+        )
     }
 
     /// Feed and reserve-ratio status of a served asset, or the error a quote
@@ -1615,49 +1951,103 @@ impl MakerDaemon {
         target_amount: Option<u64>,
         now_utc: i64,
     ) -> Result<QuoteResponse> {
-        let direction = SwapDirection::parse(direction_str)?;
-        let mut g = self.lock_state();
-        if g.risk.is_intake_paused() {
-            return Err(MakerError::http(
-                HttpErrorCode::Paused,
-                "maker quotes paused",
-            ));
-        }
-        let (feed, status) = Self::asset_pricing_locked(&g, asset)?;
-        // R2-M2-P1-01: Fail closed on SolToZph quotes until a real unlocked
-        // balance of THIS asset is observed (per asset since Phase 3.5b).
-        if direction == SwapDirection::SolToZph
-            && !g.inventory.target_available_atomic.contains_key(asset)
-        {
-            return Err(MakerError::http(
-                HttpErrorCode::CapacityExhausted,
-                format!("unlocked {asset} balance not yet observed"),
-            ));
-        }
-        let snapped = price_swap(
-            &g.cfg,
-            feed,
-            now_utc,
+        self.handle_quote_for_origin(
+            direction_str,
             asset,
-            direction,
             payout_amount,
             target_amount,
-            status.extra_half_spread_bps,
-        )?;
-        let min_conf = g.cfg.confirmations_for(snapped.payout_amount);
-        let t0_offset = match direction {
-            SwapDirection::SolToZph => SDK_T0_FLOOR_MAKER_BOB,
-            SwapDirection::ZphToSol => SDK_T0_FLOOR,
-        };
-        let ready_span = (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S);
-        let cw = SDK_CLAIM_WINDOW_FLOOR;
-        let t2_offset = t0_offset + ready_span + cw as i64 + MIN_REFUND_WINDOW;
+            now_utc,
+            false,
+        )
+    }
 
-        let challenge = g.pow_gate.issue_challenge(now_utc, &mut OsRng);
+    /// `GET /quote` with adaptive PoW scaling (`Carbon S3 M-1`), Tor PoW floor
+    /// (`Fable S3 H1`), balance staleness enforcement (`Fable S3 M3`), and
+    /// Ed25519 quote signing strictly outside `MakerState`'s mutex (`Fable S3 L2`).
+    pub fn handle_quote_for_origin(
+        &self,
+        direction_str: &str,
+        asset: &str,
+        payout_amount: Option<u64>,
+        target_amount: Option<u64>,
+        now_utc: i64,
+        is_tor: bool,
+    ) -> Result<QuoteResponse> {
+        let direction = SwapDirection::parse(direction_str)?;
+        let (snapped, status, challenge, min_conf, t0_offset, cw, t2_offset) = {
+            let mut g = self.lock_state();
+            if g.risk.is_intake_paused() {
+                return Err(MakerError::http(
+                    HttpErrorCode::Paused,
+                    "maker quotes paused",
+                ));
+            }
+            let (feed, status) = Self::asset_pricing_locked(&g, asset)?;
+            // R2-M2-P1-01 & Fable S3 M3: Fail closed on SolToZph quotes until a real unlocked
+            // balance of THIS asset is observed and fresh within `max_balance_staleness_secs`.
+            if direction == SwapDirection::SolToZph {
+                if !g.inventory.target_available_atomic.contains_key(asset) {
+                    return Err(MakerError::http(
+                        HttpErrorCode::CapacityExhausted,
+                        format!("unlocked {asset} balance not yet observed"),
+                    ));
+                }
+                if let Some(&last_ok) = g.last_target_balance_ok_utc.get(asset)
+                    && now_utc.saturating_sub(last_ok) > g.cfg.max_balance_staleness_secs
+                {
+                    return Err(MakerError::http(
+                        HttpErrorCode::Paused,
+                        format!("{asset} wallet balance poll stale; quoting halted"),
+                    ));
+                }
+            }
+            let snapped = price_swap(
+                &g.cfg,
+                feed,
+                now_utc,
+                asset,
+                direction,
+                payout_amount,
+                target_amount,
+                status.extra_half_spread_bps,
+            )?;
+            let min_conf = g.cfg.confirmations_for(snapped.payout_amount);
+            let t0_offset = match direction {
+                SwapDirection::SolToZph => SDK_T0_FLOOR_MAKER_BOB,
+                SwapDirection::ZphToSol => SDK_T0_FLOOR,
+            };
+            let ready_span =
+                (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S);
+            let cw = SDK_CLAIM_WINDOW_FLOOR;
+            let t2_offset = t0_offset + ready_span + cw as i64 + MIN_REFUND_WINDOW;
+
+            // Adaptive PoW difficulty (`Carbon S3 M-1`, `NA-03`) + Tor base floor (`Fable S3 H1`).
+            let pend_pct = g.pending.len().saturating_mul(100)
+                / (g.cfg.max_pending_negotiations.max(1) as usize);
+            let open_pct =
+                g.active.len().saturating_mul(100) / (g.cfg.max_open_swaps.max(1) as usize);
+            let util_pct = pend_pct.max(open_pct);
+            let load_extra: u8 = if util_pct >= 75 {
+                4
+            } else if util_pct >= 50 {
+                2
+            } else {
+                0
+            };
+            let tor_extra: u8 = if is_tor { g.cfg.pow_bits_tor } else { 0 };
+            let challenge = g.pow_gate.issue_challenge_with_extra_bits(
+                now_utc,
+                load_extra.saturating_add(tor_extra),
+                &mut OsRng,
+            );
+            (snapped, status, challenge, min_conf, t0_offset, cw, t2_offset)
+        };
+
+        // Fable S3 L2: Ed25519 signing runs outside `MakerState`'s mutex!
         let quote_id = challenge.nonce_hex.clone();
         let signed_quote = sign_quote(
-            &g.cfg,
-            &g.maker_sk,
+            &self.immutable_cfg,
+            &self.maker_sk_arc,
             &quote_id,
             direction,
             asset,
@@ -1669,22 +2059,22 @@ impl MakerDaemon {
             quote_id,
             direction: direction_str.into(),
             asset: asset.into(),
-            maker_key: bs58::encode(g.maker_sk.verifying_key().to_bytes()).into_string(),
-            escrow_program_id: g.cfg.escrow_program_id.clone(),
-            deployer_fee_bps: g.cfg.deployer_fee_bps,
+            maker_key: bs58::encode(self.maker_sk_arc.verifying_key().to_bytes()).into_string(),
+            escrow_program_id: self.immutable_cfg.escrow_program_id.clone(),
+            deployer_fee_bps: self.immutable_cfg.deployer_fee_bps,
             deployer_fee_lamports: snapped.deployer_fee_lamports.to_string(),
             bid_e8: snapped.bid_e8.to_string(),
             ask_e8: snapped.ask_e8.to_string(),
             price_e8: snapped.price_e8.to_string(),
             payout_amount: snapped.payout_amount.to_string(),
             target_amount: snapped.target_amount.to_string(),
-            claim_stipend_lamports: g.cfg.claim_stipend_lamports.to_string(),
+            claim_stipend_lamports: self.immutable_cfg.claim_stipend_lamports.to_string(),
             target_min_conf: min_conf,
             t0_offset_s: t0_offset,
             claim_window_s: cw,
             t2_offset_s: t2_offset,
             expires_at: challenge.expires_at,
-            include_oracle_memo_default: g.cfg.include_oracle_memo,
+            include_oracle_memo_default: self.immutable_cfg.include_oracle_memo,
             pow_challenge: challenge,
             signed_quote,
             asset_status: status.status.to_string(),
@@ -1728,6 +2118,9 @@ impl MakerDaemon {
                 let _ = g.client.mark_swap_key_abandoned(p.maker_role, p.key_index);
                 g.risk.charge_griefing(&p.identity, 1, now_utc);
             }
+        }
+        if count > 0 {
+            Self::persist_risk_state_locked(g);
         }
         count
     }
@@ -1823,17 +2216,23 @@ impl MakerDaemon {
         Self::recycle_expired_locked(&mut g, now_utc);
 
         let effective_cf_ip = if g.cfg.trust_cloudflare_headers {
-            cf_connecting_ip_https
+            match cf_connecting_ip_https {
+                Some(raw) if !raw.is_empty() => Some(parse_and_canonicalize_peer_bucket(raw)?),
+                _ => None,
+            }
         } else {
             None
         };
 
         // 1. Verify & consume single-use PoW challenge BEFORE allocating any key index!
-        let session_token =
-            g.pow_gate
-                .verify_and_consume(pow_sol, &request_hash, now_utc, effective_cf_ip)?;
+        let session_token = g.pow_gate.verify_and_consume(
+            pow_sol,
+            &request_hash,
+            now_utc,
+            effective_cf_ip.as_deref(),
+        )?;
 
-        // 2. Enforce max_pending_negotiations < gap_limit
+        // 2. Enforce max_pending_negotiations < gap_limit AND per-bucket pending cap (`Carbon S3 M-1`).
         if g.pending.len() >= g.cfg.max_pending_negotiations as usize {
             return Err(MakerError::http(
                 HttpErrorCode::CapacityExhausted,
@@ -1843,8 +2242,23 @@ impl MakerDaemon {
                 ),
             ));
         }
+        let identity = effective_cf_ip
+            .clone()
+            .unwrap_or_else(|| req.taker_auth_pubkey.clone());
+        let pending_for_bucket = g
+            .pending
+            .values()
+            .filter(|p| p.identity == identity)
+            .count();
+        if pending_for_bucket >= g.cfg.max_pending_per_bucket {
+            return Err(MakerError::rate_limited(
+                "per-bucket pending negotiation limit reached",
+                15,
+            ));
+        }
 
-        // 3. Enforce min/max payout, optional signed quote, and one-sided tolerance (`M2-P1-07`)
+        // 3. Enforce min/max payout, optional signed quote bound to PoW nonce (`Fable S3 L7`),
+        //    and one-sided tolerance (`M2-P1-07`)
         if payout_amount < g.cfg.min_payout_lamports || payout_amount > g.cfg.max_payout_lamports {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
@@ -1853,6 +2267,13 @@ impl MakerDaemon {
         }
         let maker_pk = Pubkey(g.maker_sk.verifying_key().to_bytes());
         let signed_quote_verified = if let Some(ref echo) = req.signed_quote {
+            // Fable S3 L7: cryptographically bind echoed quote_id to the consumed PoW nonce!
+            if !echo.quote_id.eq_ignore_ascii_case(&pow_sol.nonce_hex) {
+                return Err(MakerError::http(
+                    HttpErrorCode::InvalidRequest,
+                    "signed_quote.quote_id does not match pow.nonce_hex",
+                ));
+            }
             verify_signed_quote(
                 &g.cfg,
                 &maker_pk,
@@ -1867,6 +2288,15 @@ impl MakerDaemon {
         } else {
             false
         };
+        if direction == SwapDirection::SolToZph
+            && let Some(&last_ok) = g.last_target_balance_ok_utc.get(&req.asset)
+            && now_utc.saturating_sub(last_ok) > g.cfg.max_balance_staleness_secs
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::Paused,
+                format!("{} wallet balance poll stale; intake halted", req.asset),
+            ));
+        }
         let (feed, status) = Self::asset_pricing_locked(&g, &req.asset)?;
         let (bid_e8, ask_e8) = check_quote_tolerance(
             &g.cfg,
@@ -1880,11 +2310,8 @@ impl MakerDaemon {
             status.extra_half_spread_bps,
         )?;
 
-        // 4. Refresh live inventory across pending + active + recent sub-60-conf claims
+        // 4. Refresh live inventory across pending + active + pending_recovery + recent sub-60-conf claims
         let inv = Self::compute_live_inventory_locked(&mut g, now_utc, None);
-        let identity = effective_cf_ip
-            .unwrap_or(&req.taker_auth_pubkey)
-            .to_string();
         let state = &mut *g;
         state.risk.check_new_swap(
             &state.cfg,
@@ -2176,6 +2603,9 @@ impl MakerDaemon {
                 let _ = g
                     .client
                     .mark_swap_key_abandoned(pending.maker_role, pending.key_index);
+                // Carbon S3 M-1: charge +1 griefing strike on invalid DLEQ/Schnorr PoK in /swap/confirm.
+                g.risk.charge_griefing(&pending.identity, 1, now_utc);
+                Self::persist_risk_state_locked(&g);
                 return Err(MakerError::http(
                     HttpErrorCode::InvalidRequest,
                     e.to_string(),
@@ -2188,6 +2618,10 @@ impl MakerDaemon {
             .to_core()
             .map(|t| hex::encode(t.to_bytes()))
             .unwrap_or_default();
+        let opening_str = pending.opening.map(|o| match o {
+            CommonOpeningKind::OpenSwapPublic => "open_swap_public".to_string(),
+            CommonOpeningKind::CreateSwapShielded => "create_swap".to_string(),
+        });
         let sidecar = SwapSidecar {
             swap_id_hex: pending.swap_id_hex.clone(),
             role: role_to_str(pending.maker_role).into(),
@@ -2205,6 +2639,8 @@ impl MakerDaemon {
             terms_hex,
             created_at_utc: now_utc,
             terminal: false,
+            wallet_worker_id: None,
+            opening: opening_str,
         };
         // M2-P1-02: Persist atomic swap sidecar BEFORE `open_swap_session` returns!
         if let Err(e) = Self::persist_sidecar(&g.cfg.data_dir, &sidecar) {
@@ -2319,6 +2755,8 @@ impl MakerDaemon {
             terms_hex: String::new(),
             created_at_utc: 0,
             terminal: false,
+            wallet_worker_id: None,
+            opening: None,
         });
         let now = g
             .client
@@ -2440,6 +2878,28 @@ impl MakerDaemon {
                 Ordering::Acquire,
             );
         }
+        // Carbon S3 H-3: latch `sol_lock_seen_epoch` lock-free when a `ZphToSol` swap
+        // broadcasts its Solana opening transaction, preserving `R2-P1-01`.
+        let sol_lock_broadcast = entry.sidecar.direction == SwapDirection::ZphToSol
+            && matches!(
+                step_res,
+                Ok(CommonStepResult {
+                    action: CommonSwapAction::Escrow { .. },
+                    tx_signature_b58: Some(_),
+                    ..
+                })
+            );
+        if sol_lock_broadcast
+            && entry.sol_lock_seen_epoch.load(Ordering::Acquire) == LOCK_SEEN_UNSET
+        {
+            let sol_epoch = self.lock_state().sol_balance_epoch;
+            let _ = entry.sol_lock_seen_epoch.compare_exchange(
+                LOCK_SEEN_UNSET,
+                sol_epoch.min(LOCK_SEEN_UNSET - 1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         let step_ms = step_started.elapsed().as_millis();
 
         // 3. Process result & typed errors under global mutex briefly.
@@ -2528,7 +2988,10 @@ impl MakerDaemon {
         }
 
         if let CommonSwapAction::Done { outcome } = res.action {
-            // M2-P1-06: Remove completed swap from `active` immediately + bounded tombstone.
+            // M2-P1-06 & Fable S3 L6: Remove completed swap from `active`, unpin
+            // split/session, update griefing/risk/sponsor state BEFORE fallible
+            // retention disk I/O so a disk-full error can NEVER leave a completed
+            // swap stuck in `g.active` or double-executed!
             let state_pda = {
                 let sess = entry.session.lock().unwrap_or_else(|p| p.into_inner());
                 sess.state_address()
@@ -2553,33 +3016,18 @@ impl MakerDaemon {
 
             let mut term_sidecar = entry.sidecar.clone();
             term_sidecar.terminal = true;
+            let ww = entry.wallet_worker_id.load(Ordering::Acquire);
+            if ww != u64::MAX {
+                term_sidecar.wallet_worker_id = Some(ww as usize);
+            }
             let _ = Self::persist_sidecar(&g.cfg.data_dir, &term_sidecar);
 
-            // Record retention ONCE ONLY for settled on-chain states (NEVER NeverOpened/BobNeverLocked/Renegotiate!).
-            let is_settled_on_chain = matches!(
-                outcome,
-                CommonSwapOutcome::AliceGotTarget
-                    | CommonSwapOutcome::AliceGotSol
-                    | CommonSwapOutcome::BobGotSol
-                    | CommonSwapOutcome::BobSweptBack
-                    | CommonSwapOutcome::AlicePunished
-            );
-            if is_settled_on_chain {
-                let maker_is_alice = entry.sidecar.direction == SwapDirection::ZphToSol;
-                let _ = g.retention.record_settled_full(
-                    swap_id_hex.to_string(),
-                    state_pda,
-                    maker_is_alice,
-                    entry.sidecar.key_index,
-                    entry.sidecar.alice_refund_auth.clone(),
-                    entry.sidecar.bob_claim_auth.clone(),
-                    now_utc,
-                )?;
-            }
-
-            // M2-P2-05: Charge griefing strike on NeverOpened!
+            // M2-P2-05 & Razzor SVC-D-04 / NA-03: Charge griefing strikes on
+            // `NeverOpened` (+1) and `BobNeverLocked` (+3) attributed to the peer bucket!
             if outcome == CommonSwapOutcome::NeverOpened {
                 g.risk.charge_griefing(&entry.sidecar.identity, 1, now_utc);
+            } else if outcome == CommonSwapOutcome::BobNeverLocked {
+                g.risk.charge_griefing(&entry.sidecar.identity, 3, now_utc);
             }
 
             // M2-P1-06: Track recently claimed < 60-conf ZphToSol swaps in reorg exposure until 60 confs.
@@ -2606,8 +3054,134 @@ impl MakerDaemon {
                     entry.sidecar.payout_lamports,
                 );
             }
+            Self::persist_risk_state_locked(&g);
+
+            // Record retention ONCE ONLY for settled on-chain states (NEVER NeverOpened/BobNeverLocked/Renegotiate!).
+            // Fable S3 L6: on disk error, queue for retry and emit alert instead of aborting cleanup!
+            let is_settled_on_chain = matches!(
+                outcome,
+                CommonSwapOutcome::AliceGotTarget
+                    | CommonSwapOutcome::AliceGotSol
+                    | CommonSwapOutcome::BobGotSol
+                    | CommonSwapOutcome::BobSweptBack
+                    | CommonSwapOutcome::AlicePunished
+            );
+            if is_settled_on_chain {
+                let maker_is_alice = entry.sidecar.direction == SwapDirection::ZphToSol;
+                if let Err(e) = g.retention.record_settled_full(
+                    swap_id_hex.to_string(),
+                    state_pda.clone(),
+                    maker_is_alice,
+                    entry.sidecar.key_index,
+                    entry.sidecar.alice_refund_auth.clone(),
+                    entry.sidecar.bob_claim_auth.clone(),
+                    now_utc,
+                ) {
+                    eprintln!(
+                        "warning: retention record_settled_full failed for {swap_id_hex} (queued for retry): {e}"
+                    );
+                    g.risk.push_alert(OperatorAlert::FsyncFailure {
+                        swap_id_hex: swap_id_hex.to_string(),
+                        reason: format!("retention persistence deferred: {e}"),
+                    });
+                    g.pending_retention_retries.push(PendingRetentionRetry {
+                        swap_id_hex: swap_id_hex.to_string(),
+                        state_pda,
+                        maker_is_alice,
+                        key_index: entry.sidecar.key_index,
+                        alice_refund_auth: entry.sidecar.alice_refund_auth.clone(),
+                        bob_claim_auth: entry.sidecar.bob_claim_auth.clone(),
+                        settled_at_utc: now_utc,
+                    });
+                }
+            }
         }
         Ok(res)
+    }
+
+    /// Persists the pre-selected `wallet_worker_id` into the swap's sidecar
+    /// (`fsync`ed) BEFORE lock transfer so crash recovery always reconciles on
+    /// the exact same worker (`Fable S3 M7`).
+    pub fn persist_wallet_worker_id(&self, swap_id_hex: &str, worker_id: usize) -> Result<()> {
+        let (data_dir, mut sidecar) = {
+            let g = self.lock_state();
+            let entry = g.active.get(swap_id_hex).ok_or_else(|| {
+                MakerError::http(HttpErrorCode::NotFound, "active swap not found")
+            })?;
+            entry
+                .wallet_worker_id
+                .store(worker_id as u64, Ordering::Release);
+            (g.cfg.data_dir.clone(), entry.sidecar.clone())
+        };
+        sidecar.wallet_worker_id = Some(worker_id);
+        Self::persist_sidecar(&data_dir, &sidecar)
+    }
+
+    /// Returns active swap IDs sorted by nearest deadline (`t_ready_deadline` / `t0`)
+    /// first (`Carbon S3 H-6`).
+    pub fn active_swap_ids_prioritized(&self) -> Vec<String> {
+        let g = self.lock_state();
+        let mut pairs: Vec<(i64, String)> = g
+            .active
+            .iter()
+            .map(|(id, e)| (e.t_deadline_hint, id.clone()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        pairs.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Steps all active swaps concurrently across a bounded worker pool
+    /// (`min(active_count, max_workers.clamp(1, 8))`), prioritized by nearest
+    /// deadline so a stalled RPC on one swap never causes another swap to miss
+    /// its claim/refund deadline (`Carbon S3 H-6`, `NA-02` / `AV-MK-17`).
+    pub fn step_all_active_swaps_concurrent(
+        &self,
+        wallet: Arc<dyn HostWalletCallback>,
+        two_phase: Option<Arc<dyn HostWalletTwoPhaseCallback>>,
+        now_utc: i64,
+        max_workers: usize,
+    ) -> Vec<(String, Result<CommonStepResult>)> {
+        let ids = self.active_swap_ids_prioritized();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let workers = ids.len().min(max_workers.clamp(1, 8));
+        if workers <= 1 {
+            return ids
+                .into_iter()
+                .map(|id| {
+                    let r = self.step_active_swap(&id, Arc::clone(&wallet), two_phase.clone(), now_utc);
+                    (id, r)
+                })
+                .collect();
+        }
+        let queue = Mutex::new(std::collections::VecDeque::from(ids));
+        let results: Mutex<Vec<(String, Result<CommonStepResult>)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let q = &queue;
+                let res_sink = &results;
+                let w = Arc::clone(&wallet);
+                let tp = two_phase.clone();
+                scope.spawn(move || {
+                    loop {
+                        let next_id = {
+                            let mut g = q.lock().unwrap_or_else(|p| p.into_inner());
+                            g.pop_front()
+                        };
+                        let Some(swap_id) = next_id else {
+                            break;
+                        };
+                        let r = self.step_active_swap(&swap_id, Arc::clone(&w), tp.clone(), now_utc);
+                        res_sink
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((swap_id, r));
+                    }
+                });
+            }
+        });
+        results.into_inner().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Executes due post-30-day unilateral Alice `close_settled_state` closes
@@ -2716,8 +3290,19 @@ impl MakerDaemon {
                 Ok(sig_b58)
             })();
             if close_res.is_ok() {
-                let mut g = self.lock_state();
-                let _ = g.retention.mark_closed(&entry.swap_id_hex);
+                // Carbon S3 L-2: confirm on-chain closure (`state_pda` balance == 0)
+                // before marking closed in `RetentionSchedule`, so dropped/unlanded
+                // close transactions remain scheduled for retry.
+                let confirmed_closed = match client.public_sol_balance(Some(entry.state_pda.clone()))
+                {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(_) => false,
+                };
+                if confirmed_closed {
+                    let mut g = self.lock_state();
+                    let _ = g.retention.mark_closed(&entry.swap_id_hex);
+                }
             }
             results.push(close_res);
         }
@@ -2762,13 +3347,21 @@ impl MakerDaemon {
         }
     }
 
-    /// Authenticated HTTP `POST /swap/cosign` handler requiring session token AND
-    /// strict Ed25519 counterparty auth signature (`M2-P2-01`).
+    /// Authenticated HTTP `POST /swap/cosign` handler requiring session token,
+    /// `+-60 s` timestamp window + monotonic `cosign_seq`, strict Ed25519
+    /// counterparty auth signature, and non-blocking `try_lock` (`M2-P2-01`, `Carbon S3 M-4`).
     pub fn handle_cosign_http(
         &self,
         req: HttpCosignRequest,
         now_utc: i64,
     ) -> Result<CommonCosignResult> {
+        // Carbon S3 M-4: reject stale/replayed timestamps BEFORE touching locks!
+        if now_utc.abs_diff(req.timestamp_secs) > 60 {
+            return Err(MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "cosign timestamp outside +-60s replay window",
+            ));
+        }
         let entry = {
             let mut g = self.lock_state();
             g.pow_gate
@@ -2782,6 +3375,19 @@ impl MakerDaemon {
             return Err(MakerError::http(
                 HttpErrorCode::PowInvalid,
                 "session_token does not match swap",
+            ));
+        }
+        if entry.halted_for_rollback.load(Ordering::SeqCst) {
+            return Err(MakerError::http(
+                HttpErrorCode::Paused,
+                "swap halted for WAL rollback",
+            ));
+        }
+        let prev_seq = entry.last_cosign_seq.load(Ordering::Acquire);
+        if req.cosign_seq == 0 || req.cosign_seq <= prev_seq {
+            return Err(MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "cosign_seq must be strictly monotonic",
             ));
         }
         let message_bytes = hex::decode(&req.message_hex).map_err(|_| {
@@ -2806,36 +3412,94 @@ impl MakerDaemon {
             CommonRole::Alice => Pubkey::from_base58(&entry.sidecar.bob_claim_auth)?,
             CommonRole::Bob => Pubkey::from_base58(&entry.sidecar.alice_refund_auth)?,
         };
-        let preimage = cosign_auth_preimage(&swap_id, &message_bytes);
+        let preimage =
+            cosign_auth_preimage(&swap_id, &message_bytes, req.timestamp_secs, req.cosign_seq);
         if !verify_strict(&counterparty_auth, &preimage, &sig_bytes) {
             return Err(MakerError::http(
                 HttpErrorCode::PowInvalid,
                 "counterparty auth signature verification failed",
             ));
         }
-        self.handle_cosign(
-            &req.swap_id_hex,
-            &req.kind,
-            CommonCosignRequest {
-                message_bytes,
-                max_fee_lamports: req.max_fee_lamports,
-                conflicting_self_spend_confirmations: req.conflicting_self_spend_confirmations,
-            },
-        )
+
+        // Carbon S3 M-4: single-flight guard + non-blocking `try_lock()` so a
+        // mid-flight `step()` NEVER stalls HTTP worker threads!
+        if entry
+            .cosign_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(MakerError::busy_retry(
+                "cosign already in flight for swap; retry shortly",
+                1,
+            ));
+        }
+        struct InFlightReset<'a>(&'a AtomicBool);
+        impl Drop for InFlightReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = InFlightReset(&entry.cosign_in_flight);
+
+        // Advance monotonic sequence via CAS AFTER authentication succeeds.
+        loop {
+            let cur = entry.last_cosign_seq.load(Ordering::Acquire);
+            if req.cosign_seq <= cur {
+                return Err(MakerError::http(
+                    HttpErrorCode::PowInvalid,
+                    "replayed cosign_seq",
+                ));
+            }
+            if entry
+                .last_cosign_seq
+                .compare_exchange(cur, req.cosign_seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        let Ok(sess) = entry.session.try_lock() else {
+            return Err(MakerError::busy_retry(
+                "swap session busy stepping; retry cosign",
+                1,
+            ));
+        };
+        let cosign_req = CommonCosignRequest {
+            message_bytes,
+            max_fee_lamports: req.max_fee_lamports,
+            conflicting_self_spend_confirmations: req.conflicting_self_spend_confirmations,
+        };
+        match req.kind.as_str() {
+            "cancel_mutual" => sess
+                .authorize_cancel(cosign_req)
+                .map_err(|e| MakerError::http(HttpErrorCode::InvalidRequest, e.to_string())),
+            "close_settled_state" => sess
+                .authorize_close(cosign_req)
+                .map_err(|e| MakerError::http(HttpErrorCode::InvalidRequest, e.to_string())),
+            other => Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                format!("unsupported cosign kind {other:?}"),
+            )),
+        }
     }
 
     /// Executes `NEW-3` wire-decoded + cryptographic Groth16 verification,
     /// co-signing with `solana_main_sk` (`maker_fee_payer`), internal pinned Jito
     /// `tip_tx` construction, and atomic submission COMPLETELY OUTSIDE the global
-    /// `MakerState` mutex (`R2-M2-P1-02`, `R2-M2-P2-03`).
-    pub fn handle_sponsor(
+    /// `MakerState` mutex (`R2-M2-P1-02`, `R2-M2-P2-03`, `SVC-D-05`).
+    ///
+    /// Kept internal (`pub(crate)`) so no public caller can bypass confirmed
+    /// active-swap binding (`Fable S3 M6`, `SVC-D-05`).
+    #[allow(dead_code)]
+    pub(crate) fn handle_sponsor(
         &self,
         req: &SponsorRequest,
         ctx: &SponsorChainContext,
         submitter: &dyn AtomicBundleSubmitter,
         now_utc: i64,
     ) -> Result<SponsorSubmission> {
-        self.handle_sponsor_with_expected_swap(req, ctx, submitter, now_utc, None)
+        self.handle_sponsor_with_expected_swap(req, ctx, submitter, now_utc, None, None)
     }
 
     fn handle_sponsor_with_expected_swap(
@@ -2845,6 +3509,7 @@ impl MakerDaemon {
         submitter: &dyn AtomicBundleSubmitter,
         now_utc: i64,
         expected_swap_id_hex: Option<&str>,
+        expected_terms_hex: Option<&str>,
     ) -> Result<SponsorSubmission> {
         // 1. Briefly lock global state to snapshot detached verifier + signing key (zero crypto/IO under lock!)
         let (detached, fee_payer_sk) = {
@@ -2864,7 +3529,7 @@ impl MakerDaemon {
             )
         };
 
-        // 2. OUTSIDE global mutex: verify wire txs + Groth16 proof + assert swap_id_hex + co-sign!
+        // 2. OUTSIDE global mutex: verify wire txs + Groth16 proof + assert swap_id_hex + terms + co-sign!
         let verified = detached.verify_request(req, ctx)?;
         if let Some(expected) = expected_swap_id_hex
             && verified.swap_id_hex != expected
@@ -2877,6 +3542,15 @@ impl MakerDaemon {
                 ),
             ));
         }
+        if let Some(expected_terms) = expected_terms_hex
+            && !expected_terms.is_empty()
+            && hex::encode(verified.terms.to_bytes()) != expected_terms
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "decoded create_swap_wire terms do not match confirmed active swap",
+            ));
+        }
         let (signed_tx1, signed_tx2, signed_tip) = cosign_and_build_atomic_bundle(
             &fee_payer_sk,
             req,
@@ -2884,13 +3558,32 @@ impl MakerDaemon {
             detached.jito_tip_lamports,
         )?;
 
-        // 3. Briefly lock global state to reserve rent lease atomically before blocking submission!
+        // 3. Briefly lock global state to check SOL reserve floor (`SVC-D-06`) and
+        //    reserve rent + nullifier lease atomically before blocking submission!
         {
             let mut g = self.lock_state();
-            g.sponsor.reserve_lease(
+            let inv = Self::compute_live_inventory_locked(&mut g, now_utc, None);
+            if inv.sol_balance_observed {
+                let needed_fee = g.risk.required_fee_reserve_lamports(&g.cfg, inv.open_swaps);
+                let free_sol = inv
+                    .sol_available_lamports
+                    .saturating_sub(inv.sol_reserved_lamports);
+                let min_after_sponsor = needed_fee
+                    .saturating_add(g.cfg.min_sol_reserve_lamports)
+                    .saturating_add(verified.rent_advance_lamports)
+                    .saturating_add(verified.tip_lamports);
+                if free_sol < min_after_sponsor {
+                    return Err(MakerError::http(
+                        HttpErrorCode::CapacityExhausted,
+                        "insufficient free SOL above active-swap reserve floor for sponsorship",
+                    ));
+                }
+            }
+            g.sponsor.reserve_lease_with_nullifiers(
                 verified.swap_id_hex.clone(),
                 req.requester_id.clone(),
                 verified.rent_advance_lamports,
+                Some((verified.fund_args.nf_0, verified.fund_args.nf_1)),
                 now_utc,
             )?;
         }
@@ -2906,14 +3599,32 @@ impl MakerDaemon {
         }
     }
 
-    /// HTTP `POST /swap/sponsor` handler gated by PoW + session token bound to
-    /// the matching `pending`/`active` swap AND `swap_id_hex` equality (`R2-M2-P1-02`).
+    /// HTTP `POST /swap/sponsor` handler gated by PoW + session token bound to a
+    /// **confirmed active `SolToZph` swap** (`Fable S3 M6`), peer-bucket
+    /// requester binding (`SVC-D-01`), bounded concurrency (`Fable S3 M2`), and
+    /// `swap_id_hex` + terms equality (`R2-M2-P1-02`).
     pub fn handle_sponsor_http(
         &self,
         raw_body: &Value,
         now_utc: i64,
         cf_connecting_ip_https: Option<&str>,
     ) -> Result<SponsorSubmission> {
+        // Bounded concurrent sponsor semaphore (`MAX_CONCURRENT_SPONSORS = 4`, `Fable S3 M2`).
+        let prev = self.sponsor_inflight.fetch_add(1, Ordering::AcqRel);
+        struct SponsorPermit<'a>(&'a AtomicUsize);
+        impl Drop for SponsorPermit<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        let _permit = SponsorPermit(&self.sponsor_inflight);
+        if prev >= MAX_CONCURRENT_SPONSORS {
+            return Err(MakerError::busy_retry(
+                "sponsorship concurrency limit reached; retry shortly",
+                1,
+            ));
+        }
+
         reject_floats(raw_body)?;
         let req: HttpSponsorRequest = serde_json::from_value(raw_body.clone()).map_err(|e| {
             MakerError::http(
@@ -2953,7 +3664,7 @@ impl MakerDaemon {
             None => None,
         };
 
-        let (ctx_provider, submitter, requester_id) = {
+        let (ctx_provider, submitter, requester_id, expected_terms_hex) = {
             let mut g = self.lock_state();
             // R3-M2-P2-01: same intake-pause gate as `handle_sponsor_with_expected_swap`.
             if g.risk.is_intake_paused() {
@@ -2963,42 +3674,56 @@ impl MakerDaemon {
                 ));
             }
             let effective_cf_ip = if g.cfg.trust_cloudflare_headers {
-                cf_connecting_ip_https
+                match cf_connecting_ip_https {
+                    Some(raw) if !raw.is_empty() => Some(parse_and_canonicalize_peer_bucket(raw)?),
+                    _ => None,
+                }
             } else {
                 None
             };
             g.pow_gate
                 .check_session_token(&req.session_token, now_utc)?;
 
-            // R2-M2-P1-02: Bind `req.session_token` strictly to the matching `pending` or `active` swap entry!
-            let token_bound = g
-                .pending
-                .get(&req.swap_id_hex)
-                .map(|p| p.session_token.as_str())
-                .or_else(|| {
-                    g.active
-                        .get(&req.swap_id_hex)
-                        .map(|a| a.sidecar.session_token.as_str())
-                });
-            match token_bound {
-                Some(expected_tok) if expected_tok == req.session_token => {}
-                Some(_) => {
+            // Fable S3 M6: Require a CONFIRMED active `SolToZph` swap in `g.active`
+            // (NEVER an unconfirmed `pending` quote!) that does not already hold a sponsor lease.
+            let (confirmed_identity, expected_terms_hex) = {
+                let active = g.active.get(&req.swap_id_hex).ok_or_else(|| {
+                    MakerError::http(
+                        HttpErrorCode::NotFound,
+                        "sponsorship requires a confirmed active swap",
+                    )
+                })?;
+                if active.sidecar.direction != SwapDirection::SolToZph {
+                    return Err(MakerError::http(
+                        HttpErrorCode::InvalidRequest,
+                        "sponsorship is only available for SolToZph swaps",
+                    ));
+                }
+                if active.sidecar.session_token != req.session_token {
                     return Err(MakerError::http(
                         HttpErrorCode::PowInvalid,
                         "session_token does not match swap_id_hex",
                     ));
                 }
-                None => {
-                    return Err(MakerError::http(
-                        HttpErrorCode::NotFound,
-                        "unknown swap_id_hex for sponsorship",
-                    ));
-                }
+                (
+                    active.sidecar.identity.clone(),
+                    active.sidecar.terms_hex.clone(),
+                )
+            };
+            g.sponsor.prune_expired_leases(now_utc);
+            if g.sponsor.has_active_lease(&req.swap_id_hex) {
+                return Err(MakerError::http(
+                    HttpErrorCode::Conflict,
+                    "swap already has an active sponsor lease",
+                ));
             }
 
-            let _ =
-                g.pow_gate
-                    .verify_and_consume(pow_sol, &request_hash, now_utc, effective_cf_ip)?;
+            let _ = g.pow_gate.verify_and_consume(
+                pow_sol,
+                &request_hash,
+                now_utc,
+                effective_cf_ip.as_deref(),
+            )?;
             let ctx_provider = g.sponsor_ctx_provider.clone().ok_or_else(|| {
                 MakerError::http(
                     HttpErrorCode::SponsorUnavailable,
@@ -3006,8 +3731,10 @@ impl MakerDaemon {
                 )
             })?;
             let submitter = Arc::clone(&g.sponsor_submitter);
-            let requester_id = effective_cf_ip.unwrap_or(&req.session_token).to_string();
-            (ctx_provider, submitter, requester_id)
+            // SVC-D-01: bind per-requester accounting strictly to the confirmed swap's
+            // canonical peer bucket / identity (not rotatable caller tokens).
+            let requester_id = effective_cf_ip.unwrap_or(confirmed_identity);
+            (ctx_provider, submitter, requester_id, expected_terms_hex)
         };
 
         let ctx = ctx_provider()?;
@@ -3023,6 +3750,7 @@ impl MakerDaemon {
             submitter.as_ref(),
             now_utc,
             Some(&req.swap_id_hex),
+            Some(&expected_terms_hex),
         )
     }
 

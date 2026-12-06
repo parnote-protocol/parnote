@@ -14,15 +14,18 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn for_rps_cap(rps_cap: u32, now_ms: u64) -> Self {
+        // Clamp rps_cap to [1, 10_000] to prevent overflow in rate math (`Fable S2 L-5`).
+        let clamped = rps_cap.clamp(1, 10_000) as u64;
         // 80 % of the cap, at least 0.2 rps.
-        let rate = ((rps_cap as u64) * 800).max(200);
+        let rate = clamped.saturating_mul(800).max(200);
         let capacity = rate.max(1000);
         TokenBucket { capacity_milli: capacity, rate_milli_per_s: rate, tokens_milli: capacity, last_ms: now_ms }
     }
 
     fn refill(&mut self, now_ms: u64) {
         let dt = now_ms.saturating_sub(self.last_ms);
-        self.tokens_milli = (self.tokens_milli + dt * self.rate_milli_per_s / 1000).min(self.capacity_milli);
+        let added = dt.saturating_mul(self.rate_milli_per_s) / 1000;
+        self.tokens_milli = self.tokens_milli.saturating_add(added).min(self.capacity_milli);
         self.last_ms = now_ms.max(self.last_ms);
     }
 
@@ -79,8 +82,8 @@ impl Budget {
 
     pub fn consume(&mut self, utc: i64) {
         self.roll(utc);
-        self.used_day += 1;
-        self.used_month += 1;
+        self.used_day = self.used_day.saturating_add(1);
+        self.used_month = self.used_month.saturating_add(1);
     }
 
     /// Remaining fraction in percent (the tighter of the two budgets).
@@ -144,8 +147,9 @@ impl CircuitBreaker {
 
     fn trip(&mut self, now_ms: u64, min_ms: u64) {
         self.trips = self.trips.saturating_add(1);
-        let backoff = self.base_cooldown_ms.saturating_mul(1u64 << (self.trips - 1).min(16)).min(self.max_cooldown_ms);
-        self.state = BreakerState::Open { until_ms: now_ms + backoff.max(min_ms) };
+        let backoff = self.base_cooldown_ms.saturating_mul(1u64 << (self.trips - 1).min(16));
+        let wait = backoff.max(min_ms).min(self.max_cooldown_ms);
+        self.state = BreakerState::Open { until_ms: now_ms.saturating_add(wait) };
     }
 
     pub fn on_success(&mut self) {
@@ -158,10 +162,11 @@ impl CircuitBreaker {
         match self.state {
             BreakerState::HalfOpen => self.trip(now_ms, 0),
             BreakerState::Closed { failures } => {
-                if failures + 1 >= self.threshold {
+                let next = failures.saturating_add(1);
+                if next >= self.threshold {
                     self.trip(now_ms, 0);
                 } else {
-                    self.state = BreakerState::Closed { failures: failures + 1 };
+                    self.state = BreakerState::Closed { failures: next };
                 }
             }
             BreakerState::Open { .. } => {}

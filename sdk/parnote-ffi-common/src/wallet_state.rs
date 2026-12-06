@@ -412,6 +412,10 @@ pub struct WalletState {
     pub notes: Vec<TrackedNote>,
     pub spent_nfs: BTreeSet<[u8; 32]>,
     pub highest_used_key: u32,
+    /// View accounts (personas) that have been scanned over the full history `records[0..]` (`Carbon S2 H-01`).
+    pub scanned_view_accounts: BTreeSet<u32>,
+    /// Tracks which `view_account` each pool `key_index` has been issued or observed under (`Carbon S2 H-01`).
+    pub pool_key_view_accounts: BTreeMap<u32, u32>,
     #[cfg(feature = "prover")]
     pub prover: Option<Prover>,
     #[cfg(feature = "witnesscalc")]
@@ -448,6 +452,8 @@ impl WalletState {
             notes: Vec::new(),
             spent_nfs: BTreeSet::new(),
             highest_used_key: 0,
+            scanned_view_accounts: BTreeSet::new(),
+            pool_key_view_accounts: BTreeMap::new(),
             #[cfg(feature = "prover")]
             prover: None,
             #[cfg(feature = "witnesscalc")]
@@ -493,25 +499,44 @@ impl WalletState {
             }
             _ => (start_head, &[]),
         };
-        if auth_recs.is_empty() {
+        let req_accounts: BTreeSet<u32> =
+            if view_accounts.is_empty() { [0u32].into_iter().collect() } else { view_accounts.iter().copied().collect() };
+        let has_new_view_account = req_accounts.iter().any(|a| !self.scanned_view_accounts.contains(a));
+
+        if auth_recs.is_empty() && !has_new_view_account {
             return Ok((0, 0, 0));
         }
 
-        // P32-F-I-10: stage all mutations into clones and commit only if the
-        // entire authenticated batch succeeds.
+        // P32-F-I-10 / Carbon S2 H-01: stage all mutations into clones and commit
+        // only if the entire authenticated batch (and any full-history / fixed-point
+        // gap-extension rescan) succeeds.
         let mut staged_tree = self.tree.clone();
         let mut staged_spent_nfs = self.spent_nfs.clone();
         let mut staged_notes = self.notes.clone();
         let mut staged_records = self.records.clone();
         let mut staged_highest_key = self.highest_used_key;
+        let mut staged_scanned_accounts = self.scanned_view_accounts.clone();
+        let mut staged_key_accounts = self.pool_key_view_accounts.clone();
+        let old_records_len = staged_records.len();
+        let old_tree_len = staged_tree.len();
 
-        let mut new_notes = 0u64;
-        let mut burned_found = 0u64;
-        let accounts: Vec<u32> = if view_accounts.is_empty() { vec![0] } else { view_accounts.to_vec() };
-        let secrets: Vec<_> = accounts.iter().map(|&a| root.note_view_secret_for(a)).collect();
+        for r in auth_recs {
+            staged_spent_nfs.insert(r.nf_0);
+            staged_spent_nfs.insert(r.nf_1);
+            if r.inserted {
+                let _ = staged_tree.insert_pair(r.cm_0, r.cm_1).map_err(CommonError::from)?;
+            }
+            staged_records.push(r.clone());
+        }
 
-        // Cache derived (key_index, owner_pk) pairs across the batch, extending
-        // only when `staged_highest_key` advances.
+        let mut all_accounts: BTreeSet<u32> = staged_scanned_accounts.union(&req_accounts).copied().collect();
+        if all_accounts.is_empty() {
+            all_accounts.insert(0);
+        }
+        let account_secrets: Vec<(u32, _)> = all_accounts.iter().map(|&a| (a, root.note_view_secret_for(a))).collect();
+
+        let mut known_notes: BTreeSet<(u64, [u8; 32])> =
+            staged_notes.iter().map(|tn| (tn.note.leaf_index, tn.note.cm)).collect();
         let mut owner_keys: Vec<(u32, [u8; 32])> = Vec::new();
         let ensure_owner_keys = |limit: u32, cache: &mut Vec<(u32, [u8; 32])>| -> CommonResult<()> {
             let start_j = cache.len() as u32;
@@ -523,30 +548,49 @@ impl WalletState {
             Ok(())
         };
 
-        for r in auth_recs {
-            staged_spent_nfs.insert(r.nf_0);
-            staged_spent_nfs.insert(r.nf_1);
-            if r.inserted {
-                let (leaf_idx, _new_root) = staged_tree.insert_pair(r.cm_0, r.cm_1).map_err(CommonError::from)?;
+        let mut new_notes = 0u64;
+        let mut burned_found = 0u64;
+
+        let scan_slice = |records: &[SyncRecord],
+                          start_leaf: u64,
+                          staged_highest_key: &mut u32,
+                          owner_keys: &mut Vec<(u32, [u8; 32])>,
+                          known_notes: &mut BTreeSet<(u64, [u8; 32])>,
+                          staged_notes: &mut Vec<TrackedNote>,
+                          staged_key_accounts: &mut BTreeMap<u32, u32>,
+                          new_notes: &mut u64,
+                          burned_found: &mut u64|
+         -> CommonResult<()> {
+            let mut next_leaf = start_leaf;
+            for r in records {
+                if !r.inserted {
+                    continue;
+                }
+                let leaf_idx = next_leaf;
+                next_leaf += 2;
                 let scan_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT);
-                ensure_owner_keys(scan_limit, &mut owner_keys)?;
+                ensure_owner_keys(scan_limit, owner_keys)?;
                 for (slot_off, (cm, ct)) in [(0u64, (&r.cm_0, &r.ct_0)), (1u64, (&r.cm_1, &r.ct_1))] {
-                    for sec in &secrets {
-                        if let Some(scanned) =
-                            scan_output_checked(sec, &owner_keys, cm, ct, leaf_idx + slot_off, &self.burned)
-                        {
-                            if scanned.note.key_index >= staged_highest_key {
-                                staged_highest_key = scanned.note.key_index.saturating_add(1);
+                    let li = leaf_idx + slot_off;
+                    if known_notes.contains(&(li, *cm)) {
+                        continue;
+                    }
+                    for (acct_id, sec) in &account_secrets {
+                        if let Some(scanned) = scan_output_checked(sec, owner_keys, cm, ct, li, &self.burned) {
+                            if scanned.note.key_index >= *staged_highest_key {
+                                *staged_highest_key = scanned.note.key_index.saturating_add(1);
                                 let next_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT);
-                                ensure_owner_keys(next_limit, &mut owner_keys)?;
+                                ensure_owner_keys(next_limit, owner_keys)?;
                             }
                             let sk = root.pool_sk(scanned.note.key_index).map_err(CommonError::from)?;
                             let nf = real_nullifier(&sk, &scanned.note.cm, scanned.note.leaf_index)
                                 .map_err(CommonError::from)?;
                             match scanned.safety {
-                                NoteSafety::Credited => new_notes += 1,
-                                _ => burned_found += 1,
+                                NoteSafety::Credited => *new_notes += 1,
+                                _ => *burned_found += 1,
                             }
+                            known_notes.insert((li, *cm));
+                            staged_key_accounts.entry(scanned.note.key_index).or_insert(*acct_id);
                             staged_notes.push(TrackedNote {
                                 note: scanned.note,
                                 safety: scanned.safety,
@@ -557,8 +601,60 @@ impl WalletState {
                     }
                 }
             }
-            staged_records.push(r.clone());
+            Ok(())
+        };
+
+        // Pass 1: if any requested view account is newly added, rescan full history
+        // `records[0..]`; otherwise scan only the newly authenticated tail records.
+        let before_pass1 = staged_highest_key;
+        if has_new_view_account {
+            scan_slice(
+                &staged_records,
+                0,
+                &mut staged_highest_key,
+                &mut owner_keys,
+                &mut known_notes,
+                &mut staged_notes,
+                &mut staged_key_accounts,
+                &mut new_notes,
+                &mut burned_found,
+            )?;
+        } else {
+            scan_slice(
+                &staged_records[old_records_len..],
+                old_tree_len,
+                &mut staged_highest_key,
+                &mut owner_keys,
+                &mut known_notes,
+                &mut staged_notes,
+                &mut staged_key_accounts,
+                &mut new_notes,
+                &mut burned_found,
+            )?;
         }
+
+        // Fixed-point gap-extension rescan (`Carbon S2 H-01`): whenever
+        // `staged_highest_key` advances, earlier out-of-order records may now
+        // fall inside `0..=staged_highest_key + DEFAULT_GAP_LIMIT`.
+        let max_iters = staged_records.len().saturating_mul(2).saturating_add(1);
+        let mut prev_highest = before_pass1;
+        let mut iters = 0usize;
+        while staged_highest_key > prev_highest && iters < max_iters {
+            prev_highest = staged_highest_key;
+            iters += 1;
+            scan_slice(
+                &staged_records,
+                0,
+                &mut staged_highest_key,
+                &mut owner_keys,
+                &mut known_notes,
+                &mut staged_notes,
+                &mut staged_key_accounts,
+                &mut new_notes,
+                &mut burned_found,
+            )?;
+        }
+        staged_scanned_accounts = all_accounts;
 
         // Commit staged state atomically.
         self.tree = staged_tree;
@@ -566,11 +662,98 @@ impl WalletState {
         self.notes = staged_notes;
         self.records = staged_records;
         self.highest_used_key = staged_highest_key;
+        self.scanned_view_accounts = staged_scanned_accounts;
+        self.pool_key_view_accounts = staged_key_accounts;
         if let Some(last) = auth_recs.last() {
             self.last_synced_signature = Some(last.signature);
         }
         self.head = auth_head;
         Ok((auth_recs.len() as u64, new_notes, burned_found))
+    }
+
+    /// Forces a full-history rescan over `self.records[0..]` covering all known
+    /// `scanned_view_accounts`, `extra_view_accounts`, and every explicit
+    /// `required_key_indices` (even if above `highest_used_key + DEFAULT_GAP_LIMIT`),
+    /// run to a fixed point before burning any `sk_j` in an Origin Receipt
+    /// (`Carbon S2 H-01`).
+    pub fn rescan_for_origin_receipt(
+        &mut self,
+        root: &WalletRoot,
+        extra_view_accounts: &[u32],
+        required_key_indices: &[u32],
+    ) -> CommonResult<()> {
+        let mut all_accounts = self.scanned_view_accounts.clone();
+        all_accounts.insert(0);
+        for &a in extra_view_accounts {
+            all_accounts.insert(a);
+        }
+        let account_secrets: Vec<(u32, _)> = all_accounts.iter().map(|&a| (a, root.note_view_secret_for(a))).collect();
+        let mut known_notes: BTreeSet<(u64, [u8; 32])> =
+            self.notes.iter().map(|tn| (tn.note.leaf_index, tn.note.cm)).collect();
+        let mut staged_notes = self.notes.clone();
+        let mut staged_highest_key = self.highest_used_key;
+        let mut staged_key_accounts = self.pool_key_view_accounts.clone();
+
+        let max_req = required_key_indices.iter().copied().max().unwrap_or(0);
+        let mut owner_keys: Vec<(u32, [u8; 32])> = Vec::new();
+        let ensure_owner_keys = |limit: u32, cache: &mut Vec<(u32, [u8; 32])>| -> CommonResult<()> {
+            let start_j = cache.len() as u32;
+            for j in start_j..=limit {
+                let sk = root.pool_sk(j).map_err(CommonError::from)?;
+                let pk = owner_pk(&sk).map_err(CommonError::from)?;
+                cache.push((j, pk));
+            }
+            Ok(())
+        };
+
+        let max_iters = self.records.len().saturating_mul(2).saturating_add(2);
+        for _ in 0..max_iters {
+            let prev_highest = staged_highest_key;
+            let limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT).max(max_req);
+            ensure_owner_keys(limit, &mut owner_keys)?;
+            let mut next_leaf = 0u64;
+            for r in &self.records {
+                if !r.inserted {
+                    continue;
+                }
+                let leaf_idx = next_leaf;
+                next_leaf += 2;
+                for (slot_off, (cm, ct)) in [(0u64, (&r.cm_0, &r.ct_0)), (1u64, (&r.cm_1, &r.ct_1))] {
+                    let li = leaf_idx + slot_off;
+                    if known_notes.contains(&(li, *cm)) {
+                        continue;
+                    }
+                    for (acct_id, sec) in &account_secrets {
+                        if let Some(scanned) = scan_output_checked(sec, &owner_keys, cm, ct, li, &self.burned) {
+                            if scanned.note.key_index >= staged_highest_key {
+                                staged_highest_key = scanned.note.key_index.saturating_add(1);
+                                let next_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT).max(max_req);
+                                ensure_owner_keys(next_limit, &mut owner_keys)?;
+                            }
+                            let sk = root.pool_sk(scanned.note.key_index).map_err(CommonError::from)?;
+                            let nf = real_nullifier(&sk, &scanned.note.cm, scanned.note.leaf_index)
+                                .map_err(CommonError::from)?;
+                            known_notes.insert((li, *cm));
+                            staged_key_accounts.entry(scanned.note.key_index).or_insert(*acct_id);
+                            staged_notes.push(TrackedNote {
+                                note: scanned.note,
+                                safety: scanned.safety,
+                                nullifier: nf,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            if staged_highest_key == prev_highest {
+                break;
+            }
+        }
+        self.notes = staged_notes;
+        self.highest_used_key = staged_highest_key;
+        self.scanned_view_accounts = all_accounts;
+        self.pool_key_view_accounts = staged_key_accounts;
+        Ok(())
     }
 
     pub fn balance(&self) -> CommonShieldedBalance {

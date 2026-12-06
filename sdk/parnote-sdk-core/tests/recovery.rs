@@ -621,6 +621,7 @@ fn recovered_terms_and_recovered_session_rules() {
         device_utc: now,
         monotonic_ms: mono,
         target: None,
+        ..Default::default()
     };
     // First observation well after tcd: the timer starts now.
     assert!(matches!(s.decide(&mk_obs(tcd + 120, 0), &mut rng).unwrap(), Action::Wait(_)));

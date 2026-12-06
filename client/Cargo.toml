@@ -13,7 +13,7 @@ description = "Reference CLI client and standalone seed-only recovery tool for P
 publish = false
 
 [features]
-default = ["devnet"]
+default = []
 devnet = ["parnote-sdk-core/devnet", "parnote-ffi-common/devnet"]
 
 [[bin]]
@@ -37,7 +37,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ureq = { version = "2.12", default-features = false, features = ["json"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 url = "2.5"
 zeroize = { version = "1.8", features = ["derive"] }
 

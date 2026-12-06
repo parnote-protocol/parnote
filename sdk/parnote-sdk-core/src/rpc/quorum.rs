@@ -429,6 +429,42 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         }
         Ok(out)
     }
+
+    /// Quorum-verified unpayable flags (`executable || owner == SYSVAR_OWNER`)
+    /// for `keys` via [`Self::quorum_accounts`] (Track 1 `ESCROW_ED25519.md`
+    /// Sections 5.4, 6.5, 7.1-7.3).
+    pub async fn quorum_accounts_unpayable(&self, keys: &[Pubkey]) -> Result<Vec<bool>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let legs = self.quorum_accounts(keys).await?;
+        accounts_unpayable_from_legs(&legs, keys.len())
+    }
+}
+
+/// Decodes quorum-agreed `is_account_unpayable(executable, owner)` booleans for
+/// `count` keys from `getMultipleAccounts` legs.
+pub fn accounts_unpayable_from_legs(legs: &[QuorumLeg], count: usize) -> Result<Vec<bool>> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut items: Vec<(bool, i128, &QuorumLeg)> = Vec::new();
+        for l in legs {
+            let Some(vals) = l.result.get("value").and_then(Value::as_array) else { continue };
+            let Some(v) = vals.get(i) else { continue };
+            if v.is_null() {
+                items.push((false, 0, l));
+            } else if let Some(owner_str) = v.get("owner").and_then(Value::as_str)
+                && let Ok(owner) = Pubkey::from_base58(owner_str)
+            {
+                let executable = v.get("executable").and_then(Value::as_bool).unwrap_or(false);
+                let unpayable = crate::escrow::ix::is_account_unpayable(executable, &owner.0);
+                items.push((unpayable, 0, l));
+            }
+        }
+        let (unpayable, _) = largest_agreeing(&items, 0)?;
+        out.push(unpayable);
+    }
+    Ok(out)
 }
 
 /// Standard base64 decoding (RFC 4648, padding required).

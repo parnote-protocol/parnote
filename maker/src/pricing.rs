@@ -25,6 +25,7 @@ use crate::{
 
 pub const INDICATIVE_QUOTE_DOMAIN: &[u8] = b"parnote-indicative-quote-v1\x00";
 pub const MAKER_QUOTE_DOMAIN: &[u8] = b"parnote-maker-quote-v1\x00";
+pub const REFERENCE_FEED_DOMAIN: &[u8] = b"parnote-reference-feed-v1\x00";
 
 /// Maker-signed quote echo sent back on `POST /swap/init` (`M2-P1-07`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +158,9 @@ pub struct ReferenceDoc {
     /// (`pr_timestamp`, about one block per 120 s) only convert between
     /// Zephyr assets, and the feed itself bounds their age.
     pub data_utc: Option<i64>,
+    /// Optional Zephyr daemon pricing record timestamp (`pr_timestamp`), validated
+    /// independently against `cfg.max_pr_age_secs` (`SVC-D-03`).
+    pub pr_timestamp: Option<i64>,
 }
 
 /// The feed sample time of a fetched document: its own data time, clamped to
@@ -286,7 +290,59 @@ pub fn parse_reference_doc(
         mid_price_e8: mid,
         reserve_ratio_bps: rr,
         data_utc,
+        pr_timestamp: pr_ts,
     })
+}
+
+/// Parses a reference feed document, optionally verifies its pinned Ed25519
+/// signature over canonical JCS JSON (excluding `"signature_hex"`), and enforces
+/// `pr_timestamp` freshness against `max_pr_age_secs` (`SVC-D-03`).
+pub fn parse_and_verify_reference_doc(
+    doc: &Value,
+    expected_asset: &str,
+    signing_pk: Option<&Pubkey>,
+    now_utc: i64,
+    max_pr_age_secs: i64,
+) -> std::result::Result<ReferenceDoc, String> {
+    if let Some(pk) = signing_pk {
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| "signed reference feed must be a JSON object".to_string())?;
+        let sig_hex = obj
+            .get("signature_hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing reference feed signature_hex".to_string())?;
+        let sig_bytes = hex::decode(sig_hex)
+            .map_err(|_| "malformed reference feed signature_hex".to_string())?;
+        let sig: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "reference feed signature_hex must be 64 bytes".to_string())?;
+        let mut unsigned = obj.clone();
+        unsigned.remove("signature_hex");
+        let jcs = to_jcs_string(&Value::Object(unsigned))
+            .map_err(|e| format!("canonicalize reference feed: {e}"))?;
+        let mut preimage = Vec::with_capacity(REFERENCE_FEED_DOMAIN.len() + jcs.len());
+        preimage.extend_from_slice(REFERENCE_FEED_DOMAIN);
+        preimage.extend_from_slice(jcs.as_bytes());
+        if !verify_strict(pk, &preimage, &sig) {
+            return Err("reference feed Ed25519 signature verification failed".to_string());
+        }
+    }
+    let parsed = parse_reference_doc(doc, expected_asset)?;
+    if let Some(pr_ts) = parsed.pr_timestamp {
+        if pr_ts > now_utc.saturating_add(60) {
+            return Err(format!(
+                "reference feed pr_timestamp {pr_ts} is in the future (now={now_utc})"
+            ));
+        }
+        let pr_age = now_utc.saturating_sub(pr_ts);
+        if pr_age > max_pr_age_secs {
+            return Err(format!(
+                "reference feed pr_timestamp age {pr_age}s exceeds max_pr_age_secs {max_pr_age_secs}s"
+            ));
+        }
+    }
+    Ok(parsed)
 }
 
 /// Rejects an asset this maker does not serve (`400 INVALID_REQUEST`).
@@ -397,6 +453,20 @@ fn check_reference_sample(
             let max_num = (p.mid_price_e8 as u128)
                 .checked_mul(cfg.max_feed_jump_bps as u128)
                 .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "jump cap overflow"))?;
+            let hard_max_num = (p.mid_price_e8 as u128)
+                .checked_mul(cfg.max_regime_shift_bps as u128)
+                .ok_or_else(|| {
+                    MakerError::http(HttpErrorCode::PriceStale, "regime shift ceiling overflow")
+                })?;
+            if jump_num > hard_max_num {
+                return Err(MakerError::http(
+                    HttpErrorCode::PriceStale,
+                    format!(
+                        "reference feed jump from {} to {} exceeds hard regime-shift ceiling {} bps (manual intervention required)",
+                        p.mid_price_e8, mid_price_e8, cfg.max_regime_shift_bps
+                    ),
+                ));
+            }
             if jump_num > max_num {
                 return Ok(SampleCheck::Jump {
                     from_e8: p.mid_price_e8,
@@ -1104,6 +1174,7 @@ mod p35b_tests {
                 mid_price_e8: 13_000_000_000,
                 reserve_ratio_bps: Some(54_959),
                 data_utc: None,
+                pr_timestamp: None,
             }
         );
         for other in ["zephyr:ZPH", "zephyr:ZRS", "zephyr:ZYS"] {
@@ -1396,5 +1467,89 @@ mod p35b_tests {
         )
         .unwrap();
         assert!(wide.bid_e8 < base.bid_e8 && wide.ask_e8 > base.ask_e8);
+    }
+
+    /// `SVC-D-03`: jumps exceeding `max_regime_shift_bps` (default 25%) are
+    /// never auto-accepted even after 3+ consecutive consistent samples.
+    #[test]
+    fn svc_d03_hard_regime_shift_ceiling_blocks_spoofed_jump() {
+        let c = cfg();
+        let prev = Some(ReferenceFeed {
+            mid_price_e8: 5_000_000_000,
+            updated_at_utc: 1_000,
+        });
+        // 99% downward spoofed jump (9_900 bps > 2_500 bps ceiling).
+        let mut pending = None;
+        for i in 1..=5 {
+            let s = apply_reference_feed_sample(
+                &c,
+                "zephyr:ZPH",
+                prev,
+                pending,
+                50_000_000,
+                1_000 + i * 10,
+            );
+            assert!(
+                s.result.is_err(),
+                "sample {i}: 99% spoofed jump must never confirm"
+            );
+            assert!(s.pending.is_none(), "hard ceiling must not accumulate pending shift");
+            pending = s.pending;
+        }
+        // 30% upward jump (3_000 bps > 2_500 bps ceiling) also blocked.
+        let s = apply_reference_feed_sample(&c, "zephyr:ZPH", prev, None, 6_500_000_000, 1_010);
+        assert!(s.result.is_err());
+        assert!(s.pending.is_none());
+    }
+
+    /// `SVC-D-03`: stale `pr_timestamp` is rejected independently of `updated_at_utc`,
+    /// and Ed25519 signed feed verification enforces canonical JSON signatures.
+    #[test]
+    fn svc_d03_pr_timestamp_staleness_and_signed_feed_verification() {
+        let now = 1_765_011_600i64;
+        let stale_pr = json!({
+            "asset": "zephyr:ZSD",
+            "mid_price_e8": "6163750004",
+            "updated_at_utc": "2026-12-06T09:00:00Z",
+            "pr_timestamp": now - 301
+        });
+        assert!(parse_and_verify_reference_doc(&stale_pr, "zephyr:ZSD", None, now, 300).is_err());
+
+        let fresh_pr = json!({
+            "asset": "zephyr:ZSD",
+            "mid_price_e8": "6163750004",
+            "updated_at_utc": "2026-12-06T09:00:00Z",
+            "pr_timestamp": now - 60
+        });
+        assert!(parse_and_verify_reference_doc(&fresh_pr, "zephyr:ZSD", None, now, 300).is_ok());
+
+        // Signed feed verification.
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pk = Pubkey(sk.verifying_key().to_bytes());
+        assert!(
+            parse_and_verify_reference_doc(&fresh_pr, "zephyr:ZSD", Some(&pk), now, 300).is_err(),
+            "missing signature must fail when signing_pk is configured"
+        );
+        let jcs = to_jcs_string(&fresh_pr).unwrap();
+        let mut preimage = Vec::from(REFERENCE_FEED_DOMAIN);
+        preimage.extend_from_slice(jcs.as_bytes());
+        let sig_hex = hex::encode(sk.sign(&preimage).to_bytes());
+        let mut signed = fresh_pr.clone();
+        signed["signature_hex"] = Value::String(sig_hex);
+        assert!(
+            parse_and_verify_reference_doc(&signed, "zephyr:ZSD", Some(&pk), now, 300).is_ok()
+        );
+        signed["mid_price_e8"] = Value::String("6163750005".into());
+        assert!(
+            parse_and_verify_reference_doc(&signed, "zephyr:ZSD", Some(&pk), now, 300).is_err(),
+            "tampered payload must fail Ed25519 signature check"
+        );
+
+        // Cleartext .onion feed without signing pubkey is rejected.
+        let mut c = cfg();
+        c.reference_feed_url = Some("http://feedexample234567.onion/mid/ZPH".into());
+        assert!(c.validate().is_err());
+        c.reference_feed_signing_pubkey_hex = Some(hex::encode(pk.0));
+        assert!(c.validate().is_ok());
     }
 }

@@ -223,9 +223,9 @@ impl BearerUreqTransport {
         resp.into_reader()
             .take((MAX_HTTP_BODY_BYTES + 1) as u64)
             .read_to_end(&mut body)
-            .map_err(|e| TransportError::Other(e.to_string()))?;
+            .map_err(|e| TransportError::Other(scrub_url_in_err(e.to_string(), url)))?;
         if body.len() > MAX_HTTP_BODY_BYTES {
-            return Err(TransportError::Other("HTTP response body exceeds 32 MiB cap".into()));
+            return Err(TransportError::ResponseTooLarge);
         }
         Ok(HttpResponse { status, retry_after_s, body })
     }
@@ -257,9 +257,9 @@ impl HttpTransport for BearerUreqTransport {
         resp.into_reader()
             .take((MAX_HTTP_BODY_BYTES + 1) as u64)
             .read_to_end(&mut resp_body)
-            .map_err(|e| TransportError::Other(e.to_string()))?;
+            .map_err(|e| TransportError::Other(scrub_url_in_err(e.to_string(), url)))?;
         if resp_body.len() > MAX_HTTP_BODY_BYTES {
-            return Err(TransportError::Other("HTTP response body exceeds 32 MiB cap".into()));
+            return Err(TransportError::ResponseTooLarge);
         }
         Ok(HttpResponse { status, retry_after_s, body: resp_body })
     }
@@ -332,7 +332,7 @@ impl FfiHttpTransport {
                     .get(url.into(), headers)
                     .map_err(|e| TransportError::Connect(scrub_url_in_err(e.to_string(), url)))?;
                 if r.body.len() > MAX_HTTP_BODY_BYTES {
-                    return Err(TransportError::Other("host HTTP response body exceeds 32 MiB cap".into()));
+                    return Err(TransportError::ResponseTooLarge);
                 }
                 Ok(HttpResponse { status: r.status, retry_after_s: r.retry_after_s, body: r.body })
             }
@@ -363,7 +363,7 @@ impl HttpTransport for FfiHttpTransport {
                     }
                 })?;
                 if r.body.len() > MAX_HTTP_BODY_BYTES {
-                    return Err(TransportError::Other("host HTTP response body exceeds 32 MiB cap".into()));
+                    return Err(TransportError::ResponseTooLarge);
                 }
                 Ok(HttpResponse { status: r.status, retry_after_s: r.retry_after_s, body: r.body })
             }

@@ -145,6 +145,7 @@ struct SimChainState {
     recorded_txs: Vec<Vec<u8>>,
     escrow_program: Pubkey,
     deployer_fee_bps: u16,
+    drop_close_settled: bool,
 }
 
 struct SimRpc {
@@ -394,6 +395,13 @@ impl SimRpc {
                         && bytes.len() == 400
                     {
                         *bytes = shrink_full_to_settled(bytes, now);
+                    }
+                }
+                Some(EscrowIxKind::CloseSettledState) => {
+                    if !st.drop_close_settled {
+                        let state_pk = dec.static_keys[ix.accounts[0] as usize];
+                        st.accounts.remove(&state_pk);
+                        st.balances.insert(state_pk, 0);
                     }
                 }
                 _ => {}
@@ -1421,6 +1429,7 @@ fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
         gas_and_tip_lamports: 1_000_000,
         known_roots: vec![[0x01; 32]],
         spent_nullifiers: vec![[0x09; 32]],
+        recent_blockhashes: vec![[0x44; 32]],
     };
     let min_fee =
         ctx.state_rent_lamports + 2 * ctx.rent_min_0_lamports + ctx.gas_and_tip_lamports + 100;
@@ -3604,13 +3613,15 @@ fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announce
         "message_hex": hex::encode(&msg_bytes),
         "max_fee_lamports": 100_000u64,
         "conflicting_self_spend_confirmations": 20u64,
+        "timestamp_secs": START_TS,
+        "cosign_seq": 1u64,
         "counterparty_auth_sig_hex": "00".repeat(64),
     }));
     assert!(matches!(bad_cosign, Err(ureq::Error::Status(401, _))));
 
     // Real counterparty auth signature passes auth gate (and reaches SDK cancel rules)
     let swap_id_arr: [u8; 32] = hex::decode(&swap_id_hex).unwrap().try_into().unwrap();
-    let auth_pre = cosign_auth_preimage(&swap_id_arr, &msg_bytes);
+    let auth_pre = cosign_auth_preimage(&swap_id_arr, &msg_bytes, START_TS, 1);
     let alice_auth_sk = env.taker_root.alice_refund_auth(0);
     let auth_sig = alice_auth_sk.sign(&auth_pre).to_bytes();
     let cosign_res = ureq::post(&format!("{base}/swap/cosign")).send_json(json!({
@@ -3620,6 +3631,8 @@ fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announce
         "message_hex": hex::encode(&msg_bytes),
         "max_fee_lamports": 100_000u64,
         "conflicting_self_spend_confirmations": 20u64,
+        "timestamp_secs": START_TS,
+        "cosign_seq": 1u64,
         "counterparty_auth_sig_hex": hex::encode(auth_sig),
     }));
     // Auth passed (NOT 401/404; returns 200 or 400 from SDK state check because swap not Open on chain yet)
@@ -3944,6 +3957,7 @@ fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
         gas_and_tip_lamports: 20_000,
         known_roots: vec![[0x01; 32]],
         spent_nullifiers: vec![],
+        recent_blockhashes: vec![[0x44; 32]],
     };
     let ctx_c = ctx.clone();
     env.daemon
@@ -4043,6 +4057,36 @@ fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
         b
     };
 
+    // 0. Fable S3 M6: Unconfirmed (pending) swap MUST be rejected by /swap/sponsor!
+    let unconfirmed_body = solve_sponsor_body(&init.swap_id_hex, &init.session_token, None);
+    assert!(
+        env.daemon
+            .handle_sponsor_http(&unconfirmed_body, START_TS, None)
+            .is_err(),
+        "Fable S3 M6: unconfirmed pending swap must not be sponsored"
+    );
+
+    // Confirm `init` so it becomes an active SolToZph swap eligible for sponsorship.
+    let ffi_terms1 = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let poks1 = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms1)
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token.clone(),
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: poks1.spend_pok_hex,
+                    view_pok_hex: poks1.view_pok_hex,
+                },
+            },
+            START_TS,
+            env.clock.target_tip(),
+        )
+        .unwrap();
+
     // 1. Unknown swap_id_hex -> REJECTED!
     let bad_swap = solve_sponsor_body(&"ff".repeat(32), &init.session_token, None);
     assert!(
@@ -4063,6 +4107,28 @@ fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
     let init2 = env
         .daemon
         .handle_swap_init(&body2, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    let terms2 = SwapTerms::from_bytes(&hex::decode(&init2.terms_hex).unwrap()).unwrap();
+    let poks2 = env
+        .taker_client
+        .prove_swap_keys(
+            CommonRole::Alice,
+            parnote_ffi_common::types::CommonSwapTerms::from_core(&terms2),
+        )
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init2.swap_id_hex.clone(),
+                session_token: init2.session_token.clone(),
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: poks2.spend_pok_hex,
+                    view_pok_hex: poks2.view_pok_hex,
+                },
+            },
+            START_TS,
+            env.clock.target_tip(),
+        )
         .unwrap();
     let bad_tok = solve_sponsor_body(&init.swap_id_hex, &init2.session_token, None);
     assert!(
@@ -7105,4 +7171,658 @@ fn p35b_r1_confirm_checks_hint_against_live_target_tip() {
     confirm(0, tip + 10).expect("25 blocks old at confirm: inside the SDK window");
     let e = confirm(1, tip + 16).expect_err("31 blocks old at the live tip");
     assert_eq!(e.http_status_and_code().0, 400, "{e}");
+}
+
+/// Track 2 T2.2 (`Carbon S3 H-4`, `Fable S3 H1, M1, M5`):
+/// - 500 bogus PoW submissions never mutate `global_count` or `soft_ip_buckets`
+///   and never starve an honest client.
+/// - Malformed `CF-Connecting-IP` headers are rejected with 400.
+/// - Distinct IPv6 `/128` addresses inside the same `/56` share one rate-limit
+///   bucket and hit 429 on the 31st request.
+/// - `/swap/init` rejects `signed_quote.quote_id != pow.nonce_hex`.
+#[test]
+fn track2_t2_2_pow_stateless_ipv6_subnet_malformed_header_and_quote_binding() {
+    let _serial = serial_test();
+    let mk = [0x42u8; 32];
+    let mut gate = parnote_maker::pow::PowGate::new(mk, 4, 120);
+    gate.global_per_min_cap = 100;
+    let req_hash = [0x77u8; 32];
+
+    // 1. 500 bogus PoW attempts leave zero state mutation and do not starve a real client.
+    for i in 0u32..500 {
+        let bogus = parnote_maker::pow::PowSolution {
+            nonce_hex: hex::encode([i as u8; 16]),
+            solution_hex: hex::encode([0u8; 8]),
+        };
+        let err = gate
+            .verify_and_consume(&bogus, &req_hash, START_TS, Some("203.0.113.10"))
+            .unwrap_err();
+        assert_eq!(err.http_status_and_code().0, 401);
+        assert_eq!(err.http_status_and_code().1, "POW_INVALID");
+    }
+    assert_eq!(gate.global_count(), 0);
+    assert_eq!(gate.soft_ip_bucket_count(), 0);
+
+    // 2. Malformed forwarded IP headers are rejected with 400 INVALID_REQUEST.
+    for bad_ip in ["1.2.3.4, 5.6.7.8", "not-an-ip", "203.0.113.10:8080"] {
+        let ch = gate.issue_challenge(START_TS, &mut OsRng);
+        let nonce: [u8; 16] = hex::decode(&ch.nonce_hex).unwrap().try_into().unwrap();
+        let sol = solve_pow(&mk, &nonce, &req_hash, ch.pow_bits);
+        let err = gate
+            .verify_and_consume(
+                &parnote_maker::pow::PowSolution {
+                    nonce_hex: ch.nonce_hex,
+                    solution_hex: hex::encode(sol),
+                },
+                &req_hash,
+                START_TS,
+                Some(bad_ip),
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_and_code().0, 400, "bad_ip={bad_ip}");
+        assert_eq!(err.http_status_and_code().1, "INVALID_REQUEST");
+    }
+    assert_eq!(gate.global_count(), 0);
+
+    // 3. IPv6 /128 rotation inside a single /56 shares ONE bucket and trips 429 on #31.
+    for i in 1u16..=30 {
+        let ch = gate.issue_challenge(START_TS, &mut OsRng);
+        let nonce: [u8; 16] = hex::decode(&ch.nonce_hex).unwrap().try_into().unwrap();
+        let sol = solve_pow(&mk, &nonce, &req_hash, ch.pow_bits);
+        let v6 = format!("2001:db8:abcd:1200::{i:x}");
+        let tok = gate
+            .verify_and_consume(
+                &parnote_maker::pow::PowSolution {
+                    nonce_hex: ch.nonce_hex,
+                    solution_hex: hex::encode(sol),
+                },
+                &req_hash,
+                START_TS,
+                Some(&v6),
+            )
+            .unwrap();
+        assert_eq!(tok.len(), 32);
+    }
+    assert_eq!(
+        gate.soft_ip_bucket_count(),
+        1,
+        "all 30 /128s inside 2001:db8:abcd:1200::/56 must collapse to 1 bucket"
+    );
+    let ch31 = gate.issue_challenge(START_TS, &mut OsRng);
+    let nonce31: [u8; 16] = hex::decode(&ch31.nonce_hex).unwrap().try_into().unwrap();
+    let sol31 = solve_pow(&mk, &nonce31, &req_hash, ch31.pow_bits);
+    let rl_err = gate
+        .verify_and_consume(
+            &parnote_maker::pow::PowSolution {
+                nonce_hex: ch31.nonce_hex,
+                solution_hex: hex::encode(sol31),
+            },
+            &req_hash,
+            START_TS,
+            Some("2001:db8:abcd:12ff::9999"),
+        )
+        .unwrap_err();
+    assert_eq!(rl_err.http_status_and_code().0, 429);
+
+    // 4. SignedQuoteEcho quote_id != pow.nonce_hex MUST be rejected on /swap/init.
+    let env = setup_env(50, true);
+    let q1 = env
+        .daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        )
+        .unwrap();
+    let q2 = env
+        .daemon
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            START_TS,
+        )
+        .unwrap();
+    let offer = env.taker_client.new_swap_offer(CommonRole::Alice).unwrap();
+    let mut mismatched = json!({
+        "quote_id": q1.quote_id,
+        "signed_quote": q1.signed_quote,
+        "direction": "sol_to_zph",
+        "asset": "zephyr:ZPH",
+        "payout_amount": q1.payout_amount,
+        "target_amount": q1.target_amount,
+        "opening": "open_swap_public",
+        "taker_auth_pubkey": env.taker_client.wallet_swap_auth_address(CommonRole::Alice, 0),
+        "taker_offer": {
+            "spend_pub_hex": offer.spend_pub_hex,
+            "view_pub_hex": offer.view_pub_hex,
+            "salt_hex": offer.salt_hex,
+        },
+        "zeph_height_hint": env.clock.target_tip(),
+        "include_oracle_memo": true,
+        "pow": { "nonce_hex": q2.pow_challenge.nonce_hex }
+    });
+    let rh: [u8; 32] = Sha256::digest(to_jcs_string(&mismatched).unwrap().as_bytes()).into();
+    let mk_env = env.maker_root.maker_key().verifying_key().to_bytes();
+    let n2: [u8; 16] = hex::decode(&q2.pow_challenge.nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    mismatched["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+        &mk_env,
+        &n2,
+        &rh,
+        q2.pow_challenge.pow_bits
+    )));
+    let err = env
+        .daemon
+        .handle_swap_init(&mismatched, START_TS, env.clock.target_tip(), None)
+        .unwrap_err();
+    assert_eq!(err.http_status_and_code().0, 400);
+    assert_eq!(err.http_status_and_code().1, "INVALID_REQUEST");
+}
+
+/// Track 2 T2.3 (`Carbon S3 H-2, H-3`, `Fable S3 M3, M4`, `Razzor SVC-D-02`):
+/// - Concurrent `ZphToSol` swaps reserve SOL outflow against
+///   `sol_balance - min_sol_reserve_lamports` and fail closed on over-commit.
+/// - Sponsor transactions missing `SetComputeUnitLimit` on `tx1` or `tx2` fail closed.
+/// - Sponsor nullifier reuse (leased or spent on-chain) fails closed.
+/// - `/swap/sponsor` fails closed when live SOL falls below `min_sol_reserve_lamports`.
+#[test]
+fn track2_t2_3_sol_outflow_reservation_sponsor_cu_limit_nullifier_and_reserve() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let mut cfg = MakerConfig::dev_default(
+        env._tmp.path().join("t23-d"),
+        env._tmp.path().join("t23-h"),
+        env.esc_id.to_base58(),
+        50,
+    );
+    cfg.pow_bits = 4;
+    cfg.min_sol_reserve_lamports = 2 * LAMPORTS_PER_SOL;
+    cfg.max_locked_sol_lamports = 10 * LAMPORTS_PER_SOL;
+    cfg.exposure_cap_lamports = 15 * LAMPORTS_PER_SOL;
+    let daemon = MakerDaemon::new(
+        cfg,
+        &env.maker_root,
+        Arc::clone(&env.maker_client),
+        "MAKER_ZPH".into(),
+        env.maker_client.wallet_public_solana_address(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    daemon
+        .update_reference_feed(5_000_000_000, START_TS)
+        .unwrap();
+    // 5 SOL balance - 2 SOL min_sol_reserve = 3 SOL usable outflow.
+    daemon.update_inventory(5 * LAMPORTS_PER_SOL, 10_000_000_000_000_000);
+
+    let make_z2s = |payout: u64, kidx: u32| {
+        let q = daemon
+            .handle_quote("zph_to_sol", "zephyr:ZPH", Some(payout), None, START_TS)
+            .unwrap();
+        let offer = env.taker_client.new_swap_offer(CommonRole::Bob).unwrap();
+        let mut b = json!({
+            "quote_id": q.quote_id,
+            "signed_quote": q.signed_quote,
+            "direction": "zph_to_sol",
+            "asset": "zephyr:ZPH",
+            "payout_amount": q.payout_amount,
+            "target_amount": q.target_amount,
+            "opening": "open_swap_public",
+            "taker_auth_pubkey": env.taker_client.wallet_swap_auth_address(CommonRole::Bob, kidx),
+            "taker_offer": {
+                "spend_pub_hex": offer.spend_pub_hex,
+                "view_pub_hex": offer.view_pub_hex,
+                "salt_hex": offer.salt_hex,
+            },
+            "zeph_height_hint": env.clock.target_tip(),
+            "include_oracle_memo": true,
+            "pow": { "nonce_hex": q.pow_challenge.nonce_hex }
+        });
+        let rh: [u8; 32] = Sha256::digest(to_jcs_string(&b).unwrap().as_bytes()).into();
+        let mk = env.maker_root.maker_key().verifying_key().to_bytes();
+        let nonce: [u8; 16] = hex::decode(&q.pow_challenge.nonce_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        b["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+            &mk,
+            &nonce,
+            &rh,
+            q.pow_challenge.pow_bits
+        )));
+        b
+    };
+
+    // First 2 SOL ZphToSol fits inside 3 SOL usable -> succeeds.
+    let b1 = make_z2s(2 * LAMPORTS_PER_SOL, 0);
+    daemon
+        .handle_swap_init(&b1, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    // Second concurrent 2 SOL ZphToSol (4 SOL > 3 SOL usable) MUST fail closed!
+    let b2 = make_z2s(2 * LAMPORTS_PER_SOL, 1);
+    let err = daemon
+        .handle_swap_init(&b2, START_TS, env.clock.target_tip(), None)
+        .unwrap_err();
+    assert_eq!(err.http_status_and_code().0, 503);
+    assert_eq!(err.http_status_and_code().1, "CAPACITY_EXHAUSTED");
+
+    // SponsorController checks: missing SetComputeUnitLimit + leased/spent nullifier.
+    let (body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("create_swap"),
+        true,
+        2,
+    );
+    let init = env
+        .daemon
+        .handle_swap_init(&body, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let addrs = terms.addresses(&env.esc_id);
+    let dep = EscrowDeployment::new(env.esc_id, 50, Pubkey([0x33; 32])).unwrap();
+    let pool_accounts = PoolAccounts::new(Pubkey([0x11; 32]), Pubkey([0x12; 32]));
+    let maker_payer = address(&env.maker_root.solana_main_account());
+    let maker_fee_rec = Pubkey([0x44; 32]);
+    let pk = Groth16::<Bn254>::generate_random_parameters_with_reduction(
+        SevenPublicTestCircuit {
+            publics: [Fr::from(0u64); 7],
+        },
+        &mut OsRng,
+    )
+    .unwrap();
+    let vk = pk.vk.clone();
+    let verifier = Arc::new(ArkGroth16Verifier::from_verifying_key(&vk));
+    let mut ctrl = SponsorController::new(
+        maker_payer,
+        maker_fee_rec,
+        dep,
+        100_000_000,
+        20_000_000,
+        Some(verifier),
+    );
+    let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
+    let vault_req = terms.payout_amount + df + terms.claim_stipend;
+    let ctx = SponsorChainContext {
+        pool_program_id: pool_accounts.program_id,
+        root_history: pool_accounts.root_history,
+        frozen_alt_key: None,
+        state_rent_lamports: 3_674_880,
+        rent_min_0_lamports: 890_880,
+        gas_and_tip_lamports: 1_000_000,
+        known_roots: vec![[0x01; 32]],
+        spent_nullifiers: vec![],
+        recent_blockhashes: vec![[0x44; 32]],
+    };
+    let min_fee =
+        ctx.state_rent_lamports + 2 * ctx.rent_min_0_lamports + ctx.gas_and_tip_lamports + 100;
+    let args = TransactArgs {
+        proof: [0u8; 128],
+        root: [0x01; 32],
+        nf_0: [0x21; 32],
+        nf_1: [0x22; 32],
+        cm_0: [0x04; 32],
+        cm_1: [0x05; 32],
+        public_in: 0,
+        public_out: vault_req,
+        fee: min_fee,
+        flags: FLAG_HAS_ADAPTER_DATA_HASH | FLAG_BIND_FEE_RECIPIENT,
+        root_index: 0,
+        ct_0: [0u8; 89],
+        ct_1: [0u8; 89],
+        adapter_data_hash: Some(addrs.terms_hash),
+    };
+    let (valid_tx1, valid_tx2, tip) = build_sponsor_txs_with_real_groth16(
+        &pk,
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &maker_fee_rec,
+        &terms,
+        args.clone(),
+        false,
+        false,
+    );
+
+    // 1. tx1 without SetComputeUnitLimit MUST fail closed.
+    let raw_create_ix = eix::create_swap(&dep, &maker_payer, &terms, &addrs);
+    let no_cu_tx1 = Transaction::unsigned(
+        Message::compile_v0(&maker_payer, &[raw_create_ix], &[], [0x44; 32]).unwrap(),
+    )
+    .serialize();
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-cu1".into(),
+                create_swap_wire: no_cu_tx1,
+                fund_swap_wire: valid_tx2.clone(),
+                tip_tx_wire: Some(tip.clone()),
+            },
+            &ctx,
+        )
+        .is_err(),
+        "tx1 missing SetComputeUnitLimit must be rejected"
+    );
+
+    // 2. tx2 without SetComputeUnitLimit MUST fail closed.
+    let raw_fund_ix = eix::fund_swap_from_pool(
+        &dep,
+        &pool_accounts,
+        &maker_payer,
+        &addrs,
+        &args,
+        &maker_fee_rec,
+    )
+    .unwrap();
+    let no_cu_tx2 = Transaction::unsigned(
+        Message::compile_v0(&maker_payer, &[raw_fund_ix], &[], [0x44; 32]).unwrap(),
+    )
+    .serialize();
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-cu2".into(),
+                create_swap_wire: valid_tx1.clone(),
+                fund_swap_wire: no_cu_tx2,
+                tip_tx_wire: Some(tip.clone()),
+            },
+            &ctx,
+        )
+        .is_err(),
+        "tx2 missing SetComputeUnitLimit must be rejected"
+    );
+
+    // 3. On-chain live nullifier checker reporting nf_0 spent MUST fail closed.
+    let mut ctrl_checked = SponsorController::new(
+        maker_payer,
+        maker_fee_rec,
+        dep,
+        100_000_000,
+        20_000_000,
+        Some(Arc::new(ArkGroth16Verifier::from_verifying_key(&vk))),
+    );
+    ctrl_checked.set_nullifier_checker(Arc::new(|nf: &[u8; 32]| Ok(*nf == [0x21; 32])));
+    assert!(
+        ctrl_checked
+            .verify_request(
+                &SponsorRequest {
+                    requester_id: "req-nf".into(),
+                    create_swap_wire: valid_tx1.clone(),
+                    fund_swap_wire: valid_tx2.clone(),
+                    tip_tx_wire: Some(tip.clone()),
+                },
+                &ctx,
+            )
+            .is_err(),
+        "spent nf_0 via live nullifier_checker must be rejected"
+    );
+
+    // 4. Active nullifier lease collision MUST fail closed even on a different requester/swap.
+    let v = ctrl
+        .verify_request(
+            &SponsorRequest {
+                requester_id: "req-ok".into(),
+                create_swap_wire: valid_tx1.clone(),
+                fund_swap_wire: valid_tx2.clone(),
+                tip_tx_wire: Some(tip.clone()),
+            },
+            &ctx,
+        )
+        .unwrap();
+    ctrl.reserve_lease_with_nullifiers(
+        "swap-other-already-leased".into(),
+        "req-ok".into(),
+        ctx.state_rent_lamports,
+        Some((v.fund_args.nf_0, v.fund_args.nf_1)),
+        START_TS,
+    )
+    .unwrap();
+    assert!(
+        ctrl.verify_request(
+            &SponsorRequest {
+                requester_id: "req-other".into(),
+                create_swap_wire: valid_tx1,
+                fund_swap_wire: valid_tx2,
+                tip_tx_wire: Some(tip),
+            },
+            &ctx,
+        )
+        .is_err(),
+        "reused leased nullifier must be rejected"
+    );
+}
+
+/// Track 2 T2.4 (`Carbon S3 M-4, L-2`, `Razzor SVC-02`):
+/// - Slowloris partial-header sockets are terminated on deadline while `GET /health`
+///   responds promptly (`< 500 ms`).
+/// - `/swap/cosign` rejects replayed `cosign_seq` and out-of-window `timestamp_secs`.
+/// - `execute_due_retention_closes` does NOT mark a `state_pda` closed when its
+///   on-chain lamport balance remains non-zero.
+#[test]
+fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let addr = server.addr;
+    let base = server.base_url();
+
+    // 1. Open Slowloris sockets sending only an incomplete header line.
+    let mut slow_sockets = Vec::new();
+    for _ in 0..4 {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+        s.write_all(b"GET /announcement HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        slow_sockets.push(s);
+    }
+
+    // GET /health remains responsive (< 500 ms) despite active Slowloris connections.
+    let t0 = std::time::Instant::now();
+    let health_resp = ureq::get(&format!("{base}/health")).call().unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(health_resp.status(), 200);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "GET /health took {elapsed:?} under Slowloris load"
+    );
+
+    // The server must drop the stalled Slowloris socket when HEADER_REQUEST_DEADLINE (5s) fires.
+    let mut buf = [0u8; 256];
+    let n = slow_sockets[0].read(&mut buf).unwrap_or(0);
+    assert!(
+        n == 0 || String::from_utf8_lossy(&buf[..n]).contains("408")
+            || String::from_utf8_lossy(&buf[..n]).contains("400"),
+        "slowloris socket must be closed or rejected after header deadline"
+    );
+    drop(slow_sockets);
+
+    // 2. /swap/cosign replay protection (`cosign_seq` monotonic + +-60s timestamp window).
+    let (body, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    let init = env
+        .daemon
+        .handle_swap_init(&body, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let poks = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms)
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token.clone(),
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: poks.spend_pok_hex,
+                    view_pok_hex: poks.view_pok_hex,
+                },
+            },
+            START_TS,
+            env.clock.target_tip(),
+        )
+        .unwrap();
+    let addrs = terms.addresses(&env.esc_id);
+    let cancel_ix = eix::cancel_mutual(
+        &EscrowDeployment::new(env.esc_id, 50, Pubkey([0x33; 32])).unwrap(),
+        &terms,
+        &addrs,
+    );
+    let msg_bytes = Message::compile_v0(
+        &terms.alice_refund_auth,
+        &with_budget_explicit_price(&[cancel_ix], 35_000, 100),
+        &[],
+        [0x44; 32],
+    )
+    .unwrap()
+    .serialize();
+    let swap_id_arr: [u8; 32] = hex::decode(&init.swap_id_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let alice_sk = env.taker_root.alice_refund_auth(0);
+    let send_cosign = |ts: i64, seq: u64| {
+        let pre = cosign_auth_preimage(&swap_id_arr, &msg_bytes, ts, seq);
+        let sig = alice_sk.sign(&pre);
+        ureq::post(&format!("{base}/swap/cosign")).send_json(json!({
+            "swap_id_hex": init.swap_id_hex,
+            "session_token": init.session_token,
+            "kind": "cancel_mutual",
+            "message_hex": hex::encode(&msg_bytes),
+            "max_fee_lamports": 100_000u64,
+            "conflicting_self_spend_confirmations": 20u64,
+            "timestamp_secs": ts,
+            "cosign_seq": seq,
+            "counterparty_auth_sig_hex": hex::encode(sig.to_bytes()),
+        }))
+    };
+
+    // Stale timestamp (START_TS - 120, outside +-60s) -> rejected 401.
+    assert!(matches!(
+        send_cosign(START_TS - 120, 1),
+        Err(ureq::Error::Status(401, _))
+    ));
+    // First valid request with seq=1 -> passes auth gate (not 401/404).
+    assert!(!matches!(
+        send_cosign(START_TS, 1),
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(404, _))
+    ));
+    // Replay with same seq=1 -> rejected 401.
+    assert!(matches!(
+        send_cosign(START_TS, 1),
+        Err(ureq::Error::Status(401, _))
+    ));
+    // Strictly monotonic seq=2 -> passes auth gate (not 401/404).
+    assert!(!matches!(
+        send_cosign(START_TS, 2),
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(404, _))
+    ));
+
+    server.stop();
+
+    // 3. Carbon S3 L-2: unclosed on-chain state_pda MUST NOT be marked closed in RetentionSchedule.
+    let (body_z, _) = build_solved_init_body(
+        &env,
+        "zph_to_sol",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        1,
+    );
+    let init_z = env
+        .daemon
+        .handle_swap_init(&body_z, START_TS, env.clock.target_tip(), None)
+        .unwrap();
+    let terms_z = SwapTerms::from_bytes(&hex::decode(&init_z.terms_hex).unwrap()).unwrap();
+    let poks_z = env
+        .taker_client
+        .prove_swap_keys(
+            CommonRole::Bob,
+            parnote_ffi_common::types::CommonSwapTerms::from_core(&terms_z),
+        )
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init_z.swap_id_hex.clone(),
+                session_token: init_z.session_token,
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: poks_z.spend_pok_hex,
+                    view_pok_hex: poks_z.view_pok_hex,
+                },
+            },
+            START_TS,
+            env.clock.target_tip(),
+        )
+        .unwrap();
+    let addrs_z = terms_z.addresses(&env.esc_id);
+    let mut settled_raw = vec![0u8; 216];
+    settled_raw[0] = 2;
+    settled_raw[1] = 3;
+    settled_raw[2] = Status::Cancelled as u8;
+    settled_raw[3] = 0x02;
+    settled_raw[4] = addrs_z.state_bump;
+    settled_raw[5] = addrs_z.vault_bump;
+    settled_raw[8..16].copy_from_slice(&(START_TS + 10).to_le_bytes());
+    settled_raw[16..24].copy_from_slice(&terms_z.zeph_height_hint.to_le_bytes());
+    settled_raw[24..56].copy_from_slice(terms_z.alice_refund_auth.as_bytes());
+    settled_raw[56..88].copy_from_slice(terms_z.bob_claim_auth.as_bytes());
+    settled_raw[168..184].copy_from_slice(&terms_z.asset_chain_tag.0);
+    {
+        let mut st = env.rpc.state.lock().unwrap();
+        st.accounts
+            .insert(addrs_z.state, (env.esc_id, settled_raw));
+        // Simulate a dropped/unlanded close tx: broadcast succeeds, yet state_pda retains lamports.
+        st.balances.insert(addrs_z.state, 4_500_000);
+        st.drop_close_settled = true;
+    }
+    let step = env
+        .daemon
+        .step_active_swap(
+            &init_z.swap_id_hex,
+            env.wallet.clone(),
+            Some(env.wallet.clone()),
+            START_TS,
+        )
+        .unwrap();
+    assert!(matches!(step.action, CommonSwapAction::Done { .. }));
+
+    let t_after_30d = START_TS + 2_592_100;
+    assert_eq!(env.daemon.due_retention_closes(t_after_30d).len(), 1);
+    let res = env
+        .daemon
+        .execute_due_retention_closes(t_after_30d, Some([0x55; 32]));
+    assert!(res.iter().all(|r| r.is_ok()));
+    assert_eq!(
+        env.daemon.due_retention_closes(t_after_30d).len(),
+        1,
+        "unclosed state_pda with non-zero lamports must remain scheduled for retry"
+    );
+    // Once the close tx actually lands and zeroes state_pda, retry marks it closed.
+    env.rpc.state.lock().unwrap().drop_close_settled = false;
+    let res2 = env
+        .daemon
+        .execute_due_retention_closes(t_after_30d, Some([0x55; 32]));
+    assert!(res2.iter().all(|r| r.is_ok()));
+    assert!(
+        env.daemon.due_retention_closes(t_after_30d).is_empty(),
+        "landed close tx with zeroed state_pda must be marked closed"
+    );
 }

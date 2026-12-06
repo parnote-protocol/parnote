@@ -64,6 +64,36 @@ impl core::error::Error for Error {}
 /// SDK result alias.
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// Strips userinfo, path, query string, and fragment from a URL so error
+/// strings never leak RPC API keys or credentials (`Fable S2 L-8`).
+pub fn redact_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => alloc::format!("{}://{h}:{p}/<redacted>", u.scheme()),
+            (Some(h), None) => alloc::format!("{}://{h}/<redacted>", u.scheme()),
+            _ => "<redacted-url>".into(),
+        },
+        Err(_) => "<redacted-url>".into(),
+    }
+}
+
+/// Replaces occurrences of `raw_url` (and its normalized form) in `msg` with
+/// its redacted `scheme://host[:port]/<redacted>` form (`Fable S2 L-8`).
+pub fn scrub_url_in_err(msg: String, raw_url: &str) -> String {
+    if raw_url.is_empty() {
+        return msg;
+    }
+    let redacted = redact_url(raw_url);
+    let mut out = msg.replace(raw_url, &redacted);
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        let norm = parsed.as_str();
+        if norm != raw_url {
+            out = out.replace(norm, &redacted);
+        }
+    }
+    out
+}
+
 /// Shorthand constructors used throughout the crate.
 macro_rules! err {
     ($kind:ident, $($arg:tt)*) => {

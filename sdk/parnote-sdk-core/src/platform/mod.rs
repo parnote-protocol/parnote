@@ -69,6 +69,7 @@ pub struct HttpResponse {
 pub enum TransportError {
     Timeout,
     Connect(String),
+    ResponseTooLarge,
     Other(String),
 }
 

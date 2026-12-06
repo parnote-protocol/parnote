@@ -292,6 +292,12 @@ pub fn check_profile_floors(t: &SwapTerms, c: &ProfileCheck) -> Result<()> {
     if t.t0 < c.now_hi.saturating_add(floor) {
         return Err(err!(Refused, "t0 is closer than {floor} s to now_hi"));
     }
+    if t.target_amount == 0 {
+        return Err(err!(Refused, "target_amount must be non-zero"));
+    }
+    if t.target_min_conf == 0 {
+        return Err(err!(Refused, "target_min_conf must be non-zero"));
+    }
     if t.target_min_conf < min_conf_tier(t.payout_amount) {
         return Err(err!(Refused, "target_min_conf below the tier for payout_amount"));
     }

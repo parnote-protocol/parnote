@@ -477,11 +477,29 @@ impl CommonClient {
                 fee_recipient,
             };
             let (rent, rec_bal, fee_bal) = self.router.exec(move |router, _, _| {
-                let rent = block_on(router.rent_floor()).map_err(CommonError::from)?;
-                let rb =
-                    if public_out > 0 { block_on(router.balance(&recipient)).map_err(CommonError::from)? } else { 0 };
-                let fb =
-                    if fee > 0 { block_on(router.balance(&fee_recipient)).map_err(CommonError::from)? } else { 0 };
+                let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?;
+                let mut keys = Vec::with_capacity(2);
+                let rec_idx = if public_out > 0 {
+                    let i = keys.len();
+                    keys.push(recipient);
+                    Some(i)
+                } else {
+                    None
+                };
+                let fee_idx = if fee > 0 {
+                    let i = keys.len();
+                    keys.push(fee_recipient);
+                    Some(i)
+                } else {
+                    None
+                };
+                let bals = if keys.is_empty() {
+                    Vec::new()
+                } else {
+                    block_on(router.quorum_balances(&keys)).map_err(CommonError::from)?
+                };
+                let rb = rec_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+                let fb = fee_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
                 Ok((rent, rb, fb))
             })?;
             check_plain_transact(&args, &keys, &PayeeBalances { recipient: rec_bal, fee_recipient: fee_bal }, &rent)
@@ -570,15 +588,25 @@ impl CommonClient {
     }
 
     pub fn wallet_shielded_address(&self, key_index: u32, view_account: u32) -> CommonResult<String> {
-        let ws = self
+        let mut ws = self
             .wallet_state
             .lock()
             .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
+        if let Some(&prev_acct) = ws.pool_key_view_accounts.get(&key_index)
+            && prev_acct != view_account
+        {
+            return Err(CommonError::Refused {
+                message: format!(
+                    "pool key index {key_index} is already bound to view account {prev_acct} and cannot be reused across persona {view_account}"
+                ),
+            });
+        }
         let sk = self.root.pool_sk(key_index).map_err(CommonError::from)?;
         let pk = owner_pk(&sk).map_err(CommonError::from)?;
         let view_sec = self.root.note_view_secret_for(view_account);
         let view_pub: [u8; 32] = encryption::view_public(&view_sec);
         let addr = ShieldedAddress::issue(pk, key_index, view_pub, &ws.burned).map_err(CommonError::from)?;
+        ws.pool_key_view_accounts.insert(key_index, view_account);
         Ok(addr.encode())
     }
 
@@ -979,11 +1007,29 @@ impl CommonClient {
             fee_recipient,
         };
         let (rent, rb, fb) = self.router.exec(move |router, _, _| {
-            let rent = block_on(router.rent_floor()).map_err(CommonError::from)?;
-            let rb =
-                if args.public_out > 0 { block_on(router.balance(&recipient)).map_err(CommonError::from)? } else { 0 };
-            let fb =
-                if args.fee > 0 { block_on(router.balance(&fee_recipient)).map_err(CommonError::from)? } else { 0 };
+            let rent = block_on(router.rent_floor_safety()).map_err(CommonError::from)?;
+            let mut keys = Vec::with_capacity(2);
+            let rec_idx = if args.public_out > 0 {
+                let i = keys.len();
+                keys.push(recipient);
+                Some(i)
+            } else {
+                None
+            };
+            let fee_idx = if args.fee > 0 {
+                let i = keys.len();
+                keys.push(fee_recipient);
+                Some(i)
+            } else {
+                None
+            };
+            let bals = if keys.is_empty() {
+                Vec::new()
+            } else {
+                block_on(router.quorum_balances(&keys)).map_err(CommonError::from)?
+            };
+            let rb = rec_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
+            let fb = fee_idx.and_then(|i| bals.get(i).copied()).unwrap_or(0);
             Ok((rent, rb, fb))
         })?;
         check_plain_transact(&args, &keys, &PayeeBalances { recipient: rb, fee_recipient: fb }, &rent)
@@ -1121,6 +1167,18 @@ impl CommonClient {
             self.sync_lock.lock().map_err(|_| CommonError::Other { message: "sync lock poisoned".into() })?;
         let mut accounts: BTreeSet<u32> = BTreeSet::new();
         accounts.insert(0);
+        {
+            let ws = self
+                .wallet_state
+                .lock()
+                .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
+            for &a in &ws.scanned_view_accounts {
+                accounts.insert(a);
+            }
+            for &a in ws.pool_key_view_accounts.values() {
+                accounts.insert(a);
+            }
+        }
         for n in &req.notes {
             accounts.insert(n.view_account);
         }
@@ -1147,6 +1205,8 @@ impl CommonClient {
             .wallet_state
             .lock()
             .map_err(|_| CommonError::Other { message: "wallet state mutex poisoned".into() })?;
+        let req_key_indices: Vec<u32> = req.notes.iter().map(|n| n.key_index).collect();
+        ws.rescan_for_origin_receipt(&self.root, &view_accounts, &req_key_indices)?;
 
         let mut staged_burned = ws.burned.clone();
         let mut notes = Vec::with_capacity(req.notes.len());
@@ -1361,6 +1421,12 @@ impl CommonClient {
         let forbid_main = params.effective_forbid_main_linkage();
         let settle_shielded = params.settle_shielded;
         let core_terms = params.terms.to_core()?;
+        if core_terms.target_amount == 0 {
+            return Err(CommonError::Refused { message: "target_amount must be non-zero".into() });
+        }
+        if core_terms.target_min_conf == 0 {
+            return Err(CommonError::Refused { message: "target_min_conf must be non-zero".into() });
+        }
         let settle_dest = parse_pubkey(&params.settle_destination)?;
         let session_params = SessionParams::from_verified(
             &self.verified_pins,
@@ -1458,6 +1524,7 @@ impl CommonClient {
             pending_pool_action: None,
             pending_external_action: None,
             issued_cosign_blockhashes: Vec::new(),
+            last_deployer_fee_recipient_unpayable: false,
         }))
     }
 
@@ -1531,6 +1598,7 @@ impl CommonClient {
             pending_pool_action: None,
             pending_external_action: None,
             issued_cosign_blockhashes: Vec::new(),
+            last_deployer_fee_recipient_unpayable: false,
         }))
     }
 
@@ -1730,6 +1798,7 @@ impl CommonClient {
             pending_pool_action: None,
             pending_external_action: None,
             issued_cosign_blockhashes: Vec::new(),
+            last_deployer_fee_recipient_unpayable: false,
         }))
     }
 

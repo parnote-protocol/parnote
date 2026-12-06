@@ -44,10 +44,10 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 
 const ELF_PINS: [(&str, &str); 4] = [
-    ("deploy/parnote_pool_program.so", "e962915e713592bf57c6888e2b5002f854ef9b66078729ed273aa5cb63e447f0"),
-    ("deploy/parnote_escrow_ed25519_program.so", "963f8f7acecad5ec8fc573e394e2e76f041cf1210cde11b5c8e60367585502cd"),
-    ("escrow-fee-selftest/deploy-5bps/parnote_escrow_ed25519_program.so", "287de98b956cae2289ee1a52c1be5206774005aa12ce0702bb131e64f6edb237"),
-    ("escrow-fee-selftest/deploy-200bps/parnote_escrow_ed25519_program.so", "603272b85a92a8e3f496630d279550879cfb993f4ac6a34a6077bb7bae23a242"),
+    ("deploy/parnote_pool_program.so", "ef511829556e0d954b1488fc2b484afcb7b44b069b92c1e9f45223d8478db3f8"),
+    ("deploy/parnote_escrow_ed25519_program.so", "b306642f4ca4f80fb9fa6a8ff65eaec7ab5d815a44bc102959dc991409757e5b"),
+    ("escrow-fee-selftest/deploy-5bps/parnote_escrow_ed25519_program.so", "8e618c9db61f02300508d7b66e801c93f9b8bc1c1f10e1b4d60ed853ef3f52f6"),
+    ("escrow-fee-selftest/deploy-200bps/parnote_escrow_ed25519_program.so", "c0542996cfdd4df1085629fbb8df0b2ac811fa207911897394d42b3bcae88f3c"),
 ];
 
 fn sp(a: &Address) -> Pubkey {
@@ -133,7 +133,9 @@ fn static_identity(g: &mut Golden) {
             let tag = |n: &str| format!("{n}/sw{i}/bps{}", build.bps());
             g.same(&tag("open_swap_public"), &eix::open_swap_public(&d, &sp(&payer), &st, &a), &h::open_public(&payer, &t), inp(json!({"payer": sp(&payer).to_base58()})));
             g.same(&tag("create_swap"), &eix::create_swap(&d, &sp(&payer), &st, &a), &h::create(&payer, &t), inp(json!({"payer": sp(&payer).to_base58()})));
-            g.same(&tag("set_ready"), &eix::set_ready(&d, &st, &a), &h::set_ready(&t), inp(json!({})));
+            let mut h_sr = h::set_ready(&t);
+            h_sr.accounts[3].is_writable = t.stipend > 0;
+            g.same(&tag("set_ready"), &eix::set_ready(&d, &st, &a), &h_sr, inp(json!({})));
             g.same(&tag("claim"), &eix::claim(&d, &st, &a, &hex32(S_B_SECRET)), &h::claim(&t, &hex32(S_B_SECRET)), inp(json!({"scalar": S_B_SECRET})));
             g.same(&tag("refund"), &eix::refund(&d, &st, &a, &hex32(S_A_SECRET)), &h::refund(&t, &hex32(S_A_SECRET)), inp(json!({"scalar": S_A_SECRET})));
             g.same(&tag("punish"), &eix::punish(&d, &st, &a), &h::punish(&t), inp(json!({})));
@@ -369,11 +371,11 @@ fn lifecycles(report: &mut Vec<String>) {
         run.send(&mut env, "cancel_mutual", &[eix::cancel_mutual(&d, &st, &a)]).expect("cancel_mutual");
         let dest = sp(&key(seed::WALLET));
         let before = env.lamports(&key(seed::WALLET));
-        run.send(&mut env, "settle_public", &[eix::settle_public(&d, &a.state, &a.vault, &st.alice_refund_auth, &dest, &fee_payer).unwrap()]).expect("settle_public");
+        run.send(&mut env, "settle_public (cancelled read-only dfr)", &[eix::settle_public_ex(&d, &a.state, &a.vault, &st.alice_refund_auth, &dest, &fee_payer, sdk::escrow::Status::Cancelled, st.payout_amount, false).unwrap()]).expect("settle_public");
         let w = sdk::escrow::winner_amount(&st, sdk::escrow::Status::Cancelled, false, bps).unwrap();
         assert_eq!(env.lamports(&key(seed::WALLET)) - before, w, "SDK winner_amount equals the ELF payout");
 
-        // D: close_unfunded, and A-P2-1 (StateAlreadyExists on Unfunded).
+        // D: Track 1 front-run Unfunded recovery via open_swap_public, duplicate StateAlreadyExists, and close_unfunded.
         let mut td = tc.clone();
         td.alice_salt = [0xd0; 16];
         td.t0 = env.now() + 3_600;
@@ -383,12 +385,20 @@ fn lifecycles(report: &mut Vec<String>) {
         let a = st.addresses(&d.program_id);
         let griefer = sp(&key(seed::GRIEFER));
         run.send(&mut env, "create_swap (front-run)", &[eix::create_swap(&d, &griefer, &st, &a)]).expect("griefer create");
-        let r = run.send(&mut env, "open_swap_public (after front-run)", &[eix::open_swap_public(&d, &payer, &st, &a)]);
-        expect_code(r, parnote_litesvm_tests::codes::escrow::STATE_ALREADY_EXISTS, "A-P2-1");
-        assert_eq!(full(&env, &td.state()).status, sdk::escrow::Status::Unfunded, "A-P2-1: the state is Unfunded, renegotiate");
-        env.warp(td.t0);
-        run.send(&mut env, "close_unfunded", &[eix::close_unfunded(&d, &st, &a)]).expect("close_unfunded");
-        assert_eq!(env.lamports(&td.vault()), 0);
+        assert_eq!(full(&env, &td.state()).status, sdk::escrow::Status::Unfunded);
+        run.send(&mut env, "open_swap_public (recover front-run)", &[eix::open_swap_public(&d, &payer, &st, &a)])
+            .expect("Track 1: open_swap_public recovers front-run Unfunded state before t0");
+        assert_eq!(full(&env, &td.state()).status, sdk::escrow::Status::Open);
+        let r_dup = run.send(&mut env, "open_swap_public (duplicate on Open)", &[eix::open_swap_public(&d, &payer, &st, &a)]);
+        expect_code(r_dup, parnote_litesvm_tests::codes::escrow::STATE_ALREADY_EXISTS, "duplicate open on Open");
+        let mut td2 = td.clone();
+        td2.alice_salt = [0xd1; 16];
+        let st2 = sdk_terms(&td2);
+        let a2 = st2.addresses(&d.program_id);
+        run.send(&mut env, "create_swap (unfunded close)", &[eix::create_swap(&d, &griefer, &st2, &a2)]).expect("unfunded create");
+        env.warp(td2.t0);
+        run.send(&mut env, "close_unfunded", &[eix::close_unfunded(&d, &st2, &a2)]).expect("close_unfunded");
+        assert_eq!(env.lamports(&td2.vault()), 0);
 
         // E: punish from Open and settle_to_pool (stipend undisbursed).
         let t = fixture_swap(2);
@@ -832,7 +842,7 @@ fn main() {
         println!("{r}");
     }
     let out = json!({
-        "description": "parnote-sdk-core instruction encoders, verified equal to the Gate 2 harness and executed on the d01e224 ELFs by sdk/conformance/litesvm-elf",
+        "description": "parnote-sdk-core instruction encoders, verified equal to the LiteSVM harness and executed on the Track 1 RC ELFs by sdk/conformance/litesvm-elf",
         "elf_sha256": ELF_PINS.iter().zip(&elf_lens).map(|((p, h), l)| json!({"path": p, "sha256": h, "elf_len": l})).collect::<Vec<_>>(),
         "escrow_program_id": sp(&escrow_id()).to_base58(),
         "pool_program_id": sp(&pool_id()).to_base58(),

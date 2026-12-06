@@ -23,7 +23,7 @@ use std::{
     io::Read,
     os::{
         fd::FromRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::ExitCode,
@@ -53,7 +53,7 @@ use parnote_maker::{
     engine::MakerDaemon,
     error::{HttpErrorCode, MakerError},
     http_api::{ApiClockAndTip, CachedApiClockTip, MakerAdminServer, MakerHttpServer},
-    pricing::{FeedUpdate, feed_sample_utc, parse_reference_doc},
+    pricing::{FeedUpdate, feed_sample_utc, parse_and_verify_reference_doc},
     risk::GLOBAL_SIGUSR1_KILL_SWITCH,
     sponsor::{ArkGroth16Verifier, HttpJitoBundleSubmitter, SponsorChainContext},
     wallet_pool::{WalletRpcPool, WalletWorker},
@@ -109,6 +109,8 @@ fn install_signal_handlers() {
 fn harden_process() -> Result<(), String> {
     // SAFETY: standard POSIX/Linux hardening calls with valid arguments.
     unsafe {
+        // Carbon S3 L-1: restrict default file creation permissions before touching disk.
+        libc::umask(0o077);
         let zero = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -235,7 +237,10 @@ fn parse_unlocked_balance(result: &Value, wire_asset: &str) -> Option<u64> {
 /// split; lock checks and sweeps pick the wallet of their request's asset.
 struct LiveWallet2Worker {
     wallet_rpc_url: String,
-    wallets: Mutex<BTreeMap<String, Wallet2<UreqTransport>>>,
+    /// Disjoint hot-wallet instances (sending/balance/tip; NEVER locked by ephemeral scans, `Carbon S3 H-2`).
+    hot_wallets: Mutex<BTreeMap<String, Wallet2<UreqTransport>>>,
+    /// Disjoint ephemeral-wallet instances (`check_lock_output` / `sweep_split_output`, `Carbon S3 H-2`).
+    ephemeral_wallets: Mutex<BTreeMap<String, Wallet2<UreqTransport>>>,
     /// Wire asset of the wallet used for asset-independent calls (tip, pause,
     /// fee estimate, receive address, `relay_tx`, sweep confirmations).
     default_asset: String,
@@ -255,7 +260,8 @@ impl LiveWallet2Worker {
         let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
         if norm(&wallet_rpc_url) == norm(&ephemeral_wallet_rpc_url) {
             return Err(format!(
-                "ephemeral_wallet_rpc_url '{ephemeral_wallet_rpc_url}' must be strictly disjoint from wallet_rpc_url"
+                "ephemeral_wallet_rpc_url '{}' must be strictly disjoint from wallet_rpc_url",
+                parnote_maker::rpc_auth::redact_url(&ephemeral_wallet_rpc_url)
             ));
         }
         let primary = daemon_urls
@@ -267,7 +273,8 @@ impl LiveWallet2Worker {
             .first()
             .map(|a| a.to_string())
             .ok_or_else(|| "at least one served asset is required".to_string())?;
-        let mut wallets = BTreeMap::new();
+        let mut hot_wallets = BTreeMap::new();
+        let mut ephemeral_wallets = BTreeMap::new();
         for asset in wire_assets {
             let cfg = Wallet2Config {
                 daemon_url: primary.clone(),
@@ -277,35 +284,54 @@ impl LiveWallet2Worker {
                 allow_non_loopback_ephemeral_rpc: false,
                 asset_type: (*asset).into(),
             };
-            // One HTTP request may be a whole ephemeral `refresh` (G3-F19), so the
-            // transport allows the ephemeral call timeout; the pool still bounds
-            // hot-wallet calls at 15 s.
-            let wallet = Wallet2::new(UreqTransport::new(rpc_timeout), cfg, &mut OsRng)
-                .map_err(|e| format!("Wallet2 config validation ({asset}): {e}"))?;
-            wallets.insert(asset.to_string(), wallet);
+            let hot =
+                Wallet2::new(UreqTransport::with_timeout(Duration::from_secs(15), true), cfg.clone(), &mut OsRng)
+                    .map_err(|e| format!("Wallet2 hot config validation ({asset}): {e}"))?;
+            let eph = Wallet2::new(UreqTransport::with_timeout(rpc_timeout, true), cfg, &mut OsRng)
+                .map_err(|e| format!("Wallet2 ephemeral config validation ({asset}): {e}"))?;
+            hot_wallets.insert(asset.to_string(), hot);
+            ephemeral_wallets.insert(asset.to_string(), eph);
         }
         let balance_timeout = Duration::from_secs(15);
         let http = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(balance_timeout)
             .timeout(balance_timeout)
             .build();
         Ok(Self {
             wallet_rpc_url,
-            wallets: Mutex::new(wallets),
+            hot_wallets: Mutex::new(hot_wallets),
+            ephemeral_wallets: Mutex::new(ephemeral_wallets),
             default_asset,
             registry,
             http,
         })
     }
 
-    /// Runs `f` on the wallet of `wire_asset` (under the single worker mutex).
+    /// Runs `f` on the hot wallet of `wire_asset` (never blocked by ephemeral scans, `Carbon S3 H-2`).
     fn with_wallet<T>(
         &self,
         wire_asset: &str,
         f: impl FnOnce(&Wallet2<UreqTransport>) -> CommonResult<T>,
     ) -> CommonResult<T> {
-        let g = self.wallets.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.hot_wallets.lock().unwrap_or_else(|p| p.into_inner());
+        let w = g.get(wire_asset).ok_or_else(|| CommonError::Wallet {
+            message: format!("asset {wire_asset:?} is not served by this maker"),
+        })?;
+        f(w)
+    }
+
+    /// Runs `f` on the isolated ephemeral wallet of `wire_asset` (`Carbon S3 H-2`).
+    fn with_ephemeral_wallet<T>(
+        &self,
+        wire_asset: &str,
+        f: impl FnOnce(&Wallet2<UreqTransport>) -> CommonResult<T>,
+    ) -> CommonResult<T> {
+        let g = self
+            .ephemeral_wallets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let w = g.get(wire_asset).ok_or_else(|| CommonError::Wallet {
             message: format!("asset {wire_asset:?} is not served by this maker"),
         })?;
@@ -359,6 +385,7 @@ impl LiveWallet2Worker {
     /// `R2-M2-P2-08`, Phase 3.5b).
     fn query_unlocked_balances(&self) -> Result<BTreeMap<String, u64>, String> {
         let url = format!("{}/json_rpc", self.wallet_rpc_url.trim_end_matches('/'));
+        let shown = parnote_maker::rpc_auth::redact_url(&url);
         let resp: Value = self
             .http
             .post(&url)
@@ -368,7 +395,7 @@ impl LiveWallet2Worker {
                 "method": "get_balance",
                 "params": { "account_index": 0, "all_assets": true }
             }))
-            .map_err(|e| format!("wallet-rpc get_balance {url}: {e}"))?
+            .map_err(|e| format!("wallet-rpc get_balance {shown}: {e}"))?
             .into_json()
             .map_err(|e| format!("wallet-rpc get_balance JSON: {e}"))?;
         if let Some(err) = resp.get("error")
@@ -380,7 +407,7 @@ impl LiveWallet2Worker {
             .get("result")
             .ok_or_else(|| "wallet-rpc get_balance missing result".to_string())?;
         let assets: Vec<String> = self
-            .wallets
+            .hot_wallets
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .keys()
@@ -460,7 +487,7 @@ impl HostWalletCallback for LiveWallet2Worker {
             zeph_height_hint: req.zeph_height_hint,
             bound: req.bound_tx_hash.clone().zip(req.bound_output_key.clone()),
         };
-        self.with_wallet(&asset, |w| {
+        self.with_ephemeral_wallet(&asset, |w| {
             let v = block_on(w.check_lock_output(&core_req)).map_err(CommonError::from)?;
             Ok(CommonLockVerdict::from(&v))
         })
@@ -476,7 +503,7 @@ impl HostWalletCallback for LiveWallet2Worker {
             restore_height: req.restore_height,
             destination: req.destination.clone(),
         };
-        self.with_wallet(&asset, |w| {
+        self.with_ephemeral_wallet(&asset, |w| {
             let r = block_on(w.sweep_split_output(&core_req)).map_err(CommonError::from)?;
             Ok(CommonSweepReceipt {
                 tx_hashes: r.tx_hashes,
@@ -568,8 +595,11 @@ fn now_unix_s() -> i64 {
 fn fetch_reference_doc(
     url: &str,
     asset: &str,
+    signing_pk: Option<&Pubkey>,
+    max_pr_age_secs: i64,
 ) -> Result<parnote_maker::pricing::ReferenceDoc, String> {
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(Duration::from_secs(5))
         .build();
     let shown = parnote_maker::rpc_auth::redact_url(url);
@@ -580,7 +610,8 @@ fn fetch_reference_doc(
         Err(ureq::Error::Status(code, _)) => return Err(format!("{shown}: HTTP {code}")),
         Err(ureq::Error::Transport(t)) => return Err(format!("{shown}: transport {:?}", t.kind())),
     };
-    parse_reference_doc(&v, asset).map_err(|e| format!("{shown}: {e}"))
+    parse_and_verify_reference_doc(&v, asset, signing_pk, now_unix_s(), max_pr_age_secs)
+        .map_err(|e| format!("{shown}: {e}"))
 }
 
 /// SDK router endpoint for one configured Solana RPC URL: the wire URL (no
@@ -778,6 +809,7 @@ fn fetch_live_sponsor_context(
         .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?;
     let rent_min_0 = fetch_rent_exemption(rpc_urls, 0)
         .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?;
+    let recent_blockhashes = fetch_latest_blockhash(rpc_urls).into_iter().collect();
     Ok(SponsorChainContext {
         pool_program_id,
         root_history: pool_state.root_history,
@@ -787,6 +819,7 @@ fn fetch_live_sponsor_context(
         gas_and_tip_lamports: jito_tip_lamports.saturating_add(15_000),
         known_roots,
         spent_nullifiers: Vec::new(),
+        recent_blockhashes,
     })
 }
 
@@ -954,7 +987,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let _ = fs::create_dir_all(&cfg.data_dir);
+    let mut data_db = fs::DirBuilder::new();
+    data_db.recursive(true).mode(0o700);
+    let _ = data_db.create(&cfg.data_dir);
+    let _ = fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(0o700));
     let client_cfg = CommonClientConfig {
         endpoints: rpc_endpoints,
         allow_private_urls: cfg.allow_private_urls,
@@ -1023,6 +1059,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Fable S3 L4: drop raw mnemonic / root bytes immediately after CommonClient init.
+    drop(mnemonic_opt);
+    drop(root_bytes_opt);
 
     // Phase 3.5b: one Wallet2 per served asset inside every worker, routed by
     // the split -> asset bindings the engine writes before each wallet call.
@@ -1065,7 +1104,10 @@ fn main() -> ExitCode {
                 }));
             }
             Err(e) => {
-                eprintln!("error initializing wallet-rpc worker {idx} ({wurl}): {e}");
+                eprintln!(
+                    "error initializing wallet-rpc worker {idx} ({}): {e}",
+                    parnote_maker::rpc_auth::redact_url(wurl)
+                );
                 return ExitCode::from(1);
             }
         }
@@ -1124,6 +1166,7 @@ fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(|| client.wallet_public_solana_address());
     let bind_addr = cfg.bind_addr.clone();
+    let tor_bind_addr = cfg.tor_bind_addr.clone();
     let admin_sock = cfg.effective_admin_socket_path();
     let tick_ms = cfg.tick_interval_ms.max(100);
     let asset_feeds: Vec<(String, String)> = cfg
@@ -1137,6 +1180,14 @@ fn main() -> ExitCode {
     let jito_tip_lamports = cfg.jito_tip_lamports;
     let sponsor_vk_path = cfg.sponsor_vk_path.clone();
     let sponsor_vk_sha = cfg.sponsor_vk_sha256_hex.clone();
+    let feed_signing_pk = match cfg.reference_feed_signing_pubkey() {
+        Ok(pk) => pk,
+        Err(e) => {
+            eprintln!("error parsing reference_feed_signing_pubkey_hex: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let feed_max_pr_age_secs = cfg.max_pr_age_secs;
     let pool_program_id_opt = cfg
         .pool_program_id
         .as_deref()
@@ -1176,25 +1227,61 @@ fn main() -> ExitCode {
         }));
     }
 
-    // Wire NEW-3 sponsorship (`ArkGroth16Verifier` + live RootHistory/nullifier/rent provider + Jito, `R2-M2-P1-02`).
+    // Wire NEW-3 sponsorship (`ArkGroth16Verifier` + cached RootHistory/rent/blockhash + persistent
+    // nullifier RPC checker + Jito, `R2-M2-P1-02`, `Fable S3 M2, L5`, `SVC-D-02`).
+    let mut sponsor_ctx_refresh: Option<(
+        Arc<Mutex<Option<SponsorChainContext>>>,
+        Vec<String>,
+        Pubkey,
+        u64,
+    )> = None;
     if let (Some(url), Some(vk_path), Some(pool_pid)) =
         (jito_url, sponsor_vk_path, pool_program_id_opt)
     {
         match load_sponsor_verifier(&vk_path, sponsor_vk_sha.as_deref()) {
             Ok(verifier) => {
                 daemon.set_sponsor_verifier(Arc::new(verifier));
+                let cached_ctx: Arc<Mutex<Option<SponsorChainContext>>> = Arc::new(Mutex::new(
+                    fetch_live_sponsor_context(&sol_rpcs, pool_pid, jito_tip_lamports).ok(),
+                ));
+                let ctx_read = Arc::clone(&cached_ctx);
                 let rpcs_for_ctx = sol_rpcs.clone();
                 daemon.set_sponsor_context_provider(Arc::new(move || {
+                    if let Some(c) = ctx_read
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                    {
+                        return Ok(c);
+                    }
                     fetch_live_sponsor_context(&rpcs_for_ctx, pool_pid, jito_tip_lamports)
                 }));
+                sponsor_ctx_refresh =
+                    Some((cached_ctx, sol_rpcs.clone(), pool_pid, jito_tip_lamports));
                 let rpcs_for_nf = sol_rpcs.clone();
+                let nf_agent = Arc::new(
+                    ureq::AgentBuilder::new()
+                        .redirects(0)
+                        .timeout_connect(Duration::from_secs(4))
+                        .timeout_read(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(6))
+                        .build(),
+                );
                 daemon.set_sponsor_nullifier_checker(Arc::new(move |nf: &[u8; 32]| {
                     let nf_pda = nullifier_pda(&pool_pid, nf).0.to_base58();
-                    match fetch_account_data(&rpcs_for_nf, &nf_pda) {
-                        Ok(Some(_)) => Ok(true),
-                        Ok(None) => Ok(false),
-                        Err(e) => Err(MakerError::http(HttpErrorCode::SponsorUnavailable, e)),
-                    }
+                    let val = rpc_post_with_agent(
+                        &nf_agent,
+                        &rpcs_for_nf,
+                        "getMultipleAccounts",
+                        json!([[nf_pda], { "encoding": "base64", "commitment": "confirmed" }]),
+                    )
+                    .map_err(|e| MakerError::http(HttpErrorCode::SponsorUnavailable, e))?;
+                    let exists = val
+                        .get("value")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .is_some_and(|item| !item.is_null());
+                    Ok(exists)
                 }));
                 let state_rent =
                     fetch_rent_exemption(&sol_rpcs, ESCROW_STATE_FULL_LEN).unwrap_or(3_674_880);
@@ -1235,6 +1322,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+    let mut tor_server = if let Some(ref tbind) = tor_bind_addr {
+        match MakerHttpServer::start_tor(tbind, Arc::clone(&daemon), Arc::clone(&clock_tip)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("error starting isolated Tor MakerHttpServer on {tbind}: {e}");
+                http_server.stop();
+                admin_server.stop();
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
 
     eprintln!(
         "parnote-maker listening on {} (admin UDS {}, recovered_swaps={}, pending_recoveries={})",
@@ -1258,7 +1358,12 @@ fn main() -> ExitCode {
             &job_name,
             feed_interval,
             Arc::clone(&background_stop),
-            move || match fetch_reference_doc(&url, &asset) {
+            move || match fetch_reference_doc(
+                &url,
+                &asset,
+                feed_signing_pk.as_ref(),
+                feed_max_pr_age_secs,
+            ) {
                 Ok(doc) => {
                     // Audit R1 Fable `P2-2` / Carbon `P2-02`: age the sample by
                     // the feed's own data time, and move the reserve ratio
@@ -1318,6 +1423,33 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some((cached_ctx, rpcs_c, pool_pid_c, tip_c)) = sponsor_ctx_refresh
+        && let Ok(h) = parnote_maker::background::spawn_periodic(
+            "maker-sponsor-ctx-refresh",
+            Duration::from_secs(2),
+            Arc::clone(&background_stop),
+            move || {
+                if let Ok(fresh) = fetch_live_sponsor_context(&rpcs_c, pool_pid_c, tip_c) {
+                    let mut g = cached_ctx.lock().unwrap_or_else(|p| p.into_inner());
+                    // Keep rolling recent blockhashes (up to 16) so in-flight bundles validate cleanly.
+                    let mut bhs = fresh.recent_blockhashes.clone();
+                    if let Some(prev) = g.as_ref() {
+                        for bh in &prev.recent_blockhashes {
+                            if !bhs.contains(bh) && bhs.len() < 16 {
+                                bhs.push(*bh);
+                            }
+                        }
+                    }
+                    let mut updated = fresh;
+                    updated.recent_blockhashes = bhs;
+                    *g = Some(updated);
+                }
+            },
+        )
+    {
+        background_jobs.push(h);
+    }
+
     // Supervised background tick loop (`M2-P1-01`, `R2-M2-P1-01`, `R2-M2-P2-01/02/05`).
     let mut tick_count: u64 = 0;
     let mut fatal_exit = false;
@@ -1338,30 +1470,45 @@ fn main() -> ExitCode {
             if let Ok(sol_bal) = client.public_sol_balance(None) {
                 daemon.update_sol_inventory(sol_bal);
             }
-            // R2-M2-P1-01: Query real unlocked balances (never hardcoded u64::MAX / 2!),
-            // one per served asset (Phase 3.5b).
+            // R2-M2-P1-01 & Fable S3 M3: Poll ALL hot wallet workers and compute the
+            // conservative minimum unlocked balance per served asset, recording freshness.
+            let mut merged_balances: BTreeMap<String, u64> = BTreeMap::new();
+            let mut polled_ok = 0usize;
             for lw in &live_workers {
-                if let Ok(balances) = lw.query_unlocked_balances() {
-                    for (chain_tag, wire) in &served_assets {
-                        if let Some(v) = balances.get(*wire) {
-                            daemon.update_target_inventory(chain_tag, *v);
+                match lw.query_unlocked_balances() {
+                    Ok(balances) => {
+                        polled_ok += 1;
+                        for (wire, v) in balances {
+                            merged_balances
+                                .entry(wire)
+                                .and_modify(|cur| *cur = (*cur).min(v))
+                                .or_insert(v);
                         }
                     }
-                    break;
+                    Err(e) => {
+                        eprintln!("warning: hot wallet balance poll failed: {e}");
+                    }
+                }
+            }
+            if polled_ok > 0 {
+                for (chain_tag, wire) in &served_assets {
+                    if let Some(v) = merged_balances.get(*wire) {
+                        daemon.update_target_inventory_at(chain_tag, *v, now);
+                    }
                 }
             }
             wallet_pool.probe_unhealthy_workers();
         }
 
-        // 3. Step all active swaps (continues even while kill-switched!)
-        let ids = daemon.active_swap_ids();
-        for swap_id in ids {
-            if let Err(e) = daemon.step_active_swap(
-                &swap_id,
-                wallet_pool.clone(),
-                Some(wallet_pool.clone()),
-                now,
-            ) {
+        // 3. Step all active swaps concurrently across a bounded pool (max 8 workers,
+        //    deadline-prioritized, continues even while kill-switched! `Carbon S3 H-6`).
+        for (swap_id, res) in daemon.step_all_active_swaps_concurrent(
+            wallet_pool.clone(),
+            Some(wallet_pool.clone()),
+            now,
+            8,
+        ) {
+            if let Err(e) = res {
                 eprintln!("swap {swap_id} step error: {e}");
                 // R2-M2-P2-02: Unhealable runtime WAL/fsync error -> exit non-zero for supervisor restart!
                 if matches!(e, MakerError::FatalFsync { .. }) {
@@ -1369,7 +1516,6 @@ fn main() -> ExitCode {
                         "CRITICAL: exiting non-zero for supervisor restart after unhealable fsync error"
                     );
                     fatal_exit = true;
-                    break;
                 }
             }
         }
@@ -1406,6 +1552,9 @@ fn main() -> ExitCode {
     background_stop.store(true, Ordering::SeqCst);
     for h in background_jobs {
         let _ = h.join();
+    }
+    if let Some(mut ts) = tor_server.take() {
+        ts.stop();
     }
     http_server.stop();
     admin_server.stop();

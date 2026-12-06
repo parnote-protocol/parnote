@@ -436,6 +436,7 @@ impl World {
                 sweep_confirmed: (self.target.swept_by == Some(p.role))
                     .then(|| self.target.sweep_hash.clone().unwrap()),
             }),
+            ..Default::default()
         }
     }
 
@@ -1953,13 +1954,24 @@ fn rolled_back_bob_treats_target_lock_as_chain_ahead_across_open_ready_refunded(
         .unwrap()
     };
 
-    // 1. Open + Pending target lock -> records Recovered & adopts lock, never double-locks.
+    // 1. Carbon S2 M-01: Open + Pending (mempool/unconfirmed) target lock MUST NOT
+    //    mark Bob recovered or adopt `lock_tx`; only a `Confirmed` lock triggers
+    //    chain-ahead recovery and prevents double-locking.
     let mut bob_open = fresh_bob(0x81, &mut rng);
     let mut o_open = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
     o_open.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
-    o_open.target.as_mut().unwrap().lock = LockVerdict::Pending { tx_hash: "tx-bob-lock-1".into(), confirmations: 2 };
+    o_open.target.as_mut().unwrap().lock = LockVerdict::Pending { tx_hash: "tx-bob-mempool".into(), confirmations: 0 };
+    assert_eq!(bob_open.decide(&o_open, &mut rng).unwrap(), Action::Lock);
+    assert!(!bob_open.is_recovered(), "unconfirmed Pending lock must not mark Bob recovered");
+    assert_eq!(bob_open.wal_state().lock_tx, None, "unconfirmed Pending lock must not be adopted as lock_tx");
+
+    o_open.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+        tx_hash: "tx-bob-lock-1".into(),
+        output_key: "out-key-1".into(),
+        amount: w.terms.target_amount,
+    };
     assert_eq!(bob_open.decide(&o_open, &mut rng).unwrap(), Action::Wait("waiting for Ready"));
-    assert!(bob_open.is_recovered(), "Open with observed target lock must mark Bob recovered");
+    assert!(bob_open.is_recovered(), "Open with confirmed target lock must mark Bob recovered");
     assert_eq!(bob_open.wal_state().lock_tx.as_deref(), Some("tx-bob-lock-1"));
 
     // 2. Ready + Confirmed target lock -> records Recovered and claims (reproduces Fable PoC).
@@ -2153,4 +2165,166 @@ fn rejected_lock_verdict_is_never_promoted_by_own_outgoing() {
     )
     .unwrap();
     assert_eq!(bob.wal_state().lock_tx.as_deref(), Some("own_tx"), "NotFound + Found records the lock");
+}
+
+/// Carbon S2 H-02, M-02, L-01 & Track 1 T1.5:
+/// - `check_profile_floors` and `SwapSession::create` refuse `target_amount == 0` / `target_min_conf == 0`.
+/// - `intent_without_sent` refuses to adopt a mismatched `tx_hash` when `lock_built` is persisted.
+/// - `SwapSession::resume` refuses mismatched `target_destination` / `settle_destination`.
+/// - `decide_unfunded` recovers a front-run `Status::Unfunded` state for `OpenSwapPublic`.
+/// - `set_ready_ex` and `settle_public_ex` mark unpayable accounts read-only.
+#[test]
+fn track2_sdk_core_protocol_and_track1_alignment_guards() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("track2-sdk-core-guards");
+
+    // 1. Carbon S2 H-02: target_amount == 0 or target_min_conf == 0 refused.
+    let mut zero_amt = w.terms.clone();
+    zero_amt.target_amount = 0;
+    assert!(
+        SwapSession::create(
+            MemWal::default(),
+            [0x11; 32],
+            Role::Alice,
+            zero_amt.clone(),
+            0,
+            Some(EscrowIxKind::OpenSwapPublic),
+            &w.alice.root.swap_seed(),
+            &w.params_a,
+            &mut rng,
+        )
+        .is_err()
+    );
+    let mut zero_conf = w.terms.clone();
+    zero_conf.target_min_conf = 0;
+    assert!(
+        SwapSession::create(
+            MemWal::default(),
+            [0x12; 32],
+            Role::Alice,
+            zero_conf.clone(),
+            0,
+            Some(EscrowIxKind::OpenSwapPublic),
+            &w.alice.root.swap_seed(),
+            &w.params_a,
+            &mut rng,
+        )
+        .is_err()
+    );
+    let check_ctx = parnote_sdk_core::escrow::ProfileCheck {
+        now_hi: START,
+        target_tip: w.terms.zeph_height_hint,
+        profile: T0Profile::Standard,
+        deployer_fee_bps: w.params_a.deployment.deployer_fee_bps,
+        rent_min_0: 890_880,
+    };
+    assert!(parnote_sdk_core::escrow::check_profile_floors(&zero_amt, &check_ctx).is_err());
+    assert!(parnote_sdk_core::escrow::check_profile_floors(&zero_conf, &check_ctx).is_err());
+
+    // 2. Carbon S2 M-02: intent_without_sent must NOT adopt a mismatched tx_hash when lock_built exists.
+    let mut bob = SwapSession::create(
+        MemWal::default(),
+        [0x13; 32],
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        None,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    let mut o_bob = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
+    o_bob.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+    o_bob.target.as_mut().unwrap().lock = LockVerdict::NotFound;
+    assert_eq!(bob.decide(&o_bob, &mut rng).unwrap(), Action::Lock);
+    let _ = bob.prepare(&Action::Lock, &bob.auth(), &mut rng).unwrap();
+    bob.mark_lock_built("real-built-tx-hash", b"meta-bytes", &mut rng).unwrap();
+    o_bob.target.as_mut().unwrap().lock = LockVerdict::Pending { tx_hash: "dust-unrelated-tx".into(), confirmations: 1 };
+    assert_eq!(bob.decide(&o_bob, &mut rng).unwrap(), Action::RelayLock);
+    assert_eq!(bob.wal_state().lock_tx, None, "mismatched tx hash must not be adopted");
+
+    // 3. Carbon S2 L-01: resume refuses tampered target_destination or settle_destination.
+    let durable = bob.wal().storage().clone();
+    let mut bad_dest_params = w.params_b.clone();
+    bad_dest_params.destination = "ATTACKER_DEST".into();
+    assert!(
+        SwapSession::resume(
+            durable.clone(),
+            [0x13; 32],
+            w.swap_id(),
+            &w.bob.root.swap_seed(),
+            &bad_dest_params,
+            &mut rng
+        )
+        .is_err()
+    );
+    let mut bad_settle_params = w.params_b.clone();
+    bad_settle_params.settle_destination = Pubkey([0xEE; 32]);
+    assert!(
+        SwapSession::resume(durable, [0x13; 32], w.swap_id(), &w.bob.root.swap_seed(), &bad_settle_params, &mut rng)
+            .is_err()
+    );
+
+    // 4. Track 1 T1.5: decide_unfunded recovers front-run Status::Unfunded via OpenSwapPublic,
+    //    and set_ready_ex / settle_public_ex mark unpayable accounts read-only.
+    let mut alice = SwapSession::create(
+        MemWal::default(),
+        [0x14; 32],
+        Role::Alice,
+        w.terms.clone(),
+        0,
+        Some(EscrowIxKind::OpenSwapPublic),
+        &w.alice.root.swap_seed(),
+        &w.params_a,
+        &mut rng,
+    )
+    .unwrap();
+    let mut unfunded_full = open_full(&w);
+    unfunded_full.status = Status::Unfunded;
+    let o_unfunded = obs_at(&w, &w.alice, Some(EscrowState::Full(unfunded_full)), START, 0);
+    assert_eq!(
+        alice.decide(&o_unfunded, &mut rng).unwrap(),
+        Action::Escrow(EscrowIxKind::OpenSwapPublic),
+        "Alice must recover front-run Unfunded state via OpenSwapPublic before cutoff"
+    );
+
+    let sr_unp = parnote_sdk_core::escrow::ix::set_ready_ex(
+        &w.params_a.deployment,
+        &w.terms,
+        alice.addresses(),
+        true,
+    );
+    assert!(!sr_unp.accounts[3].is_writable, "unpayable bob_claim_auth must be read-only in set_ready_ex");
+
+    let sp_ref = parnote_sdk_core::escrow::ix::settle_public_ex(
+        &w.params_a.deployment,
+        &alice.addresses().state,
+        &alice.addresses().vault,
+        &alice.auth(),
+        &w.params_a.settle_destination,
+        &alice.auth(),
+        Status::Refunded,
+        w.terms.payout_amount,
+        false,
+    )
+    .unwrap();
+    assert!(!sp_ref.accounts[4].is_writable, "Refunded settlement must mark deployer_fee_recipient read-only");
+
+    let sp_claimed_unp = parnote_sdk_core::escrow::ix::settle_public_ex(
+        &w.params_a.deployment,
+        &alice.addresses().state,
+        &alice.addresses().vault,
+        &alice.auth(),
+        &w.params_a.settle_destination,
+        &alice.auth(),
+        Status::Claimed,
+        w.terms.payout_amount,
+        true,
+    )
+    .unwrap();
+    assert!(
+        !sp_claimed_unp.accounts[4].is_writable,
+        "Claimed settlement with unpayable deployer_fee_recipient must mark it read-only"
+    );
 }

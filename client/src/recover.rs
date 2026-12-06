@@ -56,9 +56,13 @@ use parnote_sdk_core::{
     keys::{DEFAULT_GAP_LIMIT, address},
     platform::{
         block_on,
-        native::{OsRng, UreqTransport},
+        native::{OsRng, PublicIpResolver, UreqTransport, is_public_ip},
     },
-    rpc::{host_key, validate_endpoint_url},
+    rpc::{
+        QuorumLeg, host_key,
+        quorum::{HEIGHT_SPREAD_MAX, accounts_unpayable_from_legs},
+        validate_endpoint_url,
+    },
     solana::{
         build::{TxParams, unsigned},
         pubkey::{Pubkey, well_known},
@@ -95,6 +99,12 @@ pub struct RecoveryConfig {
     pub cluster: RecoveryCluster,
     pub rpc_urls: Vec<String>,
     pub target_daemon_url: String,
+    /// Secondary independent target-chain daemon URL (`Carbon S2 M-03`).
+    /// Required whenever `--execute-sweep` is set unless
+    /// `unsafe_single_target_daemon` is explicitly enabled.
+    pub second_target_daemon_url: Option<String>,
+    /// Explicit operator opt-in allowing `--execute-sweep` with a single target daemon.
+    pub unsafe_single_target_daemon: bool,
     pub target_wallet_rpc_url: Option<String>,
     /// Dedicated ephemeral `zephyr-wallet-rpc` URL strictly disjoint from
     /// `target_wallet_rpc_url` and `target_daemon_url` (`R2-M2-P1-01`).
@@ -391,13 +401,21 @@ pub fn build_recovery_endpoints(
     Ok(out)
 }
 
+/// Maximum JSON-RPC response body size (1 MiB) for recovery RPC calls (`Fable S2 L-2`).
+const MAX_RECOVERY_RPC_RESP_BYTES: usize = 1_048_576;
+/// Maximum response body size (4 MiB) for ephemeral wallet-rpc calls (`Fable S2 L-2`).
+const MAX_EPHEMERAL_WALLET_RESP_BYTES: usize = 4 * 1024 * 1024;
+
 /// Solana JSON-RPC `POST` to one configured URL. A `#bearer=<token>` fragment
 /// is stripped from the wire URL and sent only as `Authorization: Bearer`
-/// (`C-P1-01`); errors name the endpoint only in redacted form.
-fn post_json_rpc(
+/// (`C-P1-01`); errors name the endpoint only in redacted form. Disables
+/// redirects and enforces `PublicIpResolver` (`Carbon S2 H-03`) and hard body
+/// length rejection (`Fable S2 L-2`).
+fn post_json_rpc_with_policy(
     url: &str,
     transport: Option<&Arc<dyn HostHttpTransportCallback>>,
     req: &Value,
+    allow_private: bool,
 ) -> CliResult<Value> {
     let ep = RpcEndpoint::parse(url).map_err(|e| CliError::usage("INVALID_RPC_URL", e))?;
     let red = ep.redacted();
@@ -423,9 +441,17 @@ fn post_json_rpc(
                 format!("RPC {red} returned HTTP {}", resp.status),
             ));
         }
+        if resp.body.len() > MAX_RECOVERY_RPC_RESP_BYTES {
+            return Err(CliError::rpc_quorum(
+                "RPC_RESPONSE_TOO_LARGE",
+                format!("RPC {red} response exceeded {MAX_RECOVERY_RPC_RESP_BYTES} byte cap"),
+            ));
+        }
         resp.body
     } else {
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .resolver(PublicIpResolver { allow_private })
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(15))
             .timeout(Duration::from_secs(20))
@@ -437,10 +463,22 @@ fn post_json_rpc(
             .map_err(|e| {
                 CliError::rpc_quorum("RPC_HTTP_ERROR", format!("RPC {}", ep.describe_error(&e)))
             })?;
+        if resp.status() < 200 || resp.status() >= 300 {
+            return Err(CliError::rpc_quorum(
+                "RPC_HTTP_ERROR",
+                format!("RPC {red} returned HTTP {}", resp.status()),
+            ));
+        }
         let mut out = Vec::new();
-        std::io::Read::take(resp.into_reader(), 1_048_576)
+        std::io::Read::take(resp.into_reader(), (MAX_RECOVERY_RPC_RESP_BYTES + 1) as u64)
             .read_to_end(&mut out)
             .map_err(|e| CliError::rpc_quorum("RPC_READ_ERROR", e.to_string()))?;
+        if out.len() > MAX_RECOVERY_RPC_RESP_BYTES {
+            return Err(CliError::rpc_quorum(
+                "RPC_RESPONSE_TOO_LARGE",
+                format!("RPC {red} response exceeded {MAX_RECOVERY_RPC_RESP_BYTES} byte cap"),
+            ));
+        }
         out
     };
     let parsed: Value = serde_json::from_slice(&resp_bytes)
@@ -456,9 +494,24 @@ fn post_json_rpc(
     Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
 }
 
+#[cfg(test)]
+fn post_json_rpc(
+    url: &str,
+    transport: Option<&Arc<dyn HostHttpTransportCallback>>,
+    req: &Value,
+) -> CliResult<Value> {
+    post_json_rpc_with_policy(url, transport, req, true)
+}
+
+/// Fetches a finalized recent blockhash across distinct-operator RPCs,
+/// requiring at least `SDK_QUORUM_MIN` (`2`) distinct operators (by `host_key`)
+/// to respond with valid finalized blockhashes whose `lastValidBlockHeight`
+/// values agree within `HEIGHT_SPREAD_MAX` (`Fable S2 M-1`). Prefers a
+/// blockhash agreed by `>= 2` distinct operators when available.
 fn fetch_recent_blockhash(
     rpc_urls: &[String],
     transport: Option<&Arc<dyn HostHttpTransportCallback>>,
+    allow_private: bool,
 ) -> CliResult<[u8; 32]> {
     let req = json!({
         "jsonrpc": "2.0",
@@ -467,20 +520,29 @@ fn fetch_recent_blockhash(
         "params": [{ "commitment": "finalized" }],
     });
     let mut last_err = None;
+    let mut seen_ops: BTreeSet<String> = BTreeSet::new();
+    let mut answers: Vec<([u8; 32], Option<u64>)> = Vec::new();
     for url in rpc_urls {
-        match post_json_rpc(url, transport, &req) {
+        let wire = RpcEndpoint::parse(url)
+            .map(|ep| ep.wire_url().to_string())
+            .unwrap_or_else(|_| url.clone());
+        let op_key = host_key(&wire).unwrap_or(wire);
+        if !seen_ops.insert(op_key) {
+            continue;
+        }
+        match post_json_rpc_with_policy(url, transport, &req, allow_private) {
             Ok(res) => {
-                if let Some(bh_str) = res
-                    .get("value")
-                    .and_then(|v| v.get("blockhash"))
-                    .and_then(Value::as_str)
+                if let Some(val) = res.get("value")
+                    && let Some(bh_str) = val.get("blockhash").and_then(Value::as_str)
                     && let Ok(bytes) = bs58::decode(bh_str).into_vec()
                     && bytes.len() == 32
                 {
                     let mut out = [0u8; 32];
                     out.copy_from_slice(&bytes);
                     if out != [0u8; 32] {
-                        return Ok(out);
+                        let lvbh = val.get("lastValidBlockHeight").and_then(Value::as_u64);
+                        answers.push((out, lvbh));
+                        continue;
                     }
                 }
                 last_err = Some(CliError::rpc_quorum(
@@ -491,9 +553,78 @@ fn fetch_recent_blockhash(
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        CliError::rpc_quorum("BLOCKHASH_UNAVAILABLE", "unable to fetch recent blockhash")
-    }))
+    if answers.len() < SDK_QUORUM_MIN {
+        return Err(last_err.unwrap_or_else(|| {
+            CliError::rpc_quorum(
+                "BLOCKHASH_QUORUM_UNAVAILABLE",
+                format!(
+                    "only {} of {SDK_QUORUM_MIN} distinct-operator RPCs returned a valid finalized blockhash",
+                    answers.len()
+                ),
+            )
+        }));
+    }
+    // Prefer any blockhash returned identically by >= 2 distinct operators.
+    for i in 0..answers.len() {
+        if answers[i + 1..].iter().any(|(bh, _)| *bh == answers[i].0) {
+            return Ok(answers[i].0);
+        }
+    }
+    // Otherwise require agreeing lastValidBlockHeight within HEIGHT_SPREAD_MAX
+    // across at least 2 distinct operators (if LVBH was provided by both).
+    for i in 0..answers.len() {
+        for j in (i + 1)..answers.len() {
+            match (answers[i].1, answers[j].1) {
+                (Some(h1), Some(h2)) if h1.abs_diff(h2) <= HEIGHT_SPREAD_MAX => {
+                    return Ok(if h1 <= h2 { answers[i].0 } else { answers[j].0 });
+                }
+                (None, _) | (_, None) => return Ok(answers[i].0),
+                _ => {}
+            }
+        }
+    }
+    Err(CliError::rpc_quorum(
+        "BLOCKHASH_QUORUM_DIVERGED",
+        "distinct-operator RPC finalized blockhashes diverged beyond HEIGHT_SPREAD_MAX",
+    ))
+}
+
+/// Queries `deployer_fee_recipient` account metadata (`executable || owner == SYSVAR_OWNER`)
+/// across distinct-operator Solana RPCs (Track 1 T1.5).
+fn query_deployer_fee_recipient_unpayable(
+    rpc_urls: &[String],
+    transport: Option<&Arc<dyn HostHttpTransportCallback>>,
+    dfr: &Pubkey,
+    allow_private: bool,
+) -> bool {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getMultipleAccounts",
+        "params": [[dfr.to_base58()], { "commitment": "finalized", "encoding": "base64" }],
+    });
+    let mut legs = Vec::new();
+    let mut seen_ops: BTreeSet<String> = BTreeSet::new();
+    for (idx, url) in rpc_urls.iter().enumerate() {
+        let wire = RpcEndpoint::parse(url)
+            .map(|ep| ep.wire_url().to_string())
+            .unwrap_or_else(|_| url.clone());
+        let op_key = host_key(&wire).unwrap_or_else(|_| wire.clone());
+        if !seen_ops.insert(op_key.clone()) {
+            continue;
+        }
+        if let Ok(res) = post_json_rpc_with_policy(url, transport, &req, allow_private) {
+            legs.push(QuorumLeg {
+                operator_id: format!("recover-op-{idx}-{op_key}"),
+                url: wire,
+                result: res,
+            });
+        }
+    }
+    accounts_unpayable_from_legs(&legs, 1)
+        .ok()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(false)
 }
 
 fn normalize_rpc_url(raw: &str) -> String {
@@ -514,6 +645,43 @@ pub fn confirm_signature_on_rpcs(
     timeout: Duration,
     initial_poll_interval: Duration,
 ) -> CliResult<()> {
+    confirm_signature_on_rpcs_with_policy(
+        rpc_urls,
+        transport,
+        sig_b58,
+        timeout,
+        initial_poll_interval,
+        false,
+    )
+}
+
+/// Like [`confirm_signature_on_rpcs`] with explicit `allow_private` SSRF resolver policy.
+pub fn confirm_signature_on_rpcs_with_policy(
+    rpc_urls: &[String],
+    transport: Option<&Arc<dyn HostHttpTransportCallback>>,
+    sig_b58: &str,
+    timeout: Duration,
+    initial_poll_interval: Duration,
+    allow_private: bool,
+) -> CliResult<()> {
+    let distinct_hosts: BTreeSet<String> = rpc_urls
+        .iter()
+        .map(|url| {
+            let wire = RpcEndpoint::parse(url)
+                .map(|ep| ep.wire_url().to_string())
+                .unwrap_or_else(|_| url.clone());
+            host_key(&wire).unwrap_or(wire)
+        })
+        .collect();
+    if distinct_hosts.len() < SDK_QUORUM_MIN {
+        return Err(CliError::safety_veto(
+            "DUPLICATE_RPC_OPERATORS",
+            format!(
+                "confirm_signature_on_rpcs requires at least {SDK_QUORUM_MIN} distinct-host Solana RPC operators (got {})",
+                distinct_hosts.len()
+            ),
+        ));
+    }
     let req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -532,7 +700,7 @@ pub fn confirm_signature_on_rpcs(
                 .map(|ep| ep.wire_url().to_string())
                 .unwrap_or_else(|_| url.clone());
             let op_key = host_key(&wire).unwrap_or(wire);
-            match post_json_rpc(url, transport, &req) {
+            match post_json_rpc_with_policy(url, transport, &req, allow_private) {
                 Ok(res) => {
                     let status_opt = res
                         .get("value")
@@ -593,6 +761,8 @@ fn post_ephemeral_wallet_rpc_raw(
 ) -> CommonResult<Value> {
     let url = format!("{}/json_rpc", ephemeral_base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(PublicIpResolver { allow_private: true })
         .timeout_connect(timeout.min(Duration::from_secs(10)))
         .timeout_read(timeout)
         .timeout(timeout)
@@ -605,11 +775,21 @@ fn post_ephemeral_wallet_rpc_raw(
             message: format!("ephemeral wallet RPC {method} HTTP error: {e}"),
         })?;
     let mut out = Vec::new();
-    std::io::Read::take(resp.into_reader(), 4 * 1024 * 1024)
-        .read_to_end(&mut out)
-        .map_err(|e| CommonError::Wallet {
-            message: format!("ephemeral wallet RPC {method} read error: {e}"),
-        })?;
+    std::io::Read::take(
+        resp.into_reader(),
+        (MAX_EPHEMERAL_WALLET_RESP_BYTES + 1) as u64,
+    )
+    .read_to_end(&mut out)
+    .map_err(|e| CommonError::Wallet {
+        message: format!("ephemeral wallet RPC {method} read error: {e}"),
+    })?;
+    if out.len() > MAX_EPHEMERAL_WALLET_RESP_BYTES {
+        return Err(CommonError::Wallet {
+            message: format!(
+                "ephemeral wallet RPC {method} response exceeded {MAX_EPHEMERAL_WALLET_RESP_BYTES} byte cap"
+            ),
+        });
+    }
     let v: Value = serde_json::from_slice(&out).map_err(|e| CommonError::Wallet {
         message: format!("ephemeral wallet RPC {method} JSON error: {e}"),
     })?;
@@ -675,12 +855,38 @@ impl LiveRecoveryWallet2 {
         target_wallet_rpc_url: Option<&str>,
         ephemeral_wallet_rpc_url: &str,
     ) -> CliResult<Self> {
+        Self::new_with_options(daemon_url, None, target_wallet_rpc_url, ephemeral_wallet_rpc_url, true)
+    }
+
+    /// Creates a persistent `Wallet2` bridge with optional secondary daemon
+    /// verification (`Carbon S2 M-03`) and DNS-rebinding IP checks (`Carbon S2 H-03`).
+    pub fn new_with_options(
+        daemon_url: &str,
+        second_daemon_url: Option<&str>,
+        target_wallet_rpc_url: Option<&str>,
+        ephemeral_wallet_rpc_url: &str,
+        allow_private_urls: bool,
+    ) -> CliResult<Self> {
         let eph_norm = normalize_rpc_url(ephemeral_wallet_rpc_url);
         if eph_norm == normalize_rpc_url(daemon_url) {
             return Err(CliError::safety_veto(
                 "EPHEMERAL_WALLET_RPC_NOT_DISJOINT",
                 "--ephemeral-wallet-rpc must be strictly disjoint from --target-daemon",
             ));
+        }
+        if let Some(d2) = second_daemon_url {
+            if eph_norm == normalize_rpc_url(d2) {
+                return Err(CliError::safety_veto(
+                    "EPHEMERAL_WALLET_RPC_NOT_DISJOINT",
+                    "--ephemeral-wallet-rpc must be strictly disjoint from --second-target-daemon",
+                ));
+            }
+            if normalize_rpc_url(d2) == normalize_rpc_url(daemon_url) {
+                return Err(CliError::safety_veto(
+                    "DUPLICATE_TARGET_DAEMON",
+                    "--second-target-daemon must be distinct from --target-daemon",
+                ));
+            }
         }
         if let Some(tw) = target_wallet_rpc_url
             && eph_norm == normalize_rpc_url(tw)
@@ -690,6 +896,31 @@ impl LiveRecoveryWallet2 {
                 "--ephemeral-wallet-rpc must be strictly disjoint from --target-wallet-rpc",
             ));
         }
+        if !allow_private_urls {
+            for u in std::iter::once(daemon_url).chain(second_daemon_url) {
+                validate_recovery_url(u, false)?;
+                if let Ok(parsed) = Url::parse(u)
+                    && let Some(host) = parsed.host_str()
+                    && !host.ends_with(".onion")
+                {
+                    let port = parsed.port_or_known_default().unwrap_or(443);
+                    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
+                        for addr in addrs {
+                            if !is_public_ip(addr.ip()) {
+                                return Err(CliError::safety_veto(
+                                    "TARGET_DAEMON_NON_PUBLIC_IP",
+                                    format!(
+                                        "target daemon {} resolved to non-public IP {} while allow_private_urls is false",
+                                        redact_url(u),
+                                        addr.ip()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let timeout = Duration::from_secs(30);
         // Never fall back to daemon_url or ephemeral_wallet_rpc_url for sending!
         let send_rpc = target_wallet_rpc_url
@@ -697,14 +928,16 @@ impl LiveRecoveryWallet2 {
             .to_string();
         let cfg = Wallet2Config {
             daemon_url: daemon_url.to_string(),
-            second_daemon_url: None,
+            second_daemon_url: second_daemon_url.map(String::from),
             wallet_rpc_url: send_rpc,
             ephemeral_wallet_rpc_url: ephemeral_wallet_rpc_url.to_string(),
             allow_non_loopback_ephemeral_rpc: false,
             asset_type: "ZPH".into(),
         };
-        let wallet =
-            Wallet2::new(UreqTransport::new(timeout), cfg.clone(), &mut OsRng).map_err(|e| {
+        // Local ephemeral wallet-rpc is always loopback; daemon URLs were verified above,
+        // and UreqTransport enforces `.redirects(0)` and `MAX_RESP_BYTES + 1`.
+        let wallet = Wallet2::new(UreqTransport::with_timeout(timeout, true), cfg.clone(), &mut OsRng)
+            .map_err(|e| {
                 CliError::safety_veto(
                     "WALLET2_INIT_FAILED",
                     format!("failed initializing Wallet2 recovery bridge: {e}"),
@@ -839,7 +1072,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
             asset_type,
             ..self.cfg.clone()
         };
-        let w = Wallet2::new(UreqTransport::new(self.timeout), cfg, &mut OsRng)
+        let w = Wallet2::new(UreqTransport::with_timeout(self.timeout, true), cfg, &mut OsRng)
             .map_err(CommonError::from)?;
         let core_split = split.to_core()?;
         let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
@@ -886,15 +1119,16 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
 
             let mut rand_bytes = Zeroizing::new([0u8; 32]);
             OsRng.fill_bytes(rand_bytes.as_mut());
-            let filename = format!("parnote-recview-{}", hex::encode(&rand_bytes[..16]));
+            // Carbon S2 M-03: pass empty `"filename": ""` so `zephyr-wallet-rpc`
+            // keeps the ephemeral recovery view wallet strictly in memory and
+            // never writes an unencrypted wallet file to disk.
             let password = Zeroizing::new(hex::encode(&rand_bytes[16..]));
             let scan_height = restore_height.saturating_sub(SDK_HINT_RESCAN_MARGIN);
 
             let mut gen_json = Zeroizing::new(String::with_capacity(512));
             let _ = write!(
                 gen_json,
-                r#"{{"jsonrpc":"2.0","id":1,"method":"generate_from_keys","params":{{"filename":"{}","address":"{}","viewkey":"{}","restore_height":{},"password":"{}","autosave_current":false}}}}"#,
-                filename,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"generate_from_keys","params":{{"filename":"","address":"{}","viewkey":"{}","restore_height":{},"password":"{}","autosave_current":false}}}}"#,
                 core_split.address,
                 vk_le_hex.as_str(),
                 scan_height,
@@ -1225,14 +1459,22 @@ pub fn run_seed_only_recovery_with_wallet(
         .scan_seed_only_recovery(cfg.target_destination.clone(), Some(cfg.gap_limit))
         .map_err(|e| CliError::rpc_quorum("RECOVERY_SCAN_FAILED", e.to_string()))?;
 
-    // Lazily instantiate persistent live Wallet2 ONLY when ephemeral_wallet_rpc_url is provided.
+    // Lazily instantiate persistent live Wallet2 ONLY when ephemeral_wallet_rpc_url is provided
+    // (and if `--execute-sweep` is set, require `--second-target-daemon` unless
+    // `--unsafe-single-target-daemon` is explicitly enabled, `Carbon S2 M-03`).
+    let missing_second_daemon = cfg.execute_sweep
+        && wallet_override.is_none()
+        && cfg.second_target_daemon_url.is_none()
+        && !cfg.unsafe_single_target_daemon;
     let live_wallet: Option<Arc<LiveRecoveryWallet2>> =
-        if (cfg.execute_sweep || cfg.execute_settle) && wallet_override.is_none() {
+        if (cfg.execute_sweep || cfg.execute_settle) && wallet_override.is_none() && !missing_second_daemon {
             match cfg.ephemeral_wallet_rpc_url.as_deref() {
-                Some(eph) => Some(Arc::new(LiveRecoveryWallet2::new(
+                Some(eph) => Some(Arc::new(LiveRecoveryWallet2::new_with_options(
                     &cfg.target_daemon_url,
+                    cfg.second_target_daemon_url.as_deref(),
                     cfg.target_wallet_rpc_url.as_deref(),
                     eph,
+                    cfg.allow_private_urls,
                 )?)),
                 None => None,
             }
@@ -1242,6 +1484,11 @@ pub fn run_seed_only_recovery_with_wallet(
     let wallet_cb = || -> CliResult<Arc<dyn HostWalletCallback>> {
         if let Some(w) = &wallet_override {
             Ok(Arc::clone(w))
+        } else if missing_second_daemon {
+            Err(CliError::usage(
+                "MISSING_SECOND_TARGET_DAEMON",
+                "--execute-sweep requires --second-target-daemon <URL> for dual-daemon verification (or explicit --unsafe-single-target-daemon)",
+            ))
         } else if let Some(lw) = &live_wallet {
             Ok(Arc::clone(lw) as Arc<dyn HostWalletCallback>)
         } else {
@@ -1285,6 +1532,23 @@ pub fn run_seed_only_recovery_with_wallet(
             CommonRecoveryPlan::Sweep { request } => {
                 if cfg.execute_sweep {
                     let step_res: CliResult<(Vec<String>, String)> = (|| {
+                        // Fable S2 L-1: enforce non-empty, non-self sweep destination and
+                        // refuse vacuous `--max-amount 0` on Settled states (where on-chain
+                        // payout is unavailable).
+                        if request.destination.trim().is_empty()
+                            || request.destination.trim() == request.split.address
+                        {
+                            return Err(CliError::safety_veto(
+                                "INVALID_SWEEP_DESTINATION",
+                                "target-chain sweep destination must be non-empty and distinct from the split address",
+                            ));
+                        }
+                        if on_chain_payout == 0 && cfg.guards.max_amount == Some(0) {
+                            return Err(CliError::safety_veto(
+                                "VACUOUS_SWEEP_MAX_AMOUNT",
+                                "settled-state sweep cannot be authorized with --max-amount 0",
+                            ));
+                        }
                         cfg.guards.enforce(
                             &FundMoveActual {
                                 amount_lamports: on_chain_payout,
@@ -1385,16 +1649,32 @@ pub fn run_seed_only_recovery_with_wallet(
                             })?,
                             None => fee_payer_pk,
                         };
-                        let ix = eix::settle_public(
+                        // Track 1 T1.5: query deployer_fee_recipient metadata across quorum
+                        // before building settle_public_ex so Refunded/Punished/Cancelled or
+                        // executable/sysvar fee recipients always pass read-only AccountMeta.
+                        let dfr_unpayable = query_deployer_fee_recipient_unpayable(
+                            &cfg.rpc_urls,
+                            transport.as_ref(),
+                            &deployment.deployer_fee_recipient,
+                            cfg.allow_private_urls,
+                        );
+                        let ix = eix::settle_public_ex(
                             &deployment,
                             &state_pk,
                             &vault_pk,
                             &winner_pk,
                             &dest_pk,
                             &fee_payer_pk,
+                            full.status,
+                            full.payout_amount,
+                            dfr_unpayable,
                         )
                         .map_err(|e| CliError::safety_veto("SETTLE_IX_FAILED", e.to_string()))?;
-                        let bh = fetch_recent_blockhash(&cfg.rpc_urls, transport.as_ref())?;
+                        let bh = fetch_recent_blockhash(
+                            &cfg.rpc_urls,
+                            transport.as_ref(),
+                            cfg.allow_private_urls,
+                        )?;
                         let mut tx = unsigned(
                             &[ix],
                             &TxParams {
@@ -1438,12 +1718,13 @@ pub fn run_seed_only_recovery_with_wallet(
                             ));
                         }
                         broadcast_sig = Some(sig_b58.clone());
-                        confirm_signature_on_rpcs(
+                        confirm_signature_on_rpcs_with_policy(
                             &cfg.rpc_urls,
                             transport.as_ref(),
                             &sig_b58,
                             confirm_timeout,
                             confirm_poll,
+                            cfg.allow_private_urls,
                         )?;
                         Ok((
                             vec![sig_b58.clone()],

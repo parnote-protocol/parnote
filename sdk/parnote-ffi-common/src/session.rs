@@ -104,6 +104,7 @@ pub struct SessionInner {
     pub pending_pool_action: Option<EscrowIxKind>,
     pub pending_external_action: Option<EscrowIxKind>,
     pub issued_cosign_blockhashes: Vec<[u8; 32]>,
+    pub last_deployer_fee_recipient_unpayable: bool,
 }
 
 struct SessionOwnerGuard<'a> {
@@ -504,6 +505,8 @@ impl CommonSwapSession {
 
         let state_addr = inner.session.addresses().state;
         let escrow_prog = inner.session.deployment().program_id;
+        let bob_claim_auth = inner.session.terms().bob_claim_auth;
+        let dfr_addr = inner.session.deployment().deployer_fee_recipient;
         let in_flight_sigs: Vec<[u8; 64]> = inner.session.wal_state().in_flight.iter().map(|f| f.sig).collect();
         // P32-C-P0-1 / P32-F-P2-04: use persistent shared clock and propagate callback errors cleanly.
         // Read after the target observation so the device clock is compared
@@ -511,36 +514,62 @@ impl CommonSwapSession {
         let device_utc = inner.clock.checked_device_utc()?;
         let monotonic_ms = inner.clock.checked_monotonic_ms()?;
 
-        let (quorum_height, quorum_obs, landed) = inner.router.exec_high(move |router, _, _| {
-            let (qh, qobs) = match block_on(router.observe_escrow(&state_addr, &escrow_prog)) {
-                Ok((h, v)) => {
-                    let qh = QuorumHeight {
-                        min_block_height: h.min_block_height,
-                        max_block_height: h.max_block_height,
-                        max_slot: h.max_slot,
-                    };
-                    let state = match v.data.as_deref() {
-                        Some(bytes) => Some(EscrowState::decode(bytes).map_err(CommonError::from)?),
-                        None => None,
-                    };
-                    let qobs = QuorumObs {
-                        state,
-                        clocks: Clocks { now_lo: v.now_lo, now_hi: v.now_hi },
-                        min_slot: v.min_slot,
-                    };
-                    (Some(qh), Some(qobs))
-                }
-                Err(_) => (None, None),
-            };
-            let landed = if in_flight_sigs.is_empty() {
-                Vec::new()
-            } else {
-                block_on(router.quorum_landed(&in_flight_sigs)).unwrap_or_default()
-            };
-            Ok((qh, qobs, landed))
-        })?;
+        let (quorum_height, quorum_obs, landed, bob_unpayable, dfr_unpayable) =
+            inner.router.exec_high(move |router, _, _| {
+                let (qh, qobs) = match block_on(router.observe_escrow(&state_addr, &escrow_prog)) {
+                    Ok((h, v)) => {
+                        let qh = QuorumHeight {
+                            min_block_height: h.min_block_height,
+                            max_block_height: h.max_block_height,
+                            max_slot: h.max_slot,
+                        };
+                        let state = match v.data.as_deref() {
+                            Some(bytes) => Some(EscrowState::decode(bytes).map_err(CommonError::from)?),
+                            None => None,
+                        };
+                        let qobs = QuorumObs {
+                            state,
+                            clocks: Clocks { now_lo: v.now_lo, now_hi: v.now_hi },
+                            min_slot: v.min_slot,
+                        };
+                        (Some(qh), Some(qobs))
+                    }
+                    Err(_) => (None, None),
+                };
+                let landed = if in_flight_sigs.is_empty() {
+                    Vec::new()
+                } else {
+                    block_on(router.quorum_landed(&in_flight_sigs)).unwrap_or_default()
+                };
+                // Track 1 T1.5: query unpayable status (`executable || owner == SYSVAR_OWNER`)
+                // for `bob_claim_auth` and `deployer_fee_recipient` via quorum batch read
+                // when the escrow is Open or Terminal (unsettled).
+                let need_unpayable = matches!(
+                    qobs.as_ref().and_then(|q| q.state.as_ref()),
+                    Some(s) if s.status() == Status::Open || (s.status().is_terminal() && !s.vault_settled())
+                );
+                let (bob_unp, dfr_unp) = if need_unpayable {
+                    match block_on(router.quorum_accounts_unpayable(&[bob_claim_auth, dfr_addr])) {
+                        Ok(flags) if flags.len() == 2 => (flags[0], flags[1]),
+                        _ => (false, false),
+                    }
+                } else {
+                    (false, false)
+                };
+                Ok((qh, qobs, landed, bob_unp, dfr_unp))
+            })?;
+        inner.last_deployer_fee_recipient_unpayable = dfr_unpayable;
 
-        Ok(Observation { quorum: quorum_obs, quorum_height, landed, device_utc, monotonic_ms, target })
+        Ok(Observation {
+            quorum: quorum_obs,
+            quorum_height,
+            landed,
+            device_utc,
+            monotonic_ms,
+            target,
+            bob_claim_auth_unpayable: bob_unpayable,
+            deployer_fee_recipient_unpayable: dfr_unpayable,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1047,7 +1076,20 @@ impl CommonSwapSession {
         let payer_pk = payer.pubkey();
         let winner = inner.session.auth();
         let addrs = *inner.session.addresses();
-        let ix = eix::settle_to_pool(
+        let terminal_status = inner.session.wal_state().terminal.unwrap_or(Status::Claimed);
+        let payout_amount = inner.session.terms().payout_amount;
+        let dfr_addr = deployment.deployer_fee_recipient;
+        let fallback_unpayable = inner.last_deployer_fee_recipient_unpayable;
+        let dfr_unpayable = inner
+            .router
+            .exec_high(move |router, _, _| {
+                Ok(block_on(router.quorum_accounts_unpayable(&[dfr_addr]))
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(fallback_unpayable))
+            })
+            .unwrap_or(fallback_unpayable);
+        let ix = eix::settle_to_pool_ex(
             &deployment,
             &pool,
             &addrs.state,
@@ -1056,6 +1098,9 @@ impl CommonSwapSession {
             &payer_pk,
             &args,
             &pool_fee_recipient,
+            terminal_status,
+            payout_amount,
+            dfr_unpayable,
         )
         .map_err(CommonError::from)?;
         let sig_b58 = Self::build_sign_and_send_escrow(

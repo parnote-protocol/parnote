@@ -4,7 +4,7 @@
 //! (`MK-12`, `MK-13`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -47,31 +47,46 @@ type WorkerJob = Box<dyn FnOnce(&WalletWorker) + Send + 'static>;
 
 struct WorkerSlot {
     worker: Arc<WalletWorker>,
-    tx: mpsc::SyncSender<WorkerJob>,
+    /// Dedicated hot-wallet queue (never blocked by slow ephemeral scans, `Carbon S3 H-2`).
+    hot_tx: mpsc::SyncSender<WorkerJob>,
+    /// Strictly isolated ephemeral-wallet queue (`EPHEMERAL_METHODS` only, `Carbon S3 H-2`).
+    ephemeral_tx: mpsc::SyncSender<WorkerJob>,
     unhealthy_since: Mutex<Option<Instant>>,
-    _thread: JoinHandle<()>,
+    _hot_thread: JoinHandle<()>,
+    _ephemeral_thread: JoinHandle<()>,
 }
 
 impl WorkerSlot {
     fn spawn(worker: Arc<WalletWorker>) -> Self {
-        // Bounded queue per dedicated worker thread (zero detached per-call thread spawning).
-        let (tx, rx) = mpsc::sync_channel::<WorkerJob>(16);
-        let w = Arc::clone(&worker);
-        let handle = thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                job(&w);
+        // Two disjoint bounded queues per worker so slow ephemeral scans/sweeps
+        // NEVER stall or evict hot-wallet ticks (`Carbon S3 H-2`).
+        let (hot_tx, hot_rx) = mpsc::sync_channel::<WorkerJob>(16);
+        let w_hot = Arc::clone(&worker);
+        let hot_handle = thread::spawn(move || {
+            while let Ok(job) = hot_rx.recv() {
+                job(&w_hot);
+            }
+        });
+        let (ephemeral_tx, ephemeral_rx) = mpsc::sync_channel::<WorkerJob>(16);
+        let w_eph = Arc::clone(&worker);
+        let eph_handle = thread::spawn(move || {
+            while let Ok(job) = ephemeral_rx.recv() {
+                job(&w_eph);
             }
         });
         WorkerSlot {
             worker,
-            tx,
+            hot_tx,
+            ephemeral_tx,
             unhealthy_since: Mutex::new(None),
-            _thread: handle,
+            _hot_thread: hot_handle,
+            _ephemeral_thread: eph_handle,
         }
     }
 
     fn execute<T: Send + 'static>(
         &self,
+        ephemeral: bool,
         timeout: Duration,
         op: impl FnOnce(&WalletWorker) -> CommonResult<T> + Send + 'static,
     ) -> std::result::Result<CommonResult<T>, &'static str> {
@@ -80,7 +95,12 @@ impl WorkerSlot {
             let res = op(w);
             let _ = reply_tx.send(res);
         });
-        if self.tx.try_send(job).is_err() {
+        let tx = if ephemeral {
+            &self.ephemeral_tx
+        } else {
+            &self.hot_tx
+        };
+        if tx.try_send(job).is_err() {
             return Err("worker queue saturated");
         }
         match reply_rx.recv_timeout(timeout) {
@@ -212,6 +232,42 @@ impl WalletRpcPool {
         g.get(tx_hash).map(|&idx| self.slots[idx].worker.id)
     }
 
+    /// Pre-pins `split_address` to `preferred_worker_id` (restored from a persisted
+    /// `SwapSidecar`) or selects a healthy worker and returns its worker ID so the
+    /// caller can fsync `wallet_worker_id` BEFORE invoking `build_split_lock` or
+    /// `send_to_split_address` (`Fable S3 M7`).
+    pub fn pre_pin_split(
+        &self,
+        split_address: &str,
+        preferred_worker_id: Option<usize>,
+    ) -> CommonResult<usize> {
+        let mut map = self
+            .pinned_by_split
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(&idx) = map.get(split_address) {
+            return Ok(self.slots[idx].worker.id);
+        }
+        if let Some(pref_id) = preferred_worker_id
+            && let Some(idx) = self.slots.iter().position(|s| s.worker.id == pref_id)
+        {
+            map.insert(split_address.to_string(), idx);
+            return Ok(pref_id);
+        }
+        let n = self.slots.len();
+        let start = self.next_idx.fetch_add(1, Ordering::Relaxed) % n;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if self.slots[idx].worker.healthy.load(Ordering::SeqCst) {
+                map.insert(split_address.to_string(), idx);
+                return Ok(self.slots[idx].worker.id);
+            }
+        }
+        Err(CommonError::Wallet {
+            message: "no healthy wallet-rpc worker available to pin swap".into(),
+        })
+    }
+
     /// Explicitly removes split and associated tx_hash pins when a swap leaves `active`
     /// (`R2-M2-P1-01`).
     pub fn unpin_split(&self, split_address: &str) {
@@ -259,7 +315,9 @@ impl WalletRpcPool {
             if !due {
                 continue;
             }
-            if let Ok(Ok(_tip)) = slot.execute(self.call_timeout, |w| w.wallet.get_chain_tip()) {
+            if let Ok(Ok(_tip)) =
+                slot.execute(false, self.call_timeout, |w| w.wallet.get_chain_tip())
+            {
                 slot.worker.healthy.store(true, Ordering::SeqCst);
                 if let Ok(mut u) = slot.unhealthy_since.lock() {
                     *u = None;
@@ -272,11 +330,7 @@ impl WalletRpcPool {
         recovered
     }
 
-    fn mark_unhealthy(&self, slot: &WorkerSlot, method: &'static str) {
-        slot.worker.healthy.store(false, Ordering::SeqCst);
-        if let Ok(mut u) = slot.unhealthy_since.lock() {
-            *u = Some(Instant::now());
-        }
+    fn push_hung_alert(&self, slot: &WorkerSlot, method: &'static str) {
         if let Ok(mut alerts) = self.alerts.lock() {
             alerts.push(OperatorAlert::WalletWorkerHung {
                 worker_id: slot.worker.id,
@@ -285,7 +339,17 @@ impl WalletRpcPool {
         }
     }
 
+    fn mark_unhealthy(&self, slot: &WorkerSlot, method: &'static str) {
+        slot.worker.healthy.store(false, Ordering::SeqCst);
+        if let Ok(mut u) = slot.unhealthy_since.lock() {
+            *u = Some(Instant::now());
+        }
+        self.push_hung_alert(slot, method);
+    }
+
     /// Selects or creates a persistent slot pin for `pin_key` (swap split address).
+    /// Active pins are NEVER silently evicted by map caps (`Carbon S3 M-3`);
+    /// they are removed only via explicit `unpin_split` when a swap finishes.
     fn pin_slot_for(&self, pin_key: &str) -> CommonResult<usize> {
         let mut map = self
             .pinned_by_split
@@ -299,11 +363,6 @@ impl WalletRpcPool {
         for offset in 0..n {
             let idx = (start + offset) % n;
             if self.slots[idx].worker.healthy.load(Ordering::SeqCst) {
-                if map.len() >= 4_096
-                    && let Some(first) = map.keys().next().cloned()
-                {
-                    map.remove(&first);
-                }
                 map.insert(pin_key.to_string(), idx);
                 return Ok(idx);
             }
@@ -321,8 +380,12 @@ impl WalletRpcPool {
         allow_unhealthy_reconcile: bool,
         op: impl FnOnce(&WalletWorker) -> CommonResult<T> + Send + 'static,
     ) -> CommonResult<T> {
+        let ephemeral = EPHEMERAL_METHODS.contains(&method);
         let slot = &self.slots[slot_idx];
-        if !allow_unhealthy_reconcile && !slot.worker.healthy.load(Ordering::SeqCst) {
+        if !ephemeral
+            && !allow_unhealthy_reconcile
+            && !slot.worker.healthy.load(Ordering::SeqCst)
+        {
             return Err(CommonError::Wallet {
                 message: format!(
                     "pinned wallet-rpc worker {} is unhealthy for {method}; refusing failover to prevent double-lock",
@@ -330,16 +393,20 @@ impl WalletRpcPool {
                 ),
             });
         }
-        match slot.execute(self.timeout_for(method), op) {
+        match slot.execute(ephemeral, self.timeout_for(method), op) {
             Ok(Ok(val)) => {
-                if allow_unhealthy_reconcile {
+                if !ephemeral && allow_unhealthy_reconcile {
                     slot.worker.healthy.store(true, Ordering::SeqCst);
                 }
                 Ok(val)
             }
             Ok(Err(e)) => Err(e),
             Err(reason) => {
-                self.mark_unhealthy(slot, method);
+                if ephemeral {
+                    self.push_hung_alert(slot, method);
+                } else {
+                    self.mark_unhealthy(slot, method);
+                }
                 Err(CommonError::Wallet {
                     message: format!(
                         "pinned wallet-rpc worker {} {reason} on {method}; refusing failover",
@@ -370,6 +437,7 @@ impl WalletRpcPool {
         method: &'static str,
         op: impl Fn(&WalletWorker) -> CommonResult<T> + Send + Sync + 'static,
     ) -> CommonResult<T> {
+        let ephemeral = EPHEMERAL_METHODS.contains(&method);
         let op = Arc::new(op);
         let n = self.slots.len();
         let start = self.next_idx.fetch_add(1, Ordering::Relaxed) % n;
@@ -379,17 +447,21 @@ impl WalletRpcPool {
 
         for offset in 0..n {
             let slot = &self.slots[(start + offset) % n];
-            if !slot.worker.healthy.load(Ordering::SeqCst) {
+            if !ephemeral && !slot.worker.healthy.load(Ordering::SeqCst) {
                 continue;
             }
             let op_clone = Arc::clone(&op);
-            match slot.execute(self.timeout_for(method), move |w| op_clone(w)) {
+            match slot.execute(ephemeral, self.timeout_for(method), move |w| op_clone(w)) {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => {
                     last_err = e;
                 }
                 Err(reason) => {
-                    self.mark_unhealthy(slot, method);
+                    if ephemeral {
+                        self.push_hung_alert(slot, method);
+                    } else {
+                        self.mark_unhealthy(slot, method);
+                    }
                     last_err = CommonError::Wallet {
                         message: format!(
                             "wallet-rpc worker {} {reason} on {method}",
@@ -462,29 +534,32 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
             })?;
             tp.build_split_lock(split, asset_type, amount)
         })?;
-        // R2-M2-P1-01: Pin `built.tx_hash -> slot_idx` so `relay_lock(&built)` ALWAYS
-        // executes on the exact worker slot that constructed the transaction!
+        // R2-M2-P1-01 & Carbon S3 M-3: Pin `built.tx_hash -> slot_idx` so `relay_lock(&built)` ALWAYS
+        // executes on the exact worker slot that constructed the transaction, and NEVER evict
+        // tx_hashes still referenced by an active split!
         if let Some(ref built) = res {
-            {
-                let mut txm = self
-                    .pinned_by_tx_hash
+            let active_hashes: BTreeSet<String> = {
+                let mut by_split = self
+                    .tx_hashes_by_split
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                if txm.len() >= 4_096
-                    && let Some(first) = txm.keys().next().cloned()
-                {
-                    txm.remove(&first);
-                }
-                txm.insert(built.tx_hash.clone(), slot_idx);
-            }
-            let mut by_split = self
-                .tx_hashes_by_split
+                by_split
+                    .entry(split_addr)
+                    .or_default()
+                    .push(built.tx_hash.clone());
+                by_split
+                    .values()
+                    .flat_map(|v| v.iter().cloned())
+                    .collect()
+            };
+            let mut txm = self
+                .pinned_by_tx_hash
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            by_split
-                .entry(split_addr)
-                .or_default()
-                .push(built.tx_hash.clone());
+            if txm.len() >= 4_096 {
+                txm.retain(|h, _| active_hashes.contains(h));
+            }
+            txm.insert(built.tx_hash.clone(), slot_idx);
         }
         Ok(res)
     }

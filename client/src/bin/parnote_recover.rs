@@ -84,6 +84,15 @@ struct RecoverCli {
     #[arg(long)]
     target_daemon: String,
 
+    /// Optional secondary independent target-chain daemon URL for dual-daemon verification
+    /// (required whenever --execute-sweep is set unless --unsafe-single-target-daemon is passed).
+    #[arg(long)]
+    second_target_daemon: Option<String>,
+
+    /// Explicit opt-in allowing --execute-sweep with a single target daemon.
+    #[arg(long)]
+    unsafe_single_target_daemon: bool,
+
     /// Optional user-supplied primary target-chain wallet-rpc URL.
     #[arg(long)]
     target_wallet_rpc: Option<String>,
@@ -247,6 +256,8 @@ fn run() -> CliResult<RecoverOutcome> {
         },
         rpc_urls: cli.rpc_urls,
         target_daemon_url: cli.target_daemon,
+        second_target_daemon_url: cli.second_target_daemon,
+        unsafe_single_target_daemon: cli.unsafe_single_target_daemon,
         target_wallet_rpc_url: cli.target_wallet_rpc,
         ephemeral_wallet_rpc_url: cli.ephemeral_wallet_rpc,
         wallet_dir: cli.wallet_dir,

@@ -177,7 +177,7 @@ fn program_pins_parse_final_programs() {
         let p = parse_program_data(&program_data(&so, 4_096, 0), so.len() as u32).unwrap();
         assert_eq!(
             parnote_sdk_core::hex::encode(&p.elf_sha256),
-            "e962915e713592bf57c6888e2b5002f854ef9b66078729ed273aa5cb63e447f0"
+            "ef511829556e0d954b1488fc2b484afcb7b44b069b92c1e9f45223d8478db3f8"
         );
     }
     assert!(parnote_sdk_core::pins::Pins::mainnet().is_err(), "unpinned mainnet fails closed");
@@ -456,8 +456,111 @@ fn file_wal_separate_head_path_catches_directory_restore() {
     // Deleting the head file on a non-empty WAL also fails closed.
     std::fs::remove_file(&head_path).unwrap();
     assert!(W::open(FileWal::open_with_head_path(&wal_path, &head_path).unwrap(), key, id).is_err());
+
+    // Carbon S2 L-01 / Fable S2 L-4: same wal_path and head_path must fail closed,
+    // and missing .head even on a 1-frame (header-only) WAL must fail closed.
+    assert!(
+        FileWal::open_with_head_path(&wal_path, &wal_path).is_err(),
+        "FileWal must refuse identical wal_path and head_path"
+    );
+    let wal_h1 = dir.join("header_only.wal");
+    let head_h1 = head_dir.join("header_only.head");
+    {
+        let _w = W::create(FileWal::open_with_head_path(&wal_h1, &head_h1).unwrap(), key, id, &mut rng).unwrap();
+    }
+    std::fs::remove_file(&head_h1).unwrap();
+    assert!(
+        W::open(FileWal::open_with_head_path(&wal_h1, &head_h1).unwrap(), key, id).is_err(),
+        "missing .head on seq == 1 header-only WAL must fail closed"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&wal_h1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "WAL file must be created with 0o600 permissions");
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&head_dir).unwrap();
+}
+
+/// Carbon S2 M-04 & Fable S2 L-5: `CircuitBreaker` caps hostile `Retry-After`
+/// at `max_cooldown_ms` and uses saturating timestamp arithmetic.
+#[test]
+fn carbon_s2_m04_circuit_breaker_caps_retry_after_and_saturates() {
+    use parnote_sdk_core::rpc::limits::{BreakerState, CircuitBreaker, TokenBucket};
+
+    let mut cb = CircuitBreaker::default();
+    cb.on_rate_limited(1_000, Some(86_400));
+    match cb.state {
+        BreakerState::Open { until_ms } => {
+            assert_eq!(
+                until_ms,
+                1_000 + cb.max_cooldown_ms,
+                "Retry-After: 86400s must be strictly capped at max_cooldown_ms"
+            );
+        }
+        other => panic!("expected BreakerState::Open, got {other:?}"),
+    }
+    // Saturating addition near u64::MAX must never panic.
+    let mut cb2 = CircuitBreaker::default();
+    cb2.on_rate_limited(u64::MAX - 5, Some(86_400));
+    assert_eq!(cb2.state, BreakerState::Open { until_ms: u64::MAX });
+
+    // TokenBucket clamps huge rps_cap and never overflows on huge dt.
+    let mut tb = TokenBucket::for_rps_cap(u32::MAX, 0);
+    assert!(tb.try_take(u64::MAX));
+}
+
+/// Carbon S2 H-03 & Fable S2 L-2: `UreqTransport::new` disables HTTP redirects
+/// and blocks loopback/private IPs via `PublicIpResolver`.
+#[cfg(feature = "native")]
+#[test]
+fn carbon_s2_h03_ureq_transport_blocks_private_and_redirects() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    use parnote_sdk_core::platform::{
+        HttpTransport, TransportError, block_on,
+        native::{PublicIpResolver, UreqTransport},
+    };
+    use ureq::Resolver;
+
+    // 1. PublicIpResolver rejects loopback when allow_private == false.
+    let r_pub = PublicIpResolver { allow_private: false };
+    assert!(r_pub.resolve("127.0.0.1:80").is_err(), "127.0.0.1 must be rejected");
+    assert!(r_pub.resolve("localhost:80").is_err(), "localhost must be rejected");
+
+    // 2. UreqTransport::new (allow_private = false) refuses loopback connection directly.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let t_strict = UreqTransport::new(Duration::from_secs(2));
+    let url = format!("http://127.0.0.1:{port}/rpc?api-key=TOPSECRET");
+    let err = block_on(t_strict.post(&url, b"{}")).unwrap_err();
+    match err {
+        TransportError::Connect(msg) => {
+            assert!(!msg.contains("TOPSECRET"), "error must scrub query API keys: {msg}");
+        }
+        other => panic!("expected Connect error, got {other:?}"),
+    }
+
+    // 3. Even with allow_private = true, HTTP 302 redirect is NOT followed (returns 302 directly).
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let t_priv = UreqTransport::with_timeout(Duration::from_secs(2), true);
+    let resp = block_on(t_priv.post(&url, b"{}")).unwrap();
+    assert_eq!(resp.status, 302, "redirects(0) must return 302 without following Location");
+    let _ = handle.join();
 }
 
 /// R2-N-P2-10: `VerifiedPins`-gated constructors bind `EscrowDeployment`,

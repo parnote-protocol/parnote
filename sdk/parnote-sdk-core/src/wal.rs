@@ -37,11 +37,12 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     adapters::AdapterId,
@@ -122,12 +123,35 @@ fn aad<R: WalSchema>(swap_id: &[u8; 32], seq: u64) -> Vec<u8> {
     a
 }
 
+fn derive_head_mac_key(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(WAL_HEAD_TAG), key);
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"parnote-wal-head-mac-key-v1", &mut mac_key[..]).expect("32-byte HKDF output");
+    mac_key
+}
+
 fn head_mac<R: WalSchema>(key: &[u8; 32], swap_id: &[u8; 32], count: u64, prev_hash: &[u8; 32]) -> [u8; 32] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    let mac_key = derive_head_mac_key(key);
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&mac_key[..]).expect("hmac key");
     m.update(WAL_HEAD_TAG);
     m.update(&aad::<R>(swap_id, count));
     m.update(prev_hash);
     m.finalize().into_bytes().into()
+}
+
+fn verify_head_mac<R: WalSchema>(
+    key: &[u8; 32],
+    swap_id: &[u8; 32],
+    count: u64,
+    prev_hash: &[u8; 32],
+    expected_mac: &[u8; 32],
+) -> bool {
+    let mac_key = derive_head_mac_key(key);
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&mac_key[..]).expect("hmac key");
+    m.update(WAL_HEAD_TAG);
+    m.update(&aad::<R>(swap_id, count));
+    m.update(prev_hash);
+    m.verify_slice(expected_mac).is_ok()
 }
 
 /// Classification of the bytes that failed to parse as a frame.
@@ -275,7 +299,7 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
                 let count = u64::from_le_bytes(h[..8].try_into().expect("8"));
                 let ph: [u8; 32] = h[8..40].try_into().expect("32");
                 let mac: [u8; 32] = h[40..72].try_into().expect("32");
-                if head_mac::<R>(&key, &swap_id, count, &ph) != mac {
+                if !verify_head_mac::<R>(&key, &swap_id, count, &ph, &mac) {
                     return Err(err!(Wal, "WAL head commitment MAC mismatch"));
                 }
                 if seq < count {
@@ -289,7 +313,7 @@ impl<S: WalStorage, R: WalSchema> SwapWal<S, R> {
                     return Err(err!(Wal, "WAL diverges from its committed head"));
                 }
             }
-            None if storage.supports_head() && seq > 1 => {
+            None if storage.supports_head() && seq >= 1 => {
                 return Err(err!(Wal, "WAL head commitment missing for non-empty WAL ({seq} frames)"));
             }
             None => {}

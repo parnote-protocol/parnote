@@ -92,13 +92,12 @@ impl core::fmt::Debug for WalletRoot {
     }
 }
 
-/// A fresh 24-word English mnemonic from a cryptographic RNG.
-pub fn generate_mnemonic<R: RngCore + CryptoRng>(rng: &mut R) -> String {
-    let mut entropy = [0u8; 32];
-    rng.fill_bytes(&mut entropy);
-    let mut m = bip39::Mnemonic::from_entropy(&entropy).expect("32 bytes of entropy");
-    entropy.zeroize();
-    let s = m.to_string();
+/// A fresh 24-word English mnemonic from a cryptographic RNG, zeroized on drop.
+pub fn generate_mnemonic<R: RngCore + CryptoRng>(rng: &mut R) -> Zeroizing<String> {
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(&mut entropy[..]);
+    let mut m = bip39::Mnemonic::from_entropy(&entropy[..]).expect("32 bytes of entropy");
+    let s = Zeroizing::new(m.to_string());
     m.zeroize();
     s
 }

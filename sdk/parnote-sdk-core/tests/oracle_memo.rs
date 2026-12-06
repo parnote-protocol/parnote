@@ -290,6 +290,7 @@ fn or_01_set_ready_and_claim_memo_order_wal_persistence_and_omission_rules() {
         device_utc: T_START,
         monotonic_ms: 1_000,
         target: None,
+        ..Default::default()
     };
     let act = alice.decide(&obs_open_absent, &mut rng).unwrap();
     assert_eq!(act, Action::Escrow(EscrowIxKind::OpenSwapPublic));
@@ -338,6 +339,7 @@ fn or_01_set_ready_and_claim_memo_order_wal_persistence_and_omission_rules() {
             },
             sweep_confirmed: None,
         }),
+        ..Default::default()
     };
     // First tick records jitter target; advance tip past jitter (+4 blocks)
     let _ = alice.decide(&obs_open_locked, &mut rng).unwrap();
@@ -414,6 +416,7 @@ fn or_01_set_ready_and_claim_memo_order_wal_persistence_and_omission_rules() {
             },
             sweep_confirmed: None,
         }),
+        ..Default::default()
     };
     let act_sr2 = alice.decide(&obs_sr_resign, &mut rng).unwrap();
     assert_eq!(act_sr2, Action::Escrow(EscrowIxKind::SetReady));
@@ -454,6 +457,7 @@ fn or_01_set_ready_and_claim_memo_order_wal_persistence_and_omission_rules() {
         device_utc: T_START + 100,
         monotonic_ms: 1_000,
         target: Some(TargetObs { tip: 1005, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let act_lock = bob.decide(&obs_bob_open, &mut rng).unwrap();
     assert_eq!(act_lock, Action::Lock);
@@ -474,6 +478,7 @@ fn or_01_set_ready_and_claim_memo_order_wal_persistence_and_omission_rules() {
         device_utc: tcd - 900,
         monotonic_ms: 10_000,
         target: Some(TargetObs { tip: 1020, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let act_c0 = bob.decide(&obs_claim_ok, &mut rng).unwrap();
     assert_eq!(act_c0, Action::Escrow(EscrowIxKind::Claim));
@@ -561,6 +566,7 @@ fn or_01_set_ready_and_claim_memo_order_wal_persistence_and_omission_rules() {
         device_utc: tcd - 899,
         monotonic_ms: 10_000,
         target: Some(TargetObs { tip: 1020, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let act_late = bob2.decide(&obs_claim_late, &mut rng).unwrap();
     assert_eq!(act_late, Action::Escrow(EscrowIxKind::Claim));
@@ -662,6 +668,7 @@ fn or_01_cosign_cancel_mutual_and_early_close_refuse_memo_instruction() {
         device_utc: T_START,
         monotonic_ms: 20_000,
         target: None,
+        ..Default::default()
     };
     let _ = bob.decide(&obs_done, &mut rng).unwrap();
 
@@ -729,6 +736,7 @@ fn or_01_forbidden_instructions_never_carry_memo() {
         device_utc: T_START,
         monotonic_ms: 1_000,
         target: None,
+        ..Default::default()
     };
     let a1 = alice.decide(&obs_absent, &mut rng).unwrap();
     assert_eq!(a1, Action::Escrow(EscrowIxKind::CreateSwap));
@@ -748,6 +756,7 @@ fn or_01_forbidden_instructions_never_carry_memo() {
         device_utc: terms.t0,
         monotonic_ms: 2_000,
         target: None,
+        ..Default::default()
     };
     let a2 = alice.decide(&obs_unfunded_t0, &mut rng).unwrap();
     assert_eq!(a2, Action::Escrow(EscrowIxKind::CloseUnfunded));
@@ -767,6 +776,7 @@ fn or_01_forbidden_instructions_never_carry_memo() {
         device_utc: terms.t0,
         monotonic_ms: 3_000,
         target: Some(TargetObs { tip: 1010, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let a3 = alice.decide(&obs_refund, &mut rng).unwrap();
     assert_eq!(a3, Action::Escrow(EscrowIxKind::Refund));
@@ -799,6 +809,7 @@ fn or_01_forbidden_instructions_never_carry_memo() {
         device_utc: terms.t2,
         monotonic_ms: 4_000,
         target: None,
+        ..Default::default()
     };
     let b1 = bob.decide(&obs_punish, &mut rng).unwrap();
     assert_eq!(b1, Action::Escrow(EscrowIxKind::Punish));
@@ -817,6 +828,7 @@ fn or_01_forbidden_instructions_never_carry_memo() {
         device_utc: terms.t2 + 60,
         monotonic_ms: 5_000,
         target: None,
+        ..Default::default()
     };
     let b2 = bob.decide(&obs_settle, &mut rng).unwrap();
     assert_eq!(b2, Action::Escrow(EscrowIxKind::SettlePublic));
@@ -908,6 +920,7 @@ fn m1_p2_02_claim_constant_per_cu_priority_price_and_payout_cap_omission() {
         device_utc: T_START + 100,
         monotonic_ms: 1_000,
         target: Some(TargetObs { tip: 1005, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let l = bob.decide(&obs_open, &mut rng).unwrap();
     let _ = bob.prepare(&l, &terms.bob_claim_auth, &mut rng).unwrap();
@@ -925,6 +938,7 @@ fn m1_p2_02_claim_constant_per_cu_priority_price_and_payout_cap_omission() {
         device_utc: tcd - 3_600,
         monotonic_ms: 5_000,
         target: Some(TargetObs { tip: 1010, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let act = bob.decide(&obs_ready, &mut rng).unwrap();
     assert_eq!(act, Action::Escrow(EscrowIxKind::Claim));
@@ -987,6 +1001,8 @@ fn m1_p2_03_post_negotiation_revalidation_degrades_to_memo_off() {
                 terms_hash_hex: None,
                 include_oracle_memo: true,
                 oracle_memo: Some("PNQ1:ZPH:INVALID_CORRUPT_MEMO:1:1".into()),
+                target_destination: None,
+                settle_destination: None,
             },
             &mut rng,
         )
@@ -1013,6 +1029,7 @@ fn m1_p2_03_post_negotiation_revalidation_degrades_to_memo_off() {
         device_utc: T_START,
         monotonic_ms: 1_000,
         target: None,
+        ..Default::default()
     };
     let a0 = resumed.decide(&obs_open, &mut rng).unwrap();
     let _ = resumed.prepare(&a0, &address(&alice_root.solana_main_account()), &mut rng).unwrap();
@@ -1038,6 +1055,7 @@ fn m1_p2_03_post_negotiation_revalidation_degrades_to_memo_off() {
             },
             sweep_confirmed: None,
         }),
+        ..Default::default()
     };
     let _ = resumed.decide(&obs_sr, &mut rng).unwrap();
     obs_sr.target.as_mut().unwrap().tip = 1020;
@@ -1117,6 +1135,7 @@ fn carbon_m1_p2_01_unsigned_memo_explicit_price_and_mark_signed_forbids_memo_and
         device_utc: terms.t0,
         monotonic_ms: 1_000,
         target: Some(TargetObs { tip: 1010, paused: false, lock: LockVerdict::NotFound, sweep_confirmed: None }),
+        ..Default::default()
     };
     let act_ref = alice.decide(&obs_open, &mut rng).unwrap();
     assert_eq!(act_ref, Action::Escrow(EscrowIxKind::Refund));

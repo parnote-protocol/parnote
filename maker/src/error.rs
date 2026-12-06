@@ -93,6 +93,16 @@ impl MakerError {
         }
     }
 
+    /// Returns `503 Service Unavailable` with an explicit `Retry-After` header
+    /// (used by `/swap/cosign` when `step()` holds the per-swap session mutex, `Carbon S3 M-4`).
+    pub fn busy_retry(message: impl Into<String>, retry_after_s: u64) -> Self {
+        MakerError::Http {
+            code: HttpErrorCode::CapacityExhausted,
+            message: message.into(),
+            retry_after_s: Some(retry_after_s),
+        }
+    }
+
     pub fn http_status_and_code(&self) -> (u16, &'static str, Option<u64>) {
         match self {
             MakerError::Http {

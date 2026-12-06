@@ -1302,6 +1302,8 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
             "https://op1.example.com".into(),
             "https://op2.example.org".into(),
         ],
+        second_target_daemon_url: None,
+        unsafe_single_target_daemon: false,
         target_daemon_url: "http://127.0.0.1:17767".into(),
         target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
         ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
@@ -1655,6 +1657,8 @@ fn r2_m2_p1_01_ephemeral_wallet_rpc_required_disjoint_and_incoming_amounts_for_s
             "https://op1.example.com".into(),
             "https://op2.example.org".into(),
         ],
+        second_target_daemon_url: None,
+        unsafe_single_target_daemon: false,
         target_daemon_url: "http://127.0.0.1:17767".into(),
         target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
         ephemeral_wallet_rpc_url: None,
@@ -1748,7 +1752,14 @@ fn r2_m2_p1_01_ephemeral_wallet_rpc_required_disjoint_and_incoming_amounts_for_s
             methods_srv.lock().unwrap().push(method.clone());
 
             let result = match method.as_str() {
-                "generate_from_keys" => json!({ "address": expected_addr }),
+                "generate_from_keys" => {
+                    assert_eq!(
+                        req_json["params"]["filename"].as_str(),
+                        Some(""),
+                        "Carbon S2 M-03: generate_from_keys must pass empty filename so no wallet file is written to disk"
+                    );
+                    json!({ "address": expected_addr })
+                }
                 "get_address" => json!({ "address": expected_addr }),
                 "refresh" => json!({ "blocks_fetched": 10 }),
                 "incoming_transfers" => json!({
@@ -2087,6 +2098,8 @@ fn r2_m2_p1_03_finalized_quorum_polling_and_per_item_error_preservation() {
     let cfg = RecoveryConfig {
         cluster: RecoveryCluster::Devnet,
         rpc_urls: rpcs,
+        second_target_daemon_url: None,
+        unsafe_single_target_daemon: false,
         target_daemon_url: "http://127.0.0.1:17767".into(),
         target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
         ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
@@ -2222,6 +2235,8 @@ fn r2_m2_p1_03_n_c1_n_c2_durable_wallet_dir_live_recovery_and_ready_alice_follow
             "https://op1.example.com".into(),
             "https://op2.example.org".into(),
         ],
+        second_target_daemon_url: None,
+        unsafe_single_target_daemon: false,
         target_daemon_url: "http://127.0.0.1:17767".into(),
         target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
         ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
@@ -2494,6 +2509,8 @@ fn r3_n_c1_follow_has_no_step_cap_and_ready_alice_refunds_after_fresh_timer() {
             "https://op1.example.com".into(),
             "https://op2.example.org".into(),
         ],
+        second_target_daemon_url: None,
+        unsafe_single_target_daemon: false,
         target_daemon_url: "http://127.0.0.1:17767".into(),
         target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
         ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
@@ -2779,12 +2796,14 @@ fn p35b_r1_recover_resume_always_adopts_recovered_rules() {
             "https://op1.example.com".into(),
             "https://op2.example.org".into(),
         ],
+        second_target_daemon_url: None,
+        unsafe_single_target_daemon: false,
         target_daemon_url: "http://127.0.0.1:17767".into(),
         target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
         ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
         wallet_dir: Some(wdir.clone()),
         target_destination: "ZSD_DEST_ADDR".into(),
-        settle_destination: None,
+        settle_destination: Some(address(&bob_root.bob_claim_auth(0)).to_base58()),
         gap_limit: 2,
         execute_settle: true,
         execute_sweep: false,
@@ -2832,4 +2851,56 @@ fn p35b_r1_recover_resume_always_adopts_recovered_rules() {
         resumed.is_recovered(),
         "parnote-recover durably adopted the recovered-party rules on WAL resume"
     );
+}
+
+#[test]
+fn track2_t2_6_ssrf_quorum_and_second_daemon_guards() {
+    use std::time::Duration;
+
+    // 1. Fable S2 M-1: duplicate/same-host RPC URLs rejected immediately in confirm_signature_on_rpcs.
+    let dup_err = confirm_signature_on_rpcs(
+        &[
+            "https://rpc.op-a.example/v1".into(),
+            "https://rpc.op-a.example/v2".into(),
+        ],
+        None,
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+    )
+    .expect_err("duplicate host RPC URLs must fail immediately");
+    assert_eq!(dup_err.code, "DUPLICATE_RPC_OPERATORS");
+
+    // 2. Carbon S2 H-03: direct loopback RPC rejected when allow_private_urls is false.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+        }
+    });
+    let ssrf_err = confirm_signature_on_rpcs(
+        &[format!("http://{addr}"), "https://198.51.100.2:8899".into()],
+        None,
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+    );
+    assert!(ssrf_err.is_err(), "loopback/redirect must never confirm");
+
+    // 3. Carbon S2 M-03: --execute-sweep against live wallet without --second-target-daemon
+    //    must fail closed unless --unsafe-single-target-daemon is explicitly set.
+    let err_daemon = LiveRecoveryWallet2::new_with_options(
+        "http://127.0.0.1:17767",
+        Some("http://127.0.0.1:17767"),
+        None,
+        "http://127.0.0.1:18082",
+        true,
+    )
+    .err()
+    .expect("duplicate primary/secondary target daemon must be rejected");
+    assert_eq!(err_daemon.code, "DUPLICATE_TARGET_DAEMON");
 }

@@ -55,8 +55,12 @@ pub const MAX_SPONSOR_CREATE_CU: u32 = 100_000;
 pub const MAX_SPONSOR_FUND_CU: u32 = 400_000;
 /// Maximum priority fee per sponsored tx (lamports) before rejecting drain attempts.
 pub const MAX_SPONSOR_TX_PRIO_FEE_LAMPORTS: u64 = 10_000_000;
-/// Default sponsor rent lease timeout (`3,600 s` = 1 hour) for release on unlanded bundles.
-pub const SPONSOR_LEASE_TTL_S: i64 = 3_600;
+/// Default sponsor rent lease timeout (`120 s`, exceeding Solana's ~60-90 s blockhash lifetime, `SVC-D-02`).
+pub const SPONSOR_LEASE_TTL_S: i64 = 120;
+/// Nullifier anti-burn lease TTL (`180 s`, `SVC-D-02`).
+pub const SPONSOR_NULLIFIER_LEASE_TTL_S: i64 = 180;
+/// Maximum concurrent active sponsor leases per peer bucket (`SVC-D-01`).
+pub const MAX_ACTIVE_LEASES_PER_REQUESTER: usize = 2;
 
 /// Cryptographic Groth16 verifier bound to the pinned `parnote-pool` verifying key.
 pub trait Groth16ProofVerifier: Send + Sync {
@@ -138,6 +142,9 @@ pub struct SponsorChainContext {
     pub gas_and_tip_lamports: u64,
     pub known_roots: Vec<[u8; 32]>,
     pub spent_nullifiers: Vec<[u8; 32]>,
+    /// Optional cached valid recent blockhashes; when non-empty, `tx1`/`tx2`
+    /// `recent_blockhash` MUST appear in this set (`SVC-D-02`).
+    pub recent_blockhashes: Vec<[u8; 32]>,
 }
 
 /// Wire sponsorship request decoded strictly from signed/unsigned Solana tx bytes
@@ -206,13 +213,15 @@ impl AtomicBundleSubmitter for UnavailableSponsorSubmitter {
 }
 
 /// Real HTTP Jito Block Engine atomic bundle submitter (`sendBundle` JSON-RPC)
-/// submitting `[create_swap_tx, fund_swap_tx, tip_tx]` strictly atomically.
+/// submitting `[create_swap_tx, fund_swap_tx, tip_tx]` strictly atomically
+/// over a single persistent `ureq::Agent` (`Fable S3 L5`).
 #[derive(Clone, Debug)]
 pub struct HttpJitoBundleSubmitter {
     pub endpoint_url: String,
     pub timeout: Duration,
     pub state_rent_lamports: u64,
     pub tip_lamports: u64,
+    agent: ureq::Agent,
 }
 
 impl HttpJitoBundleSubmitter {
@@ -222,11 +231,19 @@ impl HttpJitoBundleSubmitter {
         state_rent_lamports: u64,
         tip_lamports: u64,
     ) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .timeout(timeout)
+            .build();
         Self {
             endpoint_url,
             timeout,
             state_rent_lamports,
             tip_lamports,
+            agent,
         }
     }
 }
@@ -255,13 +272,8 @@ impl AtomicBundleSubmitter for HttpJitoBundleSubmitter {
             "method": "sendBundle",
             "params": [txs],
         });
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(self.timeout)
-            .timeout_read(self.timeout)
-            .timeout_write(self.timeout)
-            .timeout(self.timeout)
-            .build();
-        let resp: serde_json::Value = agent
+        let resp: serde_json::Value = self
+            .agent
             .post(&self.endpoint_url)
             .send_json(body)
             .map_err(|_| {
@@ -310,6 +322,11 @@ pub struct SponsoredRentLease {
     pub rent_lamports: u64,
     pub created_at_utc: i64,
     pub expires_at_utc: i64,
+    /// Input nullifiers locked by this lease (`SVC-D-02`).
+    #[serde(default)]
+    pub nf_0_hex: String,
+    #[serde(default)]
+    pub nf_1_hex: String,
 }
 
 /// Optional live on-chain nullifier spentness checker (`nf -> Ok(true)` iff spent).
@@ -327,6 +344,9 @@ pub struct DetachedSponsorVerifier {
     pub max_per_requester_rent_lamports: u64,
     pub outstanding_global_rent: u64,
     pub outstanding_for_requester: u64,
+    pub active_leases_for_requester: usize,
+    pub leased_swaps: std::collections::BTreeSet<String>,
+    pub leased_nullifiers: BTreeMap<[u8; 32], i64>,
     pub verifier: Option<Arc<dyn Groth16ProofVerifier>>,
     pub nullifier_checker: Option<NullifierSpentChecker>,
     pub jito_tip_pubkey: Option<Pubkey>,
@@ -352,6 +372,35 @@ impl DetachedSponsorVerifier {
             temp.outstanding_per_requester
                 .insert(req.requester_id.clone(), self.outstanding_for_requester);
         }
+        for swap_id in &self.leased_swaps {
+            temp.leases.insert(
+                swap_id.clone(),
+                SponsoredRentLease {
+                    swap_id_hex: swap_id.clone(),
+                    requester_id: String::new(),
+                    rent_lamports: 0,
+                    created_at_utc: 0,
+                    expires_at_utc: i64::MAX,
+                    nf_0_hex: String::new(),
+                    nf_1_hex: String::new(),
+                },
+            );
+        }
+        for i in 0..self.active_leases_for_requester {
+            temp.leases.insert(
+                format!("__req_count_{i}"),
+                SponsoredRentLease {
+                    swap_id_hex: format!("__req_count_{i}"),
+                    requester_id: req.requester_id.clone(),
+                    rent_lamports: 0,
+                    created_at_utc: 0,
+                    expires_at_utc: i64::MAX,
+                    nf_0_hex: String::new(),
+                    nf_1_hex: String::new(),
+                },
+            );
+        }
+        temp.leased_nullifiers = self.leased_nullifiers.clone();
         temp.nullifier_checker = self.nullifier_checker.clone();
         temp.jito_tip_pubkey = self.jito_tip_pubkey;
         temp.jito_tip_lamports = self.jito_tip_lamports;
@@ -455,6 +504,8 @@ pub struct SponsorController {
     pub outstanding_global_rent: u64,
     pub outstanding_per_requester: BTreeMap<String, u64>,
     leases: BTreeMap<String, SponsoredRentLease>,
+    /// Nullifiers locked by in-flight or recently broadcast sponsor bundles (`SVC-D-02`).
+    leased_nullifiers: BTreeMap<[u8; 32], i64>,
     leases_path: Option<PathBuf>,
     verifier: Option<Arc<dyn Groth16ProofVerifier>>,
     nullifier_checker: Option<NullifierSpentChecker>,
@@ -492,6 +543,7 @@ impl SponsorController {
             outstanding_global_rent: 0,
             outstanding_per_requester: BTreeMap::new(),
             leases: BTreeMap::new(),
+            leased_nullifiers: BTreeMap::new(),
             leases_path: None,
             verifier,
             nullifier_checker: None,
@@ -522,6 +574,11 @@ impl SponsorController {
     /// blocking HTTP bundle submission run completely OUTSIDE `MakerState`'s mutex
     /// (`R2-M2-P1-02`, `R2-M2-P2-03`).
     pub fn detached_verifier_for(&self, requester_id: &str) -> DetachedSponsorVerifier {
+        let active_leases_for_requester = self
+            .leases
+            .values()
+            .filter(|l| l.requester_id == requester_id)
+            .count();
         DetachedSponsorVerifier {
             maker_fee_payer: self.maker_fee_payer,
             self_fee_recipient: self.self_fee_recipient,
@@ -534,11 +591,18 @@ impl SponsorController {
                 .get(requester_id)
                 .copied()
                 .unwrap_or(0),
+            active_leases_for_requester,
+            leased_swaps: self.leases.keys().cloned().collect(),
+            leased_nullifiers: self.leased_nullifiers.clone(),
             verifier: self.verifier.clone(),
             nullifier_checker: self.nullifier_checker.clone(),
             jito_tip_pubkey: self.jito_tip_pubkey,
             jito_tip_lamports: self.jito_tip_lamports,
         }
+    }
+
+    pub fn has_active_lease(&self, swap_id_hex: &str) -> bool {
+        self.leases.contains_key(swap_id_hex)
     }
 
     /// Atomically reserves a rent lease after cap re-check (prior to submitting
@@ -550,11 +614,50 @@ impl SponsorController {
         rent_lamports: u64,
         now_utc: i64,
     ) -> Result<()> {
+        self.reserve_lease_with_nullifiers(
+            swap_id_hex,
+            requester_id,
+            rent_lamports,
+            None,
+            now_utc,
+        )
+    }
+
+    /// Atomically reserves a rent lease and optional input nullifiers (`nf_0`, `nf_1`)
+    /// so duplicate swaps cannot burn Maker's `tx1` fee (`SVC-D-01`, `SVC-D-02`, `SVC-D-05`).
+    pub fn reserve_lease_with_nullifiers(
+        &mut self,
+        swap_id_hex: String,
+        requester_id: String,
+        rent_lamports: u64,
+        nullifiers: Option<([u8; 32], [u8; 32])>,
+        now_utc: i64,
+    ) -> Result<()> {
         self.prune_expired_leases(now_utc);
         if self.leases.contains_key(&swap_id_hex) {
             return Err(MakerError::http(
                 HttpErrorCode::Conflict,
                 "swap sponsorship already in progress or leased",
+            ));
+        }
+        if let Some((nf0, nf1)) = nullifiers
+            && (self.leased_nullifiers.contains_key(&nf0)
+                || self.leased_nullifiers.contains_key(&nf1))
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::Conflict,
+                "input nullifier already leased by an active sponsorship",
+            ));
+        }
+        let active_for_req = self
+            .leases
+            .values()
+            .filter(|l| l.requester_id == requester_id)
+            .count();
+        if active_for_req >= MAX_ACTIVE_LEASES_PER_REQUESTER {
+            return Err(MakerError::http(
+                HttpErrorCode::CapacityExhausted,
+                "per-requester active sponsor lease cap exceeded",
             ));
         }
         if self.outstanding_global_rent.saturating_add(rent_lamports)
@@ -576,6 +679,15 @@ impl SponsorController {
                 "per-requester sponsored rent cap exceeded",
             ));
         }
+        let (nf_0_hex, nf_1_hex) = match nullifiers {
+            Some((nf0, nf1)) => {
+                let nf_exp = now_utc.saturating_add(SPONSOR_NULLIFIER_LEASE_TTL_S);
+                self.leased_nullifiers.insert(nf0, nf_exp);
+                self.leased_nullifiers.insert(nf1, nf_exp);
+                (hex::encode(nf0), hex::encode(nf1))
+            }
+            None => (String::new(), String::new()),
+        };
         self.leases.insert(
             swap_id_hex.clone(),
             SponsoredRentLease {
@@ -584,6 +696,8 @@ impl SponsorController {
                 rent_lamports,
                 created_at_utc: now_utc,
                 expires_at_utc: now_utc.saturating_add(SPONSOR_LEASE_TTL_S),
+                nf_0_hex,
+                nf_1_hex,
             },
         );
         self.recompute_outstanding();
@@ -642,6 +756,17 @@ impl SponsorController {
                 .outstanding_per_requester
                 .entry(lease.requester_id.clone())
                 .or_insert(0) += lease.rent_lamports;
+            let nf_exp = lease
+                .created_at_utc
+                .saturating_add(SPONSOR_NULLIFIER_LEASE_TTL_S);
+            for nf_hex in [&lease.nf_0_hex, &lease.nf_1_hex] {
+                if let Ok(bytes) = hex::decode(nf_hex)
+                    && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+                {
+                    let cur = self.leased_nullifiers.entry(arr).or_insert(0);
+                    *cur = (*cur).max(nf_exp);
+                }
+            }
         }
     }
 
@@ -900,9 +1025,22 @@ impl SponsorController {
                 "create_swap_wire missing create_swap instruction",
             )
         })?;
+        // Fable S3 L8: require an explicit SetComputeUnitLimit instruction on tx1.
+        let cu1_val = cu1.ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "create_swap_wire missing mandatory SetComputeUnitLimit instruction",
+            )
+        })?;
         let addrs = terms.addresses(&self.deployment.program_id);
-        let prio1 =
-            Self::prio_fee_lamports(cu1.unwrap_or(MAX_SPONSOR_CREATE_CU), up1.unwrap_or(0))?;
+        let swap_id_hex = hex::encode(addrs.terms_hash);
+        if self.leases.contains_key(&swap_id_hex) {
+            return Err(MakerError::http(
+                HttpErrorCode::Conflict,
+                "swap sponsorship already in progress or leased",
+            ));
+        }
+        let prio1 = Self::prio_fee_lamports(cu1_val, up1.unwrap_or(0))?;
 
         // --- 2. Decode & validate tx 2 (`fund_swap_wire`) ---
         let tx2 = Transaction::decode(&req.fund_swap_wire).map_err(|e| {
@@ -921,6 +1059,22 @@ impl SponsorController {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 "fund_swap_wire must have maker_fee_payer as sole required signer",
+            ));
+        }
+        // SVC-D-02: require tx1 and tx2 to share the same recent_blockhash, and
+        // validate it against the cached recent blockhash set when available.
+        if tx1.message.recent_blockhash != tx2.message.recent_blockhash {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "create_swap_wire and fund_swap_wire must share the same recent_blockhash",
+            ));
+        }
+        if !ctx.recent_blockhashes.is_empty()
+            && !ctx.recent_blockhashes.contains(&tx1.message.recent_blockhash)
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "sponsored transaction recent_blockhash is stale or unknown",
             ));
         }
         let keys2 = self.resolve_message_keys(&tx2.message, &pool_accounts, ctx.frozen_alt_key)?;
@@ -1033,7 +1187,14 @@ impl SponsorController {
                 "fund_swap_wire missing fund_swap_from_pool instruction",
             )
         })?;
-        let prio2 = Self::prio_fee_lamports(cu2.unwrap_or(MAX_SPONSOR_FUND_CU), up2.unwrap_or(0))?;
+        // Fable S3 L8: require an explicit SetComputeUnitLimit instruction on tx2.
+        let cu2_val = cu2.ok_or_else(|| {
+            MakerError::http(
+                HttpErrorCode::InvalidRequest,
+                "fund_swap_wire missing mandatory SetComputeUnitLimit instruction",
+            )
+        })?;
+        let prio2 = Self::prio_fee_lamports(cu2_val, up2.unwrap_or(0))?;
 
         // --- 3. Optional separate Jito tip tx allowlist ---
         let mut tip_lamports = 0u64;
@@ -1135,6 +1296,14 @@ impl SponsorController {
                 "input nullifier already spent",
             ));
         }
+        if self.leased_nullifiers.contains_key(&fund_args.nf_0)
+            || self.leased_nullifiers.contains_key(&fund_args.nf_1)
+        {
+            return Err(MakerError::http(
+                HttpErrorCode::Conflict,
+                "input nullifier already leased by an active sponsorship",
+            ));
+        }
         if let Some(ref checker) = self.nullifier_checker
             && (checker(&fund_args.nf_0)? || checker(&fund_args.nf_1)?)
         {
@@ -1215,7 +1384,18 @@ impl SponsorController {
             ));
         }
 
-        // --- 7. Global & per-requester outstanding rent caps ---
+        // --- 7. Global & per-requester outstanding rent and active lease caps ---
+        let active_for_req = self
+            .leases
+            .values()
+            .filter(|l| l.requester_id == req.requester_id)
+            .count();
+        if active_for_req >= MAX_ACTIVE_LEASES_PER_REQUESTER {
+            return Err(MakerError::http(
+                HttpErrorCode::CapacityExhausted,
+                "per-requester active sponsor lease cap exceeded",
+            ));
+        }
         let rent_advance = ctx.state_rent_lamports;
         if self.outstanding_global_rent.saturating_add(rent_advance) > self.max_global_rent_lamports
         {
@@ -1237,7 +1417,7 @@ impl SponsorController {
         }
 
         Ok(VerifiedSponsorBundle {
-            swap_id_hex: hex::encode(addrs.terms_hash),
+            swap_id_hex,
             terms,
             fund_args,
             rent_advance_lamports: rent_advance,
@@ -1245,7 +1425,9 @@ impl SponsorController {
         })
     }
 
-    /// Verifies and submits strictly atomically, persisting rent leases across restarts.
+    /// Verifies and submits strictly atomically, delegating to
+    /// [`Self::reserve_lease_with_nullifiers`] so no code path can bypass global,
+    /// per-requester, duplicate-swap, or nullifier-lease guards (`SVC-D-05`).
     pub fn verify_and_submit(
         &mut self,
         req: &SponsorRequest,
@@ -1255,29 +1437,36 @@ impl SponsorController {
     ) -> Result<SponsorSubmission> {
         self.prune_expired_leases(now_utc);
         let verified = self.verify_request(req, ctx)?;
-        let res = submitter.submit_atomic(
+        self.reserve_lease_with_nullifiers(
+            verified.swap_id_hex.clone(),
+            req.requester_id.clone(),
+            verified.rent_advance_lamports,
+            Some((verified.fund_args.nf_0, verified.fund_args.nf_1)),
+            now_utc,
+        )?;
+        match submitter.submit_atomic(
             &req.create_swap_wire,
             &req.fund_swap_wire,
             req.tip_tx_wire.as_deref(),
-        )?;
-        self.leases.insert(
-            verified.swap_id_hex.clone(),
-            SponsoredRentLease {
-                swap_id_hex: verified.swap_id_hex,
-                requester_id: req.requester_id.clone(),
-                rent_lamports: verified.rent_advance_lamports,
-                created_at_utc: now_utc,
-                expires_at_utc: now_utc.saturating_add(SPONSOR_LEASE_TTL_S),
-            },
-        );
-        self.recompute_outstanding();
-        self.persist_leases()?;
-        Ok(res)
+        ) {
+            Ok(res) => Ok(res),
+            Err(e) => {
+                let _ = self.release_swap_lease(&verified.swap_id_hex);
+                Err(e)
+            }
+        }
     }
 
     /// Releases a persisted sponsored rent lease upon swap settlement or cancellation.
     pub fn release_swap_lease(&mut self, swap_id_hex: &str) -> Result<bool> {
-        if self.leases.remove(swap_id_hex).is_some() {
+        if let Some(lease) = self.leases.remove(swap_id_hex) {
+            for nf_hex in [&lease.nf_0_hex, &lease.nf_1_hex] {
+                if let Ok(bytes) = hex::decode(nf_hex)
+                    && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+                {
+                    self.leased_nullifiers.remove(&arr);
+                }
+            }
             self.recompute_outstanding();
             self.persist_leases()?;
             return Ok(true);
@@ -1285,8 +1474,10 @@ impl SponsorController {
         Ok(false)
     }
 
-    /// Releases any expired sponsor leases (`now_utc > expires_at_utc`).
+    /// Releases any expired sponsor leases (`now_utc > expires_at_utc`) and expired
+    /// nullifier leases.
     pub fn prune_expired_leases(&mut self, now_utc: i64) -> usize {
+        self.leased_nullifiers.retain(|_, exp| now_utc <= *exp);
         let before = self.leases.len();
         self.leases.retain(|_, l| now_utc <= l.expires_at_utc);
         let removed = before.saturating_sub(self.leases.len());

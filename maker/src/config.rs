@@ -4,7 +4,10 @@
 //! All RPC/WSS/wallet endpoints are loaded strictly from external config files
 //! or environment variables (zero hardcoded API keys or hostnames).
 
-use std::path::PathBuf;
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
 use parnote_sdk_core::{
     consts::{LAMPORTS_PER_SOL, MAX_DEPLOYER_FEE_BPS},
@@ -43,6 +46,10 @@ pub const MAX_FEED_AGE_CEILING_S: i64 = 60;
 pub const MEMPOOL_WATCHDOG_S: i64 = 900;
 /// Default single-sample reference feed jump cap (`10% = 1,000 bps`).
 pub const DEFAULT_MAX_FEED_JUMP_BPS: u16 = 1_000;
+/// Hard absolute ceiling for consecutive-sample `RegimeShiftConfirmed` auto-resets (`25% = 2,500 bps`, `SVC-D-03`).
+pub const DEFAULT_MAX_REGIME_SHIFT_BPS: u64 = 2_500;
+/// Maximum allowed age of a Zephyr daemon pricing record (`pr_timestamp`) in seconds (`SVC-D-03`).
+pub const DEFAULT_MAX_PR_AGE_SECS: i64 = 300;
 /// Default lower sanity bound on ZPH/SOL price (`0.001 ZPH/SOL`).
 pub const DEFAULT_MIN_REFERENCE_PRICE_E8: u64 = 100_000;
 /// Default upper sanity bound on ZPH/SOL price (`1_000_000 ZPH/SOL`).
@@ -51,11 +58,38 @@ pub const DEFAULT_MAX_REFERENCE_PRICE_E8: u64 = 100_000_000_000_000;
 fn default_max_feed_jump_bps() -> u16 {
     DEFAULT_MAX_FEED_JUMP_BPS
 }
+fn default_max_regime_shift_bps() -> u64 {
+    DEFAULT_MAX_REGIME_SHIFT_BPS
+}
+fn default_max_pr_age_secs() -> i64 {
+    DEFAULT_MAX_PR_AGE_SECS
+}
 fn default_min_reference_price_e8() -> u64 {
     DEFAULT_MIN_REFERENCE_PRICE_E8
 }
 fn default_max_reference_price_e8() -> u64 {
     DEFAULT_MAX_REFERENCE_PRICE_E8
+}
+/// Default extra PoW difficulty bits for Tor listener (`Fable S3 H1`).
+pub const DEFAULT_POW_BITS_TOR: u8 = 2;
+/// Default maximum concurrent pending negotiations per peer subnet bucket (`Carbon S3 M-1`).
+pub const DEFAULT_MAX_PENDING_PER_BUCKET: usize = 2;
+/// Default minimum SOL reserve floor protecting claim/settle fees from sponsor/quote drains (`Carbon S3 H-3`, `SVC-D-06`).
+pub const DEFAULT_MIN_SOL_RESERVE_LAMPORTS: u64 = 100_000_000;
+/// Default maximum Zephyr balance staleness before quoting halts (`Fable S3 M3`).
+pub const DEFAULT_MAX_BALANCE_STALENESS_SECS: i64 = 60;
+
+fn default_pow_bits_tor() -> u8 {
+    DEFAULT_POW_BITS_TOR
+}
+fn default_max_pending_per_bucket() -> usize {
+    DEFAULT_MAX_PENDING_PER_BUCKET
+}
+fn default_min_sol_reserve_lamports() -> u64 {
+    DEFAULT_MIN_SOL_RESERVE_LAMPORTS
+}
+fn default_max_balance_staleness_secs() -> i64 {
+    DEFAULT_MAX_BALANCE_STALENESS_SECS
 }
 fn default_tick_interval_ms() -> u64 {
     500
@@ -170,6 +204,28 @@ pub struct MakerConfig {
     /// Whether `CF-Connecting-IP` is trusted on the clearnet listener.
     #[serde(default)]
     pub trust_cloudflare_headers: bool,
+    /// Explicit trusted proxy CIDR ranges (e.g. `127.0.0.1/32`, `10.0.0.0/8`) allowed
+    /// to supply `CF-Connecting-IP` when `trust_cloudflare_headers == true` (`Fable S3 H1`).
+    #[serde(default)]
+    pub trusted_proxy_cidrs: Vec<String>,
+    /// Optional dedicated Tor listener bind address (never honors `CF-Connecting-IP`,
+    /// applies `+pow_bits_tor` PoW difficulty floor, `Fable S3 H1`).
+    #[serde(default)]
+    pub tor_bind_addr: Option<String>,
+    /// Extra PoW bits required on the dedicated Tor listener (default `2`).
+    #[serde(default = "default_pow_bits_tor")]
+    pub pow_bits_tor: u8,
+    /// Maximum unconfirmed pending negotiations per peer subnet bucket (default `2`, `Carbon S3 M-1`).
+    #[serde(default = "default_max_pending_per_bucket")]
+    pub max_pending_per_bucket: usize,
+    /// Minimum SOL reserve floor protecting active claim/settle fees from sponsor/quote drains
+    /// (default `0.1 SOL`, `Carbon S3 H-3`, `SVC-D-06`).
+    #[serde(default = "default_min_sol_reserve_lamports")]
+    pub min_sol_reserve_lamports: u64,
+    /// Maximum age in seconds of the last successful Zephyr balance poll before quoting halts
+    /// (default `60 s`, `Fable S3 M3`).
+    #[serde(default = "default_max_balance_staleness_secs")]
+    pub max_balance_staleness_secs: i64,
     /// WAL and state directory (protected by `flock` + boot-ID lease).
     pub data_dir: PathBuf,
     /// Separate WAL `.head` directory for anti-rollback protection.
@@ -219,6 +275,15 @@ pub struct MakerConfig {
     /// Maximum single-sample reference feed jump (`bps`, default `1_000` = 10%).
     #[serde(default = "default_max_feed_jump_bps")]
     pub max_feed_jump_bps: u16,
+    /// Hard ceiling above which `RegimeShiftConfirmed` auto-reset is refused even after 3 polls (`bps`, default `2_500` = 25%, `SVC-D-03`).
+    #[serde(default = "default_max_regime_shift_bps")]
+    pub max_regime_shift_bps: u64,
+    /// Maximum allowed age of `pr_timestamp` in reference feed documents (`s`, default `300`, `SVC-D-03`).
+    #[serde(default = "default_max_pr_age_secs")]
+    pub max_pr_age_secs: i64,
+    /// Optional pinned Ed25519 pubkey (64 hex chars) verifying canonical JSON signatures on reference feed samples (`SVC-D-03`).
+    #[serde(default)]
+    pub reference_feed_signing_pubkey_hex: Option<String>,
     /// Lower sanity bound on reference mid price (`1e8`-scaled).
     #[serde(default = "default_min_reference_price_e8")]
     pub min_reference_price_e8: u64,
@@ -326,6 +391,12 @@ impl MakerConfig {
             bind_addr: "127.0.0.1:0".into(),
             admin_socket_path,
             trust_cloudflare_headers: false,
+            trusted_proxy_cidrs: Vec::new(),
+            tor_bind_addr: None,
+            pow_bits_tor: DEFAULT_POW_BITS_TOR,
+            max_pending_per_bucket: DEFAULT_MAX_PENDING_PER_BUCKET,
+            min_sol_reserve_lamports: DEFAULT_MIN_SOL_RESERVE_LAMPORTS,
+            max_balance_staleness_secs: DEFAULT_MAX_BALANCE_STALENESS_SECS,
             data_dir,
             head_dir,
             escrow_program_id,
@@ -349,6 +420,9 @@ impl MakerConfig {
             half_spread_bps: 25,
             quote_tolerance_bps: 25,
             max_feed_jump_bps: DEFAULT_MAX_FEED_JUMP_BPS,
+            max_regime_shift_bps: DEFAULT_MAX_REGIME_SHIFT_BPS,
+            max_pr_age_secs: DEFAULT_MAX_PR_AGE_SECS,
+            reference_feed_signing_pubkey_hex: None,
             min_reference_price_e8: DEFAULT_MIN_REFERENCE_PRICE_E8,
             max_reference_price_e8: DEFAULT_MAX_REFERENCE_PRICE_E8,
             include_oracle_memo: DEFAULT_INCLUDE_ORACLE_MEMO,
@@ -604,6 +678,45 @@ impl MakerConfig {
         if self.pow_bits > 32 {
             return Err(MakerError::Config("pow_bits must be <= 32".into()));
         }
+        if self.pow_bits_tor > 16 {
+            return Err(MakerError::Config("pow_bits_tor must be <= 16".into()));
+        }
+        if self.max_pending_per_bucket == 0 {
+            return Err(MakerError::Config(
+                "max_pending_per_bucket must be >= 1".into(),
+            ));
+        }
+        if !(1..=3_600).contains(&self.max_balance_staleness_secs) {
+            return Err(MakerError::Config(
+                "max_balance_staleness_secs must be in 1..=3600".into(),
+            ));
+        }
+        for cidr in &self.trusted_proxy_cidrs {
+            if parse_cidr(cidr).is_none() {
+                return Err(MakerError::Config(format!(
+                    "invalid trusted_proxy_cidrs entry {cidr:?}"
+                )));
+            }
+        }
+        if self.trust_cloudflare_headers {
+            let bind_is_loopback = self
+                .bind_addr
+                .parse::<SocketAddr>()
+                .map(|sa| sa.ip().is_loopback())
+                .unwrap_or(false);
+            if !bind_is_loopback && self.trusted_proxy_cidrs.is_empty() {
+                return Err(MakerError::Config(
+                    "trust_cloudflare_headers=true requires loopback bind_addr or explicit trusted_proxy_cidrs".into(),
+                ));
+            }
+        }
+        if let Some(ref tor_bind) = self.tor_bind_addr
+            && tor_bind.parse::<SocketAddr>().is_err()
+        {
+            return Err(MakerError::Config(format!(
+                "invalid tor_bind_addr {tor_bind:?}"
+            )));
+        }
         if !(1..=MAX_POW_CHALLENGE_TTL_S).contains(&self.pow_challenge_ttl_s) {
             return Err(MakerError::Config(format!(
                 "pow_challenge_ttl_s must be in 1..={MAX_POW_CHALLENGE_TTL_S}"
@@ -629,6 +742,29 @@ impl MakerConfig {
             return Err(MakerError::Config(
                 "max_feed_jump_bps must be in 1..=5000".into(),
             ));
+        }
+        if self.max_regime_shift_bps == 0
+            || self.max_regime_shift_bps > 5_000
+            || self.max_regime_shift_bps < u64::from(self.max_feed_jump_bps)
+        {
+            return Err(MakerError::Config(
+                "max_regime_shift_bps must be in max_feed_jump_bps..=5000".into(),
+            ));
+        }
+        if !(1..=3_600).contains(&self.max_pr_age_secs) {
+            return Err(MakerError::Config(
+                "max_pr_age_secs must be in 1..=3600".into(),
+            ));
+        }
+        if let Some(pk_hex) = &self.reference_feed_signing_pubkey_hex {
+            let raw = hex::decode(pk_hex).map_err(|_| {
+                MakerError::Config("reference_feed_signing_pubkey_hex must be valid hex".into())
+            })?;
+            if raw.len() != 32 {
+                return Err(MakerError::Config(
+                    "reference_feed_signing_pubkey_hex must decode to 32 bytes".into(),
+                ));
+            }
         }
         if self.min_reference_price_e8 == 0
             || self.min_reference_price_e8 > self.max_reference_price_e8
@@ -711,13 +847,7 @@ impl MakerConfig {
             })?;
         }
         if let Some(url) = &self.reference_feed_url {
-            validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
-                MakerError::Config(redacted_url_error(
-                    "reference_feed_url",
-                    url,
-                    &e.to_string(),
-                ))
-            })?;
+            self.validate_reference_feed_url("reference_feed_url", url)?;
         }
         if let Some(url) = &self.jito_bundle_url {
             validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
@@ -742,17 +872,22 @@ impl MakerConfig {
             let mut main_set = std::collections::BTreeSet::new();
             for u in &self.wallet_rpc_urls {
                 validate_endpoint_url(u, true).map_err(|e| {
-                    MakerError::Config(format!("invalid wallet_rpc_url {u:?}: {e}"))
+                    MakerError::Config(redacted_url_error("wallet_rpc_url", u, &e.to_string()))
                 })?;
                 main_set.insert(norm(u));
             }
             for u in &self.ephemeral_wallet_rpc_urls {
                 validate_endpoint_url(u, true).map_err(|e| {
-                    MakerError::Config(format!("invalid ephemeral_wallet_rpc_url {u:?}: {e}"))
+                    MakerError::Config(redacted_url_error(
+                        "ephemeral_wallet_rpc_url",
+                        u,
+                        &e.to_string(),
+                    ))
                 })?;
                 if main_set.contains(&norm(u)) {
                     return Err(MakerError::Config(format!(
-                        "ephemeral_wallet_rpc_url {u:?} must be strictly disjoint from wallet_rpc_urls"
+                        "ephemeral_wallet_rpc_url {} must be strictly disjoint from wallet_rpc_urls",
+                        crate::rpc_auth::redact_url(u)
                     )));
                 }
             }
@@ -795,13 +930,10 @@ impl MakerConfig {
                 )));
             }
             if let Some(url) = &a.reference_feed_url {
-                validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
-                    MakerError::Config(redacted_url_error(
-                        &format!("reference_feed_url of {}", a.chain_tag),
-                        url,
-                        &e.to_string(),
-                    ))
-                })?;
+                self.validate_reference_feed_url(
+                    &format!("reference_feed_url of {}", a.chain_tag),
+                    url,
+                )?;
             }
         }
         if let Some(p) = &self.reserve_ratio_policy {
@@ -863,6 +995,77 @@ impl MakerConfig {
         Ok(())
     }
 
+    /// Validates a reference price feed URL (`SVC-D-03`):
+    /// rejects cleartext `http://` (including `.onion`) unless the host is
+    /// loopback (`127.0.0.1`/`::1`/`localhost`), `reference_feed_signing_pubkey_hex`
+    /// is configured, or `env == "dev" && allow_private_urls` on a non-onion
+    /// internal host.
+    pub fn validate_reference_feed_url(&self, field: &str, url: &str) -> Result<()> {
+        validate_endpoint_url(url, self.allow_private_urls)
+            .map_err(|e| MakerError::Config(redacted_url_error(field, url, &e.to_string())))?;
+        let parsed = url::Url::parse(url.trim())
+            .map_err(|e| MakerError::Config(redacted_url_error(field, url, &e.to_string())))?;
+        if parsed.scheme() == "http" {
+            let is_loopback = match parsed.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                None => false,
+            };
+            let is_onion = parsed
+                .host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase().ends_with(".onion"))
+                .unwrap_or(false);
+            let has_signing_pk = self.reference_feed_signing_pubkey_hex.is_some();
+            if is_onion && !has_signing_pk {
+                return Err(MakerError::Config(redacted_url_error(
+                    field,
+                    url,
+                    "cleartext http:// .onion price feed requires reference_feed_signing_pubkey_hex",
+                )));
+            }
+            if !is_loopback && !has_signing_pk && !(self.env == "dev" && self.allow_private_urls) {
+                return Err(MakerError::Config(redacted_url_error(
+                    field,
+                    url,
+                    "cleartext http:// price feed requires loopback host or reference_feed_signing_pubkey_hex",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses the optional pinned Ed25519 signing pubkey for reference feeds (`SVC-D-03`).
+    pub fn reference_feed_signing_pubkey(&self) -> Result<Option<Pubkey>> {
+        let Some(hex_str) = &self.reference_feed_signing_pubkey_hex else {
+            return Ok(None);
+        };
+        let raw = hex::decode(hex_str).map_err(|_| {
+            MakerError::Config("reference_feed_signing_pubkey_hex must be valid hex".into())
+        })?;
+        let arr: [u8; 32] = raw.try_into().map_err(|_| {
+            MakerError::Config("reference_feed_signing_pubkey_hex must decode to 32 bytes".into())
+        })?;
+        Ok(Some(Pubkey(arr)))
+    }
+
+    /// Returns `true` iff `peer_ip` is permitted to supply `CF-Connecting-IP`
+    /// (`Fable S3 H1`): requires `trust_cloudflare_headers == true` AND either
+    /// matching an explicit `trusted_proxy_cidrs` entry or being loopback when
+    /// `trusted_proxy_cidrs` is empty.
+    pub fn is_trusted_proxy_peer(&self, peer_ip: IpAddr) -> bool {
+        if !self.trust_cloudflare_headers {
+            return false;
+        }
+        if self.trusted_proxy_cidrs.is_empty() {
+            return peer_ip.is_loopback();
+        }
+        self.trusted_proxy_cidrs
+            .iter()
+            .filter_map(|c| parse_cidr(c))
+            .any(|(net, prefix)| ip_in_cidr(peer_ip, net, prefix))
+    }
+
     /// Selects the required confirmation count for `payout_amount`, never below
     /// `ESCROW_ED25519.md` Section 10.3 floor.
     pub fn confirmations_for(&self, payout_amount: u64) -> u32 {
@@ -894,6 +1097,53 @@ fn normalize_daemon_url(raw: &str) -> Option<String> {
     let port = u.port_or_known_default()?;
     let path = u.path().trim_end_matches('/');
     Some(format!("{}://{host}:{port}{path}", u.scheme()))
+}
+
+/// Parses an IPv4/IPv6 CIDR string (`ip/prefix`) or bare IP address (`Fable S3 H1`).
+pub fn parse_cidr(raw: &str) -> Option<(IpAddr, u8)> {
+    let s = raw.trim();
+    if let Some((ip_s, pfx_s)) = s.split_once('/') {
+        let ip: IpAddr = ip_s.parse().ok()?;
+        let pfx: u8 = pfx_s.parse().ok()?;
+        let max_pfx = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if pfx > max_pfx {
+            return None;
+        }
+        Some((ip, pfx))
+    } else {
+        let ip: IpAddr = s.parse().ok()?;
+        let pfx = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Some((ip, pfx))
+    }
+}
+
+fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V4(b)) => a
+            .to_ipv4_mapped()
+            .is_some_and(|v4| ip_in_cidr(IpAddr::V4(v4), IpAddr::V4(b), prefix)),
+        _ => false,
+    }
 }
 
 /// Config error naming a URL only as `scheme://host[:port]/<redacted>`.

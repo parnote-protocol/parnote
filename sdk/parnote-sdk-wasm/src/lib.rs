@@ -152,7 +152,7 @@ impl WasmWallet {
     /// A fresh 24-word wallet sealed under `password`.
     pub fn create(password: String) -> Result<WasmWallet, JsError> {
         let password = Zeroizing::new(password);
-        let phrase = Zeroizing::new(parnote_sdk_core::keys::generate_mnemonic(&mut rand_core::OsRng));
+        let phrase = parnote_sdk_core::keys::generate_mnemonic(&mut rand_core::OsRng);
         Self::restore_normalized(&phrase, &password)
     }
 

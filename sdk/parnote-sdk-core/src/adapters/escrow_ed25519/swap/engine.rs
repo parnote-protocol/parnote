@@ -69,6 +69,9 @@ pub const SECRET_RESIGN_INTERVAL_MS: u64 = 25_000;
 /// Target-chain blocks a lock must stay absent (view wallet and chain) before
 /// a terminal swap records `LockAbsent` without the sending wallet's history.
 pub const LOCK_ABSENT_MIN_BLOCKS: u64 = 20;
+/// Consecutive target-chain observation anomaly cycles (unavailable view or
+/// daemon divergence) before escalating to `Action::NeedsUser` (`Fable S2 L-6`).
+pub const MAX_TARGET_ANOMALY_CYCLES: u32 = 20;
 
 /// The `>= 2`-operator `"finalized"` escrow view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +119,12 @@ pub struct Observation {
     pub monotonic_ms: u64,
     /// `None` when the target-chain view is unavailable (fails closed).
     pub target: Option<TargetObs>,
+    /// `true` iff `bob_claim_auth` is executable or owned by `SYSVAR_OWNER`
+    /// (Track 1 `ESCROW_ED25519.md` Section 5.4 / 6.5).
+    pub bob_claim_auth_unpayable: bool,
+    /// `true` iff `deployer_fee_recipient` is executable or owned by `SYSVAR_OWNER`
+    /// (Track 1 `ESCROW_ED25519.md` Section 5.4 / 7.1-7.3).
+    pub deployer_fee_recipient_unpayable: bool,
 }
 
 /// Final outcome for this party.
@@ -348,6 +357,13 @@ pub struct SwapSession<W: WalStorage> {
     include_oracle_memo: bool,
     /// `ADR-005`: exact canonical `PNQ1:...` memo string (persisted in WAL).
     oracle_memo: Option<String>,
+    /// Last observed `bob_claim_auth_unpayable` flag from `Observation`.
+    last_bob_claim_auth_unpayable: bool,
+    /// Last observed `deployer_fee_recipient_unpayable` flag from `Observation`.
+    last_deployer_fee_recipient_unpayable: bool,
+    /// Consecutive `decide` cycles observing target-chain unavailability / anomaly
+    /// while waiting on a lock (`Fable S2 L-6`).
+    target_anomaly_cycles: u32,
     destination: String,
     settle_destination: Pubkey,
 }
@@ -461,6 +477,8 @@ impl<W: WalStorage> SwapSession<W> {
         recovered: bool,
         terms_hash: Option<[u8; 32]>,
         memo_cfg: &OracleMemoConfig,
+        target_destination: Option<String>,
+        settle_destination: Option<String>,
     ) -> WalRecord {
         WalRecord::Negotiated {
             role,
@@ -472,6 +490,8 @@ impl<W: WalStorage> SwapSession<W> {
             terms_hash_hex: terms_hash.map(|h| hex::encode(&h)),
             include_oracle_memo: memo_cfg.include_oracle_memo,
             oracle_memo: memo_cfg.memo.clone(),
+            target_destination,
+            settle_destination,
         }
     }
 
@@ -629,6 +649,12 @@ impl<W: WalStorage> SwapSession<W> {
         memo_cfg: &OracleMemoConfig,
         rng: &mut R,
     ) -> Result<Self> {
+        if terms.target_amount == 0 {
+            return Err(err!(Refused, "target_amount must be non-zero"));
+        }
+        if terms.target_min_conf == 0 {
+            return Err(err!(Refused, "target_min_conf must be non-zero"));
+        }
         let addrs = terms.addresses(&p.deployment.program_id);
         let validated_memo = OracleMemoConfig::from_negotiated(
             memo_cfg.include_oracle_memo,
@@ -645,7 +671,18 @@ impl<W: WalStorage> SwapSession<W> {
         }
         let mut wal = SwapWal::create(storage, wal_key, addrs.terms_hash, rng)?;
         wal.append(
-            &Self::negotiated(role, &terms, key_index, opening, p.t0_profile, false, None, &validated_memo),
+            &Self::negotiated(
+                role,
+                &terms,
+                key_index,
+                opening,
+                p.t0_profile,
+                false,
+                None,
+                &validated_memo,
+                Some(p.destination.clone()),
+                Some(p.settle_destination.to_base58()),
+            ),
             rng,
         )?;
         Ok(Self::assemble(
@@ -686,11 +723,23 @@ impl<W: WalStorage> SwapSession<W> {
             terms_hash_hex,
             include_oracle_memo,
             oracle_memo,
+            target_destination,
+            settle_destination,
             ..
         } = first.clone()
         else {
             return Err(err!(Wal, "WAL does not start with Negotiated"));
         };
+        if let Some(ref td) = target_destination
+            && td != &p.destination
+        {
+            return Err(err!(Wal, "resume target_destination does not match WAL Negotiated record"));
+        }
+        if let Some(ref sd) = settle_destination
+            && sd != &p.settle_destination.to_base58()
+        {
+            return Err(err!(Wal, "resume settle_destination does not match WAL Negotiated record"));
+        }
         let terms = SwapTerms::from_bytes(&hex::decode(&terms_hex)?)?;
         let (addrs, partial) = match &terms_hash_hex {
             Some(h) => (SwapAddresses::from_terms_hash(hex::decode_n(h)?, &p.deployment.program_id), true),
@@ -833,6 +882,8 @@ impl<W: WalStorage> SwapSession<W> {
                 true,
                 partial.then_some(addrs.terms_hash),
                 &OracleMemoConfig::disabled(),
+                Some(p.destination.clone()),
+                Some(p.settle_destination.to_base58()),
             );
             wal.append(&rec, rng)?;
             st.apply(&rec)?;
@@ -901,6 +952,9 @@ impl<W: WalStorage> SwapSession<W> {
             last_t_claim_deadline: None,
             include_oracle_memo: memo_cfg.include_oracle_memo,
             oracle_memo: memo_cfg.memo,
+            last_bob_claim_auth_unpayable: false,
+            last_deployer_fee_recipient_unpayable: false,
+            target_anomaly_cycles: 0,
             destination: p.destination.clone(),
             settle_destination: p.settle_destination,
         }
@@ -1091,15 +1145,27 @@ impl<W: WalStorage> SwapSession<W> {
 
     /// The lock-check request for this swap (both roles). With partial terms
     /// the amount and depth are unknown: any output counts (`target_amount = 1`,
-    /// `target_min_conf = 1`), the conservative choice for item 9.
+    /// `target_min_conf = 1`), the conservative choice for item 9. For full terms
+    /// (`partial_terms == false`), zero values are refused (`Carbon S2 H-02`).
     pub fn lock_check_request(&self, bound: Option<(String, String)>) -> Result<LockCheckRequest> {
+        let (target_amount, target_min_conf) = if self.partial_terms {
+            (self.terms.target_amount.max(1), self.terms.target_min_conf.max(1))
+        } else {
+            if self.terms.target_amount == 0 {
+                return Err(err!(Refused, "full swap terms have target_amount == 0"));
+            }
+            if self.terms.target_min_conf == 0 {
+                return Err(err!(Refused, "full swap terms have target_min_conf == 0"));
+            }
+            (self.terms.target_amount, self.terms.target_min_conf)
+        };
         let (v, split) = self.split()?;
         Ok(LockCheckRequest {
             split,
             view_key: v,
             asset_type: asset_wire_tag(&self.terms)?,
-            target_amount: self.terms.target_amount.max(1),
-            target_min_conf: self.terms.target_min_conf.max(1),
+            target_amount,
+            target_min_conf,
             zeph_height_hint: self.terms.zeph_height_hint,
             bound,
         })
@@ -1154,6 +1220,8 @@ impl<W: WalStorage> SwapSession<W> {
         // fee escalation treats clocks == None as maximum urgency.
         self.last_height = obs.quorum_height;
         self.last_clocks = obs.quorum.as_ref().map(|q| q.clocks);
+        self.last_bob_claim_auth_unpayable = obs.bob_claim_auth_unpayable;
+        self.last_deployer_fee_recipient_unpayable = obs.deployer_fee_recipient_unpayable;
         self.resolve_in_flight(obs, rng)?;
         let a = self.decide_inner(obs, rng)?;
         if matches!(a, Action::Escrow(_) | Action::Lock | Action::RelayLock | Action::Sweep) {
@@ -1257,22 +1325,20 @@ impl<W: WalStorage> SwapSession<W> {
         Ok(())
     }
 
-    /// `R3-F-P2-02`: A `Pending` or `Confirmed` target-chain lock at `(S, V)`
-    /// with no local `intent_lock` or `lock_tx` is chain-ahead evidence for
-    /// Bob (e.g. a rolled-back WAL). Record `Recovered` and adopt the observed
-    /// lock hash so `Open` never double-locks, `Ready` claims under
-    /// recovered-Bob rules, and `Refunded` sweeps instead of exiting with
-    /// `Done(BobNeverLocked)`.
+    /// `R3-F-P2-02` / `Carbon S2 M-01`: A `Confirmed` target-chain lock at
+    /// `(S, V)` with no local `intent_lock` or `lock_tx` is chain-ahead
+    /// evidence for Bob (e.g. a rolled-back WAL). Never adopt unconfirmed
+    /// `Pending` / mempool outputs here, which an attacker could RBF away.
     fn check_bob_target_ahead<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<()> {
         if self.role == Role::Bob
             && !self.st.intent_lock
             && self.st.lock_tx.is_none()
-            && let Some(tx_hash) = Self::observed_lock(obs)
+            && let Some(tx_hash) = Self::observed_confirmed_lock(obs)
         {
             if !self.st.recovered {
                 self.record(
                     WalRecord::Recovered {
-                        reason: "target-chain lock observed at split address without local intent".into(),
+                        reason: "confirmed target-chain lock observed at split address without local intent".into(),
                     },
                     rng,
                 )?;
@@ -1331,17 +1397,36 @@ impl<W: WalStorage> SwapSession<W> {
                 if c.now_lo >= self.terms.t0 {
                     return Action::Escrow(EscrowIxKind::CloseUnfunded);
                 }
-                if self.st.recovered || self.opening != Some(EscrowIxKind::CreateSwap) {
+                if self.st.recovered {
                     return Action::Wait("unfunded state not ours to fund");
                 }
-                if self.in_flight_of(EscrowIxKind::FundSwapFromPool) || self.in_flight_of(EscrowIxKind::CreateSwap) {
-                    return Action::Wait("funding in flight");
+                match self.opening {
+                    Some(EscrowIxKind::CreateSwap) => {
+                        if self.in_flight_of(EscrowIxKind::FundSwapFromPool)
+                            || self.in_flight_of(EscrowIxKind::CreateSwap)
+                        {
+                            return Action::Wait("funding in flight");
+                        }
+                        if c.now_hi > self.terms.t0.saturating_sub(SDK_LOCK_CUTOFF) {
+                            // Bob would not lock any more (item 11); let it lapse and close at t0.
+                            return Action::Wait("too late to fund; close after t0");
+                        }
+                        Action::Escrow(EscrowIxKind::FundSwapFromPool)
+                    }
+                    Some(EscrowIxKind::OpenSwapPublic) => {
+                        // Track 1 T1.5 / Section 6.2: an attacker front-running Alice's
+                        // `open_swap_public` with `create_swap(terms)` leaves `Status::Unfunded`.
+                        // Alice recovers directly by submitting `open_swap_public` while `now < t0`.
+                        if self.in_flight_of(EscrowIxKind::OpenSwapPublic) {
+                            return Action::Wait("opening in flight");
+                        }
+                        if c.now_hi > self.terms.t0.saturating_sub(SDK_LOCK_CUTOFF) {
+                            return Action::Wait("too late to fund; close after t0");
+                        }
+                        Action::Escrow(EscrowIxKind::OpenSwapPublic)
+                    }
+                    _ => Action::Wait("unfunded state not ours to fund"),
                 }
-                if c.now_hi > self.terms.t0.saturating_sub(SDK_LOCK_CUTOFF) {
-                    // Bob would not lock any more (item 11); let it lapse and close at t0.
-                    return Action::Wait("too late to fund; close after t0");
-                }
-                Action::Escrow(EscrowIxKind::FundSwapFromPool)
             }
             Role::Bob => {
                 if c.now_lo >= self.terms.t0 {
@@ -1373,10 +1458,19 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
+    /// A confirmed lock for this swap seen on the target chain (`Carbon S2 M-01`).
+    fn observed_confirmed_lock(obs: &Observation) -> Option<String> {
+        match obs.target.as_ref().map(|t| &t.lock) {
+            Some(LockVerdict::Confirmed { tx_hash, .. }) => Some(tx_hash.clone()),
+            _ => None,
+        }
+    }
+
     /// Bob with `INTENT_TARGET_LOCK` but no sent record: adopt a lock that is
-    /// visible, relay the persisted `tx_metadata` ONLY when `allow_relay` is
-    /// `true` (all lock-time guards hold in `Open`), or reconcile. Never a
-    /// second lock.
+    /// visible (verifying `built_tx_hash == observed_hash` when a built lock
+    /// exists, `Carbon S2 M-02`), relay the persisted `tx_metadata` ONLY when
+    /// `allow_relay` is `true` (all lock-time guards hold in `Open`), or
+    /// reconcile. Never a second lock.
     fn intent_without_sent<R: RngCore + CryptoRng>(
         &mut self,
         obs: &Observation,
@@ -1387,8 +1481,11 @@ impl<W: WalStorage> SwapSession<W> {
             return Ok(None);
         }
         if let Some(h) = Self::observed_lock(obs) {
-            self.record(WalRecord::TargetLockSent { tx_hash: h }, rng)?;
-            return Ok(None);
+            let hash_matches = self.st.lock_built.as_ref().is_none_or(|(built_hash, _)| *built_hash == h);
+            if hash_matches {
+                self.record(WalRecord::TargetLockSent { tx_hash: h }, rng)?;
+                return Ok(None);
+            }
         }
         if allow_relay && self.st.lock_built.is_some() {
             return Ok(Some(Action::RelayLock));
@@ -1446,8 +1543,15 @@ impl<W: WalStorage> SwapSession<W> {
                     return Ok(Action::Escrow(EscrowIxKind::Refund));
                 }
                 if obs.target.is_none() && c.now_lo <= self.terms.t_ready_deadline {
+                    self.target_anomaly_cycles = self.target_anomaly_cycles.saturating_add(1);
+                    if self.target_anomaly_cycles >= MAX_TARGET_ANOMALY_CYCLES && c.now_lo >= self.terms.t0 {
+                        return Ok(Action::NeedsUser(
+                            "persistent target-chain view unavailability or daemon divergence before t_ready_deadline",
+                        ));
+                    }
                     return Ok(Action::Wait("target chain view unavailable before t_ready_deadline"));
                 }
+                self.target_anomaly_cycles = 0;
                 Ok(Action::Wait("waiting for the lock or the refund window"))
             }
             Role::Bob => {
@@ -1715,7 +1819,7 @@ impl<W: WalStorage> SwapSession<W> {
                             t.t_ready_deadline,
                             attempt,
                         );
-                        let sr_ix = eix::set_ready(&d, &t, &a);
+                        let sr_ix = eix::set_ready_ex(&d, &t, &a, self.last_bob_claim_auth_unpayable);
                         let memo_ix = if self.include_oracle_memo && want_memo {
                             self.validated_memo_instruction_or_degrade()
                         } else {
@@ -1789,13 +1893,16 @@ impl<W: WalStorage> SwapSession<W> {
                         (alloc::vec![eix::punish(&d, &t, &a)], Some(DEADLINE_IX_CU_LIMIT), urgent, true)
                     }
                     EscrowIxKind::SettlePublic => (
-                        alloc::vec![eix::settle_public(
+                        alloc::vec![eix::settle_public_ex(
                             &d,
                             &a.state,
                             &a.vault,
                             &self.auth(),
                             &self.settle_destination,
-                            payer
+                            payer,
+                            self.st.terminal.unwrap_or(Status::Claimed),
+                            t.payout_amount,
+                            self.last_deployer_fee_recipient_unpayable,
                         )?],
                         None,
                         default,

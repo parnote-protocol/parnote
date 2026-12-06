@@ -3,7 +3,10 @@
 //! nonce, and `request_hash`) and PoW-bound session-token rate limiting
 //! (`spec/MAKER_API.md` Section 5.1, `MK-08`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 use hmac::{Hmac, Mac};
 use parnote_sdk_core::platform::native::OsRng;
@@ -18,9 +21,65 @@ type HmacSha256 = Hmac<Sha256>;
 
 const POW_DOMAIN: &[u8] = b"parnote-pow-v1";
 const NONCE_MAC_DOMAIN: &[u8] = b"parnote-pow-nonce-v1";
+const SESSION_TOKEN_DOMAIN: &[u8] = b"parnote-pow-session-v1";
 /// Epoch anchor for stateless 32-bit challenge expiry encoding (`2024-01-01T00:00:00Z`).
 const POW_EPOCH_BASE: i64 = 1_704_067_200;
 const MAX_SESSION_BUCKETS: usize = 4_096;
+/// Hard ceiling on distinct IP/subnet rate-limit buckets (`Carbon S3 H-4`, `Fable S3 M5`).
+pub const MAX_IP_BUCKETS: usize = 16_384;
+/// Canonical bucket key for requests arriving on the isolated Tor listener (`Fable S3 H1`).
+pub const TOR_PEER_BUCKET: &str = "tor";
+
+/// Canonicalizes a validated `IpAddr` into a subnet bucket key:
+/// - Loopback -> `"loopback"`
+/// - IPv4 (and IPv4-mapped IPv6 `::ffff:a.b.c.d`) -> `"v4:a.b.c.0/24"`
+/// - IPv6 -> `"v6:xxxx:xxxx:xxxx:xx00::/56"`
+pub fn canonicalize_ip_bucket(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                "loopback".to_string()
+            } else {
+                let o = v4.octets();
+                format!("v4:{}.{}.{}.0/24", o[0], o[1], o[2])
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                "loopback".to_string()
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                canonicalize_ip_bucket(IpAddr::V4(v4))
+            } else {
+                let b = v6.octets();
+                format!(
+                    "v6:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}00::/56",
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6]
+                )
+            }
+        }
+    }
+}
+
+/// Strictly parses a forwarded IP header (`CF-Connecting-IP`) via `IpAddr::from_str`
+/// and canonicalizes it into a `/24` IPv4 or `/56` IPv6 bucket key (`Fable S3 H1`).
+/// Rejects multi-valued, empty, or malformed strings.
+pub fn parse_and_canonicalize_peer_bucket(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed == TOR_PEER_BUCKET
+        || trimmed == "loopback"
+        || trimmed.starts_with("v4:")
+        || trimmed.starts_with("v6:")
+    {
+        return Ok(trimmed.to_string());
+    }
+    let ip: IpAddr = trimmed.parse().map_err(|_| {
+        MakerError::http(
+            HttpErrorCode::InvalidRequest,
+            "malformed forwarded client IP header",
+        )
+    })?;
+    Ok(canonicalize_ip_bucket(ip))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PowChallenge {
@@ -164,6 +223,58 @@ impl PowGate {
         Ok((expires_at, pow_bits))
     }
 
+    fn derive_session_token(&self, pow_digest: &[u8; 32], bucket: &str) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.challenge_mac_key[..]).expect("HMAC key length");
+        mac.update(SESSION_TOKEN_DOMAIN);
+        mac.update(&self.maker_key_bytes);
+        mac.update(pow_digest);
+        mac.update(bucket.as_bytes());
+        let tag = mac.finalize().into_bytes();
+        hex::encode(&tag[..16])
+    }
+
+    /// Stateless verification of a PoW solution (`Carbon S3 H-4`): performs all
+    /// decoding, HMAC nonce validation, expiry, and leading-zero checks WITHOUT
+    /// mutating any rate-limit counters or bucket maps.
+    pub fn verify_pow_stateless(
+        &self,
+        sol: &PowSolution,
+        request_hash: &[u8; 32],
+        now_utc: i64,
+    ) -> Result<([u8; 16], i64, [u8; 32])> {
+        let nonce_vec = hex::decode(&sol.nonce_hex)
+            .map_err(|_| MakerError::http(HttpErrorCode::PowInvalid, "malformed pow nonce_hex"))?;
+        let nonce: [u8; 16] = nonce_vec.try_into().map_err(|_| {
+            MakerError::http(HttpErrorCode::PowInvalid, "pow nonce must be 16 bytes")
+        })?;
+        let solution_bytes = hex::decode(&sol.solution_hex).map_err(|_| {
+            MakerError::http(HttpErrorCode::PowInvalid, "malformed pow solution_hex")
+        })?;
+        if !(8..=32).contains(&solution_bytes.len()) {
+            return Err(MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "pow solution must be 8..=32 bytes",
+            ));
+        }
+        let (expires_at, issued_bits) = self.verify_stateless_nonce(&nonce)?;
+        if now_utc > expires_at {
+            return Err(MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "pow challenge expired",
+            ));
+        }
+        let required_bits = issued_bits.max(self.default_pow_bits);
+        let d = pow_digest(&self.maker_key_bytes, &nonce, request_hash, &solution_bytes);
+        if leading_zero_bits(&d) < required_bits as u32 {
+            return Err(MakerError::http(
+                HttpErrorCode::PowInvalid,
+                format!("pow difficulty below required {required_bits} bits"),
+            ));
+        }
+        Ok((nonce, expires_at, d))
+    }
+
     pub fn prune(&mut self, now_utc: i64) {
         // Strictly expire only past-TTL consumed nonces; never clear live nonces.
         self.consumed.retain(|_, exp| *exp >= now_utc);
@@ -172,10 +283,33 @@ impl PowGate {
             self.session_buckets.retain(|tok, b| {
                 pinned.contains(tok) || now_utc.saturating_sub(b.last_refill_utc) <= 3_600
             });
+            while self.session_buckets.len() > MAX_SESSION_BUCKETS {
+                let oldest = self
+                    .session_buckets
+                    .iter()
+                    .filter(|(k, _)| !pinned.contains(*k))
+                    .min_by_key(|(_, b)| b.last_refill_utc)
+                    .map(|(k, _)| k.clone());
+                let Some(evict) = oldest else {
+                    break;
+                };
+                self.session_buckets.remove(&evict);
+            }
         }
-        if self.soft_ip_buckets.len() > MAX_SESSION_BUCKETS {
+        if self.soft_ip_buckets.len() > MAX_IP_BUCKETS {
             self.soft_ip_buckets
                 .retain(|_, b| now_utc.saturating_sub(b.last_refill_utc) <= 600);
+            while self.soft_ip_buckets.len() > MAX_IP_BUCKETS {
+                let Some(evict) = self
+                    .soft_ip_buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill_utc)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.soft_ip_buckets.remove(&evict);
+            }
         }
     }
 
@@ -207,7 +341,23 @@ impl PowGate {
         now_utc: i64,
         rng: &mut R,
     ) -> PowChallenge {
+        self.issue_challenge_with_extra_bits(now_utc, 0, rng)
+    }
+
+    /// Issues a stateless HMAC single-use PoW challenge with optional adaptive
+    /// extra difficulty bits (`Carbon S3 M-1`, `Fable S3 H1`).
+    pub fn issue_challenge_with_extra_bits<R: RngCore + CryptoRng>(
+        &mut self,
+        now_utc: i64,
+        extra_bits: u8,
+        rng: &mut R,
+    ) -> PowChallenge {
         self.prune(now_utc);
+        let bits = if self.default_pow_bits == 0 {
+            0
+        } else {
+            self.default_pow_bits.saturating_add(extra_bits).min(32)
+        };
         let expires_at = now_utc.saturating_add(self.challenge_ttl_s);
         let rel_exp = expires_at
             .saturating_sub(POW_EPOCH_BASE)
@@ -215,7 +365,7 @@ impl PowGate {
         let encoded_expires_at = POW_EPOCH_BASE.saturating_add(rel_exp as i64);
         let mut prefix = [0u8; 8];
         prefix[0..4].copy_from_slice(&rel_exp.to_le_bytes());
-        prefix[4] = self.default_pow_bits;
+        prefix[4] = bits;
         rng.fill_bytes(&mut prefix[5..8]);
         let tag = self.nonce_mac(&prefix);
         let mut nonce = [0u8; 16];
@@ -223,14 +373,17 @@ impl PowGate {
         nonce[8..16].copy_from_slice(&tag);
         PowChallenge {
             nonce_hex: hex::encode(nonce),
-            pow_bits: self.default_pow_bits,
+            pow_bits: bits,
             expires_at: encoded_expires_at,
             maker_key: self.maker_key_b58.clone(),
         }
     }
 
     /// Verifies and consumes a single-use PoW solution, returning a fresh
-    /// PoW-bound session token. Never consumes key allocator indices.
+    /// cryptographically bound session token (`Carbon S3 H-4`, `Fable S3 M1, M5`).
+    ///
+    /// Invalid or replayed PoW returns `Err` BEFORE mutating `global_count`,
+    /// `soft_ip_buckets`, or `session_buckets`.
     pub fn verify_and_consume(
         &mut self,
         sol: &PowSolution,
@@ -238,9 +391,25 @@ impl PowGate {
         now_utc: i64,
         cf_connecting_ip_https: Option<&str>,
     ) -> Result<String> {
+        // 1. Stateless cryptographic PoW check FIRST (zero state mutation on invalid PoW!).
+        let (nonce, expires_at, d) = self.verify_pow_stateless(sol, request_hash, now_utc)?;
+
+        // 2. Canonicalize peer bucket if present (rejecting malformed forwarded IP strings).
+        let canonical_bucket = match cf_connecting_ip_https {
+            Some(raw) if !raw.is_empty() => Some(parse_and_canonicalize_peer_bucket(raw)?),
+            _ => None,
+        };
+
         self.prune(now_utc);
 
-        // Global rate limit (protects Tor and HTTPS alike)
+        if self.consumed.contains_key(&nonce) {
+            return Err(MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "pow nonce already consumed",
+            ));
+        }
+
+        // 3. Global rate limit (protects Tor and HTTPS alike, charged only on valid PoW).
         if now_utc.saturating_sub(self.global_window_start) >= 60 {
             self.global_window_start = now_utc;
             self.global_count = 0;
@@ -252,13 +421,26 @@ impl PowGate {
             ));
         }
 
-        // Soft HTTPS-only CF-Connecting-IP signal (higher burst; never applied to Tor)
-        if let Some(ip) = cf_connecting_ip_https
-            && !ip.is_empty()
-        {
+        // 4. Bounded subnet bucket check (`MAX_IP_BUCKETS` hard cap, IPv4 /24, IPv6 /56, or Tor).
+        if let Some(ref bucket_key) = canonical_bucket {
+            if !self.soft_ip_buckets.contains_key(bucket_key)
+                && self.soft_ip_buckets.len() >= MAX_IP_BUCKETS
+            {
+                self.soft_ip_buckets
+                    .retain(|_, b| now_utc.saturating_sub(b.last_refill_utc) <= 600);
+                if self.soft_ip_buckets.len() >= MAX_IP_BUCKETS
+                    && let Some(oldest) = self
+                        .soft_ip_buckets
+                        .iter()
+                        .min_by_key(|(_, b)| b.last_refill_utc)
+                        .map(|(k, _)| k.clone())
+                {
+                    self.soft_ip_buckets.remove(&oldest);
+                }
+            }
             let b = self
                 .soft_ip_buckets
-                .entry(ip.to_string())
+                .entry(bucket_key.clone())
                 .or_insert(TokenBucket {
                     tokens: 30,
                     last_refill_utc: now_utc,
@@ -278,48 +460,25 @@ impl PowGate {
             b.tokens -= 1;
         }
 
-        let nonce_vec = hex::decode(&sol.nonce_hex)
-            .map_err(|_| MakerError::http(HttpErrorCode::PowInvalid, "malformed pow nonce_hex"))?;
-        let nonce: [u8; 16] = nonce_vec.try_into().map_err(|_| {
-            MakerError::http(HttpErrorCode::PowInvalid, "pow nonce must be 16 bytes")
-        })?;
-        let solution_bytes = hex::decode(&sol.solution_hex).map_err(|_| {
-            MakerError::http(HttpErrorCode::PowInvalid, "malformed pow solution_hex")
-        })?;
-        if !(8..=32).contains(&solution_bytes.len()) {
-            return Err(MakerError::http(
-                HttpErrorCode::PowInvalid,
-                "pow solution must be 8..=32 bytes",
-            ));
-        }
-
-        if self.consumed.contains_key(&nonce) {
-            return Err(MakerError::http(
-                HttpErrorCode::PowInvalid,
-                "pow nonce already consumed",
-            ));
-        }
-        let (expires_at, issued_bits) = self.verify_stateless_nonce(&nonce)?;
-        if now_utc > expires_at {
-            return Err(MakerError::http(
-                HttpErrorCode::PowInvalid,
-                "pow challenge expired",
-            ));
-        }
-        let required_bits = issued_bits.max(self.default_pow_bits);
-        let d = pow_digest(&self.maker_key_bytes, &nonce, request_hash, &solution_bytes);
-        if leading_zero_bits(&d) < required_bits as u32 {
-            return Err(MakerError::http(
-                HttpErrorCode::PowInvalid,
-                format!("pow difficulty below required {required_bits} bits"),
-            ));
-        }
-
-        // Single-use consumption BEFORE allocating any swap key index.
+        // 5. Single-use consumption BEFORE allocating any swap key index.
         self.consumed.insert(nonce, expires_at);
         self.global_count = self.global_count.saturating_add(1);
 
-        let token = hex::encode(&d[..16]);
+        let token = self.derive_session_token(&d, canonical_bucket.as_deref().unwrap_or("direct"));
+        if !self.session_buckets.contains_key(&token)
+            && self.session_buckets.len() >= MAX_SESSION_BUCKETS
+        {
+            let pinned = &self.pinned_tokens;
+            if let Some(oldest) = self
+                .session_buckets
+                .iter()
+                .filter(|(k, _)| !pinned.contains(*k))
+                .min_by_key(|(_, b)| b.last_refill_utc)
+                .map(|(k, _)| k.clone())
+            {
+                self.session_buckets.remove(&oldest);
+            }
+        }
         self.session_buckets.insert(
             token.clone(),
             TokenBucket {
@@ -328,6 +487,14 @@ impl PowGate {
             },
         );
         Ok(token)
+    }
+
+    pub fn global_count(&self) -> u32 {
+        self.global_count
+    }
+
+    pub fn soft_ip_bucket_count(&self) -> usize {
+        self.soft_ip_buckets.len()
     }
 
     /// Checks and consumes 1 token for an already-issued PoW-bound session token.

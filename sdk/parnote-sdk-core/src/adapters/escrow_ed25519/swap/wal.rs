@@ -111,6 +111,12 @@ pub enum Ed25519WalRecord {
         /// negotiation when `include_oracle_memo == true`.
         #[serde(default)]
         oracle_memo: Option<String>,
+        /// Target-chain sweep destination bound at negotiation (`Carbon S2 L-01`).
+        #[serde(default)]
+        target_destination: Option<String>,
+        /// Solana settlement destination (base58) bound at negotiation (`Carbon S2 L-01`).
+        #[serde(default)]
+        settle_destination: Option<String>,
     },
     /// The chain was observed ahead of this log (a restored or truncated
     /// WAL): the recovered-party rules apply from here on.

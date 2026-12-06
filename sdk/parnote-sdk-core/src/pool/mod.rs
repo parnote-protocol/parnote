@@ -330,7 +330,14 @@ pub fn check_plain_transact(
         if args.flags & FLAG_HAS_ADAPTER_DATA_HASH == 0 && !k.recipient.is_on_curve() {
             return Err(err!(Refused, "plain withdrawal to an off-curve (program-derived) recipient"));
         }
-        check_credit("recipient", bal.recipient, args.public_out, rent)?;
+        // Track 1 PROTOCOL_POOL.md Section 5.2.1: when `recipient == fee_recipient && fee > 0`,
+        // the payee's rent-exemption check applies to the combined credit (`public_out + fee`).
+        let credit = if k.fee_recipient == k.recipient && args.fee > 0 {
+            args.public_out.saturating_add(args.fee)
+        } else {
+            args.public_out
+        };
+        check_credit("recipient", bal.recipient, credit, rent)?;
     }
     if args.fee > 0 {
         let fee_balance = if k.fee_recipient == k.recipient && args.public_out > 0 {

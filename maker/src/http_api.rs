@@ -35,6 +35,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, PermissionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -54,13 +55,18 @@ use serde_json::{Value, json};
 use crate::{
     engine::{HttpCosignRequest, MakerDaemon, SwapConfirmRequest},
     error::{HttpErrorCode, MakerError, Result},
+    pow::{TOR_PEER_BUCKET, canonicalize_ip_bucket, parse_and_canonicalize_peer_bucket},
 };
 
 const MAX_REQ_BODY_BYTES: usize = 256 * 1024;
 /// Hard cap on request-line + headers combined (`M2-P1-10`).
 pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADER_LINES: usize = 64;
+/// Tight header deadline (`5 s`) and whole-request deadline (`10 s`, `SVC-02`).
+const HEADER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const WHOLE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Maximum concurrent active connections per external peer subnet bucket (`SVC-02`).
+pub const MAX_CONNS_PER_BUCKET: usize = 8;
 /// Bounded worker thread pool size (`M2-P1-10`: never spawn unbounded threads per connection).
 const HTTP_WORKER_THREADS: usize = 32;
 const HTTP_QUEUE_CAPACITY: usize = 64;
@@ -208,6 +214,48 @@ impl ApiClockAndTip for CachedApiClockTip {
     }
 }
 
+/// Per-bucket active TCP connection counter (`SVC-02`) with RAII decrement.
+#[derive(Default)]
+struct ActiveConnTracker {
+    counts: Mutex<BTreeMap<String, usize>>,
+}
+
+struct ConnPermit {
+    tracker: Arc<ActiveConnTracker>,
+    bucket: String,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut g = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = g.get_mut(&self.bucket) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                g.remove(&self.bucket);
+            }
+        }
+    }
+}
+
+impl ActiveConnTracker {
+    fn try_acquire(self: &Arc<Self>, bucket: String, max_per_bucket: usize) -> Option<ConnPermit> {
+        let mut g = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        let cur = g.get(&bucket).copied().unwrap_or(0);
+        if cur >= max_per_bucket {
+            return None;
+        }
+        g.insert(bucket.clone(), cur + 1);
+        Some(ConnPermit {
+            tracker: Arc::clone(self),
+            bucket,
+        })
+    }
+}
+
 pub struct MakerHttpServer {
     pub addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -221,6 +269,27 @@ impl MakerHttpServer {
         daemon: Arc<MakerDaemon>,
         clock_tip: Arc<dyn ApiClockAndTip>,
     ) -> Result<Self> {
+        Self::start_with_options(bind_addr, daemon, clock_tip, false, MAX_CONNS_PER_BUCKET)
+    }
+
+    /// Starts an isolated Tor hidden-service listener that NEVER honors
+    /// `CF-Connecting-IP` / `X-Forwarded-For` and tags every request as `Tor`
+    /// (`Fable S3 H1`).
+    pub fn start_tor(
+        bind_addr: &str,
+        daemon: Arc<MakerDaemon>,
+        clock_tip: Arc<dyn ApiClockAndTip>,
+    ) -> Result<Self> {
+        Self::start_with_options(bind_addr, daemon, clock_tip, true, MAX_CONNS_PER_BUCKET)
+    }
+
+    pub fn start_with_options(
+        bind_addr: &str,
+        daemon: Arc<MakerDaemon>,
+        clock_tip: Arc<dyn ApiClockAndTip>,
+        is_tor_listener: bool,
+        max_conns_per_bucket: usize,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| MakerError::Io(format!("bind {bind_addr}: {e}")))?;
         let addr = listener
@@ -231,9 +300,12 @@ impl MakerHttpServer {
             .map_err(|e| MakerError::Io(e.to_string()))?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&shutdown);
+        let conn_tracker = Arc::new(ActiveConnTracker::default());
 
-        // Fixed bounded worker pool (`M2-P1-10`).
-        let (tx, rx) = mpsc::sync_channel::<TcpStream>(HTTP_QUEUE_CAPACITY);
+        // Fixed bounded worker pool (`M2-P1-10`, `SVC-02`).
+        let (tx, rx) = mpsc::sync_channel::<(TcpStream, SocketAddr, Option<ConnPermit>)>(
+            HTTP_QUEUE_CAPACITY,
+        );
         let shared_rx = Arc::new(Mutex::new(rx));
         let mut worker_handles = Vec::with_capacity(HTTP_WORKER_THREADS);
         for _ in 0..HTTP_WORKER_THREADS {
@@ -242,23 +314,61 @@ impl MakerHttpServer {
             let ct = Arc::clone(&clock_tip);
             worker_handles.push(thread::spawn(move || {
                 loop {
-                    let stream = {
+                    let (stream, peer, _permit) = {
                         let guard = rx_c.lock().unwrap_or_else(|p| p.into_inner());
                         match guard.recv() {
-                            Ok(s) => s,
+                            Ok(item) => item,
                             Err(_) => break,
                         }
                     };
-                    let _ = handle_public_connection(stream, &d, ct.as_ref());
+                    let _ =
+                        handle_public_connection(stream, peer, is_tor_listener, &d, ct.as_ref());
                 }
             }));
         }
 
+        let accept_daemon = Arc::clone(&daemon);
         let accept_handle = thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _peer)) => {
-                        if let Err(mpsc::TrySendError::Full(mut rejected)) = tx.try_send(stream) {
+                    Ok((mut stream, peer)) => {
+                        // Enforce per-bucket active connection cap (`SVC-02`) on direct peers
+                        // (skip capping loopback trusted reverse proxies so a single local
+                        // Cloudflare/nginx front-end can multiplex legitimate traffic).
+                        let permit = if !is_tor_listener
+                            && accept_daemon.is_trusted_proxy_peer(peer.ip())
+                        {
+                            None
+                        } else {
+                            let bucket = if is_tor_listener {
+                                TOR_PEER_BUCKET.to_string()
+                            } else {
+                                canonicalize_ip_bucket(peer.ip())
+                            };
+                            let limit = if is_tor_listener {
+                                HTTP_WORKER_THREADS
+                            } else {
+                                max_conns_per_bucket.max(1)
+                            };
+                            match conn_tracker.try_acquire(bucket, limit) {
+                                Some(p) => Some(p),
+                                None => {
+                                    let _ =
+                                        stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                    let _ = write_response(
+                                        &mut stream,
+                                        429,
+                                        "application/json",
+                                        br#"{"error":{"code":"RATE_LIMITED","message":"too many concurrent connections"}}"#,
+                                        Some(2),
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
+                        if let Err(mpsc::TrySendError::Full((mut rejected, _, _))) =
+                            tx.try_send((stream, peer, permit))
+                        {
                             let _ = rejected.set_write_timeout(Some(Duration::from_secs(1)));
                             let _ = write_response(
                                 &mut rejected,
@@ -339,6 +449,8 @@ impl MakerAdminServer {
             db.recursive(true).mode(0o700);
             db.create(parent)
                 .map_err(|e| MakerError::Io(format!("create admin socket dir: {e}")))?;
+            // Carbon S3 L-1: enforce 0700 even when the parent directory already existed.
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         if socket_path.exists() {
             let _ = fs::remove_file(socket_path);
@@ -425,18 +537,72 @@ fn parse_query(qs: &str) -> BTreeMap<String, String> {
     map
 }
 
+trait DeadlineRead: Read {
+    fn set_deadline_timeout(&mut self, dur: Duration);
+}
+
+impl DeadlineRead for TcpStream {
+    fn set_deadline_timeout(&mut self, dur: Duration) {
+        let _ = self.set_read_timeout(Some(dur));
+    }
+}
+
+impl DeadlineRead for UnixStream {
+    fn set_deadline_timeout(&mut self, dur: Duration) {
+        let _ = self.set_read_timeout(Some(dur));
+    }
+}
+
+/// Verifies `SO_PEERCRED` on Linux Unix domain sockets so only the daemon's own
+/// UID can invoke `/admin/*` commands (`Carbon S3 L-1`).
+fn verify_admin_peer_uid(stream: &UnixStream) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid fd and properly sized libc::ucred buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        cred.uid == my_uid
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        true
+    }
+}
+
 /// Reads an HTTP/1.1 request with hard 8 KiB cap on request-line + headers,
-/// hard 256 KiB cap on body, and a strict whole-request deadline (`M2-P1-10`).
-fn read_bounded_http_request<R: Read>(
+/// hard 256 KiB cap on body, a `5 s` header deadline, and a `10 s` total deadline
+/// shrinking `SO_RCVTIMEO` before EVERY `read()` call (`M2-P1-10`, `SVC-02`).
+fn read_bounded_http_request<R: DeadlineRead>(
     stream: &mut R,
-    deadline: Instant,
+    header_deadline: Instant,
+    total_deadline: Instant,
 ) -> std::result::Result<ParsedHttpRequest, ReadRequestErr> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
-        if Instant::now() > deadline {
+        let rem = header_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             return Err(ReadRequestErr::Timeout);
         }
+        stream.set_deadline_timeout(rem);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
@@ -513,11 +679,13 @@ fn read_bounded_http_request<R: Read>(
         body.truncate(content_len);
     }
     while body.len() < content_len {
-        if Instant::now() > deadline {
+        let rem = total_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             return Err(ReadRequestErr::Timeout);
         }
-        let rem = content_len - body.len();
-        let to_read = rem.min(tmp.len());
+        stream.set_deadline_timeout(rem);
+        let rem_bytes = content_len - body.len();
+        let to_read = rem_bytes.min(tmp.len());
         let n = match stream.read(&mut tmp[..to_read]) {
             Ok(0) => return Err(ReadRequestErr::Malformed),
             Ok(n) => n,
@@ -626,14 +794,17 @@ fn write_error_with<W: Write>(
 
 fn handle_public_connection(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    is_tor_listener: bool,
     daemon: &MakerDaemon,
     clock_tip: &dyn ApiClockAndTip,
 ) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let deadline = Instant::now() + WHOLE_REQUEST_DEADLINE;
+    let started = Instant::now();
+    let header_deadline = started + HEADER_REQUEST_DEADLINE;
+    let total_deadline = started + WHOLE_REQUEST_DEADLINE;
 
-    let req = match read_bounded_http_request(&mut stream, deadline) {
+    let req = match read_bounded_http_request(&mut stream, header_deadline, total_deadline) {
         Ok(r) => r,
         Err(ReadRequestErr::Empty) => return Ok(()),
         Err(ReadRequestErr::HeadersTooLarge) => {
@@ -675,12 +846,25 @@ fn handle_public_connection(
     };
 
     let now_utc = clock_tip.now_utc();
-    // M2-P2-05: honor CF-Connecting-IP ONLY when explicitly configured on clearnet listener!
-    let cf_ip = if daemon.trust_cloudflare_headers() {
-        req.headers.get("cf-connecting-ip").map(String::as_str)
+    // Fable S3 H1: honor CF-Connecting-IP ONLY on non-Tor listeners AND ONLY when
+    // `peer_addr` belongs to a trusted proxy; strictly parse via `IpAddr` and
+    // canonicalize into `/24` IPv4 or `/56` IPv6 subnet buckets.
+    let peer_bucket: Option<String> = if is_tor_listener {
+        Some(TOR_PEER_BUCKET.to_string())
+    } else if daemon.is_trusted_proxy_peer(peer_addr.ip()) {
+        match req.headers.get("cf-connecting-ip") {
+            Some(raw) => match parse_and_canonicalize_peer_bucket(raw) {
+                Ok(b) => Some(b),
+                Err(e) => return write_error(&mut stream, &e),
+            },
+            None => None,
+        }
+    } else if !peer_addr.ip().is_loopback() {
+        Some(canonicalize_ip_bucket(peer_addr.ip()))
     } else {
         None
     };
+    let cf_ip = peer_bucket.as_deref();
 
     // W-3: CORS for an allowlisted browser origin (exact match only).
     let allowed_origin = req
@@ -711,6 +895,7 @@ fn handle_public_connection(
     };
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => out.respond(200, "application/json", b"{\"ok\":true}", None),
         ("GET", "/announcement") => match daemon.handle_announcement(now_utc) {
             Ok((json_body, raw_wire)) => {
                 if req
@@ -751,7 +936,14 @@ fn handle_public_connection(
                 .query
                 .get("target_amount")
                 .and_then(|s| s.parse::<u64>().ok());
-            match daemon.handle_quote(dir, asset, payout, target_amt, now_utc) {
+            match daemon.handle_quote_for_origin(
+                dir,
+                asset,
+                payout,
+                target_amt,
+                now_utc,
+                is_tor_listener,
+            ) {
                 Ok(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                     out.respond(200, "application/json", &bytes, None)
@@ -869,11 +1061,21 @@ fn handle_admin_connection(
     daemon: &MakerDaemon,
     clock_tip: &dyn ApiClockAndTip,
 ) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let deadline = Instant::now() + WHOLE_REQUEST_DEADLINE;
+    if !verify_admin_peer_uid(&stream) {
+        return write_error(
+            &mut stream,
+            &MakerError::http(
+                HttpErrorCode::PowInvalid,
+                "admin socket peer UID mismatch",
+            ),
+        );
+    }
+    let started = Instant::now();
+    let header_deadline = started + HEADER_REQUEST_DEADLINE;
+    let total_deadline = started + WHOLE_REQUEST_DEADLINE;
 
-    let req = match read_bounded_http_request(&mut stream, deadline) {
+    let req = match read_bounded_http_request(&mut stream, header_deadline, total_deadline) {
         Ok(r) => r,
         Err(ReadRequestErr::Empty) => return Ok(()),
         Err(_) => {

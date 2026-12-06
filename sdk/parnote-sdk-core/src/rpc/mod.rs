@@ -252,8 +252,9 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             .into_iter()
             .map(|mut ep| {
                 if ep.rps_cap == 0 {
-                    return Err(err!(Config, "endpoint {} has rps_cap 0", ep.url));
+                    return Err(err!(Config, "endpoint {} has rps_cap 0", crate::error::redact_url(&ep.url)));
                 }
+                ep.rps_cap = ep.rps_cap.min(10_000);
                 host_key(&ep.url)?;
                 validate_endpoint_url(&ep.url, cfg.allow_private_urls)?;
                 if let Some(wss) = &ep.wss_url {
@@ -414,7 +415,10 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         let mut eps = self.eps.borrow_mut();
         let br = &mut eps[i].breaker;
         match resp {
-            Err(TransportError::Timeout) | Err(TransportError::Connect(_)) | Err(TransportError::Other(_)) => {
+            Err(TransportError::Timeout)
+            | Err(TransportError::Connect(_))
+            | Err(TransportError::ResponseTooLarge)
+            | Err(TransportError::Other(_)) => {
                 br.on_failure(now);
                 Attempt::Next
             }
@@ -523,7 +527,7 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         let (v, _) = self.call_tracked(route, method, params, false).await?;
         if cacheable && !v.is_null() {
             let expires_ms = (method == "getMinimumBalanceForRentExemption")
-                .then(|| self.clock.monotonic_ms() + self.cfg.rent_ttl_ms);
+                .then(|| self.clock.monotonic_ms().saturating_add(self.cfg.rent_ttl_ms));
             let mut c = self.cache.borrow_mut();
             if c.len() >= self.cfg.max_cache_entries {
                 c.clear();
@@ -543,7 +547,7 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             let url = self.eps.borrow()[i].ep.url.clone();
             let r = match self.attempt_raw(i, method, &params).await {
                 Attempt::Ok(v) => Ok(v),
-                Attempt::Next => Err(err!(NoEndpoint, "{url} unavailable")),
+                Attempt::Next => Err(err!(NoEndpoint, "{} unavailable", crate::error::redact_url(&url))),
                 Attempt::RpcError { err: e, .. } => Err(e),
             };
             out.push((url, r));
@@ -740,8 +744,10 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             .borrow()
             .iter()
             .position(|e| e.ep.url == url)
-            .ok_or_else(|| err!(Config, "unknown endpoint {url}"))?;
-        self.attempt(i, method, &params).await?.ok_or_else(|| err!(NoEndpoint, "{url} unavailable"))
+            .ok_or_else(|| err!(Config, "unknown endpoint {}", crate::error::redact_url(url)))?;
+        self.attempt(i, method, &params)
+            .await?
+            .ok_or_else(|| err!(NoEndpoint, "{} unavailable", crate::error::redact_url(url)))
     }
 
     pub(crate) fn pin_verified(&self, key: &[u8]) -> bool {
@@ -847,7 +853,8 @@ const SHARED_SUFFIXES: &[&str] = &[
 ///   subdomains of one Tor hidden service share one host key.
 /// - IPv4 literals group by `/24`, IPv6 literals by `/48`.
 pub fn host_key(url: &str) -> Result<String> {
-    let u = url::Url::parse(url).map_err(|e| err!(Config, "endpoint URL {url:?} does not parse: {e}"))?;
+    let u = url::Url::parse(url)
+        .map_err(|e| err!(Config, "endpoint URL {} does not parse: {e}", crate::error::redact_url(url)))?;
     if !matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
         return Err(err!(Config, "endpoint URL scheme {} is not allowed", u.scheme()));
     }
@@ -891,7 +898,7 @@ pub fn host_key(url: &str) -> Result<String> {
             let keep = if SHARED_SUFFIXES.contains(&last2.as_str()) { 3 } else { 2 };
             Ok(labels[labels.len().saturating_sub(keep)..].join("."))
         }
-        None => Err(err!(Config, "endpoint URL {url:?} has no host")),
+        None => Err(err!(Config, "endpoint URL {} has no host", crate::error::redact_url(url))),
     }
 }
 
@@ -986,18 +993,19 @@ fn is_non_public_host(h: &url::Host<&str>) -> bool {
 /// URLs are refused unless `allow_private` (development, devnet).
 pub fn validate_endpoint_url(url: &str, allow_private: bool) -> Result<()> {
     host_key(url)?;
-    let u = url::Url::parse(url).map_err(|e| err!(Config, "URL {url:?}: {e}"))?;
-    let host = u.host().ok_or_else(|| err!(Config, "URL {url:?} has no host"))?;
+    let redacted = crate::error::redact_url(url);
+    let u = url::Url::parse(url).map_err(|e| err!(Config, "URL {redacted}: {e}"))?;
+    let host = u.host().ok_or_else(|| err!(Config, "URL {redacted} has no host"))?;
     let onion =
         matches!(&host, url::Host::Domain(d) if d.trim_end_matches('.').to_ascii_lowercase().ends_with(".onion"));
     if allow_private || onion {
         return Ok(());
     }
     if !matches!(u.scheme(), "https" | "wss") {
-        return Err(err!(Config, "URL {url:?} must use https"));
+        return Err(err!(Config, "URL {redacted} must use https"));
     }
     if is_non_public_host(&host) {
-        return Err(err!(Config, "URL {url:?} points to a loopback, private or link-local host"));
+        return Err(err!(Config, "URL {redacted} points to a loopback, private or link-local host"));
     }
     Ok(())
 }
@@ -1006,21 +1014,22 @@ pub fn validate_endpoint_url(url: &str, allow_private: bool) -> Result<()> {
 /// (or `ws(s)://` to an `.onion` host, or any private host when `allow_private`).
 pub fn validate_wss_url(url: &str, allow_private: bool) -> Result<()> {
     host_key(url)?;
-    let u = url::Url::parse(url).map_err(|e| err!(Config, "WSS URL {url:?}: {e}"))?;
+    let redacted = crate::error::redact_url(url);
+    let u = url::Url::parse(url).map_err(|e| err!(Config, "WSS URL {redacted}: {e}"))?;
     if !matches!(u.scheme(), "ws" | "wss") {
-        return Err(err!(Config, "WSS URL {url:?} must use ws or wss scheme"));
+        return Err(err!(Config, "WSS URL {redacted} must use ws or wss scheme"));
     }
-    let host = u.host().ok_or_else(|| err!(Config, "WSS URL {url:?} has no host"))?;
+    let host = u.host().ok_or_else(|| err!(Config, "WSS URL {redacted} has no host"))?;
     let onion =
         matches!(&host, url::Host::Domain(d) if d.trim_end_matches('.').to_ascii_lowercase().ends_with(".onion"));
     if allow_private || onion {
         return Ok(());
     }
     if u.scheme() != "wss" {
-        return Err(err!(Config, "WSS URL {url:?} must use wss"));
+        return Err(err!(Config, "WSS URL {redacted} must use wss"));
     }
     if is_non_public_host(&host) {
-        return Err(err!(Config, "WSS URL {url:?} points to a loopback, private or link-local host"));
+        return Err(err!(Config, "WSS URL {redacted} points to a loopback, private or link-local host"));
     }
     Ok(())
 }
