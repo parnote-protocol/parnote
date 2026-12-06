@@ -420,7 +420,7 @@ fn terms_hash_vectors() {
             assert_eq!(s.vault_required(), plan.vault_required);
             // Relative claim window: t_claim_deadline = set_ready_ts + claim_window.
             s.fund_finish(plan.vault_required).unwrap();
-            s.set_ready(dec_i64(&i["set_ready_ts"]), 0, RENT_MIN_0).unwrap();
+            s.set_ready(dec_i64(&i["set_ready_ts"]), 0, RENT_MIN_0, false).unwrap();
             assert_eq!(s.t_claim_deadline, dec_i64(&e["t_claim_deadline_if_set_ready_at_set_ready_ts"]), "{id}");
         }
 

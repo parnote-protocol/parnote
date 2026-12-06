@@ -3,8 +3,9 @@
 //! `DEPLOYER_FEE_BPS = 0`, `5` and `200` ELFs: exact `payout_amount` and
 //! `deployer_fee` on `Claimed`, no fee on `Refunded`, `Cancelled` and `Punished`
 //! (Bob receives `payout + fee` on `Punished`), the recipient is required
-//! writable iff `deployer_fee > 0`, and the sub-rent fallback to `fee_payer`
-//! (Section 7.3) at its exact boundary, for `settle_public` and `settle_to_pool`.
+//! writable iff `status == Claimed && deployer_fee > 0 && payable`, and the
+//! sub-rent fallback to `fee_payer` (Section 7.3) at its exact boundary, for
+//! `settle_public` and `settle_to_pool`.
 
 use parnote_litesvm_tests::{
     codes::escrow as e,
@@ -99,13 +100,13 @@ fn settle_public_fee_table_on_every_build_and_path() {
             let winner = if matches!(status, CLAIMED | PUNISHED) { t.bob } else { t.alice };
             let dest = Keypair::new_from_array([0x90 + i as u8; 32]).pubkey();
 
-            // Writable iff deployer_fee > 0 (stored, whatever the terminal state).
-            if fee > 0 {
-                let ro = AccountMeta::new_readonly(dfr, false);
+            // Writable iff status == Claimed && deployer_fee > 0 (for a payable recipient).
+            let ro = AccountMeta::new_readonly(dfr, false);
+            if status == CLAIMED && fee > 0 {
                 env.expect_custom(
-                    &[escrow::settle_public(&t, &winner, &dest, &fee_payer, ro)],
+                    &[escrow::settle_public(&t, &winner, &dest, &fee_payer, ro.clone())],
                     e::FEE_RECIPIENT_NOT_WRITABLE,
-                    "read-only recipient, fee > 0",
+                    "read-only recipient, Claimed with fee > 0",
                 );
             }
             let wrong = AccountMeta::new(key(seed::WALLET), false);
@@ -116,8 +117,8 @@ fn settle_public_fee_table_on_every_build_and_path() {
             );
 
             let (f0, d0) = (env.lamports(&fee_payer), env.lamports(&dfr));
-            env.send(&[escrow::settle_public(&t, &winner, &dest, &fee_payer, escrow::dfr_meta(build))])
-                .expect("settle_public");
+            let dfr_meta = if status == CLAIMED { escrow::dfr_meta(build) } else { ro };
+            env.send(&[escrow::settle_public(&t, &winner, &dest, &fee_payer, dfr_meta)]).expect("settle_public");
             let winner_amount = t.winner_amount(status, stipend_paid, build);
             let paid = status == CLAIMED && fee > 0 && d0 + fee >= env.rent0;
             assert_eq!(env.lamports(&dest), winner_amount, "{build:?} {path:?}: destination");

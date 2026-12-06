@@ -58,7 +58,7 @@ capped() {
     fi
 }
 
-POOL="parnote-pool devnet-test-vk"
+POOL="parnote-pool devnet-test-vk,devnet-test-id"
 ESCROW="parnote-escrow-ed25519 devnet-test-id"
 
 # ID | package features | harness or test:<name> | file | original fragment | mutated fragment | expected failed-check substring | injected bug
@@ -90,6 +90,12 @@ MUTANTS=(
     "M24|${ESCROW}|kani_escrow_disjoint_windows_and_monotonicity|parnote-escrow-ed25519/src/state.rs|Self::check_reveal(g, s_a, \&self.s_a)?;|let _ = g;|g.mul_base(\&s) == Some(live.s_a)|refund without the reveal check"
     "M25|${POOL}|kani_aliasing_flags_and_adapter_signer|parnote-pool/src/state.rs|if input.nf_0 == input.nf_1 {|if false \&\& input.nf_0 == input.nf_1 {|duplicate nullifiers reached step 9|accept duplicate nullifiers (step 7)"
     "M26|${ESCROW}|test:deployer_fee_exhaustive|parnote-escrow-ed25519/src/state.rs|    ((payout_amount as u128 * bps as u128) / 10_000) as u64|    ((payout_amount as u128 * bps as u128) / 9_999) as u64|exhaustive fee mismatch|deployer_fee divides by 9,999"
+    "M27|${ESCROW}|kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep|parnote-escrow-ed25519/src/state.rs|        if self.status == Status::Claimed\n            && self.deployer_fee > 0|        if true\n            \&\& self.deployer_fee > 0|dfr writability must not gate|require writable deployer_fee_recipient on non-Claimed settlements"
+    "M28|${ESCROW}|kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep|parnote-escrow-ed25519/src/state.rs|            && !acc.deployer_fee_recipient_unpayable|            \&\& false|payable Claimed fee must reject read-only deployer_fee_recipient|allow fee dodging on payable deployer_fee_recipient via read-only meta"
+    "M29|${ESCROW}|kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep|parnote-escrow-ed25519/src/state.rs|            && !ledger.deployer_fee_recipient_unpayable()|            \&\& true|attempted transfer to unpayable deployer_fee_recipient|attempt deployer fee transfer to unpayable deployer_fee_recipient"
+    "M30|${ESCROW}|kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep|parnote-escrow-ed25519/src/state.rs|        self.stipend_disbursed = disburse;|        self.stipend_disbursed = true;|stipend_disbursed must match disburse predicate|set stipend_disbursed = true even when stipend was not disbursed"
+    "M31|${ESCROW}|kani_escrow_disjoint_windows_and_monotonicity|parnote-escrow-ed25519/src/state.rs|            && !bob_unpayable|            \&\& true|stipend must not be disbursed to unpayable bob_claim_auth|disburse claim_stipend to unpayable bob_claim_auth"
+    "M32|${POOL}|kani_tvl_ramp_unix_timestamp|parnote-pool/src/state.rs|!state.reserved_is_zero()|!true|PoolState header must reject invalid kind, version, or non-zero reserved bytes|accept PoolState with non-zero reserved padding bytes"
 )
 
 # Captured first: `grep -q` closing the pipe early would fail it under pipefail.

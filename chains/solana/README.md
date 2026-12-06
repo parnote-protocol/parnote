@@ -71,7 +71,7 @@ The deploy-tooling half of the blocklist is `scripts/check_elf_no_devnet_vk.py`,
 
 Every `devnet-test-id` binary that can reach `invoke_transact_signed` also carries `parnote_cpi::DEVNET_ID_SENTINEL` (the placeholder bytes, in `.rodata`), even when `PARNOTE_POOL_PROGRAM_ID` is set, so `scripts/check_elf_no_devnet_vk.py` refuses every Devnet adapter build for mainnet (Gate 2.2 audit P1-2; regression case in `scripts/check_escrow_fee_config.sh`).
 
-`parnote-pool`'s `devnet-test-vk` feature enables `parnote-cpi/devnet-test-id`, so a mainnet pool build needs both the Phase 5 key and the Phase 5 program ID. Devnet adapters need no source patch:
+`parnote-pool`'s `devnet-test-vk` feature is strictly decoupled from `parnote-cpi/devnet-test-id`, so enabling `devnet-test-vk` in workspace commands can never silently activate `parnote-cpi/devnet-test-id` in sibling crates. Devnet/test pool builds must pass both `--features devnet-test-vk,parnote-cpi/devnet-test-id`. Devnet adapters need no source patch:
 
 ```bash
 PARNOTE_POOL_PROGRAM_ID=<pool program id> cargo-build-sbf --features parnote-cpi/devnet-test-id
@@ -102,7 +102,7 @@ CARGO_TOOLCHAIN=1.97.1 scripts/check.sh
 # Individually
 cargo test -p parnote-cpi -p parnote-pool -p parnote-escrow-ed25519 \
   --features parnote-pool/devnet-test-vk,parnote-cpi/devnet-test-id,parnote-escrow-ed25519/devnet-test-id
-cargo-build-sbf --manifest-path parnote-pool/program/Cargo.toml --features devnet-test-vk
+cargo-build-sbf --manifest-path parnote-pool/program/Cargo.toml --features devnet-test-vk,parnote-cpi/devnet-test-id
 cargo-build-sbf --manifest-path parnote-escrow-ed25519/program/Cargo.toml --features devnet-test-id
 scripts/check_vk_blocklist.sh
 scripts/check_escrow_fee_config.sh

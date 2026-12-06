@@ -105,13 +105,14 @@ fn claimed_settlement_at_compiled_fee() {
     assert_eq!(fee, 2_000_000_000 * DEPLOYER_FEE_BPS as u64 / 10_000);
     let mut e = EscrowState::new_unfunded(&terms, &[0; 32], 1, 2, t0 - 900, &plan);
     e.mark_open();
-    let stipend = e.set_ready(t0, 0, RENT).unwrap();
+    let stipend = e.set_ready(t0, 0, RENT, false).unwrap();
     let mut s5 = [0u8; 32];
     s5[0] = 5;
     e.claim(&SyscallCurve, t0 + 1, &s5).unwrap();
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: false,
         deployer_fee_recipient_writable: DEPLOYER_FEE_BPS > 0,
+        deployer_fee_recipient_unpayable: false,
         route: SettleRoute::Public { destination_is_escrow_pda: false, destination_system_owned: true },
     };
     let win = e.settle_check(&checks).unwrap();

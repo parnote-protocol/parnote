@@ -51,6 +51,7 @@ impl<'a> TransactAccounts<'a> {
     /// iff [`recipient_signer_required`]; a PDA in either position must then be
     /// signed by its owning program through [`invoke_transact_signed`].
     pub fn instruction_accounts(&self, args: &TransactArgs) -> [InstructionAccount<'a>; TRANSACT_ACCOUNTS_LEN] {
+        crate::program_id::retain_devnet_sentinel();
         let deposit = args.public_in > 0;
         [
             InstructionAccount::writable(self.pool_state.address()),

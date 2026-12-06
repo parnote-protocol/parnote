@@ -68,6 +68,7 @@ impl TransactArgs {
     /// `flags & FLAG_HAS_ADAPTER_DATA_HASH`. Reserved flag bits are encoded as
     /// given (the pool rejects them); this lets negative tests build such data.
     pub fn encode(&self) -> Result<EncodedTransact, CpiError> {
+        crate::program_id::retain_devnet_sentinel();
         if (self.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0) != self.adapter_data_hash.is_some() {
             return Err(CpiError::AdapterHashMismatch);
         }

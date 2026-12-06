@@ -14,7 +14,7 @@ mod common;
 
 use common::*;
 use parnote_pool::{
-    groth16,
+    bn254, groth16,
     math::is_canonical_fr,
     vk::{
         EMBEDDED_VK, EMBEDS_DEVNET_TEST_ONLY_KEY, G2_GENERATOR, VerifyingKey, blocklist, canonical_digest,
@@ -109,4 +109,77 @@ fn real_proof_nf_plus_r_alias_is_why_step_6_exists() {
     p[2] = add_r(&publics[2]);
     assert!(!is_canonical_fr(&p[2]));
     assert!(groth16::verify(&EMBEDDED_VK, &proof, &p), "the syscall accepts the aliased scalar");
+}
+
+#[test]
+fn rejects_compressed_infinity_points_in_proof() {
+    let (proof, publics) = fixture();
+    assert!(groth16::verify(&EMBEDDED_VK, &proof, &publics));
+
+    // BN254 arkworks 0x40 infinity flag decompresses to all-zero bytes in solana-bn254.
+    let mut inf_g1 = [0u8; 32];
+    inf_g1[0] = 0x40;
+    let mut inf_g2 = [0u8; 64];
+    inf_g2[0] = 0x40;
+    assert_eq!(bn254::g1_decompress(&inf_g1), Some([0u8; 64]));
+    assert_eq!(bn254::g2_decompress(&inf_g2), Some([0u8; 128]));
+
+    // Mutate -A (0..32), B (32..96), and C (96..128) independently to compressed infinity.
+    let mut bad_a = proof;
+    bad_a[..32].copy_from_slice(&inf_g1);
+    assert!(!groth16::verify(&EMBEDDED_VK, &bad_a, &publics), "-A infinity must fail");
+
+    let mut bad_b = proof;
+    bad_b[32..96].copy_from_slice(&inf_g2);
+    assert!(!groth16::verify(&EMBEDDED_VK, &bad_b, &publics), "B infinity must fail");
+
+    let mut bad_c = proof;
+    bad_c[96..128].copy_from_slice(&inf_g1);
+    assert!(!groth16::verify(&EMBEDDED_VK, &bad_c, &publics), "C infinity must fail");
+}
+
+#[test]
+fn bn254_g2_twist_non_subgroup_point_rejected() {
+    // Explicit on-curve point P = (x, y) on E'(Fp2): y^2 = x^3 + 3/(9 + u) with
+    // x = 1 + 0*u and y = 0x2869...f1bb + 0x0d12...48a4*u (y < -y lexicographically),
+    // which satisfies y^2 == x^3 + 3/(9 + u) and r * P != O (cofactor h_2 = 2p - r != 1).
+    let mut compressed_non_subgroup_g2 = [0u8; 64];
+    compressed_non_subgroup_g2[63] = 0x01;
+    let expected_uncompressed: [u8; 128] = hex_str(
+        "0000000000000000000000000000000000000000000000000000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000001\
+         0d1271953ed9ea0836846e70a1934187998c7f790cb4d7511b7f8da82de048a4\
+         2869111d5381f072f8e2728fdb825a51aadd70e52c9830e9ab4b871c0531f1bb",
+    )
+    .try_into()
+    .unwrap();
+
+    // Confirm g2_decompress performs no subgroup check and decodes P cleanly.
+    let decompressed = bn254::g2_decompress(&compressed_non_subgroup_g2).expect("on-curve twist point decompresses");
+    assert_eq!(decompressed, expected_uncompressed);
+
+    // Direct pairing check against pinned solana-bn254 = "=3.2.1" MUST reject non-subgroup G2 points.
+    let (proof, publics) = fixture();
+    let neg_a_uncomp = bn254::g1_decompress(proof[..32].try_into().unwrap()).unwrap();
+    let c_uncomp = bn254::g1_decompress(proof[96..128].try_into().unwrap()).unwrap();
+    let mut pairing_in = [0u8; bn254::PAIRING_PAIRS * bn254::PAIRING_ELEMENT_LEN];
+    for (k, (g1, g2)) in [
+        (&neg_a_uncomp, &decompressed),
+        (&EMBEDDED_VK.alpha_g1, &EMBEDDED_VK.beta_g2),
+        (&EMBEDDED_VK.ic[0], &EMBEDDED_VK.gamma_g2),
+        (&c_uncomp, &EMBEDDED_VK.delta_g2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = k * bn254::PAIRING_ELEMENT_LEN;
+        pairing_in[at..at + 64].copy_from_slice(g1);
+        pairing_in[at + 64..at + bn254::PAIRING_ELEMENT_LEN].copy_from_slice(g2);
+    }
+    assert_eq!(bn254::pairing(&pairing_in), None, "solana-bn254 pairing must error on non-subgroup G2 twist point");
+
+    // End-to-end Groth16 verification rejects with false (-> PoolError::InvalidProof).
+    let mut bad_proof = proof;
+    bad_proof[32..96].copy_from_slice(&compressed_non_subgroup_g2);
+    assert!(!groth16::verify(&EMBEDDED_VK, &bad_proof, &publics));
 }

@@ -71,12 +71,14 @@ pub static DEVNET_ID_SENTINEL: [u8; 32] = PLACEHOLDER_POOL_PROGRAM_ID;
 
 /// Makes [`DEVNET_ID_SENTINEL`] reachable from code (`#[used]` alone does not
 /// survive the SBF linker's section garbage collection). A no-op without
-/// `devnet-test-id`. Called by `invoke_transact_signed`, so every adapter that
-/// can reach the pool embeds the sentinel.
+/// `devnet-test-id`. Called by `TransactArgs::encode`,
+/// `TransactAccounts::instruction_accounts`, `read_transact_return_data`, and
+/// `invoke_transact_signed`, so any adapter that builds or reads `parnote-pool`
+/// CPI data embeds the sentinel.
 #[inline(always)]
 pub fn retain_devnet_sentinel() {
     #[cfg(feature = "devnet-test-id")]
-    core::hint::black_box(&DEVNET_ID_SENTINEL);
+    core::hint::black_box(DEVNET_ID_SENTINEL.as_ptr());
 }
 
 /// `true` iff this build uses [`PLACEHOLDER_POOL_PROGRAM_ID`].

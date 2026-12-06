@@ -14,7 +14,7 @@ use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, scalar::Scalar};
 use parnote_escrow_ed25519::{
     EscrowError,
     config::{parse_bps, parse_key},
-    constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN, MIN_REFUND_WINDOW_S, RETENTION_S},
+    constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN, MIN_REFUND_WINDOW_S, RETENTION_S, SYSVAR_OWNER_ID},
     curve::{
         BASEPOINT, Ed25519Group, IDENTITY, L_LE, L_MINUS_1_LE, P_LE, P_MINUS_1_LE, SyscallCurve, is_negative_zero,
         negate_encoding, scalar_is_canonical, y_is_canonical,
@@ -181,14 +181,19 @@ impl SettleLedger for Model<'_> {
 const PUBLIC_OK: SettleRoute = SettleRoute::Public { destination_is_escrow_pda: false, destination_system_owned: true };
 
 fn checks(route: SettleRoute) -> SettleChecks {
-    SettleChecks { fee_payer_is_escrow_pda: false, deployer_fee_recipient_writable: true, route }
+    SettleChecks {
+        fee_payer_is_escrow_pda: false,
+        deployer_fee_recipient_writable: true,
+        deployer_fee_recipient_unpayable: false,
+        route,
+    }
 }
 
 /// Drives a funded swap to `terminal` (through `Ready` if `via_ready`).
 fn drive(e: &mut EscrowState, terminal: Status, via_ready: bool, vault: &mut u64) {
     e.fund_finish(*vault).unwrap();
     if via_ready {
-        let st = e.set_ready(T0 + 100, 0, RENT).unwrap();
+        let st = e.set_ready(T0 + 100, 0, RENT, false).unwrap();
         *vault -= st;
     }
     let tcd = e.t_claim_deadline;
@@ -311,11 +316,25 @@ fn settle_checks_order_and_pool_amounts() {
     assert_eq!(e.settle_check(&checks(pool(false, false, win - 1, 0))), Err(EscrowError::DepositRejected));
     assert_eq!(e.settle_check(&checks(pool(false, false, win + 1, 0))), Err(EscrowError::DepositRejected));
     assert_eq!(e.settle_check(&checks(pool(false, false, win, 1))), Err(EscrowError::DepositRejected));
-    let bad_fp =
-        SettleChecks { fee_payer_is_escrow_pda: true, deployer_fee_recipient_writable: false, route: PUBLIC_OK };
+    let bad_fp = SettleChecks {
+        fee_payer_is_escrow_pda: true,
+        deployer_fee_recipient_writable: false,
+        deployer_fee_recipient_unpayable: false,
+        route: PUBLIC_OK,
+    };
     assert_eq!(e.settle_check(&bad_fp), Err(EscrowError::ForbiddenAlias));
     let ro = SettleChecks { deployer_fee_recipient_writable: false, ..checks(PUBLIC_OK) };
     assert_eq!(e.settle_check(&ro), Err(EscrowError::FeeRecipientNotWritable));
+    // Unpayable deployer_fee_recipient is accepted read-only even on Claimed with fee > 0.
+    let ro_unpayable = SettleChecks { deployer_fee_recipient_unpayable: true, ..ro };
+    assert_eq!(e.settle_check(&ro_unpayable), Ok(win));
+    // Non-Claimed terminal states accept read-only deployer_fee_recipient even when payable and fee > 0.
+    for term in [Status::Refunded, Status::Punished, Status::Cancelled] {
+        let (mut et, pt) = opened(1_000_000_000, 0, 5);
+        let mut vt = pt.vault_required;
+        drive(&mut et, term, false, &mut vt);
+        assert_eq!(et.settle_check(&ro), Ok(et.winner_amount()));
+    }
     let pda_dest = SettleRoute::Public { destination_is_escrow_pda: true, destination_system_owned: false };
     assert_eq!(e.settle_check(&checks(pda_dest)), Err(EscrowError::ForbiddenAlias));
     let prog_dest = SettleRoute::Public { destination_is_escrow_pda: false, destination_system_owned: false };
@@ -440,7 +459,7 @@ fn windows_disjoint_for_all_reachable_states() {
         e.mark_open();
         let open = e;
         let sr = t.t0 + rng.below((t.t_ready_deadline - t.t0 + 1) as u64) as i64;
-        e.set_ready(sr, 0, RENT).unwrap();
+        e.set_ready(sr, 0, RENT, false).unwrap();
         let ready = e;
         // The Ready refund window is never shorter than MIN_REFUND_WINDOW (E-3).
         assert!(t.t2 - ready.t_claim_deadline >= MIN_REFUND_WINDOW_S);
@@ -477,7 +496,7 @@ fn terminal_states_absorbing_and_scalar_write_once() {
     drive(&mut e, Status::Claimed, true, &mut vault);
     let snap = e;
     for now in [i64::MIN, T0, e.t_claim_deadline - 1, e.t2, i64::MAX] {
-        assert_eq!(e.set_ready(now, 0, RENT), Err(EscrowError::WrongStatus));
+        assert_eq!(e.set_ready(now, 0, RENT, false), Err(EscrowError::WrongStatus));
         assert_eq!(e.claim(&G, now, &scalar(13)), Err(EscrowError::WrongStatus));
         assert_eq!(e.refund(&G, now, &scalar(11)), Err(EscrowError::WrongStatus));
         assert_eq!(e.punish(now), Err(EscrowError::WrongStatus));
@@ -488,7 +507,7 @@ fn terminal_states_absorbing_and_scalar_write_once() {
     let (mut r, plan) = opened(1_000_000_000, 0, 5);
     let mut v = plan.vault_required;
     r.fund_finish(v).unwrap();
-    v -= r.set_ready(T0, 0, RENT).unwrap();
+    v -= r.set_ready(T0, 0, RENT, false).unwrap();
     let before = r;
     let tcd = r.t_claim_deadline;
     assert_eq!(r.claim(&G, tcd - 1, &[0u8; 32]), Err(EscrowError::BadScalar));
@@ -675,4 +694,45 @@ fn config_parsers() {
     }
     assert!(std::panic::catch_unwind(|| parse_key("0OIl")).is_err());
     assert!(std::panic::catch_unwind(|| parse_key("1111111111111111111111111111111111")).is_err());
+    // SYSVAR_OWNER_ID matches the canonical Sysvar owner bytes and Address representation.
+    let expected_bytes: [u8; 32] = [
+        0x06, 0xa7, 0xd5, 0x17, 0x18, 0x75, 0xf7, 0x29, 0xc7, 0x3d, 0x93, 0x40, 0x8f, 0x21, 0x61, 0x20, 0x06, 0x7e,
+        0xd8, 0x8c, 0x76, 0xe0, 0x8c, 0x28, 0x7f, 0xc1, 0x94, 0x60, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert_eq!(SYSVAR_OWNER_ID, expected_bytes);
+    assert_eq!(
+        solana_address::Address::new_from_array(SYSVAR_OWNER_ID),
+        solana_address::Address::new_from_array(expected_bytes)
+    );
+    assert_eq!(SYSVAR_OWNER_ID, parse_key("06a7d5171875f729c73d93408f216120067ed88c76e08c287fc1946000000000"));
+}
+
+#[test]
+fn set_ready_unpayable_sub_rent_and_zero_stipend_flag() {
+    // Zero stipend: stipend_disbursed remains false.
+    let (mut e0, plan0) = opened(1_000_000_000, 0, 5);
+    e0.fund_finish(plan0.vault_required).unwrap();
+    assert_eq!(e0.set_ready(T0, 0, RENT, false), Ok(0));
+    assert!(!e0.stipend_disbursed);
+
+    // Non-zero stipend with unpayable Bob: skips transfer, stipend_disbursed = false.
+    let (mut e1, plan1) = opened(1_000_000_000, 3_000_000, 5);
+    e1.fund_finish(plan1.vault_required).unwrap();
+    assert_eq!(e1.set_ready(T0, 10_000_000, RENT, true), Ok(0));
+    assert!(!e1.stipend_disbursed);
+    assert_eq!(e1.vault_floor_owed(), plan1.vault_required);
+
+    // Non-zero stipend with sub-rent Bob (e.g. data-laden account): skips transfer, stipend_disbursed = false.
+    let (mut e2, plan2) = opened(1_000_000_000, RENT, 5);
+    e2.fund_finish(plan2.vault_required).unwrap();
+    assert_eq!(e2.set_ready(T0, 0, 2 * RENT, false), Ok(0));
+    assert!(!e2.stipend_disbursed);
+    assert_eq!(e2.vault_floor_owed(), plan2.vault_required);
+
+    // Non-zero stipend with payable rent-sufficient Bob: disburses, stipend_disbursed = true.
+    let (mut e3, plan3) = opened(1_000_000_000, RENT, 5);
+    e3.fund_finish(plan3.vault_required).unwrap();
+    assert_eq!(e3.set_ready(T0, RENT, 2 * RENT, false), Ok(RENT));
+    assert!(e3.stipend_disbursed);
+    assert_eq!(e3.vault_floor_owed(), plan3.vault_required - RENT);
 }

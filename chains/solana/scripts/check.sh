@@ -71,8 +71,23 @@ sbf_build() { # <program manifest> <features> <log name> <ELF>
 }
 ELF=target/deploy/parnote_pool_program.so
 ESCROW_ELF=target/deploy/parnote_escrow_ed25519_program.so
-sbf_build parnote-pool/program/Cargo.toml devnet-test-vk cargo-build-sbf.log "${ELF}"
+sbf_build parnote-pool/program/Cargo.toml devnet-test-vk,parnote-cpi/devnet-test-id cargo-build-sbf.log "${ELF}"
 sbf_build parnote-escrow-ed25519/program/Cargo.toml devnet-test-id cargo-build-sbf-escrow.log "${ESCROW_ELF}"
+
+step "4b. feature-graph isolation (parnote-escrow-ed25519-program default features)"
+cargo "${TC[@]}" tree -e features -f '{p} [{f}]' -p parnote-escrow-ed25519-program >"${LOGS}/feature-tree-escrow.log"
+if grep -q 'devnet-test-id' "${LOGS}/feature-tree-escrow.log"; then
+    echo "FAIL: devnet-test-id leaked into parnote-escrow-ed25519-program default feature graph"
+    cat "${LOGS}/feature-tree-escrow.log"
+    exit 1
+fi
+cargo "${TC[@]}" tree -e features -f '{p} [{f}]' -p parnote-pool-program --features devnet-test-vk >"${LOGS}/feature-tree-pool-vk.log"
+if grep -q 'devnet-test-id' "${LOGS}/feature-tree-pool-vk.log"; then
+    echo "FAIL: parnote-pool/devnet-test-vk silently activated parnote-cpi/devnet-test-id"
+    cat "${LOGS}/feature-tree-pool-vk.log"
+    exit 1
+fi
+echo "feature graph clean: devnet-test-id absent from default escrow and decoupled from parnote-pool/devnet-test-vk"
 
 step "5. deploy-tooling scan (the devnet ELFs must be recognised)"
 python3 -I scripts/check_elf_no_devnet_vk.py --expect-devnet "${ELF}"

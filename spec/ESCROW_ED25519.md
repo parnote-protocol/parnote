@@ -143,7 +143,7 @@ The program enforces only these guards. The profile floors (`t0` floor, `t_ready
 
 ### 5.3 Griefing-Immune State Creation
 
-`escrow_state_pda` MUST NOT already be owned by the escrow program. The program creates it with the pattern used for pool PDAs: transfer the rent shortfall for 400 bytes from `payer`, `Allocate` 400 bytes and `Assign` to itself via `invoke_signed`. Pre-funded dust is absorbed. The program derives and stores both canonical bumps (`state_bump`, `vault_bump`).
+For `create_swap`, `escrow_state_pda` MUST NOT already be owned by the escrow program. For `open_swap_public`, if `escrow_state_pda` is already owned by the escrow program it is handled by the pre-existing `Unfunded` funding path of Section 5.5 (and rejected for any other state or settled layout). Otherwise the program creates it with the pattern used for pool PDAs: transfer the rent shortfall for 400 bytes from `payer`, `Allocate` 400 bytes and `Assign` to itself via `invoke_signed`. Pre-funded dust is absorbed. The program derives and stores both canonical bumps (`state_bump`, `vault_bump`).
 
 ### 5.4 Shielded Opening: `create_swap` then `fund_swap_from_pool` (2 transactions)
 
@@ -152,7 +152,7 @@ The program enforces only these guards. The profile floors (`t0` floor, `t_ready
 1. Run Sections 5.1 and 5.2 on the supplied `SwapTermsV3` and create `EscrowState` (Section 5.3) with `status = Unfunded`.
 2. Move no swap funds and do not touch `escrow_vault_pda`.
 
-Anyone who knows the terms may submit `create_swap`; the resulting state is a pure function of the terms (plus `open_ts`), so a front-run or duplicate `create_swap` is harmless and the SDK treats an existing `Unfunded` state with the same `terms_hash` as its own.
+Anyone who knows the terms may submit `create_swap`; the resulting state is a pure function of the terms (plus `open_ts`), so a front-run or duplicate `create_swap` is harmless: the SDK treats an existing `Unfunded` state with the same `terms_hash` as its own for both shielded funding (`fund_swap_from_pool`) and public funding (`open_swap_public`, Section 5.5).
 
 **Tx 2: `fund_swap_from_pool`** (signer: `payer` only; the spend is authorized by the Groth16 proof).
 
@@ -172,17 +172,20 @@ The proof binds `recipient.key = escrow_vault_pda` and `adapter_data_hash = term
 
 This is an operational requirement on relayers, not an on-chain rule; a user who pays for her own `create_swap` (from any funded wallet) is unaffected, and the rent returns to her `alice_refund_auth`.
 
-**`close_unfunded`** (permissionless, no signer beyond the fee payer of the transaction). Allowed iff `status == Unfunded` and `now >= t0`. It transfers the entire `escrow_vault_pda` balance (only `griefer_dust` can be there) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the state, so the vault ends at exactly `0` lamports. `fund_swap_from_pool` (`now < t0`) and `close_unfunded` (`now >= t0`) are never enabled together, and after `t0` the same terms can never be opened again (`open_ts < t0` fails).
+**`close_unfunded`** (permissionless, no signer beyond the fee payer of the transaction). Allowed iff `status == Unfunded` and `now >= t0`. It transfers the entire `escrow_vault_pda` balance (only `griefer_dust` can be there) and all `escrow_state_pda` lamports to `state_rent_dest = alice_refund_auth`, zeroes the data and closes the state, so the vault ends at exactly `0` lamports. Funding an `Unfunded` state (`fund_swap_from_pool` or `open_swap_public`, both requiring `now < t0`) and `close_unfunded` (`now >= t0`) are never enabled together, and after `t0` the same terms can never be opened again (`open_ts < t0` fails).
 
 ### 5.5 Public Opening: `open_swap_public` (1 instruction)
 
-Signer: `payer` only. The instruction runs Sections 5.1 to 5.3, then performs a System `Transfer` of exactly `vault_required` from `payer` to `escrow_vault_pda` **inside the instruction**, requires the vault to be system-owned with zero data, and sets `status = Open` directly. There is no separate funding instruction, so orphaned vault lamports are impossible: either the whole instruction succeeds and the swap is `Open`, or nothing moves.
+Signer: `payer` only.
+
+- **Fresh state (`escrow_state_pda` not yet owned by the escrow program):** the instruction runs Sections 5.1 to 5.3, then performs a System `Transfer` of exactly `vault_required` from `payer` to `escrow_vault_pda` **inside the instruction**, requires the vault to be system-owned with zero data, and sets `status = Open` directly. There is no separate funding instruction, so orphaned vault lamports are impossible: either the whole instruction succeeds and the swap is `Open`, or nothing moves.
+- **Pre-existing `Unfunded` state (`escrow_state_pda` already owned by the escrow program):** if `escrow_state_pda` decodes as a full layout with `status == Unfunded` and matching `terms_hash`, and `now < t0`, `open_swap_public` validates `escrow_vault_pda` (`bump == state.vault_bump`, writable, system-owned, zero-data), transfers any state rent shortfall for 400 bytes from `payer` to `escrow_state_pda`, transfers `vault_required` from `payer` to `escrow_vault_pda`, requires the vault to remain a system-owned zero-data account, and sets `status = Open` (preserving `open_ts` from `create_swap`). If `now >= t0` it fails with `WindowClosed` (strictly disjoint from `close_unfunded`). For any status other than `Unfunded`, or a settled layout, it fails with `StateAlreadyExists`.
 
 ## 6. State Machine
 
 ### 6.1 States
 
-`Open = 1`, `Ready = 2`, `Claimed = 3`, `Refunded = 4`, `Punished = 5`, `Cancelled = 6`, `Unfunded = 7`. `Claimed`, `Refunded`, `Punished` and `Cancelled` are terminal and absorbing. `Unfunded` holds no swap funds; its only exits are `fund_swap_from_pool` (to `Open`) and `close_unfunded` (the account is closed). No other edge is enabled in `Unfunded`: in particular `set_ready`, `refund`, `punish`, `cancel_mutual` and settlement all reject. `revealed_scalar` is written at most once (by `claim` or `refund`) and never changes.
+`Open = 1`, `Ready = 2`, `Claimed = 3`, `Refunded = 4`, `Punished = 5`, `Cancelled = 6`, `Unfunded = 7`. `Claimed`, `Refunded`, `Punished` and `Cancelled` are terminal and absorbing. `Unfunded` holds no swap funds; its only exits are `fund_swap_from_pool` (to `Open`), `open_swap_public` (to `Open`, before `t0`), and `close_unfunded` (the account is closed). No other edge is enabled in `Unfunded`: in particular `set_ready`, `refund`, `punish`, `cancel_mutual` and settlement all reject. `revealed_scalar` is written at most once (by `claim` or `refund`) and never changes.
 
 ### 6.2 Transition Edges (exact on-chain conditions)
 
@@ -193,8 +196,8 @@ Signer: `payer` only. The instruction runs Sections 5.1 to 5.3, then performs a 
 | `create_swap` | (none) | `payer` | Sections 5.1 to 5.3 (`open_ts = now`) | `Unfunded` |
 | `fund_swap_from_pool` | `Unfunded` | `payer` (plus the proof) | `now < t0`; Section 5.4 | `Open`; vault `>= vault_required` |
 | `close_unfunded` | `Unfunded` | none | `now >= t0` | state closed; rent and vault dust to `alice_refund_auth` |
-| `open_swap_public` | (none) | `payer` | Sections 5.1 to 5.3 (`open_ts = now`); Section 5.5 | `Open`; `vault_required` transferred from `payer` |
-| `set_ready` | `Open` | `alice_refund_auth` | `now <= t_ready_deadline` | `Ready`; `tcd = now + claim_window`; `claim_stipend` to `bob_claim_auth` |
+| `open_swap_public` | (none) or `Unfunded` | `payer` | Fresh: Sections 5.1 to 5.3 (`open_ts = now`); existing `Unfunded`: matching `terms_hash` and `now < t0`; Section 5.5 | `Open`; `vault_required` transferred from `payer` |
+| `set_ready` | `Open` | `alice_refund_auth` | `now <= t_ready_deadline`; Section 6.5 | `Ready`; `tcd = now + claim_window`; `claim_stipend` to `bob_claim_auth` if payable and rent-sufficient |
 | `claim(s_b)` | `Ready` | `bob_claim_auth` | `now < tcd`; Section 4.3 on `s_b`, `S_b` | `Claimed`; `revealed_scalar = s_b` |
 | `refund(s_a)` | `Open` | `alice_refund_auth` | `t0 <= now < t2`; Section 4.3 on `s_a`, `S_a` | `Refunded`; `revealed_scalar = s_a` |
 | `refund(s_a)` | `Ready` | `alice_refund_auth` | `tcd <= now < t2`; Section 4.3 | `Refunded`; `revealed_scalar = s_a` |
@@ -265,6 +268,25 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 
     A party that is not the sweeper (the `SOL` winner, or either party on `Punished` / `Cancelled`) needs only (a) and (c). Declining is always safe: after the retention period anyone can close the state.
 
+### 6.5 `set_ready` Stipend Disbursement and Unpayable Account Predicate
+
+Define the unpayable predicate matching Solana's `AccountLoader` writability ban:
+
+```text
+is_unpayable(a) := a.executable || a.owner == Sysvar1111111111111111111111111111111111111
+```
+
+In `set_ready`:
+
+1. `bob_claim_auth` MUST equal the stored key and MUST be passed writable **iff** `claim_stipend > 0 && !is_unpayable(bob_claim_auth)`. When `claim_stipend == 0` or `is_unpayable(bob_claim_auth)`, `bob_claim_auth` may be read-only.
+2. `claim_stipend` is transferred from `escrow_vault_pda` to `bob_claim_auth` and `stipend_disbursed` is set to `true` **iff**:
+   ```text
+   claim_stipend > 0
+       && !is_unpayable(bob_claim_auth)
+       && bob_claim_auth.lamports + claim_stipend >= rent_min(bob_claim_auth.data_len)
+   ```
+   Otherwise `0` lamports leave `escrow_vault_pda`, `stipend_disbursed` remains `false`, and `set_ready` still succeeds (`Open -> Ready`). The undisbursed `claim_stipend` remains in `escrow_vault_pda` and is paid out or swept at settlement (Section 7.2).
+
 ## 7. Settlement
 
 ### 7.1 Instructions and Winner
@@ -274,27 +296,27 @@ The winner of a terminal state is `bob_claim_auth` for `Claimed` and `Punished`,
 - `settle_public`: `winner_amount` goes by System `Transfer` from `escrow_vault_pda` to `destination`. `destination` MUST be a writable **system-owned** account and MUST NOT be `escrow_state_pda` or `escrow_vault_pda`. A program-owned destination (for example a pool vault or a token account) is rejected: shielded settlement goes through `settle_to_pool`.
 - `settle_to_pool`: the escrow invokes `parnote-pool` `transact` (`CPI_INTERFACE.md` Section 3) with `depositor = escrow_vault_pda` (signed with the vault seeds), requiring `public_in == winner_amount`, `public_out == 0` and **`has_adapter_data_hash = 0`** (`flags & 0x02 == 0`), so the instruction carries exactly 493 bytes of `transact` fields and the CPI data is 494 bytes. The pool `fee_recipient` account MUST NOT be `escrow_vault_pda` or `escrow_state_pda`. If the pool rejects (stale root, TVL cap, nullifier race), the whole transaction reverts; no secret is involved and the winner can retry or use `settle_public`.
 
-Account rules common to both: `fee_payer` is a signer (so it can never be an escrow PDA) and is passed to the pool as `payer`, which the pool forbids from aliasing its own accounts (`PROTOCOL_POOL.md` Section 5.2.1 rule 2). `deployer_fee_recipient` MUST equal `DEPLOYER_FEE_RECIPIENT`; it MUST be passed **writable when `deployer_fee > 0`**, and its writability is not required and not checked when `deployer_fee == 0` (a deployment with `DEPLOYER_FEE_BPS = 0`, or a payout too small to produce a fee, never needs it writable). Any other aliasing among `destination`, `fee_payer`, `DEPLOYER_FEE_RECIPIENT`, the pool `fee_recipient` and the auth keys is permitted and conserves lamports exactly.
+Account rules common to both: `fee_payer` is a signer (so it can never be an escrow PDA) and is passed to the pool as `payer`, which the pool forbids from aliasing its own accounts (`PROTOCOL_POOL.md` Section 5.2.1 rule 2). `deployer_fee_recipient` MUST equal `DEPLOYER_FEE_RECIPIENT`; it MUST be passed **writable iff `status == Claimed && deployer_fee > 0 && !is_unpayable(deployer_fee_recipient)`** (Section 6.5). Its writability is never required on `Refunded`, `Punished`, or `Cancelled`, when `deployer_fee == 0`, or when `is_unpayable(deployer_fee_recipient)` is true. Any other aliasing among `destination`, `fee_payer`, `DEPLOYER_FEE_RECIPIENT`, the pool `fee_recipient` and the auth keys is permitted and conserves lamports exactly.
 
 ### 7.2 Per-Terminal-State Payout Table
 
-`V` is the vault balance at settlement; `D` is the accumulated `griefer_dust`, so `V = vault_required - (claim_stipend if disbursed) + D`.
+`V` is the vault balance at settlement; `D` is the accumulated `griefer_dust`, so `V = vault_required - (claim_stipend if stipend_disbursed) + D`.
 
-| Terminal state | Reached via | `claim_stipend` already sent to `bob_claim_auth` | Winner's destination receives | `DEPLOYER_FEE_RECIPIENT` receives | `fee_payer` receives | Vault after |
+| Terminal state | Reached via | `stipend_disbursed` | Winner's destination receives | `DEPLOYER_FEE_RECIPIENT` receives | `fee_payer` receives | Vault after |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Claimed` | `Ready` | yes (at `set_ready`) | `payout_amount` | `deployer_fee` if payable (Section 7.3), else `0` | `D` + (`deployer_fee` if not payable) | `0` |
-| `Refunded` | `Open` | no | `payout_amount + deployer_fee + claim_stipend` | `0` | `D` | `0` |
-| `Refunded` | `Ready` | yes | `payout_amount + deployer_fee` | `0` | `D` | `0` |
-| `Punished` | `Open` | no | `payout_amount + deployer_fee + claim_stipend` (to Bob) | `0` | `D` | `0` |
-| `Punished` | `Ready` | yes | `payout_amount + deployer_fee` (to Bob) | `0` | `D` | `0` |
-| `Cancelled` | `Open` | no | `payout_amount + deployer_fee + claim_stipend` | `0` | `D` | `0` |
-| `Cancelled` | `Ready` | yes | `payout_amount + deployer_fee` | `0` | `D` | `0` |
+| `Claimed` | `Ready` | `true` (or `false` if skipped / `claim_stipend == 0`) | `payout_amount` | `deployer_fee` if payable (Section 7.3), else `0` | `D` + (`deployer_fee` if not payable) + (`claim_stipend` if `!stipend_disbursed`) | `0` |
+| `Refunded` | `Open` | `false` | `payout_amount + deployer_fee + claim_stipend` | `0` | `D` | `0` |
+| `Refunded` | `Ready` | `true` / `false` | `payout_amount + deployer_fee` + (`claim_stipend` if `!stipend_disbursed`) | `0` | `D` | `0` |
+| `Punished` | `Open` | `false` | `payout_amount + deployer_fee + claim_stipend` (to Bob) | `0` | `D` | `0` |
+| `Punished` | `Ready` | `true` / `false` | `payout_amount + deployer_fee` + (`claim_stipend` if `!stipend_disbursed`) (to Bob) | `0` | `D` | `0` |
+| `Cancelled` | `Open` | `false` | `payout_amount + deployer_fee + claim_stipend` | `0` | `D` | `0` |
+| `Cancelled` | `Ready` | `true` / `false` | `payout_amount + deployer_fee` + (`claim_stipend` if `!stipend_disbursed`) | `0` | `D` | `0` |
 
-`deployer_fee` is success-only: it reaches `DEPLOYER_FEE_RECIPIENT` only on `Claimed`. On `Refunded` and `Cancelled` it returns to Alice; on `Punished` it goes to Bob with the rest of the vault. Lamports are conserved exactly in every row and for every aliasing of `destination`, `fee_payer` and `DEPLOYER_FEE_RECIPIENT`.
+`deployer_fee` is success-only: it reaches `DEPLOYER_FEE_RECIPIENT` only on `Claimed`. On `Refunded` and `Cancelled` it returns to Alice; on `Punished` it goes to Bob with the rest of the vault. When `stipend_disbursed == false` on `Claimed` (for example because `bob_claim_auth` was unpayable or sub-rent in `set_ready`, Section 6.5), the undisbursed `claim_stipend` in `escrow_vault_pda` is included in the step-3 residual sweep to `fee_payer`. Lamports are conserved exactly in every row and for every aliasing of `destination`, `fee_payer` and `DEPLOYER_FEE_RECIPIENT`.
 
-### 7.3 Rent-Exempt Fee Condition
+### 7.3 Payable and Rent-Exempt Fee Condition
 
-On `Claimed` with `deployer_fee > 0`, the fee is paid to `DEPLOYER_FEE_RECIPIENT` **iff** `DEPLOYER_FEE_RECIPIENT.lamports() + deployer_fee >= rent_min_0`, evaluated on the **live** balance at step 2 of Section 7.4 (after the winner was paid, which matters when `destination` is the fee recipient itself). Otherwise crediting it could fail with `InsufficientFundsForRent`, so the unpayable fee is swept with the residue to `fee_payer` and settlement still succeeds.
+On `Claimed` with `deployer_fee > 0`, the fee is paid to `DEPLOYER_FEE_RECIPIENT` **iff** `!is_unpayable(deployer_fee_recipient)` and `DEPLOYER_FEE_RECIPIENT.lamports() + deployer_fee >= rent_min(DEPLOYER_FEE_RECIPIENT.data_len)`, evaluated on the **live** balance at step 2 of Section 7.4 (after the winner was paid, which matters when `destination` is the fee recipient itself). Otherwise crediting it could fail with `InsufficientFundsForRent` or a runtime writability error, so the unpayable fee is swept with the residue to `fee_payer` and settlement still succeeds.
 
 ### 7.4 Zero-Dust Sweep and Shrink
 
@@ -490,13 +512,13 @@ Discriminator is the first data byte. Custom error codes are implementation-defi
 | Disc | Instruction | Data after the discriminator | Accounts (in order) |
 | :--- | :--- | :--- | :--- |
 | `0x00` | `open_swap_public` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program |
-| `0x01` | `set_ready` | none | `escrow_state` (w), `alice_refund_auth` (s), `escrow_vault` (w), `bob_claim_auth` (w), System program |
+| `0x01` | `set_ready` | none | `escrow_state` (w), `alice_refund_auth` (s), `escrow_vault` (w), `bob_claim_auth` (w required iff `claim_stipend > 0 && !is_unpayable(bob_claim_auth)`), System program |
 | `0x02` | `claim` | `s_b` (32 B LE) | `escrow_state` (w), `bob_claim_auth` (s) |
 | `0x03` | `refund` | `s_a` (32 B LE) | `escrow_state` (w), `alice_refund_auth` (s) |
 | `0x04` | `punish` | none | `escrow_state` (w), `bob_claim_auth` (s) |
 | `0x05` | `cancel_mutual` | none | `escrow_state` (w), `alice_refund_auth` (s), `bob_claim_auth` (s) |
-| `0x06` | `settle_public` | none | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `destination` (w), `deployer_fee_recipient` (w required only when `deployer_fee > 0`), `fee_payer` (w, s), System program |
-| `0x07` | `settle_to_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; `flags & 0x02` MUST be `0`) | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `deployer_fee_recipient` (w required only when `deployer_fee > 0`), `fee_payer` (w, s), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
+| `0x06` | `settle_public` | none | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `destination` (w), `deployer_fee_recipient` (w required iff `status == Claimed && deployer_fee > 0 && !is_unpayable(deployer_fee_recipient)`), `fee_payer` (w, s), System program |
+| `0x07` | `settle_to_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; `flags & 0x02` MUST be `0`) | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `deployer_fee_recipient` (w required iff `status == Claimed && deployer_fee > 0 && !is_unpayable(deployer_fee_recipient)`), `fee_payer` (w, s), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
 | `0x08` | `close_settled_state` | none | `escrow_state` (w), `alice_refund_auth` (w; signer for early close), `bob_claim_auth` (signer for early close) |
 | `0x09` | `create_swap` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), System program |
 | `0x0a` | `fund_swap_from_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; the escrow sets `flags \|= 0x02` and appends `terms_hash`) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
@@ -520,7 +542,7 @@ Discriminators `0x01` to `0x08` are unchanged from the first Gate 0 freeze; `0x0
 | E-4 | Every non-terminal state has an honest (non-`punish`) exit before `t2`; vault `>= payout_amount >= rent_min_0` after `set_ready`; vault `== 0` after settlement for every `griefer_dust`; no double settlement; close iff `vault_settled && (now >= settled_at + 2_592_000 \|\| cosigned)` | 7, 8.3 | Kani `kani_escrow_no_deadlock_and_zero_dust_sweep` (2); `ref-state-machine` |
 | E-5 | `check_ed25519_scalar(s)` accepts iff `1 <= u256_le(s) <= l - 1` | 4.3 | Kani `kani_ed25519_scalar_canonical` (2); vectors `ed25519_scalar_check.*` |
 | E-6 | Point check rejects identity, all 7 `E[8]` points, mixed order, `y >= p`, `-0`; `S_a == +-S_b` rejected | 4.1, 4.2 | `LiteSVM` torsion matrix (2); vectors `ed25519_point_check.*`, `ed25519_rogue` |
-| E-7 | 1-lamport pre-funding of `escrow_state_pda` and dust on `escrow_vault_pda` never block a swap; `DEPLOYER_FEE_RECIPIENT.lamports() == 0` never blocks settlement; a non-writable `DEPLOYER_FEE_RECIPIENT` never blocks settlement when `deployer_fee == 0` | 5.3, 7.1, 7.3, 7.4 | `LiteSVM` (2); `ref-state-machine` |
+| E-7 | 1-lamport pre-funding of `escrow_state_pda`, dust on `escrow_vault_pda`, front-run `create_swap` before `open_swap_public`, unpayable/sub-rent `bob_claim_auth`, and zero-lamport/sub-rent/unpayable `DEPLOYER_FEE_RECIPIENT` never block a swap or settlement; a read-only `DEPLOYER_FEE_RECIPIENT` never blocks non-`Claimed`, zero-fee, or unpayable settlements | 5.3, 5.5, 6.5, 7.1, 7.3, 7.4 | `LiteSVM` (2); `ref-state-machine`; Kani (2) |
 | E-8 | No double theft; no ransom deadlock; crash and seed recovery safe; safe under dropped honest broadcasts given the irrevocable-retry rule | 6, 11 | TLC (Gate 0), Section 13.1; seed-only phone-loss test (2) |
 | E-9 | Vault lamports counted towards `vault_required` never exist without an `EscrowState` for the same terms: funding happens only inside `open_swap_public` or `fund_swap_from_pool`; `fund_swap_from_pool` only in `Unfunded` and `now < t0`; `close_unfunded` only in `Unfunded` and `now >= t0`, leaving the vault at `0` | 5.4, 5.5 | `ref-state-machine` `unfunded_lifecycle`, `lamport_conservation_and_zero_vault`; TLC `FundingConsistent`; `LiteSVM` instruction-ripping test (2) |
 | E-10 | Escrow account aliasing: `destination`, `fee_payer` and the pool `fee_recipient` never equal `escrow_vault_pda` / `escrow_state_pda`; `settle_public` destination is system-owned; `settle_to_pool` has `has_adapter_data_hash = 0`; exact conservation under every permitted aliasing | 7.1, 12 | `ref-state-machine` `settlement_account_aliasing`, `lamport_conservation_and_zero_vault`; Kani (2) |

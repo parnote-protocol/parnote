@@ -88,6 +88,8 @@ pub const STATE_FLAGS_DEFINED: u8 = FLAG_STIPEND_DISBURSED | FLAG_VAULT_SETTLED;
 
 /// The System program ID (all zero bytes).
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+/// The Sysvar owner program ID (`Sysvar1111111111111111111111111111111111111`).
+pub const SYSVAR_OWNER_ID: [u8; 32] = crate::config::parse_key("Sysvar1111111111111111111111111111111111111");
 
 const _: () = {
     assert!(TERMS_TAG.len() == 16);

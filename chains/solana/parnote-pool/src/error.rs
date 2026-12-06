@@ -75,6 +75,8 @@ pub enum PoolError {
     HashFailed,
     /// The live vault balance after step 13 differs from the step-12 prediction.
     VaultBalanceMismatch,
+    /// A vault credit would leave `recipient` or `fee_recipient` below its rent-exempt minimum.
+    PayeeBelowRent,
 }
 
 impl From<PoolError> for ProgramError {

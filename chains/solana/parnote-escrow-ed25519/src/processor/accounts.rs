@@ -11,11 +11,14 @@ use pinocchio::{
 
 use super::system;
 use crate::{
-    constants::{ESCROW_STATE_SEED, ESCROW_VAULT_SEED},
+    constants::{ESCROW_STATE_SEED, ESCROW_VAULT_SEED, SYSVAR_OWNER_ID},
     error::EscrowError,
     layout::{LayoutKind, decode_full, decode_settled, encode_full, layout_kind},
     state::{EscrowState, SettledState},
 };
+
+/// Sysvar owner address (`Sysvar1111111111111111111111111111111111111`).
+pub const SYSVAR_OWNER: Address = Address::new_from_array(SYSVAR_OWNER_ID);
 
 /// An `EscrowState` account of this program.
 pub enum Loaded {
@@ -136,6 +139,13 @@ pub fn require_system_program(account: &AccountView) -> ProgramResult {
 #[inline]
 pub fn is_escrow_pda(account: &AccountView, vault: &AccountView, state: &AccountView) -> bool {
     account.address() == vault.address() || account.address() == state.address()
+}
+
+/// `true` iff Solana's `AccountLoader` forbids marking `acc` writable
+/// (executable accounts and accounts owned by the Sysvar program).
+#[inline]
+pub fn is_unpayable(acc: &AccountView) -> bool {
+    acc.executable() || acc.owned_by(&SYSVAR_OWNER)
 }
 
 /// `Clock::unix_timestamp`.
