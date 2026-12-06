@@ -49,7 +49,7 @@ use parnote_sdk_core::{
     swap::{
         engine::{
             Action, CosignRequest, LockReconcile, Observation, Prepared, QuorumHeight, QuorumObs, SwapSession,
-            TargetObs,
+            TargetObs, asset_wire_tag,
         },
         rules::{Clocks, lock_provably_dead},
         wal::Role,
@@ -697,6 +697,51 @@ impl CommonSwapSession {
         Ok(inner.session.is_recovered())
     }
 
+    /// Durably adopts the recovered-party rules of `ESCROW_ED25519.md`
+    /// Section 6.4 item 5 (idempotent): Alice never signs `set_ready`, Bob
+    /// never co-signs `cancel_mutual`. For embedders that cannot prove the WAL
+    /// head against rollback, or that never lock (seed-only recovery).
+    pub fn adopt_recovered_rules(&self, reason: String) -> CommonResult<()> {
+        let mut inner = self.lock_inner()?;
+        inner.session.adopt_recovered_rules(&reason, &mut OsRng).map_err(CommonError::from)
+    }
+
+    /// The swap's exact wire asset (`"ZPH"`, `"ZSD"`, `"ZRS"` or `"ZYS"`),
+    /// derived from the WAL-authenticated `SwapTerms` (Phase 3.5b audit R1
+    /// `P1-02` / `P1-06`). Never derive it from an unauthenticated sidecar.
+    pub fn wire_asset(&self) -> CommonResult<String> {
+        let inner = self.lock_inner()?;
+        asset_wire_tag(inner.session.terms()).map_err(CommonError::from)
+    }
+
+    /// The swap's `asset_chain_tag` (for example `"zephyr:ZSD"`) from the
+    /// WAL-authenticated `SwapTerms`.
+    pub fn asset_chain_tag(&self) -> CommonResult<String> {
+        let inner = self.lock_inner()?;
+        Ok(inner.session.terms().asset_chain_tag.as_str().into())
+    }
+
+    /// The canonical `SwapTerms` bytes (hex) from the WAL-authenticated
+    /// session, for embedders that cache terms in an unauthenticated sidecar.
+    pub fn terms_hex(&self) -> CommonResult<String> {
+        let inner = self.lock_inner()?;
+        Ok(hex::encode(&inner.session.terms().to_bytes()))
+    }
+
+    /// The swap's `target_amount` (target-chain atomic units) from the
+    /// WAL-authenticated `SwapTerms`.
+    pub fn target_amount(&self) -> CommonResult<u64> {
+        let inner = self.lock_inner()?;
+        Ok(inner.session.terms().target_amount)
+    }
+
+    /// `true` once this WAL durably records the target-chain lock as sent
+    /// (`TARGET_LOCK_SENT`), including a lock adopted by reconciliation.
+    pub fn target_lock_sent(&self) -> CommonResult<bool> {
+        let inner = self.lock_inner()?;
+        Ok(inner.session.wal_state().lock_tx.is_some())
+    }
+
     pub fn has_full_terms(&self) -> CommonResult<bool> {
         let inner = self.lock_inner()?;
         Ok(!inner.session.has_partial_terms())
@@ -728,7 +773,10 @@ impl CommonSwapSession {
         // across Wait/NeedsUser/Done.
         inner.pending_pool_action = None;
 
-        let bridge = CommonWalletBridge { core: wallet, two_phase };
+        // The bridge is bound to the swap's exact wire asset from its
+        // WAL-authenticated terms (Phase 3.5b audit R1 `P1-02`).
+        let asset_type = asset_wire_tag(inner.session.terms()).map_err(CommonError::from)?;
+        let bridge = CommonWalletBridge { core: wallet, two_phase, asset_type };
         let obs = Self::observe_world(&mut inner, &bridge)?;
 
         // P32-F-P2-02 / R3-P32-C-P2-2 / P32-R3-F-I-04: record durable on-chain

@@ -102,7 +102,7 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
 }
 ```
 
-`bid_e8` and `ask_e8` MUST already be snapped to the `ORACLE_AND_MEMO.md` Section 5 `50 bps` tick grid with spread `<= 500 bps`. Prices are in atomic units of the requested `asset` per `1 SOL`, scaled by `1e8`.
+`bid_e8` and `ask_e8` MUST already be snapped to the `ORACLE_AND_MEMO.md` Section 5 `50 bps` tick grid with spread `<= 500 bps`. Prices are in whole units of the requested `asset` per `1 SOL`, scaled by `1e8`.
 
 `asset_status` is `"OK"` or `"RESERVE_RATIO_WIDENED"` (Section 4.1). `reserve_ratio_bps` (base-10 integer string) is present when the maker's feed for the asset reports a Zephyr reserve ratio.
 

@@ -685,9 +685,9 @@ impl HttpTransport for &UserWallet {
                 if self.cacheless_out {
                     json!({"out": [{"txid": "other_tx"}]})
                 } else if *self.sent.borrow() {
-                    json!({"pending": [{"txid": "lockhash", "destinations": [{"address": self.split, "amount": 7_000}]}]})
+                    json!({"pending": [{"txid": "lockhash", "asset_type": "ZPH", "destinations": [{"address": self.split, "amount": 7_000}]}]})
                 } else {
-                    json!({"failed": [{"txid": "old", "destinations": [{"address": self.split, "amount": 7_000}]}]})
+                    json!({"failed": [{"txid": "old", "asset_type": "ZPH", "destinations": [{"address": self.split, "amount": 7_000}]}]})
                 }
             }
             m => panic!("unexpected {m}"),
@@ -1221,6 +1221,11 @@ fn m1_p2_04_wallet2_get_balance_parser_strict_empty_object_only() {
 
     // Well-formed `balance` scalar.
     assert_eq!(parse_get_balance_result(&json!({"balance": 12345}), "ZPH"), Some(12345));
+    // Phase 3.5b audit R1 Carbon `P2-05`: the top-level legacy `balance` is
+    // the `ZPH` total only and never answers for another asset.
+    for other in ["ZSD", "ZRS", "ZYS"] {
+        assert_eq!(parse_get_balance_result(&json!({"balance": 12345}), other), None, "{other}");
+    }
 
     // Present-but-unparseable `balances`, `balance`, `per_subaddress`, or non-empty metadata -> None!
     assert_eq!(parse_get_balance_result(&json!({"balances": "corrupt"}), "ZPH"), None);
@@ -1453,5 +1458,46 @@ fn neg2_wallet2_asset_config_and_transfer_assets() {
         assert_eq!(t["params"]["source_asset"], json!(asset));
         assert_eq!(t["params"]["destination_asset"], json!(asset));
         assert_eq!(t["params"]["destinations"].as_array().map(Vec::len), Some(1), "exactly one output");
+    }
+}
+
+/// Phase 3.5b audit R1 `P1-01`: `own_outgoing_to_split` only counts an
+/// outgoing transfer in the wallet's own asset. A transfer of another asset
+/// (or one without `asset_type`) to the same split address is not our lock.
+#[test]
+fn own_outgoing_to_split_ignores_other_asset_transfers() {
+    use parnote_sdk_core::wallet::OwnOutgoing;
+    struct OutWallet {
+        split: String,
+        asset: Option<&'static str>,
+    }
+    impl HttpTransport for &OutWallet {
+        async fn post(&self, _url: &str, body: &[u8]) -> Result<HttpResponse, TransportError> {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(v["method"], json!("get_transfers"));
+            let mut e = json!({"txid": "out_tx", "destinations": [{"address": self.split, "amount": 7_000}]});
+            if let Some(a) = self.asset {
+                e["asset_type"] = json!(a);
+            }
+            let result = json!({"out": [e]});
+            Ok(HttpResponse {
+                status: 200,
+                retry_after_s: None,
+                body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result})).unwrap(),
+            })
+        }
+    }
+    let (_, _, a) = split();
+    for wallet_asset in ZEPHYR_WIRE_ASSETS {
+        for out_asset in ZEPHYR_WIRE_ASSETS.iter().map(|x| Some(*x)).chain([None]) {
+            let u = OutWallet { split: a.address.clone(), asset: out_asset };
+            let w = Wallet2::new(&u, cfg_for(wallet_asset), &mut TestRng::new("own-out")).unwrap();
+            let got = block_on(w.own_outgoing_to_split(&a)).unwrap();
+            if out_asset == Some(wallet_asset) {
+                assert_eq!(got, OwnOutgoing::Found { tx_hash: "out_tx".into() }, "{wallet_asset}");
+            } else {
+                assert_eq!(got, OwnOutgoing::NotFound, "{wallet_asset} wallet, {out_asset:?} transfer");
+            }
+        }
     }
 }

@@ -63,7 +63,7 @@ use parnote_sdk_core::{
         build::{TxParams, unsigned},
         pubkey::{Pubkey, well_known},
     },
-    wallet::{BuiltLock, CryptoNoteChainWallet, LockCheckRequest, OwnOutgoing, SweepRequest},
+    wallet::{CryptoNoteChainWallet, LockCheckRequest, OwnOutgoing, SweepRequest},
 };
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,10 @@ pub struct RecoveryItemReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow_steps: Option<u32>,
 }
+
+/// `WalRecord::Recovered` reason recorded when `parnote-recover` resumes a
+/// recovery WAL.
+pub const RECOVERY_RESUME_REASON: &str = "parnote-recover resumed a recovery WAL";
 
 /// `--follow` deadline for live plans that are not in `Ready` (seconds).
 pub const FOLLOW_DEFAULT_MAX_WAIT_SECS: u64 = 300;
@@ -644,10 +648,22 @@ fn post_ephemeral_wallet_rpc(
 /// `HostWalletTwoPhaseCallback` against user-supplied `--target-daemon`,
 /// optional `--target-wallet-rpc`, and a strictly disjoint
 /// `--ephemeral-wallet-rpc` (`R2-M2-P1-01`, `N-C3`).
+///
+/// Seed-only recovery never locks: `send_to_split_address`,
+/// `build_split_lock` and `relay_lock` always refuse (Phase 3.5b audit R1
+/// `P1-02`), whatever the asset.
 pub struct LiveRecoveryWallet2 {
     wallet: Mutex<Wallet2<UreqTransport>>,
+    cfg: Wallet2Config,
     ephemeral_wallet_rpc_url: String,
     timeout: Duration,
+}
+
+/// Error returned by every lock-sending method of [`LiveRecoveryWallet2`].
+fn recovery_never_locks(method: &str) -> CommonError {
+    CommonError::Refused {
+        message: format!("parnote-recover never sends a target-chain lock ({method} refused)"),
+    }
 }
 
 impl LiveRecoveryWallet2 {
@@ -687,14 +703,16 @@ impl LiveRecoveryWallet2 {
             allow_non_loopback_ephemeral_rpc: false,
             asset_type: "ZPH".into(),
         };
-        let wallet = Wallet2::new(UreqTransport::new(timeout), cfg, &mut OsRng).map_err(|e| {
-            CliError::safety_veto(
-                "WALLET2_INIT_FAILED",
-                format!("failed initializing Wallet2 recovery bridge: {e}"),
-            )
-        })?;
+        let wallet =
+            Wallet2::new(UreqTransport::new(timeout), cfg.clone(), &mut OsRng).map_err(|e| {
+                CliError::safety_veto(
+                    "WALLET2_INIT_FAILED",
+                    format!("failed initializing Wallet2 recovery bridge: {e}"),
+                )
+            })?;
         Ok(Self {
             wallet: Mutex::new(wallet),
+            cfg,
             ephemeral_wallet_rpc_url: ephemeral_wallet_rpc_url.to_string(),
             timeout,
         })
@@ -746,19 +764,11 @@ impl HostWalletCallback for LiveRecoveryWallet2 {
 
     fn send_to_split_address(
         &self,
-        split: CommonSplitAddress,
-        amount: u64,
+        _split: CommonSplitAddress,
+        _asset_type: String,
+        _amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
-            message: "recovery wallet mutex poisoned".into(),
-        })?;
-        let core_split = split.to_core()?;
-        let r =
-            block_on(w.send_to_split_address(&core_split, amount)).map_err(CommonError::from)?;
-        Ok(CommonLockReceipt {
-            tx_hash: r.tx_hash,
-            fee: r.fee,
-        })
+        Err(recovery_never_locks("send_to_split_address"))
     }
 
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
@@ -803,33 +813,34 @@ impl HostWalletCallback for LiveRecoveryWallet2 {
 impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
     fn build_split_lock(
         &self,
-        split: CommonSplitAddress,
-        amount: u64,
+        _split: CommonSplitAddress,
+        _asset_type: String,
+        _amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
-            message: "recovery wallet mutex poisoned".into(),
-        })?;
-        let core_split = split.to_core()?;
-        let built = block_on(w.build_split_lock(&core_split, amount)).map_err(CommonError::from)?;
-        Ok(built.as_ref().map(CommonBuiltLock::from))
+        Err(recovery_never_locks("build_split_lock"))
     }
 
-    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
-        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
-            message: "recovery wallet mutex poisoned".into(),
-        })?;
-        let core_built: BuiltLock = built.into();
-        let r = block_on(w.relay_lock(&core_built)).map_err(CommonError::from)?;
-        Ok(CommonLockReceipt {
-            tx_hash: r.tx_hash,
-            fee: r.fee,
-        })
+    fn relay_lock(&self, _built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        Err(recovery_never_locks("relay_lock"))
     }
 
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        let w = self.wallet.lock().map_err(|_| CommonError::Wallet {
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
+        let _guard = self.wallet.lock().map_err(|_| CommonError::Wallet {
             message: "recovery wallet mutex poisoned".into(),
         })?;
+        // Look up the user's own history in the swap's exact asset only
+        // (Phase 3.5b audit R1 `P1-01`/`P1-02`); `Wallet2::new` refuses an
+        // asset that is not an enabled wire asset.
+        let cfg = Wallet2Config {
+            asset_type,
+            ..self.cfg.clone()
+        };
+        let w = Wallet2::new(UreqTransport::new(self.timeout), cfg, &mut OsRng)
+            .map_err(CommonError::from)?;
         let core_split = split.to_core()?;
         let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
         Ok(match o {
@@ -1526,6 +1537,15 @@ pub fn run_seed_only_recovery_with_wallet(
                                     None,
                                     None,
                                 )
+                                .and_then(|s| {
+                                    // Seed-only recovery acts as the recovered
+                                    // party on every resumed WAL, under every
+                                    // build (including `native`): the WAL head
+                                    // is never trusted to prove the secret
+                                    // unpublished (Phase 3.5b audit R1 `P1-02`).
+                                    s.adopt_recovered_rules(RECOVERY_RESUME_REASON.into())?;
+                                    Ok(s)
+                                })
                                 .map_err(|e| {
                                     CliError::rpc_quorum(
                                         "LIVE_RECOVERY_RESUME_FAILED",

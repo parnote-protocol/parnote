@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Split address to wire asset binding (Phase 3.5b).
 //!
-//! `HostWalletCallback::send_to_split_address` and `build_split_lock` carry
-//! only the split address, and every Zephyr asset shares one address format.
-//! Before a swap step forwards a wallet call, the maker binds the swap's split
-//! address to the exact wire asset of its `asset_chain_tag` (`ZPH`, `ZSD`,
-//! `ZRS`, `ZYS`). The live wallet worker reads the binding to pick the
-//! per-asset `Wallet2` (its `transfer` `source_asset` and
-//! `destination_asset`) and refuses any split it has no binding for, so a
-//! lock is never sent in a guessed asset.
+//! Every Zephyr asset shares one address format. Before a swap step forwards
+//! a wallet call, the maker binds the swap's split address to the exact wire
+//! asset of its `asset_chain_tag` (`ZPH`, `ZSD`, `ZRS`, `ZYS`). The live
+//! wallet worker reads the binding to pick the per-asset `Wallet2` (its
+//! `transfer` `source_asset` and `destination_asset`) and refuses any split
+//! it has no binding for, so a lock is never sent in a guessed asset. Since
+//! Phase 3.5b audit R1 `P1-02`, `send_to_split_address`, `build_split_lock`
+//! and `own_outgoing_to_split` also carry the SDK's `asset_type` (from the
+//! swap's WAL-authenticated terms), which must equal the binding.
 
 use std::{collections::BTreeMap, sync::Mutex};
 

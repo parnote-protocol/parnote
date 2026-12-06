@@ -803,7 +803,13 @@ fn handle_public_connection(
                     ));
                 }
             };
-            match daemon.handle_swap_confirm(parsed, now_utc) {
+            let Some(target_tip) = clock_tip.target_tip_checked() else {
+                return out.error(&MakerError::http(
+                    HttpErrorCode::Paused,
+                    "target chain tip unavailable or stale",
+                ));
+            };
+            match daemon.handle_swap_confirm(parsed, now_utc, target_tip) {
                 Ok(()) => out.respond(200, "application/json", b"{\"status\":\"active\"}", None),
                 Err(e) => out.error(&e),
             }

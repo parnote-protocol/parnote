@@ -42,7 +42,9 @@ use parnote_maker::{
     assets::SplitAssetRegistry,
     background::{feed_refresh_interval, spawn_periodic},
     config::{AssetConfig, DEFAULT_MAKER_BOB_LOCK_MARGIN_S, MakerConfig, ReserveRatioPolicy},
-    engine::{MakerDaemon, SwapConfirmRequest, SwapPoksWire, cosign_auth_preimage},
+    engine::{
+        INIT_HINT_MAX_AGE, MakerDaemon, SwapConfirmRequest, SwapPoksWire, cosign_auth_preimage,
+    },
     error::{MakerError, OperatorAlert},
     http_api::{ApiClockAndTip, MakerAdminServer, MakerHttpServer},
     jcs::to_jcs_string,
@@ -646,6 +648,7 @@ impl HostWalletCallback for SimTargetWallet {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        _asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
         let n = self.lock_calls.fetch_add(1, Ordering::SeqCst);
@@ -694,6 +697,7 @@ impl HostWalletTwoPhaseCallback for SimTargetWallet {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        _asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
         let n = self.lock_calls.fetch_add(1, Ordering::SeqCst);
@@ -720,7 +724,11 @@ impl HostWalletTwoPhaseCallback for SimTargetWallet {
             fee: built.fee,
         })
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        _asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
         match self.locked.lock().unwrap().get(&split.address) {
             Some((h, _, _)) => Ok(CommonOwnOutgoing::Found { tx_hash: h.clone() }),
             None => Ok(CommonOwnOutgoing::NotFound),
@@ -1027,6 +1035,7 @@ fn mk_01_and_mk_02_wal_restart_and_wal_head_rollback_alert() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
 
@@ -1156,6 +1165,7 @@ fn mk_04_new_1_alice_ready_restart_manual_confirmation_alert() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
 
@@ -1904,6 +1914,7 @@ fn mk_10_item_9_15m_mempool_watchdog_and_double_grief_charge() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
 
@@ -1965,6 +1976,7 @@ fn mk_11_kill_switch_dual_daemon_pause_and_retention_schedule() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
 
@@ -2057,6 +2069,7 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
         fn send_to_split_address(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<CommonLockReceipt> {
             self.send_calls.fetch_add(1, Ordering::SeqCst);
@@ -2078,6 +2091,7 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
         fn build_split_lock(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<Option<CommonBuiltLock>> {
             self.send_calls.fetch_add(1, Ordering::SeqCst);
@@ -2090,7 +2104,11 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
                 message: "hung".into(),
             })
         }
-        fn own_outgoing_to_split(&self, _: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        fn own_outgoing_to_split(
+            &self,
+            _: CommonSplitAddress,
+            _: String,
+        ) -> CommonResult<CommonOwnOutgoing> {
             Ok(CommonOwnOutgoing::NotFound)
         }
         fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> CommonResult<Option<String>> {
@@ -2175,6 +2193,7 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
         fn send_to_split_address(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<CommonLockReceipt> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -2200,6 +2219,7 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
         fn build_split_lock(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<Option<CommonBuiltLock>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -2216,7 +2236,11 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
                 fee: 1,
             })
         }
-        fn own_outgoing_to_split(&self, _: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        fn own_outgoing_to_split(
+            &self,
+            _: CommonSplitAddress,
+            _: String,
+        ) -> CommonResult<CommonOwnOutgoing> {
             Ok(CommonOwnOutgoing::NotFound)
         }
         fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> CommonResult<Option<String>> {
@@ -2261,7 +2285,11 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
         view_hex: "22".repeat(32),
         address: "ZEPH_SPLIT_PIN_TEST".into(),
     };
-    assert!(lock_pool.build_split_lock(split.clone(), 1_000).is_err());
+    assert!(
+        lock_pool
+            .build_split_lock(split.clone(), "ZPH".into(), 1_000)
+            .is_err()
+    );
     assert_eq!(
         w1_send_calls.load(Ordering::SeqCst),
         0,
@@ -2370,6 +2398,7 @@ fn mk_13_e2e_sol_zph_and_zph_sol_fee_tiers_0_5_50_and_memo_matrix() {
                     },
                 },
                 env.clock.now_utc(),
+                env.clock.target_tip(),
             )
             .unwrap();
 
@@ -2614,6 +2643,7 @@ fn mk_13b_shielded_opening_create_swap_fund_from_pool_and_settle() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
 
@@ -2775,6 +2805,7 @@ fn r1_m2_p1_01_02_boot_recovery_sigusr1_and_admin_uds_isolation() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
     assert!(
@@ -2928,6 +2959,7 @@ fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
     let (wal_path, _) = env.daemon.swap_wal_paths(&init.swap_id_hex).unwrap();
@@ -3023,6 +3055,7 @@ fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
                 },
             },
             env_u.clock.now_utc(),
+            env_u.clock.target_tip(),
         )
         .unwrap();
     let t_near_t2 = terms_u.t2 - 1_500;
@@ -3178,6 +3211,7 @@ fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
             },
         },
         START_TS,
+        base_env.clock.target_tip(),
     )
     .unwrap();
     let df_f = parnote_sdk_core::escrow::deployer_fee(terms_f.payout_amount, 50).unwrap();
@@ -3260,6 +3294,7 @@ fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
                     },
                 },
                 now,
+                env.clock.target_tip(),
             )
             .unwrap();
         // Put state directly into Settled 216-byte layout (Cancelled + vault_settled=0x02) so step hits Done!
@@ -3684,6 +3719,7 @@ fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed(
         fn send_to_split_address(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<CommonLockReceipt> {
             Ok(CommonLockReceipt {
@@ -3707,6 +3743,7 @@ fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed(
         fn build_split_lock(
             &self,
             split: CommonSplitAddress,
+            _asset_type: String,
             _: u64,
         ) -> CommonResult<Option<CommonBuiltLock>> {
             let tx_hash = format!("tx-from-worker-{}-{}", self.id, split.address);
@@ -3730,7 +3767,11 @@ fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed(
                 fee: built.fee,
             })
         }
-        fn own_outgoing_to_split(&self, _: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+        fn own_outgoing_to_split(
+            &self,
+            _: CommonSplitAddress,
+            _: String,
+        ) -> CommonResult<CommonOwnOutgoing> {
             Ok(CommonOwnOutgoing::NotFound)
         }
         fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> CommonResult<Option<String>> {
@@ -3771,7 +3812,10 @@ fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed(
             view_hex: "22".repeat(32),
             prefix: 18,
         };
-        let built = pool.build_split_lock(split, 10_000).unwrap().unwrap();
+        let built = pool
+            .build_split_lock(split, "ZPH".into(), 10_000)
+            .unwrap()
+            .unwrap();
         let build_worker = pool.pinned_worker_id(&split_addr).unwrap();
         assert_eq!(
             pool.pinned_worker_id_for_tx(&built.tx_hash),
@@ -4286,9 +4330,10 @@ impl HostWalletCallback for SlowTargetWallet {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        self.inner.send_to_split_address(split, amount)
+        self.inner.send_to_split_address(split, asset_type, amount)
     }
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
         self.clock.advance(SLOW_CHECK_SECS);
@@ -4305,15 +4350,20 @@ impl HostWalletTwoPhaseCallback for SlowTargetWallet {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        self.inner.build_split_lock(split, amount)
+        self.inner.build_split_lock(split, asset_type, amount)
     }
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
         self.inner.relay_lock(built)
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        self.inner.own_outgoing_to_split(split)
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
+        self.inner.own_outgoing_to_split(split, asset_type)
     }
     fn sweep_confirmed(
         &self,
@@ -4407,6 +4457,7 @@ fn open_sol_to_zph_taker_session(
                 },
             },
             env.clock.now_utc(),
+            env.clock.target_tip(),
         )
         .unwrap();
     (init.swap_id_hex, sess, terms)
@@ -4522,9 +4573,10 @@ impl HostWalletCallback for BlockingTargetWallet {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        self.inner.send_to_split_address(split, amount)
+        self.inner.send_to_split_address(split, asset_type, amount)
     }
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
         self.entered.store(true, Ordering::SeqCst);
@@ -4662,9 +4714,10 @@ impl HostWalletCallback for FullDirTargetWallet {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        self.inner.send_to_split_address(split, amount)
+        self.inner.send_to_split_address(split, asset_type, amount)
     }
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
         if self.fail.load(Ordering::SeqCst) {
@@ -4687,15 +4740,20 @@ impl HostWalletTwoPhaseCallback for FullDirTargetWallet {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        self.inner.build_split_lock(split, amount)
+        self.inner.build_split_lock(split, asset_type, amount)
     }
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
         self.inner.relay_lock(built)
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        self.inner.own_outgoing_to_split(split)
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
+        self.inner.own_outgoing_to_split(split, asset_type)
     }
     fn sweep_confirmed(
         &self,
@@ -4998,9 +5056,10 @@ impl HostWalletCallback for SlowEphemeralWallet {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        self.inner.send_to_split_address(split, amount)
+        self.inner.send_to_split_address(split, asset_type, amount)
     }
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
         thread::sleep(Duration::from_millis(self.check_ms));
@@ -5015,15 +5074,20 @@ impl HostWalletTwoPhaseCallback for SlowEphemeralWallet {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        self.inner.build_split_lock(split, amount)
+        self.inner.build_split_lock(split, asset_type, amount)
     }
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
         self.inner.relay_lock(built)
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        self.inner.own_outgoing_to_split(split)
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
+        self.inner.own_outgoing_to_split(split, asset_type)
     }
     fn sweep_confirmed(
         &self,
@@ -5344,7 +5408,7 @@ fn w20_sustained_regime_shift_confirms_after_three_samples() {
 // ---------------------------------------------------------------------------
 
 const P35B_ASSETS: [(&str, &str, u64); 4] = [
-    // (asset_chain_tag, wire asset, mid_price_e8 = atomic units per SOL x 1e8)
+    // (asset_chain_tag, wire asset, mid_price_e8 = whole units per SOL, scaled by 1e8)
     ("zephyr:ZPH", "ZPH", 5_000_000_000),
     ("zephyr:ZSD", "ZSD", 13_000_000_000),
     ("zephyr:ZRS", "ZRS", 200_000_000_000),
@@ -5357,6 +5421,8 @@ fn p35b_assets_cfg(tags: &[&str]) -> Vec<AssetConfig> {
             chain_tag: (*t).into(),
             reference_feed_url: None,
             hot_floor_atomic: Some(1_000_000_000_000),
+            min_reference_price_e8: None,
+            max_reference_price_e8: None,
         })
         .collect()
 }
@@ -5511,9 +5577,17 @@ impl HostWalletCallback for AssetSimWallet {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
         let asset = self.send_asset(&split.address)?;
+        if matches!(self.mode, AssetMode::Registry(_)) {
+            // A `Fixed` wallet deliberately locks a wrong asset (`Neg-2`).
+            assert_eq!(
+                asset_type, asset,
+                "P1-02: the SDK names the swap's wire asset"
+            );
+        }
         self.seen
             .lock()
             .unwrap()
@@ -5581,9 +5655,17 @@ impl HostWalletTwoPhaseCallback for AssetSimWallet {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
         let asset = self.send_asset(&split.address)?;
+        if matches!(self.mode, AssetMode::Registry(_)) {
+            // A `Fixed` wallet deliberately locks a wrong asset (`Neg-2`).
+            assert_eq!(
+                asset_type, asset,
+                "P1-02: the SDK names the swap's wire asset"
+            );
+        }
         self.seen
             .lock()
             .unwrap()
@@ -5612,7 +5694,11 @@ impl HostWalletTwoPhaseCallback for AssetSimWallet {
             fee: built.fee,
         })
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        _asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
         match self.chain.locked.lock().unwrap().get(&split.address) {
             Some((h, _, _, _)) => Ok(CommonOwnOutgoing::Found { tx_hash: h.clone() }),
             None => Ok(CommonOwnOutgoing::NotFound),
@@ -5713,6 +5799,7 @@ fn p35b_e2e_each_zephyr_asset_both_directions() {
                         },
                     },
                     env.clock.now_utc(),
+                    env.clock.target_tip(),
                 )
                 .unwrap();
 
@@ -5875,6 +5962,7 @@ fn p35b_neg2_maker_never_accepts_cross_asset_lock() {
                         },
                     },
                     env.clock.now_utc(),
+                    env.clock.target_tip(),
                 )
                 .unwrap();
             let chain = Arc::new(AssetChain::default());
@@ -6158,11 +6246,15 @@ fn p35b_per_asset_inventory_fail_closed_and_floor() {
                 chain_tag: "zephyr:ZPH".into(),
                 reference_feed_url: None,
                 hot_floor_atomic: None,
+                min_reference_price_e8: None,
+                max_reference_price_e8: None,
             },
             AssetConfig {
                 chain_tag: "zephyr:ZSD".into(),
                 reference_feed_url: None,
                 hot_floor_atomic: Some(50_000_000_000_000),
+                min_reference_price_e8: None,
+                max_reference_price_e8: None,
             },
         ];
     });
@@ -6233,6 +6325,297 @@ fn p35b_per_asset_inventory_fail_closed_and_floor() {
     );
 }
 
+/// Phase 3.5b audit R1 `P1-04`: a `SOL -> ZSD` swap that moved from
+/// `pending` to `active` keeps its target amount reserved until its lock is
+/// reflected in the target balance, so a second swap cannot breach
+/// `hot_floor_atomic` (for ZSD and ZYS alike).
+#[test]
+fn p35b_r1_active_unlocked_sol_to_target_swap_stays_reserved() {
+    for asset in ["zephyr:ZSD", "zephyr:ZYS"] {
+        let _serial = serial_test();
+        let env = setup_env_with(50, true, |c| {
+            c.assets = vec![
+                AssetConfig {
+                    chain_tag: "zephyr:ZPH".into(),
+                    reference_feed_url: None,
+                    hot_floor_atomic: None,
+                    min_reference_price_e8: None,
+                    max_reference_price_e8: None,
+                },
+                AssetConfig {
+                    chain_tag: asset.into(),
+                    reference_feed_url: None,
+                    hot_floor_atomic: Some(50_000_000_000_000),
+                    min_reference_price_e8: None,
+                    max_reference_price_e8: None,
+                },
+            ];
+        });
+        let now = env.clock.now_utc();
+        env.daemon
+            .update_asset_reference_feed(asset, 13_000_000_000, now)
+            .unwrap();
+        env.daemon
+            .update_target_inventory(asset, 200_000_000_000_000);
+        let (body, q) = p35b_init_body(&env, asset, "sol_to_zph", LAMPORTS_PER_SOL, 0);
+        let target: u64 = q.target_amount.parse().unwrap();
+        let init = env
+            .daemon
+            .handle_swap_init(&body, now, env.clock.target_tip(), None)
+            .unwrap();
+        let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+        let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+        let taker_poks = env
+            .taker_client
+            .prove_swap_keys(CommonRole::Alice, ffi_terms)
+            .unwrap();
+        env.daemon
+            .handle_swap_confirm(
+                SwapConfirmRequest {
+                    swap_id_hex: init.swap_id_hex.clone(),
+                    session_token: init.session_token,
+                    taker_poks: SwapPoksWire {
+                        spend_pok_hex: taker_poks.spend_pok_hex,
+                        view_pok_hex: taker_poks.view_pok_hex,
+                    },
+                },
+                now,
+                env.clock.target_tip(),
+            )
+            .unwrap();
+        assert_eq!(
+            (env.daemon.pending_count(), env.daemon.active_count()),
+            (0, 1)
+        );
+        // A balance refresh before the lock is sent changes nothing.
+        env.daemon
+            .update_target_inventory(asset, 200_000_000_000_000);
+        let status = env.daemon.status_snapshot(now);
+        assert_eq!(
+            status["assets"][asset]["reserved_atomic"],
+            target.to_string(),
+            "{asset}: the active, un-locked swap stays reserved"
+        );
+        // 200 - 130 (active, not locked) - 130 < 50: refused.
+        let (body2, _) = p35b_init_body(&env, asset, "sol_to_zph", LAMPORTS_PER_SOL, 1);
+        let e = env
+            .daemon
+            .handle_swap_init(&body2, now, env.clock.target_tip(), None)
+            .unwrap_err();
+        assert!(
+            e.to_string().contains(&format!("{asset} hot-wallet floor")),
+            "{asset}: {e}"
+        );
+    }
+}
+
+/// Phase 3.5b audit R1 `P1-06`: a sidecarless WAL recovery of a `SOL -> ZSD`
+/// swap derives the wire asset from the WAL-authenticated session (not from
+/// the missing sidecar `terms_hex`), repopulates `terms_hex`, and the resumed
+/// swap still locks in ZSD.
+#[test]
+fn p35b_r1_sidecarless_wal_recovery_resolves_wire_asset() {
+    let _serial = serial_test();
+    let env = p35b_env(|_| {});
+    let now = env.clock.now_utc();
+    let (body, _) = p35b_init_body(&env, "zephyr:ZSD", "sol_to_zph", LAMPORTS_PER_SOL, 0);
+    let init = env
+        .daemon
+        .handle_swap_init(&body, now, env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let taker_poks = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms)
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token,
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: taker_poks.spend_pok_hex,
+                    view_pok_hex: taker_poks.view_pok_hex,
+                },
+            },
+            now,
+            env.clock.target_tip(),
+        )
+        .unwrap();
+
+    // Lose the sidecar and restart: boot recovery finds no sidecar, so the
+    // operator recovers the swap from the WAL alone.
+    let data_dir = env._tmp.path().join("maker-data");
+    let head_dir = env._tmp.path().join("maker-head");
+    std::fs::remove_file(
+        data_dir
+            .join("swaps")
+            .join(format!("{}.json", init.swap_id_hex)),
+    )
+    .unwrap();
+    let mut cfg = MakerConfig::dev_default(data_dir, head_dir, env.esc_id.to_base58(), 50);
+    cfg.include_oracle_memo = true;
+    cfg.pow_bits = 4;
+    cfg.assets = p35b_assets_cfg(&["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]);
+    let maker_client = Arc::clone(&env.maker_client);
+    drop(env.daemon);
+    let daemon = MakerDaemon::new(
+        cfg,
+        &env.maker_root,
+        Arc::clone(&maker_client),
+        "MAKER_ZPH_ADDR".into(),
+        maker_client.wallet_public_solana_address(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(
+        daemon.active_swap_ids().is_empty(),
+        "no sidecar, no boot resume"
+    );
+    daemon
+        .resume_swap_from_wal(
+            init.swap_id_hex.clone(),
+            SwapDirection::SolToZph,
+            LAMPORTS_PER_SOL,
+            "taker-1".into(),
+            CommonT0Profile::MakerBobForSolTaker,
+        )
+        .unwrap();
+    let (wire, terms_hex) = daemon.active_swap_wire_asset(&init.swap_id_hex).unwrap();
+    assert_eq!(wire.as_deref(), Some("ZSD"));
+    assert_eq!(
+        terms_hex, init.terms_hex,
+        "terms_hex repopulated from the WAL"
+    );
+
+    // The resumed swap locks in ZSD (the lock send names the session's asset).
+    let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
+    env.rpc.state.lock().unwrap().accounts.insert(
+        terms.addresses(&env.esc_id).state,
+        (
+            env.esc_id,
+            encode_escrow_full_raw(
+                &terms,
+                &env.esc_id,
+                df,
+                Status::Open,
+                0,
+                START_TS,
+                0,
+                [0u8; 32],
+            ),
+        ),
+    );
+    let step = daemon
+        .step_active_swap(
+            &init.swap_id_hex,
+            env.wallet.clone(),
+            Some(env.wallet.clone()),
+            env.clock.now_utc(),
+        )
+        .unwrap();
+    assert_eq!(step.action, CommonSwapAction::Lock);
+    assert!(step.lock_tx_hash.is_some());
+}
+
+/// Phase 3.5b audit R1 `P1-05`: at the largest valid widening
+/// (`half_spread_bps = 150`, `extra_half_spread_bps = 40`), `GET
+/// /quote/indicative` answers `200` with `RESERVE_RATIO_WIDENED` for every
+/// asset (four different mids) and `(ask - bid) * 10_000 <= bid * 500`.
+#[test]
+fn p35b_r1_widened_indicative_quote_http_200_within_cap() {
+    let _serial = serial_test();
+    let all = ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"];
+    let env = p35b_env(|c| {
+        c.half_spread_bps = 150;
+        c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+            widen_below_bps: 45_000,
+            extra_half_spread_bps: 40,
+            pause_below_bps: 40_000,
+            assets: all.iter().map(|t| (*t).into()).collect(),
+        });
+    });
+    for t in all {
+        env.daemon.set_asset_reserve_ratio(t, Some(42_000)).unwrap();
+    }
+    let clock_api: Arc<dyn ApiClockAndTip> = env.clock.clone();
+    let mut server =
+        MakerHttpServer::start("127.0.0.1:0", Arc::clone(&env.daemon), clock_api).unwrap();
+    let base = server.base_url();
+    for t in all {
+        let r = ureq::get(&format!("{base}/quote/indicative?asset={t}"))
+            .call()
+            .unwrap_or_else(|e| panic!("{t}: {e}"));
+        assert_eq!(r.status(), 200, "{t}");
+        let v: Value = r.into_json().unwrap();
+        assert_eq!(v["payload"]["asset_status"], "RESERVE_RATIO_WIDENED", "{t}");
+        let bid: u128 = v["payload"]["bid_e8"].as_str().unwrap().parse().unwrap();
+        let ask: u128 = v["payload"]["ask_e8"].as_str().unwrap().parse().unwrap();
+        assert!(
+            (ask - bid) * 10_000 <= bid * 500,
+            "{t}: bid {bid} ask {ask}"
+        );
+    }
+    server.stop();
+}
+
+/// Phase 3.5b audit R1 Carbon `P2-02`: a feed document moves the reserve
+/// ratio only together with an accepted price sample; a rejected document
+/// (here out of the per-asset sanity band) leaves it unchanged, and an
+/// explicit `None` clears it (covered assets then pause).
+#[test]
+fn p35b_r1_reserve_ratio_moves_only_with_accepted_feed_samples() {
+    let _serial = serial_test();
+    let env = p35b_env(|c| {
+        c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+            widen_below_bps: 40_000,
+            extra_half_spread_bps: 50,
+            pause_below_bps: 30_000,
+            assets: vec!["zephyr:ZSD".into()],
+        });
+        for a in c.assets.iter_mut().filter(|a| a.chain_tag == "zephyr:ZSD") {
+            a.max_reference_price_e8 = Some(20_000_000_000);
+        }
+    });
+    let now = env.clock.now_utc();
+    let status = |env: &TestEnv| {
+        env.daemon
+            .handle_indicative_quote(Some("zephyr:ZSD"), now)
+            .map(|v| v["payload"]["asset_status"].as_str().unwrap().to_string())
+    };
+    env.daemon
+        .apply_asset_feed_doc("zephyr:ZSD", 13_000_000_000, Some(54_959), now)
+        .unwrap();
+    assert_eq!(status(&env).unwrap(), "OK");
+    // Out of the ZSD band (max 2e10): rejected, ratio untouched.
+    assert!(
+        env.daemon
+            .apply_asset_feed_doc("zephyr:ZSD", 25_000_000_000, Some(35_000), now)
+            .is_err()
+    );
+    assert_eq!(
+        status(&env).unwrap(),
+        "OK",
+        "a rejected document never widens"
+    );
+    // An accepted document moves the ratio.
+    env.daemon
+        .apply_asset_feed_doc("zephyr:ZSD", 13_000_000_000, Some(35_000), now)
+        .unwrap();
+    assert_eq!(status(&env).unwrap(), "RESERVE_RATIO_WIDENED");
+    // An explicit `None` clears it even on a rejected sample: fail closed.
+    assert!(
+        env.daemon
+            .apply_asset_feed_doc("zephyr:ZSD", 25_000_000_000, None, now)
+            .is_err()
+    );
+    let e = status(&env).unwrap_err();
+    assert!(e.to_string().contains("reserve ratio unavailable"), "{e}");
+}
+
 /// Config validation of the Phase 3.5b keys, and older config files without
 /// them still parse (ZPH only).
 #[test]
@@ -6294,7 +6677,8 @@ fn p35b_config_validation() {
             "pause_below_bps <= widen_below_bps",
         ),
         (policy(0, 0, 0), "0 < widen_below_bps"),
-        (policy(40_000, 240, 30_000), "<= 250"),
+        (policy(40_000, 240, 30_000), "<= 190"),
+        (policy(40_000, 166, 30_000), "<= 190"),
     ] {
         c.reserve_ratio_policy = Some(pol);
         assert!(
@@ -6395,7 +6779,9 @@ fn p35b_http_indicative_quotes_and_asset_pause_body() {
 /// tip sent `zeph_height_hint = tip + 1`, and the confirm-time
 /// `check_agreed_terms` (`hint <= tip`) refused it. The maker now clamps the
 /// hint to its tip at init (a lower hint only widens the rescan) and refuses a
-/// hint older than `SDK_HINT_MAX_AGE` blocks at init with a clear `400`.
+/// hint older than `INIT_HINT_MAX_AGE` (15) blocks at init with a clear `400`,
+/// leaving 15 blocks of headroom before the SDK's 30-block cutoff (audit R1
+/// `P1-03`).
 #[test]
 fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
     let _serial = serial_test();
@@ -6445,23 +6831,30 @@ fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
                     },
                 },
                 env.clock.now_utc(),
+                tip,
             )
             .unwrap();
     }
-    let (body, _) = p35b_init_body_hint(
-        &env,
-        "zephyr:ZSD",
-        "sol_to_zph",
-        LAMPORTS_PER_SOL,
-        2,
-        tip - 31,
-    );
-    let e = env
-        .daemon
-        .handle_swap_init(&body, env.clock.now_utc(), tip, None)
-        .unwrap_err();
-    assert_eq!(e.http_status_and_code().0, 400);
-    assert!(e.to_string().contains("zeph_height_hint"), "{e}");
+    for age in [16u64, 20, 30, 31] {
+        let (body, _) = p35b_init_body_hint(
+            &env,
+            "zephyr:ZSD",
+            "sol_to_zph",
+            LAMPORTS_PER_SOL,
+            2,
+            tip - age,
+        );
+        let e = env
+            .daemon
+            .handle_swap_init(&body, env.clock.now_utc(), tip, None)
+            .unwrap_err();
+        assert_eq!(e.http_status_and_code().0, 400, "age {age}");
+        assert!(
+            e.to_string().contains("zeph_height_hint")
+                && e.to_string().contains("more than 15 blocks"),
+            "age {age}: {e}"
+        );
+    }
     let pending_before = env.daemon.pending_count();
     let (body, _) = p35b_init_body_hint(
         &env,
@@ -6469,7 +6862,7 @@ fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
         "sol_to_zph",
         LAMPORTS_PER_SOL,
         3,
-        tip - 30,
+        tip - INIT_HINT_MAX_AGE,
     );
     env.daemon
         .handle_swap_init(&body, env.clock.now_utc(), tip, None)
@@ -6477,6 +6870,53 @@ fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
     assert_eq!(
         env.daemon.pending_count(),
         pending_before + 1,
-        "a hint exactly 30 blocks old is accepted"
+        "a hint exactly 15 blocks old is accepted"
     );
+}
+
+/// Phase 3.5b audit R1 `P1-03`: `/swap/confirm` checks the agreed terms
+/// against the maker's live target tip, not the tip frozen at init. A hint
+/// accepted at init (15 blocks old) still confirms 10 blocks later, but not
+/// once the live tip has moved past the SDK's 30-block cutoff.
+#[test]
+fn p35b_r1_confirm_checks_hint_against_live_target_tip() {
+    let _serial = serial_test();
+    let env = p35b_env(|_| {});
+    let tip = env.clock.target_tip();
+    let confirm = |idx: u32, live_tip: u64| {
+        let (body, _) = p35b_init_body_hint(
+            &env,
+            "zephyr:ZSD",
+            "sol_to_zph",
+            LAMPORTS_PER_SOL,
+            idx,
+            tip - INIT_HINT_MAX_AGE,
+        );
+        let init = env
+            .daemon
+            .handle_swap_init(&body, env.clock.now_utc(), tip, None)
+            .unwrap();
+        let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+        assert_eq!(terms.zeph_height_hint, tip - INIT_HINT_MAX_AGE);
+        let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+        let taker_poks = env
+            .taker_client
+            .prove_swap_keys(CommonRole::Alice, ffi_terms)
+            .unwrap();
+        env.daemon.handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token,
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: taker_poks.spend_pok_hex,
+                    view_pok_hex: taker_poks.view_pok_hex,
+                },
+            },
+            env.clock.now_utc(),
+            live_tip,
+        )
+    };
+    confirm(0, tip + 10).expect("25 blocks old at confirm: inside the SDK window");
+    let e = confirm(1, tip + 16).expect_err("31 blocks old at the live tip");
+    assert_eq!(e.http_status_and_code().0, 400, "{e}");
 }

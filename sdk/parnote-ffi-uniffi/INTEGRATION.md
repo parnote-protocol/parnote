@@ -53,8 +53,13 @@ class NativeWallet2Adapter(
     override fun isChainPaused(): Boolean = daemonA.isPaused() || daemonB.isPaused()
     override fun getReceiveAddress(): String = w2.primaryAddress()
     override fun estimateFee(amount: ULong): ULong = w2.estimateFee(amount.toLong()).toULong()
-    override fun sendToSplitAddress(split: FfiSplitAddress, amount: ULong) =
-        w2.transferSingleOutput(split.address, amount.toLong()).let { FfiLockReceipt(it.txHash, it.fee.toULong()) }
+    override fun sendToSplitAddress(split: FfiSplitAddress, assetType: String, amount: ULong): FfiLockReceipt {
+        // Send exactly `assetType` (source_asset == destination_asset), never a
+        // default asset; refuse an asset this wallet does not serve.
+        require(assetType in w2.servedAssets()) { "unserved lock asset $assetType" }
+        return w2.transferSingleOutput(split.address, assetType, amount.toLong())
+            .let { FfiLockReceipt(it.txHash, it.fee.toULong()) }
+    }
 
     override fun checkLockOutput(req: FfiLockCheckRequest): FfiLockVerdict {
         // Section 9.5: verify (S, V) matches viewKeyHex before scanning.
@@ -96,6 +101,8 @@ class NativeWallet2Adapter(
     }
 }
 ```
+
+**Lock Asset Binding Duty:** `sendToSplitAddress(split, assetType, amount)`, `CryptoNoteChainWalletTwoPhaseCallback.buildSplitLock(split, assetType, amount)`, and `ownOutgoingToSplit(split, assetType)` receive the swap's exact wire asset (`"ZPH"`, `"ZSD"`, `"ZRS"` or `"ZYS"`), derived by the SDK from the WAL-authenticated swap terms. The host MUST build and send the lock in exactly `assetType` (`source_asset == destination_asset == assetType`), MUST refuse an asset it does not serve, and `ownOutgoingToSplit` MUST report only an outgoing transfer of `assetType` (ignore a transfer of any other asset to the same split address). The same value is available as `session.wireAsset()` / `session.assetChainTag()` for display.
 
 **Callback Non-Reentrancy Rule:** Host callbacks (`CryptoNoteChainWalletCallback`, `WalHeadStore`, `BurnedKeysStore`, `KeyAllocatorStore`, `FeePayerCallback`, `HttpTransportCallback`, `MonotonicClockCallback`) may safely read cached session metadata (`session.swapIdHex()`, `session.stateAddress()`, `session.vaultAddress()`, `session.deployerFeeBps()`), but **must never** call back into `ParnoteClient` router methods (`syncWallet`, `routerStats`, `publicSolBalance`, etc.) or non-cached `ParnoteSwapSession` methods (`step`, `isRecovered`, `hasFullTerms`, etc.) re-entrantly. Re-entrant calls fail fast with `ParnoteError.Refused`. Unexpected foreign exceptions thrown by callbacks are converted to `ParnoteError.Other` and do not poison the session mutex.
 

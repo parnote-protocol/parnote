@@ -38,7 +38,12 @@ pub trait CryptoNoteChainWalletCallback: Send + Sync {
     fn is_chain_paused(&self) -> FfiResult<bool>;
     fn get_receive_address(&self) -> FfiResult<String>;
     fn estimate_fee(&self, amount: u64) -> FfiResult<u64>;
-    fn send_to_split_address(&self, split: FfiSplitAddress, amount: u64) -> FfiResult<FfiLockReceipt>;
+    fn send_to_split_address(
+        &self,
+        split: FfiSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> FfiResult<FfiLockReceipt>;
     fn check_lock_output(&self, req: FfiLockCheckRequest) -> FfiResult<FfiLockVerdict>;
     fn sweep_split_output(&self, req: FfiSweepRequest) -> FfiResult<FfiSweepReceipt>;
 }
@@ -47,9 +52,14 @@ pub trait CryptoNoteChainWalletCallback: Send + Sync {
 /// sweep confirmation tracking, and `R3-C-I-1` Bob recovery lookup.
 #[frb(ignore)]
 pub trait CryptoNoteChainWalletTwoPhaseCallback: Send + Sync {
-    fn build_split_lock(&self, split: FfiSplitAddress, amount: u64) -> FfiResult<Option<FfiBuiltLock>>;
+    fn build_split_lock(
+        &self,
+        split: FfiSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> FfiResult<Option<FfiBuiltLock>>;
     fn relay_lock(&self, built: FfiBuiltLock) -> FfiResult<FfiLockReceipt>;
-    fn own_outgoing_to_split(&self, split: FfiSplitAddress) -> FfiResult<FfiOwnOutgoing>;
+    fn own_outgoing_to_split(&self, split: FfiSplitAddress, asset_type: String) -> FfiResult<FfiOwnOutgoing>;
     fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> FfiResult<Option<String>>;
     fn incoming_amounts_for_split(
         &self,
@@ -122,8 +132,13 @@ impl HostWalletCallback for TraitWalletAdapter {
     fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
         self.0.estimate_fee(amount).map_err(CommonError::from)
     }
-    fn send_to_split_address(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<CommonLockReceipt> {
-        self.0.send_to_split_address(split.into(), amount).map(Into::into).map_err(CommonError::from)
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        self.0.send_to_split_address(split.into(), asset_type, amount).map(Into::into).map_err(CommonError::from)
     }
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
         self.0.check_lock_output(req.into()).map(Into::into).map_err(CommonError::from)
@@ -135,14 +150,19 @@ impl HostWalletCallback for TraitWalletAdapter {
 
 struct TraitTwoPhaseAdapter(Arc<dyn CryptoNoteChainWalletTwoPhaseCallback>);
 impl HostWalletTwoPhaseCallback for TraitTwoPhaseAdapter {
-    fn build_split_lock(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<Option<CommonBuiltLock>> {
-        self.0.build_split_lock(split.into(), amount).map(|o| o.map(Into::into)).map_err(CommonError::from)
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        self.0.build_split_lock(split.into(), asset_type, amount).map(|o| o.map(Into::into)).map_err(CommonError::from)
     }
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
         self.0.relay_lock(built.into()).map(Into::into).map_err(CommonError::from)
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        self.0.own_outgoing_to_split(split.into()).map(Into::into).map_err(CommonError::from)
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress, asset_type: String) -> CommonResult<CommonOwnOutgoing> {
+        self.0.own_outgoing_to_split(split.into(), asset_type).map(Into::into).map_err(CommonError::from)
     }
     fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> CommonResult<Option<String>> {
         self.0.sweep_confirmed(tx_hashes, min_conf).map_err(CommonError::from)
@@ -236,7 +256,7 @@ struct DartWalletAdapter {
     is_chain_paused: DartFn0<FfiResult<bool>>,
     get_receive_address: DartFn0<FfiResult<String>>,
     estimate_fee: DartFn1<u64, FfiResult<u64>>,
-    send_to_split_address: DartFn2<FfiSplitAddress, u64, FfiResult<FfiLockReceipt>>,
+    send_to_split_address: DartFn3<FfiSplitAddress, String, u64, FfiResult<FfiLockReceipt>>,
     check_lock_output: DartFn1<FfiLockCheckRequest, FfiResult<FfiLockVerdict>>,
     sweep_split_output: DartFn1<FfiSweepRequest, FfiResult<FfiSweepReceipt>>,
 }
@@ -254,8 +274,15 @@ impl HostWalletCallback for DartWalletAdapter {
     fn estimate_fee(&self, amount: u64) -> CommonResult<u64> {
         block_on((self.estimate_fee)(amount)).map_err(CommonError::from)
     }
-    fn send_to_split_address(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<CommonLockReceipt> {
-        block_on((self.send_to_split_address)(split.into(), amount)).map(Into::into).map_err(CommonError::from)
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        block_on((self.send_to_split_address)(split.into(), asset_type, amount))
+            .map(Into::into)
+            .map_err(CommonError::from)
     }
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
         block_on((self.check_lock_output)(req.into())).map(Into::into).map_err(CommonError::from)
@@ -266,22 +293,29 @@ impl HostWalletCallback for DartWalletAdapter {
 }
 
 struct DartTwoPhaseAdapter {
-    build_split_lock: DartFn2<FfiSplitAddress, u64, FfiResult<Option<FfiBuiltLock>>>,
+    build_split_lock: DartFn3<FfiSplitAddress, String, u64, FfiResult<Option<FfiBuiltLock>>>,
     relay_lock: DartFn1<FfiBuiltLock, FfiResult<FfiLockReceipt>>,
-    own_outgoing_to_split: DartFn1<FfiSplitAddress, FfiResult<FfiOwnOutgoing>>,
+    own_outgoing_to_split: DartFn2<FfiSplitAddress, String, FfiResult<FfiOwnOutgoing>>,
     sweep_confirmed: DartFn2<Vec<String>, u32, FfiResult<Option<String>>>,
     incoming_amounts_for_split: DartFn3<FfiSplitAddress, String, u64, FfiResult<Vec<u64>>>,
 }
 
 impl HostWalletTwoPhaseCallback for DartTwoPhaseAdapter {
-    fn build_split_lock(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<Option<CommonBuiltLock>> {
-        block_on((self.build_split_lock)(split.into(), amount)).map(|o| o.map(Into::into)).map_err(CommonError::from)
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        block_on((self.build_split_lock)(split.into(), asset_type, amount))
+            .map(|o| o.map(Into::into))
+            .map_err(CommonError::from)
     }
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
         block_on((self.relay_lock)(built.into())).map(Into::into).map_err(CommonError::from)
     }
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        block_on((self.own_outgoing_to_split)(split.into())).map(Into::into).map_err(CommonError::from)
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress, asset_type: String) -> CommonResult<CommonOwnOutgoing> {
+        block_on((self.own_outgoing_to_split)(split.into(), asset_type)).map(Into::into).map_err(CommonError::from)
     }
     fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> CommonResult<Option<String>> {
         block_on((self.sweep_confirmed)(tx_hashes, min_conf)).map_err(CommonError::from)
@@ -405,7 +439,7 @@ impl FrbWalletCallback {
         is_chain_paused: impl Fn() -> DartFnFuture<FfiResult<bool>> + Send + Sync + 'static,
         get_receive_address: impl Fn() -> DartFnFuture<FfiResult<String>> + Send + Sync + 'static,
         estimate_fee: impl Fn(u64) -> DartFnFuture<FfiResult<u64>> + Send + Sync + 'static,
-        send_to_split_address: impl Fn(FfiSplitAddress, u64) -> DartFnFuture<FfiResult<FfiLockReceipt>>
+        send_to_split_address: impl Fn(FfiSplitAddress, String, u64) -> DartFnFuture<FfiResult<FfiLockReceipt>>
         + Send
         + Sync
         + 'static,
@@ -440,12 +474,15 @@ pub struct FrbWalletTwoPhaseCallback {
 
 impl FrbWalletTwoPhaseCallback {
     pub fn new(
-        build_split_lock: impl Fn(FfiSplitAddress, u64) -> DartFnFuture<FfiResult<Option<FfiBuiltLock>>>
+        build_split_lock: impl Fn(FfiSplitAddress, String, u64) -> DartFnFuture<FfiResult<Option<FfiBuiltLock>>>
         + Send
         + Sync
         + 'static,
         relay_lock: impl Fn(FfiBuiltLock) -> DartFnFuture<FfiResult<FfiLockReceipt>> + Send + Sync + 'static,
-        own_outgoing_to_split: impl Fn(FfiSplitAddress) -> DartFnFuture<FfiResult<FfiOwnOutgoing>> + Send + Sync + 'static,
+        own_outgoing_to_split: impl Fn(FfiSplitAddress, String) -> DartFnFuture<FfiResult<FfiOwnOutgoing>>
+        + Send
+        + Sync
+        + 'static,
         sweep_confirmed: impl Fn(Vec<String>, u32) -> DartFnFuture<FfiResult<Option<String>>> + Send + Sync + 'static,
         incoming_amounts_for_split: impl Fn(FfiSplitAddress, String, u64) -> DartFnFuture<FfiResult<Vec<u64>>>
         + Send

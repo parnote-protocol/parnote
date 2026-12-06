@@ -10,14 +10,15 @@ use parnote_sdk_core::{
     mirror::registry::MakerAnnouncement,
     solana::{message::verify_strict, pubkey::Pubkey},
     swap::oracle_memo::{
-        MAX_SPREAD_BPS, asset_memo_info, realized_price_e8, round_half_even, snap_ask, snap_bid,
+        MAX_SPREAD_BPS, asset_memo_info, prev_tick, realized_price_e8, round_half_even, snap_ask,
+        snap_bid,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    config::{MakerConfig, ZPH_ASSET},
+    config::{MAX_EFFECTIVE_HALF_SPREAD_BPS, MakerConfig, ZPH_ASSET},
     error::{HttpErrorCode, MakerError, Result},
     jcs::to_jcs_string,
 };
@@ -150,6 +151,78 @@ pub fn reserve_ratio_gate(
 pub struct ReferenceDoc {
     pub mid_price_e8: u64,
     pub reserve_ratio_bps: Option<u64>,
+    /// The document's own data time (unix seconds, audit R1 Fable `P2-2`):
+    /// `updated_at_utc`, the time of the spot price that sets the price
+    /// level, else `pr_timestamp`. The block-granular pricing-record rates
+    /// (`pr_timestamp`, about one block per 120 s) only convert between
+    /// Zephyr assets, and the feed itself bounds their age.
+    pub data_utc: Option<i64>,
+}
+
+/// The feed sample time of a fetched document: its own data time, clamped to
+/// the fetch time against future clock skew, so a stale upstream can never
+/// pass `max_feed_age_s` as fresh. Only a document without any timestamp
+/// (a legacy feed) falls back to the fetch time.
+pub fn feed_sample_utc(doc: &ReferenceDoc, fetched_at_utc: i64) -> i64 {
+    doc.data_utc
+        .map_or(fetched_at_utc, |d| d.min(fetched_at_utc))
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SSZ` (UTC) into unix seconds.
+fn parse_utc_z(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = &s[r];
+        t.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| t.parse().ok())?
+    };
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&mo)
+        || d < 1
+        || d > dim[(mo - 1) as usize]
+        || h > 23
+        || mi > 59
+        || se > 59
+    {
+        return None;
+    }
+    // Days from civil (proleptic Gregorian), Howard Hinnant's algorithm.
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3_600 + mi * 60 + se)
 }
 
 fn u64_field(v: &Value) -> Option<u64> {
@@ -189,9 +262,30 @@ pub fn parse_reference_doc(
         None | Some(Value::Null) => None,
         Some(v) => Some(u64_field(v).ok_or_else(|| "malformed reserve_ratio_bps".to_string())?),
     };
+    let updated = match doc.get("updated_at_utc") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => {
+            Some(parse_utc_z(t).ok_or_else(|| "malformed updated_at_utc".to_string())?)
+        }
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|t| *t > 0)
+                .ok_or_else(|| "malformed updated_at_utc".to_string())?,
+        ),
+    };
+    let pr_ts = match doc.get("pr_timestamp") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|t| *t > 0)
+                .ok_or_else(|| "malformed pr_timestamp".to_string())?,
+        ),
+    };
+    let data_utc = updated.or(pr_ts);
     Ok(ReferenceDoc {
         mid_price_e8: mid,
         reserve_ratio_bps: rr,
+        data_utc,
     })
 }
 
@@ -264,19 +358,17 @@ enum SampleCheck {
 
 fn check_reference_sample(
     cfg: &MakerConfig,
+    asset: &str,
     prev: Option<ReferenceFeed>,
     mid_price_e8: u64,
     updated_at_utc: i64,
 ) -> Result<SampleCheck> {
-    if mid_price_e8 == 0
-        || mid_price_e8 < cfg.min_reference_price_e8
-        || mid_price_e8 > cfg.max_reference_price_e8
-    {
+    let (lo, hi) = cfg.reference_price_bounds(asset);
+    if mid_price_e8 == 0 || mid_price_e8 < lo || mid_price_e8 > hi {
         return Err(MakerError::http(
             HttpErrorCode::PriceStale,
             format!(
-                "reference feed mid_price_e8={mid_price_e8} outside sanity band [{}..={}]",
-                cfg.min_reference_price_e8, cfg.max_reference_price_e8
+                "reference feed mid_price_e8={mid_price_e8} outside the {asset} sanity band [{lo}..={hi}]"
             ),
         ));
     }
@@ -326,7 +418,7 @@ pub fn validate_reference_feed_update(
     mid_price_e8: u64,
     updated_at_utc: i64,
 ) -> Result<ReferenceFeed> {
-    match check_reference_sample(cfg, prev, mid_price_e8, updated_at_utc)? {
+    match check_reference_sample(cfg, ZPH_ASSET, prev, mid_price_e8, updated_at_utc)? {
         SampleCheck::Within => Ok(ReferenceFeed {
             mid_price_e8,
             updated_at_utc,
@@ -358,6 +450,7 @@ fn within_bps(x: u64, anchor: u64, bps: u64) -> bool {
 /// move larger than the cap can no longer latch the maker in `PRICE_STALE`.
 pub fn apply_reference_feed_sample(
     cfg: &MakerConfig,
+    asset: &str,
     prev: Option<ReferenceFeed>,
     pending: Option<PendingRegimeShift>,
     mid_price_e8: u64,
@@ -367,7 +460,7 @@ pub fn apply_reference_feed_sample(
         mid_price_e8,
         updated_at_utc,
     };
-    match check_reference_sample(cfg, prev, mid_price_e8, updated_at_utc) {
+    match check_reference_sample(cfg, asset, prev, mid_price_e8, updated_at_utc) {
         Err(e) => FeedStep {
             result: Err(e),
             pending: None,
@@ -439,14 +532,18 @@ pub fn compute_bid_ask(
     feed: Option<ReferenceFeed>,
     now_utc: i64,
 ) -> Result<(u64, u64)> {
-    compute_bid_ask_ext(cfg, feed, now_utc, 0)
+    compute_bid_ask_ext(cfg, ZPH_ASSET, feed, now_utc, 0)
 }
 
 /// [`compute_bid_ask`] with `extra_half_spread_bps` added to
-/// `cfg.half_spread_bps` (the reserve-ratio widening, Phase 3.5b). The total
-/// snapped spread stays capped at `500 bps`.
+/// `cfg.half_spread_bps` (the reserve-ratio widening, Phase 3.5b). The
+/// effective half-spread is clamped to [`MAX_EFFECTIVE_HALF_SPREAD_BPS`], so
+/// the snapped spread stays within `500 bps` and a widened quote never fails
+/// with `PRICE_STALE`; should snapping still exceed the cap, the ask steps
+/// down one tick (never below the mid) before giving up (audit R1 `P1-05`).
 pub fn compute_bid_ask_ext(
     cfg: &MakerConfig,
+    asset: &str,
     feed: Option<ReferenceFeed>,
     now_utc: i64,
     extra_half_spread_bps: u16,
@@ -457,10 +554,8 @@ pub fn compute_bid_ask_ext(
             "no reference price feed available",
         )
     })?;
-    if f.mid_price_e8 == 0
-        || f.mid_price_e8 < cfg.min_reference_price_e8
-        || f.mid_price_e8 > cfg.max_reference_price_e8
-    {
+    let (lo, hi) = cfg.reference_price_bounds(asset);
+    if f.mid_price_e8 == 0 || f.mid_price_e8 < lo || f.mid_price_e8 > hi {
         return Err(MakerError::http(
             HttpErrorCode::PriceStale,
             "reference feed mid price out of sanity bounds",
@@ -482,7 +577,8 @@ pub fn compute_bid_ask_ext(
         ));
     }
     let mid = f.mid_price_e8 as u128;
-    let hs = (cfg.half_spread_bps as u128 + extra_half_spread_bps as u128).min(250);
+    let hs = (cfg.half_spread_bps as u128 + extra_half_spread_bps as u128)
+        .min(MAX_EFFECTIVE_HALF_SPREAD_BPS as u128);
     let bid_num = mid
         .checked_mul(10_000u128.saturating_sub(hs))
         .ok_or_else(|| MakerError::http(HttpErrorCode::PriceStale, "bid math overflow"))?;
@@ -494,8 +590,17 @@ pub fn compute_bid_ask_ext(
     let raw_ask = u64::try_from(ask_num.div_ceil(10_000).max(raw_bid as u128))
         .map_err(|_| MakerError::http(HttpErrorCode::PriceStale, "ask u64 overflow"))?;
     let bid_e8 = snap_bid(raw_bid)?;
-    let ask_e8 = snap_ask(raw_ask)?;
-    if ((ask_e8.saturating_sub(bid_e8)) as u128) * 10_000 > (bid_e8 as u128) * MAX_SPREAD_BPS {
+    let mut ask_e8 = snap_ask(raw_ask)?;
+    let over_cap = |ask: u64| {
+        ((ask.saturating_sub(bid_e8)) as u128) * 10_000 > (bid_e8 as u128) * MAX_SPREAD_BPS
+    };
+    if over_cap(ask_e8)
+        && let Ok(lower) = prev_tick(ask_e8)
+        && lower as u128 >= mid
+    {
+        ask_e8 = lower;
+    }
+    if over_cap(ask_e8) {
         return Err(MakerError::http(
             HttpErrorCode::PriceStale,
             "snapped spread exceeds 500 bps",
@@ -520,7 +625,8 @@ pub fn price_swap(
 ) -> Result<SnappedQuote> {
     require_served_asset(cfg, asset_chain_tag)?;
     let (_, decimals) = asset_memo_info(asset_chain_tag)?;
-    let (bid_e8, ask_e8) = compute_bid_ask_ext(cfg, feed, now_utc, extra_half_spread_bps)?;
+    let (bid_e8, ask_e8) =
+        compute_bid_ask_ext(cfg, asset_chain_tag, feed, now_utc, extra_half_spread_bps)?;
     let side_price_e8 = match direction {
         SwapDirection::SolToZph => bid_e8,
         SwapDirection::ZphToSol => ask_e8,
@@ -776,7 +882,8 @@ pub fn check_quote_tolerance(
 ) -> Result<(u64, u64)> {
     require_served_asset(cfg, asset_chain_tag)?;
     let (_, decimals) = asset_memo_info(asset_chain_tag)?;
-    let (bid_e8, ask_e8) = compute_bid_ask_ext(cfg, feed, now_utc, extra_half_spread_bps)?;
+    let (bid_e8, ask_e8) =
+        compute_bid_ask_ext(cfg, asset_chain_tag, feed, now_utc, extra_half_spread_bps)?;
     let realized = realized_price_e8(target_amount, payout_amount, decimals, cfg.deployer_fee_bps)?;
     let adverse_tol_bps: u128 = if signed_quote_verified {
         cfg.quote_tolerance_bps.min(cfg.half_spread_bps) as u128
@@ -858,7 +965,8 @@ pub fn build_signed_indicative_quote(
     now_utc: i64,
 ) -> Result<Value> {
     require_served_asset(cfg, asset)?;
-    let (bid_e8, ask_e8) = compute_bid_ask_ext(cfg, feed, now_utc, status.extra_half_spread_bps)?;
+    let (bid_e8, ask_e8) =
+        compute_bid_ask_ext(cfg, asset, feed, now_utc, status.extra_half_spread_bps)?;
     let maker_key_b58 = bs58::encode(maker_sk.verifying_key().to_bytes()).into_string();
     let mut payload = json!({
         "ask_e8": ask_e8.to_string(),
@@ -973,6 +1081,8 @@ mod p35b_tests {
                 chain_tag: (*t).into(),
                 reference_feed_url: None,
                 hot_floor_atomic: None,
+                min_reference_price_e8: None,
+                max_reference_price_e8: None,
             })
             .collect();
         c
@@ -985,7 +1095,8 @@ mod p35b_tests {
             parse_reference_doc(&zsd, "zephyr:ZSD").unwrap(),
             ReferenceDoc {
                 mid_price_e8: 13_000_000_000,
-                reserve_ratio_bps: Some(54_959)
+                reserve_ratio_bps: Some(54_959),
+                data_utc: None,
             }
         );
         for other in ["zephyr:ZPH", "zephyr:ZRS", "zephyr:ZYS"] {
@@ -1019,6 +1130,137 @@ mod p35b_tests {
                 .reserve_ratio_bps,
             None
         );
+    }
+
+    /// Phase 3.5b audit R1 `P1-05`: a widened quote never exceeds the
+    /// `500 bps` snapped-spread cap and never fails with `PRICE_STALE`, across
+    /// the tick grid, including a combined half-spread above the clamp
+    /// (`150 + 75`, a config that validation now refuses) and the boundary.
+    #[test]
+    fn widened_spread_stays_within_500_bps_after_snapping() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let mut checked = 0u32;
+        for (hs, extra) in [(150u16, 75u16), (150, 40), (25, 165), (190, 0), (0, 190)] {
+            let mut c = cfg();
+            c.half_spread_bps = hs;
+            c.quote_tolerance_bps = 0;
+            c.reserve_ratio_policy = Some(ReserveRatioPolicy {
+                widen_below_bps: 40_000,
+                extra_half_spread_bps: extra,
+                pause_below_bps: 30_000,
+                assets: vec!["zephyr:ZSD".into()],
+            });
+            let status = reserve_ratio_gate(&c, "zephyr:ZSD", Some(35_000)).unwrap();
+            assert_eq!(status.status, "RESERVE_RATIO_WIDENED");
+            let mut mid = c.min_reference_price_e8.max(1_000);
+            while mid <= c.max_reference_price_e8 {
+                let feed = Some(ReferenceFeed {
+                    mid_price_e8: mid,
+                    updated_at_utc: 1_000,
+                });
+                let q = build_signed_indicative_quote(&c, &sk, "zephyr:ZSD", feed, status, 1_000)
+                    .unwrap_or_else(|e| panic!("hs {hs} + {extra} at mid {mid}: {e}"));
+                assert_eq!(q["payload"]["asset_status"], "RESERVE_RATIO_WIDENED");
+                let bid: u128 = q["payload"]["bid_e8"].as_str().unwrap().parse().unwrap();
+                let ask: u128 = q["payload"]["ask_e8"].as_str().unwrap().parse().unwrap();
+                assert!(
+                    (ask - bid) * 10_000 <= bid * 500,
+                    "hs {hs} + {extra} at mid {mid}: bid {bid} ask {ask}"
+                );
+                assert!(bid <= mid as u128 && ask >= mid as u128, "mid {mid}");
+                checked += 1;
+                // About 1,100 mids per decade: every phase of the 50 bps grid.
+                mid = mid + mid / 487 + 1;
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    /// Audit R1 Fable `P2-2`: the feed sample time is the document's own
+    /// data time (clamped against future skew), not the fetch time.
+    #[test]
+    fn feed_sample_time_is_the_document_data_time() {
+        assert_eq!(parse_utc_z("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_utc_z("2026-12-06T09:00:00Z"), Some(1_796_547_600));
+        assert_eq!(parse_utc_z("2024-02-29T23:59:59Z"), Some(1_709_251_199));
+        for bad in [
+            "2026-12-06 09:00:00Z",
+            "2026-12-06T09:00:00",
+            "2025-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-06T24:00:00Z",
+            "+026-12-06T09:00:00Z",
+        ] {
+            assert_eq!(parse_utc_z(bad), None, "{bad}");
+        }
+        let now = 1_796_547_600;
+        let doc = |extra: Value| {
+            let mut d = json!({"asset": "zephyr:ZSD", "mid_price_e8": "13000000000"});
+            for (k, v) in extra.as_object().unwrap() {
+                d[k] = v.clone();
+            }
+            parse_reference_doc(&d, "zephyr:ZSD")
+        };
+        // A 300 s old upstream stays 300 s old: it fails `max_feed_age_s = 30`.
+        let stale =
+            doc(json!({"updated_at_utc": "2026-12-06T08:55:00Z", "pr_timestamp": now - 100}))
+                .unwrap();
+        assert_eq!(feed_sample_utc(&stale, now), now - 300);
+        let c = cfg();
+        let feed = Some(ReferenceFeed {
+            mid_price_e8: 13_000_000_000,
+            updated_at_utc: feed_sample_utc(&stale, now),
+        });
+        assert!(compute_bid_ask_ext(&c, "zephyr:ZSD", feed, now, 0).is_err());
+        // Future skew is clamped to the fetch time.
+        let ahead = doc(json!({"updated_at_utc": "2026-12-06T09:05:00Z"})).unwrap();
+        assert_eq!(feed_sample_utc(&ahead, now), now);
+        // `pr_timestamp` only stands in when `updated_at_utc` is absent.
+        let pr_only = doc(json!({"pr_timestamp": now - 7})).unwrap();
+        assert_eq!(feed_sample_utc(&pr_only, now), now - 7);
+        // A legacy document without timestamps falls back to the fetch time.
+        let legacy = doc(json!({})).unwrap();
+        assert_eq!(feed_sample_utc(&legacy, now), now);
+        for bad in [
+            json!({"updated_at_utc": "yesterday"}),
+            json!({"updated_at_utc": -5}),
+            json!({"pr_timestamp": "1"}),
+            json!({"pr_timestamp": 0}),
+        ] {
+            assert!(doc(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// Audit R1 Carbon `P2-02`: per-asset reference price bounds override the
+    /// global band and default to it.
+    #[test]
+    fn per_asset_reference_price_bounds() {
+        let mut c = cfg();
+        c.assets[1].min_reference_price_e8 = Some(1_000_000_000);
+        c.assets[1].max_reference_price_e8 = Some(2_000_000_000);
+        assert_eq!(
+            c.reference_price_bounds("zephyr:ZSD"),
+            (1_000_000_000, 2_000_000_000)
+        );
+        assert_eq!(
+            c.reference_price_bounds("zephyr:ZRS"),
+            (c.min_reference_price_e8, c.max_reference_price_e8)
+        );
+        let f = |mid| {
+            Some(ReferenceFeed {
+                mid_price_e8: mid,
+                updated_at_utc: 1_000,
+            })
+        };
+        assert!(compute_bid_ask_ext(&c, "zephyr:ZSD", f(1_500_000_000), 1_000, 0).is_ok());
+        assert!(compute_bid_ask_ext(&c, "zephyr:ZSD", f(2_500_000_000), 1_000, 0).is_err());
+        assert!(compute_bid_ask_ext(&c, "zephyr:ZRS", f(2_500_000_000), 1_000, 0).is_ok());
+        let s = apply_reference_feed_sample(&c, "zephyr:ZSD", None, None, 2_500_000_000, 1_000);
+        assert!(s.result.is_err());
+        let s = apply_reference_feed_sample(&c, "zephyr:ZRS", None, None, 2_500_000_000, 1_000);
+        assert!(s.result.is_ok());
+        c.assets[1].min_reference_price_e8 = Some(3_000_000_000);
+        assert!(c.validate_assets().is_err(), "min above max is refused");
     }
 
     #[test]

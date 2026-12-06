@@ -1968,8 +1968,12 @@ impl<W: WalStorage> SwapSession<W> {
     /// absence persisted for [`LOCK_ABSENT_MIN_BLOCKS`] target blocks.
     pub fn reconcile_lock<R: RngCore + CryptoRng>(&mut self, r: &LockReconcile, rng: &mut R) -> Result<()> {
         match (&r.view, &r.own_outgoing) {
-            (LockVerdict::Pending { tx_hash, .. } | LockVerdict::Confirmed { tx_hash, .. }, _)
-            | (_, OwnOutgoing::Found { tx_hash }) => self.mark_lock_sent(tx_hash, rng),
+            (LockVerdict::Pending { tx_hash, .. } | LockVerdict::Confirmed { tx_hash, .. }, _) => {
+                self.mark_lock_sent(tx_hash, rng)
+            }
+            // A rejected output at `(S, V)` takes precedence over any own
+            // outgoing transfer to the split address: a rejected lock must
+            // never be promoted into `lock_tx` (Phase 3.5b audit R1 `P1-01`).
             (LockVerdict::Rejected { .. }, _) => {
                 if self.st.terminal == Some(Status::Refunded) {
                     // In `Refunded`, Bob holds `s_a + s_b`; never trap reconciliation
@@ -1979,6 +1983,7 @@ impl<W: WalStorage> SwapSession<W> {
                     Err(err!(Refused, "an unexpected output pays the split address"))
                 }
             }
+            (LockVerdict::NotFound, OwnOutgoing::Found { tx_hash }) => self.mark_lock_sent(tx_hash, rng),
             (LockVerdict::NotFound, own) => {
                 let since = *self.absent_since_tip.get_or_insert(r.tip);
                 let persisted = r.tip >= since.saturating_add(LOCK_ABSENT_MIN_BLOCKS);

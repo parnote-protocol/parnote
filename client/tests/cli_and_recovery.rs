@@ -1055,6 +1055,7 @@ impl HostWalletCallback for MockRecoveryWallet {
     fn send_to_split_address(
         &self,
         _split: CommonSplitAddress,
+        _asset_type: String,
         _amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
         Err(CommonError::Refused {
@@ -1084,6 +1085,7 @@ impl HostWalletTwoPhaseCallback for MockRecoveryWallet {
     fn build_split_lock(
         &self,
         _split: CommonSplitAddress,
+        _asset_type: String,
         _amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
         Err(CommonError::Refused {
@@ -1095,7 +1097,11 @@ impl HostWalletTwoPhaseCallback for MockRecoveryWallet {
             message: "unused".into(),
         })
     }
-    fn own_outgoing_to_split(&self, _split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+    fn own_outgoing_to_split(
+        &self,
+        _split: CommonSplitAddress,
+        _asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
         Ok(CommonOwnOutgoing::NotFound)
     }
     fn sweep_confirmed(
@@ -1972,6 +1978,7 @@ fn r2_m2_p1_03_finalized_quorum_polling_and_per_item_error_preservation() {
         fn send_to_split_address(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<CommonLockReceipt> {
             Err(CommonError::Refused {
@@ -2585,4 +2592,244 @@ fn r3_n_c1_follow_has_no_step_cap_and_ready_alice_refunds_after_fresh_timer() {
         "broadcast tx must contain refund (0x03)"
     );
     assert!(clock.reads.load(Ordering::SeqCst) as u64 * 1_000 >= 1_860_000);
+}
+
+/// Phase 3.5b audit R1 `P1-02`: `LiveRecoveryWallet2` never sends a lock, in
+/// any asset; every lock-sending method refuses before any RPC.
+#[test]
+fn p35b_r1_live_recovery_wallet_refuses_every_lock_send() {
+    let live_w = LiveRecoveryWallet2::new(
+        "http://127.0.0.1:17767",
+        Some("http://127.0.0.1:17768"),
+        "http://127.0.0.1:17769",
+    )
+    .unwrap();
+    let a = SwapScalars::derive(SwapRole::Alice, &[0x31; 32], &[0x22; 32], &[0x41; 16]).unwrap();
+    let b = SwapScalars::derive(SwapRole::Bob, &[0x32; 32], &[0x22; 32], &[0x42; 16]).unwrap();
+    let v = parnote_sdk_core::crypto::ed25519::view_key(
+        &b.u,
+        &a.view_pub(),
+        &a.view_pub(),
+        &b.view_pub(),
+    )
+    .unwrap();
+    let s_sum =
+        parnote_sdk_core::crypto::ed25519::split_sum(&a.spend_pub(), &b.spend_pub()).unwrap();
+    let core_split = parnote_sdk_core::wallet::SplitAddress::for_prefix(0x12, s_sum, &v).unwrap();
+    for asset in ["ZPH", "ZSD", "ZRS", "ZYS"] {
+        let split = CommonSplitAddress::from_core(&core_split);
+        let e =
+            HostWalletCallback::send_to_split_address(&live_w, split.clone(), asset.into(), 7_000)
+                .unwrap_err();
+        assert!(matches!(e, CommonError::Refused { .. }), "{asset}: {e:?}");
+        let e = HostWalletTwoPhaseCallback::build_split_lock(&live_w, split, asset.into(), 7_000)
+            .unwrap_err();
+        assert!(matches!(e, CommonError::Refused { .. }), "{asset}: {e:?}");
+    }
+    let e = HostWalletTwoPhaseCallback::relay_lock(
+        &live_w,
+        CommonBuiltLock {
+            tx_hash: "aa".repeat(32),
+            tx_metadata: vec![0xca, 0xfe],
+            fee: 1,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(e, CommonError::Refused { .. }), "{e:?}");
+}
+
+/// Phase 3.5b audit R1 `P1-02`: when `parnote-recover` resumes an existing
+/// WAL (here an intact, non-recovered Bob WAL), it durably adopts the
+/// recovered-party rules under every build, `native` included.
+#[test]
+fn p35b_r1_recover_resume_always_adopts_recovered_rules() {
+    use parnote_ffi_common::wal_storage::FfiWalStorage;
+    use parnote_sdk_core::{
+        escrow::{T0Profile, ix::EscrowDeployment},
+        swap::{
+            engine::{SessionParams, SwapSession},
+            wal::Role,
+        },
+    };
+
+    let pool_id = Pubkey([0x11; 32]);
+    let esc_id = Pubkey([0x22; 32]);
+    let pool_elf = b"parnote-pool-p35b-r1";
+    let esc_elf = b"parnote-escrow-p35b-r1";
+    let fee_rec = Pubkey([0x33; 32]);
+
+    let alice_root = WalletRoot::from_bytes([0x67; 64]);
+    let bob_root = WalletRoot::from_bytes([0x77; 64]);
+    let a_salt = [0xC5; 16];
+    let b_salt = [0xD5; 16];
+    let sc_a = SwapScalars::derive(
+        SwapRole::Alice,
+        &alice_root.swap_seed().0,
+        &esc_id.0,
+        &a_salt,
+    )
+    .unwrap();
+    let sc_b =
+        SwapScalars::derive(SwapRole::Bob, &bob_root.swap_seed().0, &esc_id.0, &b_salt).unwrap();
+    let terms = SwapTerms {
+        asset_chain_tag: AssetChainTag::new("zephyr:ZSD").unwrap(),
+        alice_refund_auth: address(&alice_root.alice_refund_auth(0)),
+        bob_claim_auth: address(&bob_root.bob_claim_auth(0)),
+        S_a: sc_a.spend_pub(),
+        S_b: sc_b.spend_pub(),
+        U_a: sc_a.view_pub(),
+        U_b: sc_b.view_pub(),
+        alice_salt: a_salt,
+        bob_salt: b_salt,
+        zeph_height_hint: 500_000,
+        payout_amount: LAMPORTS_PER_SOL,
+        claim_stipend: 20_000_000,
+        target_amount: 50_000_000_000_000,
+        t0: 1_900_001_000,
+        t_ready_deadline: 1_900_006_000,
+        t2: 1_900_030_000,
+        claim_window: 3_600,
+        target_min_conf: 20,
+    };
+    let addrs = terms.addresses(&esc_id);
+    let df = deployer_fee(terms.payout_amount, 50).unwrap();
+    let full_ready = encode_escrow_full_raw(
+        &terms,
+        &esc_id,
+        df,
+        Status::Ready,
+        0x01,
+        1_900_000_000,
+        1_900_005_000,
+        [0u8; 32],
+    );
+    let mut accounts = BTreeMap::new();
+    for (k, v) in make_program_accounts(pool_id, pool_elf) {
+        accounts.insert(k, v);
+    }
+    for (k, v) in make_program_accounts(esc_id, esc_elf) {
+        accounts.insert(k, v);
+    }
+    accounts.insert(addrs.state, (esc_id, full_ready));
+    let now_ts = 1_900_002_000;
+    let rpc = Arc::new(MockRecoveryRpc::new(accounts, now_ts));
+    let clock = Arc::new(FixedClock::new(now_ts));
+    let pins = CommonDevnetPinsConfig {
+        pool_program_id: pool_id.to_base58(),
+        pool_elf_len: pool_elf.len() as u32,
+        pool_elf_sha256_hex: hex::encode(Sha256::digest(pool_elf)),
+        escrow_program_id: esc_id.to_base58(),
+        escrow_elf_len: esc_elf.len() as u32,
+        escrow_elf_sha256_hex: hex::encode(Sha256::digest(esc_elf)),
+        deployer_fee_bps: 50,
+        deployer_fee_recipient: fee_rec.to_base58(),
+    };
+
+    // Seed an intact (non-recovered) Bob WAL at the recovery WAL path. A
+    // `Ready` chain state never marks an intact Bob WAL recovered on its own
+    // (Alice signs `set_ready` unilaterally), so only the resume rule can.
+    let tmp = tempfile::tempdir().unwrap();
+    let wdir = tmp.path().join("durable_recover_wallet");
+    let rec_dir = wdir.join("recovery_wals");
+    fs::create_dir_all(&rec_dir).unwrap();
+    fs::set_permissions(&wdir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&rec_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let wal_p = rec_dir.join(format!("{}.wal", addrs.state.to_base58()));
+    let head_p = rec_dir.join(format!("{}.head", addrs.state.to_base58()));
+    let swap_id_hex = hex::encode(addrs.terms_hash);
+    let params = SessionParams {
+        deployment: EscrowDeployment {
+            program_id: esc_id,
+            deployer_fee_bps: 50,
+            deployer_fee_recipient: fee_rec,
+        },
+        destination: "ZSD_DEST_ADDR".into(),
+        settle_destination: address(&bob_root.bob_claim_auth(0)),
+        t0_profile: T0Profile::Standard,
+    };
+    let open_storage = || {
+        FfiWalStorage::open(
+            Some(wal_p.to_str().unwrap()),
+            Some(head_p.to_str().unwrap()),
+            swap_id_hex.clone(),
+            None,
+        )
+        .unwrap()
+    };
+    let mut rng = parnote_ffi_common::rt::OsRng;
+    let intact = SwapSession::create(
+        open_storage(),
+        *bob_root.wal_key(),
+        Role::Bob,
+        terms.clone(),
+        0,
+        None,
+        &bob_root.swap_seed(),
+        &params,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(!intact.is_recovered(), "the seeded WAL is intact");
+    drop(intact);
+
+    let ok_wallet = Arc::new(MockRecoveryWallet::new(false));
+    let cfg = RecoveryConfig {
+        cluster: RecoveryCluster::Devnet,
+        rpc_urls: vec![
+            "https://op1.example.com".into(),
+            "https://op2.example.org".into(),
+        ],
+        target_daemon_url: "http://127.0.0.1:17767".into(),
+        target_wallet_rpc_url: Some("http://127.0.0.1:17768".into()),
+        ephemeral_wallet_rpc_url: Some("http://127.0.0.1:17769".into()),
+        wallet_dir: Some(wdir.clone()),
+        target_destination: "ZSD_DEST_ADDR".into(),
+        settle_destination: None,
+        gap_limit: 2,
+        execute_settle: true,
+        execute_sweep: false,
+        follow: false,
+        max_wait_secs: Some(1),
+        follow_poll_ms: 25,
+        confirm_timeout_secs: 2,
+        confirm_poll_ms: 10,
+        allow_private_urls: true,
+        devnet_pins: Some(pins),
+        guards: FundMoveGuards {
+            yes: true,
+            max_amount: Some(LAMPORTS_PER_SOL),
+            expected_escrow_program: Some(esc_id.to_base58()),
+            expected_deployer_fee_bps: Some(50),
+        },
+    };
+    let rep = run_seed_only_recovery_with_wallet(
+        &cfg,
+        &hex::encode(bob_root.as_bytes()),
+        Some(rpc),
+        Some(clock),
+        Some(ok_wallet.clone()),
+        Some(ok_wallet),
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep.found_count, 1);
+    assert_eq!(
+        rep.items[0].wal_path.as_deref(),
+        Some(wal_p.to_string_lossy().as_ref()),
+        "the existing WAL was resumed"
+    );
+
+    let resumed = SwapSession::resume(
+        open_storage(),
+        *bob_root.wal_key(),
+        addrs.terms_hash,
+        &bob_root.swap_seed(),
+        &params,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(
+        resumed.is_recovered(),
+        "parnote-recover durably adopted the recovered-party rules on WAL resume"
+    );
 }

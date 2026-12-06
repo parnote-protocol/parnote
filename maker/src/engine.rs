@@ -86,6 +86,14 @@ const MAX_COMPLETED_TOMBSTONES: usize = 4_096;
 /// directory registry TTL of 360 s plus its 120 s probe interval, so the
 /// maker never drops out of the Devnet registry before its re-sign (`G3-F14`).
 pub const ANNOUNCEMENT_RENEW_MARGIN_S: i64 = 900;
+
+/// Oldest `zeph_height_hint` accepted at `/swap/init`, in target blocks below
+/// the maker's tip. Half of the SDK's `SDK_HINT_MAX_AGE` (30), which
+/// `decide_open` re-checks against the live tip when the swap opens: 15
+/// blocks of headroom for the confirm and the opening transaction (Phase 3.5b
+/// audit R1 `P1-03`).
+pub const INIT_HINT_MAX_AGE: u64 = 15;
+const _: () = assert!(INIT_HINT_MAX_AGE < SDK_HINT_MAX_AGE);
 /// Average Zephyr block time (120 s) used to track post-claim sub-60-conf maturation.
 const TARGET_BLOCK_TIME_S: i64 = 120;
 
@@ -310,7 +318,6 @@ struct PendingNegotiation {
     session_token: String,
     identity: String,
     expires_at_utc: i64,
-    target_tip: u64,
 }
 
 /// Per-swap active state guarded by its own session `Mutex` so blocking
@@ -329,6 +336,69 @@ struct ActiveSwapEntry {
     needs_manual_confirmation: AtomicBool,
     /// Step decision log de-duplication (`G3-F19`).
     diag: Mutex<StepDiag>,
+    /// The swap's `asset_chain_tag` and wire asset, derived from the
+    /// WAL-authenticated session terms, never from the unauthenticated
+    /// sidecar (Phase 3.5b audit R1 `P1-06`).
+    asset_chain_tag: Option<String>,
+    wire_asset: Option<String>,
+    /// Target-balance refresh epoch of `asset_chain_tag` when the maker first
+    /// saw this swap's target lock recorded as sent (audit R1 `P1-04`).
+    lock_seen_epoch: Mutex<Option<u64>>,
+}
+
+impl ActiveSwapEntry {
+    /// Builds an entry, deriving the asset from the WAL-authenticated session
+    /// and repopulating the sidecar's `terms_hex` and `target_amount` from it
+    /// (a sidecar synthesized for a sidecarless WAL recovery has neither).
+    fn new(
+        session: CommonSwapSession,
+        mut sidecar: SwapSidecar,
+        wal_path: PathBuf,
+        head_path: PathBuf,
+        recovered_mode: bool,
+    ) -> Self {
+        let asset_chain_tag = session.asset_chain_tag().ok();
+        let wire_asset = session.wire_asset().ok();
+        if let Ok(terms_hex) = session.terms_hex() {
+            sidecar.terms_hex = terms_hex;
+        }
+        if let Ok(amount) = session.target_amount() {
+            sidecar.target_amount = amount;
+        }
+        ActiveSwapEntry {
+            session: Mutex::new(session),
+            sidecar,
+            wal_path,
+            head_path,
+            split_address: Arc::new(Mutex::new(None)),
+            halted_for_rollback: AtomicBool::new(false),
+            recovered_mode: AtomicBool::new(recovered_mode),
+            needs_manual_confirmation: AtomicBool::new(false),
+            diag: Mutex::new(StepDiag::default()),
+            asset_chain_tag,
+            wire_asset,
+            lock_seen_epoch: Mutex::new(None),
+        }
+    }
+
+    /// `true` while this maker-Bob (`SolToZph`) swap's target lock may still
+    /// be missing from the latest target balance snapshot: not yet seen as
+    /// sent, or seen fewer than two balance refreshes ago (the refresh in
+    /// flight at the send may predate it).
+    fn target_lock_unreflected(&self, balance_epochs: &BTreeMap<String, u64>) -> bool {
+        let Some(asset) = &self.asset_chain_tag else {
+            return true;
+        };
+        let current = balance_epochs.get(asset).copied().unwrap_or(0);
+        match *self
+            .lock_seen_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            Some(seen) => current < seen.saturating_add(2),
+            None => true,
+        }
+    }
 }
 
 /// Transparent callback wrapper capturing the swap's `split.address` for clean
@@ -417,12 +487,14 @@ impl HostWalletCallback for SplitCaptureWallet {
     fn send_to_split_address(
         &self,
         split: parnote_ffi_common::types::CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonLockReceipt> {
         self.record(&split.address);
+        self.require_swap_asset("send_to_split_address", &asset_type)?;
         self.note(
             "send_to_split_address",
-            self.inner.send_to_split_address(split, amount),
+            self.inner.send_to_split_address(split, asset_type, amount),
         )
     }
     fn check_lock_output(
@@ -448,6 +520,7 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
     fn build_split_lock(
         &self,
         split: parnote_ffi_common::types::CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> parnote_ffi_common::error::CommonResult<Option<parnote_ffi_common::types::CommonBuiltLock>>
     {
@@ -455,7 +528,11 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        self.note("build_split_lock", tp.build_split_lock(split, amount))
+        self.require_swap_asset("build_split_lock", &asset_type)?;
+        self.note(
+            "build_split_lock",
+            tp.build_split_lock(split, asset_type, amount),
+        )
     }
     fn relay_lock(
         &self,
@@ -469,12 +546,17 @@ impl HostWalletTwoPhaseCallback for SplitCaptureWallet {
     fn own_outgoing_to_split(
         &self,
         split: parnote_ffi_common::types::CommonSplitAddress,
+        asset_type: String,
     ) -> parnote_ffi_common::error::CommonResult<parnote_ffi_common::types::CommonOwnOutgoing> {
         self.record(&split.address);
         let tp = self.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
             message: "two_phase required".into(),
         })?;
-        self.note("own_outgoing_to_split", tp.own_outgoing_to_split(split))
+        self.require_swap_asset("own_outgoing_to_split", &asset_type)?;
+        self.note(
+            "own_outgoing_to_split",
+            tp.own_outgoing_to_split(split, asset_type),
+        )
     }
     fn sweep_confirmed(
         &self,
@@ -521,6 +603,7 @@ struct PendingRecoveryEntry {
 /// The exact wire asset (`ZPH`, `ZSD`, `ZRS`, `ZYS`) of a persisted swap,
 /// decoded from its `SwapTermsV3` bytes; `None` when the terms do not decode
 /// or name an asset the SDK does not enable (the worker then refuses sends).
+#[cfg(test)]
 fn swap_wire_asset(terms_hex: &str) -> Option<String> {
     let bytes = hex::decode(terms_hex).ok()?;
     let terms = SwapTerms::from_bytes(&bytes).ok()?;
@@ -600,6 +683,9 @@ pub struct MakerState {
     /// Split address -> wire asset bindings read by the wallet workers.
     split_assets: Arc<SplitAssetRegistry>,
     pub inventory: InventorySnapshot,
+    /// Completed target balance refreshes per `asset_chain_tag` (audit R1
+    /// `P1-04`).
+    target_balance_epoch: BTreeMap<String, u64>,
     pub announcement_seq: u64,
     cached_announcement: Option<PersistedAnnouncement>,
     pending: BTreeMap<String, PendingNegotiation>,
@@ -728,6 +814,7 @@ impl MakerDaemon {
             feeds,
             split_assets: Arc::new(SplitAssetRegistry::new()),
             inventory: InventorySnapshot::default(),
+            target_balance_epoch: BTreeMap::new(),
             announcement_seq,
             cached_announcement,
             pending: BTreeMap::new(),
@@ -850,17 +937,9 @@ impl MakerDaemon {
             state.fee_payer_cb.clone(),
         ) {
             Ok(session) => Ok((
-                Arc::new(ActiveSwapEntry {
-                    session: Mutex::new(session),
-                    sidecar,
-                    wal_path,
-                    head_path,
-                    split_address: Arc::new(Mutex::new(None)),
-                    halted_for_rollback: AtomicBool::new(false),
-                    recovered_mode: AtomicBool::new(false),
-                    needs_manual_confirmation: AtomicBool::new(false),
-                    diag: Mutex::new(StepDiag::default()),
-                }),
+                Arc::new(ActiveSwapEntry::new(
+                    session, sidecar, wal_path, head_path, false,
+                )),
                 false,
             )),
             Err(CommonError::Wal { message }) => {
@@ -908,17 +987,13 @@ impl MakerDaemon {
                         state.fee_payer_cb.clone(),
                     ) {
                         return Ok((
-                            Arc::new(ActiveSwapEntry {
-                                session: Mutex::new(rec_sess),
+                            Arc::new(ActiveSwapEntry::new(
+                                rec_sess,
                                 sidecar,
-                                wal_path: recovered_wal,
-                                head_path: recovered_head,
-                                split_address: Arc::new(Mutex::new(None)),
-                                halted_for_rollback: AtomicBool::new(false),
-                                recovered_mode: AtomicBool::new(true),
-                                needs_manual_confirmation: AtomicBool::new(false),
-                                diag: Mutex::new(StepDiag::default()),
-                            }),
+                                recovered_wal,
+                                recovered_head,
+                                true,
+                            )),
                             true,
                         ));
                     }
@@ -1113,10 +1188,20 @@ impl MakerDaemon {
         updated_at_utc: i64,
     ) -> Result<FeedUpdate> {
         let mut g = self.lock_state();
+        Self::apply_feed_sample_locked(&mut g, asset, mid_price_e8, updated_at_utc)
+    }
+
+    fn apply_feed_sample_locked(
+        g: &mut MakerState,
+        asset: &str,
+        mid_price_e8: u64,
+        updated_at_utc: i64,
+    ) -> Result<FeedUpdate> {
         require_served_asset(&g.cfg, asset)?;
         let mut st = g.feeds.get(asset).copied().unwrap_or_default();
         let step = apply_reference_feed_sample(
             &g.cfg,
+            asset,
             st.feed,
             st.shift.take(),
             mid_price_e8,
@@ -1128,6 +1213,31 @@ impl MakerDaemon {
             update
         });
         g.feeds.insert(asset.to_string(), st);
+        res
+    }
+
+    /// Applies one fetched feed document of `asset` under a single lock: the
+    /// price sample first, then its reserve ratio only if the sample was
+    /// accepted, so a rejected (stale, out-of-band or jumping) document can
+    /// never move the reserve-ratio gate. A document that explicitly reports
+    /// no ratio (`None`) clears it either way, which fails closed for covered
+    /// assets (audit R1 Carbon `P2-02`). `sample_utc` is the document's own
+    /// data time (see `pricing::feed_sample_utc`).
+    pub fn apply_asset_feed_doc(
+        &self,
+        asset: &str,
+        mid_price_e8: u64,
+        reserve_ratio_bps: Option<u64>,
+        sample_utc: i64,
+    ) -> Result<FeedUpdate> {
+        let mut g = self.lock_state();
+        let res = Self::apply_feed_sample_locked(&mut g, asset, mid_price_e8, sample_utc);
+        if res.is_ok() || reserve_ratio_bps.is_none() {
+            g.feeds
+                .entry(asset.to_string())
+                .or_default()
+                .reserve_ratio_bps = reserve_ratio_bps;
+        }
         res
     }
 
@@ -1175,6 +1285,7 @@ impl MakerDaemon {
         g.inventory
             .target_available_atomic
             .insert(ZPH_ASSET.into(), zph_available_atomic);
+        Self::bump_target_balance_epoch(&mut g, ZPH_ASSET);
         g.inventory.sol_balance_observed = true;
         let inv = g.inventory.clone();
         if g.risk.auto_paused && g.risk.live_fee_reserve_healthy(&g.cfg, &inv) {
@@ -1206,7 +1317,13 @@ impl MakerDaemon {
             g.inventory
                 .target_available_atomic
                 .insert(asset.to_string(), available_atomic);
+            Self::bump_target_balance_epoch(&mut g, asset);
         }
+    }
+
+    fn bump_target_balance_epoch(g: &mut MakerState, asset: &str) {
+        let e = g.target_balance_epoch.entry(asset.to_string()).or_default();
+        *e = e.saturating_add(1);
     }
 
     pub fn set_chain_paused(&self, paused: bool) {
@@ -1329,9 +1446,21 @@ impl MakerDaemon {
         let mut locked_sol: u64 = 0;
         let mut sub_60_exp: u64 = 0;
 
+        let mut target_reserved: BTreeMap<String, u64> = BTreeMap::new();
         for (id, entry) in &g.active {
             counted_ids.insert(id.clone());
             open_swaps = open_swaps.saturating_add(1);
+            // Audit R1 `P1-04`: a maker-Bob swap keeps its target amount
+            // reserved after `pending -> active` until its lock is reflected
+            // in the target balance snapshot, so a second swap can never
+            // spend the same inventory below `hot_floor_atomic`.
+            if entry.sidecar.direction == SwapDirection::SolToZph
+                && entry.target_lock_unreflected(&g.target_balance_epoch)
+                && let Some(asset) = &entry.asset_chain_tag
+            {
+                let r = target_reserved.entry(asset.clone()).or_default();
+                *r = r.saturating_add(entry.sidecar.target_amount);
+            }
             if entry.sidecar.direction == SwapDirection::ZphToSol {
                 locked_sol = locked_sol.saturating_add(entry.sidecar.payout_lamports);
                 if entry.sidecar.target_min_conf < 60 {
@@ -1339,7 +1468,6 @@ impl MakerDaemon {
                 }
             }
         }
-        let mut target_reserved: BTreeMap<String, u64> = BTreeMap::new();
         for (id, pend) in &g.pending {
             if exclude_pending_id == Some(id.as_str()) || counted_ids.contains(id) {
                 continue;
@@ -1658,16 +1786,18 @@ impl MakerDaemon {
         // maker's cached tip; a hint above the maker's tip then fails the
         // confirm-time `check_agreed_terms` (`hint <= tip`) with an opaque
         // `400`, which looked like a transient failure in the Gate 3 drills.
-        // A lower hint only widens the rescan, so clamp it to the maker's tip,
-        // and refuse at init a hint too old to pass the same check.
+        // A lower hint only widens the rescan, so clamp it to the maker's tip.
+        // Refuse at init a hint older than `INIT_HINT_MAX_AGE`, which leaves
+        // headroom before the `SDK_HINT_MAX_AGE` cutoff that confirm and
+        // `decide_open` re-check against the live tip (audit R1 `P1-03`).
         let hint = req
             .zeph_height_hint
             .map_or(target_tip, |h| h.min(target_tip));
-        if hint < target_tip.saturating_sub(SDK_HINT_MAX_AGE) {
+        if hint < target_tip.saturating_sub(INIT_HINT_MAX_AGE) {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,
                 format!(
-                    "zeph_height_hint {hint} is more than {SDK_HINT_MAX_AGE} blocks below the maker's target tip {target_tip}"
+                    "zeph_height_hint {hint} is more than {INIT_HINT_MAX_AGE} blocks below the maker's target tip {target_tip}; resend /swap/init with a fresh target-chain tip"
                 ),
             ));
         }
@@ -1934,7 +2064,6 @@ impl MakerDaemon {
                 session_token: session_token.clone(),
                 identity,
                 expires_at_utc: expires_at,
-                target_tip,
             },
         );
 
@@ -1960,7 +2089,15 @@ impl MakerDaemon {
     /// persists the atomic swap sidecar BEFORE `open_swap_session` returns
     /// (`M2-P1-02`), creates durable WAL + head, and promotes the swap into
     /// active automation.
-    pub fn handle_swap_confirm(&self, req: SwapConfirmRequest, now_utc: i64) -> Result<()> {
+    ///
+    /// `target_tip` is the maker's live target-chain tip at confirm, not the
+    /// tip frozen at init (Phase 3.5b audit R1 `P1-03`).
+    pub fn handle_swap_confirm(
+        &self,
+        req: SwapConfirmRequest,
+        now_utc: i64,
+        target_tip: u64,
+    ) -> Result<()> {
         let mut g = self.lock_state();
         g.pow_gate
             .check_session_token(&req.session_token, now_utc)?;
@@ -2030,7 +2167,7 @@ impl MakerDaemon {
             pending.terms.clone(),
             cp_poks,
             pending.t0_profile,
-            pending.target_tip,
+            target_tip,
         ) {
             Ok(tok) => tok,
             Err(e) => {
@@ -2128,17 +2265,9 @@ impl MakerDaemon {
         );
         g.active.insert(
             pending.swap_id_hex.clone(),
-            Arc::new(ActiveSwapEntry {
-                session: Mutex::new(session),
-                sidecar,
-                wal_path,
-                head_path,
-                split_address: Arc::new(Mutex::new(None)),
-                halted_for_rollback: AtomicBool::new(false),
-                recovered_mode: AtomicBool::new(false),
-                needs_manual_confirmation: AtomicBool::new(false),
-                diag: Mutex::new(StepDiag::default()),
-            }),
+            Arc::new(ActiveSwapEntry::new(
+                session, sidecar, wal_path, head_path, false,
+            )),
         );
         Ok(())
     }
@@ -2271,8 +2400,10 @@ impl MakerDaemon {
         let step_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let step_started = std::time::Instant::now();
         let registry = self.split_asset_registry();
-        let wire_asset = swap_wire_asset(&entry.sidecar.terms_hex);
-        let step_res = {
+        // Audit R1 `P1-06`: the wire asset comes from the WAL-authenticated
+        // session, never from the unauthenticated sidecar `terms_hex`.
+        let wire_asset = entry.wire_asset.clone();
+        let (step_res, lock_sent_now) = {
             let has_tp = two_phase.is_some();
             let wrapped = Arc::new(SplitCaptureWallet {
                 inner: wallet,
@@ -2285,8 +2416,24 @@ impl MakerDaemon {
             let tp_arg: Option<Arc<dyn HostWalletTwoPhaseCallback>> =
                 if has_tp { Some(wrapped.clone()) } else { None };
             let sess = entry.session.lock().unwrap_or_else(|p| p.into_inner());
-            sess.step(wrapped, tp_arg)
+            let r = sess.step(wrapped, tp_arg);
+            (r, sess.target_lock_sent().unwrap_or(false))
         };
+        if lock_sent_now {
+            let mut seen = entry
+                .lock_seen_epoch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if seen.is_none() {
+                let g = self.lock_state();
+                let epoch = entry
+                    .asset_chain_tag
+                    .as_ref()
+                    .and_then(|a| g.target_balance_epoch.get(a).copied())
+                    .unwrap_or(0);
+                *seen = Some(epoch);
+            }
+        }
         let step_ms = step_started.elapsed().as_millis();
 
         // 3. Process result & typed errors under global mutex briefly.
@@ -2917,6 +3064,14 @@ impl MakerDaemon {
             .map(|s| (s.wal_path.clone(), s.head_path.clone()))
     }
 
+    /// The wire asset of an active swap (from its WAL-authenticated session)
+    /// and its in-memory sidecar `terms_hex` (audit R1 `P1-06`).
+    pub fn active_swap_wire_asset(&self, swap_id_hex: &str) -> Option<(Option<String>, String)> {
+        let g = self.lock_state();
+        let entry = g.active.get(swap_id_hex)?;
+        Some((entry.wire_asset.clone(), entry.sidecar.terms_hex.clone()))
+    }
+
     pub fn active_swap_oracle_memo(&self, swap_id_hex: &str) -> Option<(bool, Option<String>)> {
         let entry = self.lock_state().active.get(swap_id_hex).cloned()?;
         let sess = entry.session.lock().unwrap_or_else(|p| p.into_inner());
@@ -2956,6 +3111,7 @@ mod split_capture_tests {
         fn send_to_split_address(
             &self,
             _: CommonSplitAddress,
+            _: String,
             _: u64,
         ) -> CommonResult<CommonLockReceipt> {
             self.0.lock().unwrap().push("send".into());
@@ -3058,8 +3214,21 @@ mod split_capture_tests {
                 vec![format!("check:{swap}"), format!("sweep:{swap}")]
             );
             assert_eq!(reg.get("ZEPHYRsplit").as_deref(), Some(swap));
-            w.send_to_split_address(split("ZEPHYRsplit"), 5).unwrap();
+            // Phase 3.5b audit R1 `P1-02`: a lock send must name the swap's
+            // wire asset; any other asset is refused before the inner wallet.
+            for asked in assets.iter().filter(|a| **a != swap) {
+                assert!(
+                    w.send_to_split_address(split("ZEPHYRsplit"), (*asked).into(), 5)
+                        .is_err()
+                );
+            }
+            w.send_to_split_address(split("ZEPHYRsplit"), swap.into(), 5)
+                .unwrap();
             assert_eq!(reg.get("ZEPHYRsplit").as_deref(), Some(swap));
+            assert_eq!(
+                inner.0.lock().unwrap().last().map(String::as_str),
+                Some("send")
+            );
         }
         assert_eq!(refused, 12);
     }
@@ -3074,8 +3243,14 @@ mod split_capture_tests {
         let reg = Arc::new(SplitAssetRegistry::new());
         let w = wrapper(Arc::clone(&inner), None, Arc::clone(&reg));
         assert!(w.check_lock_output(lock_req("ZEPHYRx", "ZPH")).is_err());
-        w.send_to_split_address(split("ZEPHYRx"), 5).unwrap();
+        assert!(
+            w.send_to_split_address(split("ZEPHYRx"), "ZPH".into(), 5)
+                .is_err()
+        );
         assert!(reg.is_empty());
-        assert_eq!(*inner.0.lock().unwrap(), vec!["send".to_string()]);
+        assert!(
+            inner.0.lock().unwrap().is_empty(),
+            "no send reaches the wallet"
+        );
     }
 }

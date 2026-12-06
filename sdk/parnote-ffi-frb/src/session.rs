@@ -45,6 +45,18 @@ impl ParnoteSwapSession {
         guard_ffi(|| self.inner.is_recovered().map_err(ParnoteError::from))
     }
 
+    /// The swap's exact wire asset (`"ZPH"`, `"ZSD"`, `"ZRS"` or `"ZYS"`) from
+    /// the WAL-authenticated swap terms: the asset every lock callback must use.
+    pub fn wire_asset(&self) -> FfiResult<String> {
+        guard_ffi(|| self.inner.wire_asset().map_err(ParnoteError::from))
+    }
+
+    /// The swap's `asset_chain_tag` (for example `"zephyr:ZSD"`) from the
+    /// WAL-authenticated swap terms.
+    pub fn asset_chain_tag(&self) -> FfiResult<String> {
+        guard_ffi(|| self.inner.asset_chain_tag().map_err(ParnoteError::from))
+    }
+
     pub fn has_full_terms(&self) -> FfiResult<bool> {
         guard_ffi(|| self.inner.has_full_terms().map_err(ParnoteError::from))
     }

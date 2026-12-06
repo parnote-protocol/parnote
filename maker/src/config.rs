@@ -22,6 +22,13 @@ use crate::{
     rpc_auth::RpcEndpoint,
 };
 
+/// Largest effective half-spread (`half_spread_bps`, plus any reserve-ratio
+/// `extra_half_spread_bps`) that keeps the snapped spread within `500 bps`:
+/// the outward snap of bid and ask to the 50 bps tick grid can add up to one
+/// tick on each side, and `(1 + h) / (1 - h) * 1.005^2 <= 1.05` holds for
+/// `h <= ~194 bps` (Phase 3.5b audit R1 `P1-05`).
+pub const MAX_EFFECTIVE_HALF_SPREAD_BPS: u16 = 190;
+
 /// Default aggregate sub-60-conf reorg exposure cap (`15 SOL`).
 pub const DEFAULT_REORG_EXPOSURE_CAP_LAMPORTS: u64 = 15 * LAMPORTS_PER_SOL;
 /// Default recovery gap limit (`MIRROR_AND_REGISTRY.md` Section 8.3; aligned with SDK).
@@ -93,8 +100,8 @@ pub const ZPH_ASSET: &str = "zephyr:ZPH";
 pub struct AssetConfig {
     /// Escrow `asset_chain_tag`: `zephyr:ZPH`, `zephyr:ZSD`, `zephyr:ZRS` or `zephyr:ZYS`.
     pub chain_tag: String,
-    /// Reference feed of this asset (`mid_price_e8` = atomic asset units per
-    /// 1 SOL x 1e8). For `zephyr:ZPH` it defaults to the top-level
+    /// Reference feed of this asset (`mid_price_e8` = whole asset units per
+    /// 1 SOL, scaled by 1e8). For `zephyr:ZPH` it defaults to the top-level
     /// `reference_feed_url`; every other asset needs its own feed to quote.
     #[serde(default)]
     pub reference_feed_url: Option<String>,
@@ -102,6 +109,13 @@ pub struct AssetConfig {
     /// defaults to `zph_hot_floor_atomic`, otherwise to `0`.
     #[serde(default)]
     pub hot_floor_atomic: Option<u64>,
+    /// Per-asset sanity band of the reference `mid_price_e8` (audit R1
+    /// Carbon `P2-02`). Each defaults to the top-level
+    /// `min_reference_price_e8` / `max_reference_price_e8`.
+    #[serde(default)]
+    pub min_reference_price_e8: Option<u64>,
+    #[serde(default)]
+    pub max_reference_price_e8: Option<u64>,
 }
 
 fn default_reserve_ratio_assets() -> Vec<String> {
@@ -390,6 +404,8 @@ impl MakerConfig {
                 chain_tag: ZPH_ASSET.into(),
                 reference_feed_url: None,
                 hot_floor_atomic: None,
+                min_reference_price_e8: None,
+                max_reference_price_e8: None,
             }]
         } else {
             self.assets.clone()
@@ -407,6 +423,18 @@ impl MakerConfig {
                 a
             })
             .collect()
+    }
+
+    /// The `(min, max)` reference `mid_price_e8` sanity band of `chain_tag`:
+    /// the asset's own overrides, else the top-level bounds.
+    pub fn reference_price_bounds(&self, chain_tag: &str) -> (u64, u64) {
+        let row = self.assets.iter().find(|a| a.chain_tag == chain_tag);
+        (
+            row.and_then(|a| a.min_reference_price_e8)
+                .unwrap_or(self.min_reference_price_e8),
+            row.and_then(|a| a.max_reference_price_e8)
+                .unwrap_or(self.max_reference_price_e8),
+        )
     }
 
     /// The configured row of `chain_tag` (exact match), if this maker serves it.
@@ -586,10 +614,10 @@ impl MakerConfig {
                 "max_feed_age_s must be in 1..={MAX_FEED_AGE_CEILING_S}"
             )));
         }
-        if self.half_spread_bps > 250 {
-            return Err(MakerError::Config(
-                "half_spread_bps must be <= 250 (total spread <= 500 bps)".into(),
-            ));
+        if self.half_spread_bps > MAX_EFFECTIVE_HALF_SPREAD_BPS {
+            return Err(MakerError::Config(format!(
+                "half_spread_bps must be <= {MAX_EFFECTIVE_HALF_SPREAD_BPS} (snapped total spread <= 500 bps)"
+            )));
         }
         if self.quote_tolerance_bps > self.half_spread_bps {
             return Err(MakerError::Config(format!(
@@ -759,6 +787,13 @@ impl MakerConfig {
                     a.chain_tag
                 )));
             }
+            let (lo, hi) = self.reference_price_bounds(&a.chain_tag);
+            if lo == 0 || lo > hi {
+                return Err(MakerError::Config(format!(
+                    "{}: must satisfy 0 < min_reference_price_e8 <= max_reference_price_e8",
+                    a.chain_tag
+                )));
+            }
             if let Some(url) = &a.reference_feed_url {
                 validate_endpoint_url(url, self.allow_private_urls).map_err(|e| {
                     MakerError::Config(redacted_url_error(
@@ -775,11 +810,12 @@ impl MakerConfig {
                     "reserve_ratio_policy must satisfy 0 < widen_below_bps and pause_below_bps <= widen_below_bps".into(),
                 ));
             }
-            if u32::from(self.half_spread_bps) + u32::from(p.extra_half_spread_bps) > 250 {
-                return Err(MakerError::Config(
-                    "half_spread_bps + reserve_ratio_policy.extra_half_spread_bps must be <= 250 (total spread <= 500 bps)"
-                        .into(),
-                ));
+            if u32::from(self.half_spread_bps) + u32::from(p.extra_half_spread_bps)
+                > u32::from(MAX_EFFECTIVE_HALF_SPREAD_BPS)
+            {
+                return Err(MakerError::Config(format!(
+                    "half_spread_bps + reserve_ratio_policy.extra_half_spread_bps must be <= {MAX_EFFECTIVE_HALF_SPREAD_BPS} (snapped total spread <= 500 bps)"
+                )));
             }
             if p.assets.is_empty() {
                 return Err(MakerError::Config(

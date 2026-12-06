@@ -1021,7 +1021,13 @@ mod devnet_e2e {
             Ok(10_000_000)
         }
 
-        fn send_to_split_address(&self, _split: FfiSplitAddress, amount: u64) -> Result<FfiLockReceipt, ParnoteError> {
+        fn send_to_split_address(
+            &self,
+            _split: FfiSplitAddress,
+            asset_type: String,
+            amount: u64,
+        ) -> Result<FfiLockReceipt, ParnoteError> {
+            assert_eq!(asset_type, "ZPH", "P1-02: the lock callback carries the swap's wire asset");
             let h = "lock_tx_single_phase".to_string();
             *self.lock_tx_hash.lock().unwrap() = Some(h.clone());
             *self.lock_amount.lock().unwrap() = amount;
@@ -1056,7 +1062,13 @@ mod devnet_e2e {
     }
 
     impl CryptoNoteChainWalletTwoPhaseCallback for SimTargetWallet {
-        fn build_split_lock(&self, _split: FfiSplitAddress, amount: u64) -> Result<Option<FfiBuiltLock>, ParnoteError> {
+        fn build_split_lock(
+            &self,
+            _split: FfiSplitAddress,
+            asset_type: String,
+            amount: u64,
+        ) -> Result<Option<FfiBuiltLock>, ParnoteError> {
+            assert_eq!(asset_type, "ZPH", "P1-02: the lock callback carries the swap's wire asset");
             self.built_count.fetch_add(1, Ordering::SeqCst);
             *self.lock_amount.lock().unwrap() = amount;
             Ok(Some(FfiBuiltLock {
@@ -1073,7 +1085,12 @@ mod devnet_e2e {
             Ok(FfiLockReceipt { tx_hash: built.tx_hash, fee: built.fee })
         }
 
-        fn own_outgoing_to_split(&self, _split: FfiSplitAddress) -> Result<FfiOwnOutgoing, ParnoteError> {
+        fn own_outgoing_to_split(
+            &self,
+            _split: FfiSplitAddress,
+            asset_type: String,
+        ) -> Result<FfiOwnOutgoing, ParnoteError> {
+            assert_eq!(asset_type, "ZPH", "P1-02: own-history lookup carries the swap's wire asset");
             match self.lock_tx_hash.lock().unwrap().clone() {
                 Some(tx_hash) => Ok(FfiOwnOutgoing::Found { tx_hash }),
                 None => Ok(FfiOwnOutgoing::NotFound),
@@ -2666,13 +2683,18 @@ mod devnet_e2e {
 
         struct FailingTwoPhase(AtomicU64);
         impl CryptoNoteChainWalletTwoPhaseCallback for FailingTwoPhase {
-            fn build_split_lock(&self, _: FfiSplitAddress, _: u64) -> Result<Option<FfiBuiltLock>, ParnoteError> {
+            fn build_split_lock(
+                &self,
+                _: FfiSplitAddress,
+                _: String,
+                _: u64,
+            ) -> Result<Option<FfiBuiltLock>, ParnoteError> {
                 Ok(None)
             }
             fn relay_lock(&self, _: FfiBuiltLock) -> Result<FfiLockReceipt, ParnoteError> {
                 Err(ParnoteError::Wallet { message: "unused".into() })
             }
-            fn own_outgoing_to_split(&self, _: FfiSplitAddress) -> Result<FfiOwnOutgoing, ParnoteError> {
+            fn own_outgoing_to_split(&self, _: FfiSplitAddress, _: String) -> Result<FfiOwnOutgoing, ParnoteError> {
                 Ok(FfiOwnOutgoing::Unknown)
             }
             fn sweep_confirmed(&self, _: Vec<String>, _: u32) -> Result<Option<String>, ParnoteError> {
@@ -2859,7 +2881,12 @@ mod devnet_e2e {
             fn estimate_fee(&self, _: u64) -> Result<u64, ParnoteError> {
                 Ok(1000)
             }
-            fn send_to_split_address(&self, _: FfiSplitAddress, _: u64) -> Result<FfiLockReceipt, ParnoteError> {
+            fn send_to_split_address(
+                &self,
+                _: FfiSplitAddress,
+                _: String,
+                _: u64,
+            ) -> Result<FfiLockReceipt, ParnoteError> {
                 Err(ParnoteError::Wallet { message: "unused".into() })
             }
             fn check_lock_output(&self, _: FfiLockCheckRequest) -> Result<FfiLockVerdict, ParnoteError> {

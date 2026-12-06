@@ -2109,3 +2109,48 @@ fn unproven_wal_head_adopts_recovered_rules_durably() {
         SwapSession::resume(durable, w.wal_key_a, id, &w.alice.root.swap_seed(), &w.params_a, &mut rng).unwrap();
     assert!(again.is_recovered(), "the recovered rules survive a restart");
 }
+
+/// Phase 3.5b audit R1 `P1-01`: a `LockVerdict::Rejected` output at `(S, V)`
+/// takes precedence over `OwnOutgoing::Found`, so a rejected output is never
+/// promoted into `lock_tx`. `NotFound` + `Found` still records the lock.
+#[test]
+fn rejected_lock_verdict_is_never_promoted_by_own_outgoing() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("p35b-r1-p1-01");
+    // Seed-recovered Bob (no intent record) is the reconciliation path that
+    // adopts an own outgoing transfer.
+    let mut bob = SwapSession::recovered(
+        MemWal::default(),
+        [0x77; 32],
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    let err = bob
+        .reconcile_lock(
+            &LockReconcile {
+                view: LockVerdict::Rejected { reasons: vec!["wire asset_type is not exactly \"ZSD\"".into()] },
+                own_outgoing: OwnOutgoing::Found { tx_hash: "wrong_asset_tx".into() },
+                tip: 500_000,
+            },
+            &mut rng,
+        )
+        .expect_err("a rejected output is never reconciled as our lock");
+    assert!(format!("{err}").contains("unexpected output"), "{err}");
+    assert_eq!(bob.wal_state().lock_tx, None, "Rejected + Found never sets lock_tx");
+
+    bob.reconcile_lock(
+        &LockReconcile {
+            view: LockVerdict::NotFound,
+            own_outgoing: OwnOutgoing::Found { tx_hash: "own_tx".into() },
+            tip: 500_001,
+        },
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(bob.wal_state().lock_tx.as_deref(), Some("own_tx"), "NotFound + Found records the lock");
+}

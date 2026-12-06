@@ -20,22 +20,42 @@ use crate::{
 };
 
 /// The 7-method target-chain wallet callback interface (`ESCROW_ED25519.md` Section 10.5).
+///
+/// Every lock-sending or lock-reconciling method carries the swap's exact
+/// wire `asset_type` (`"ZPH"`, `"ZSD"`, `"ZRS"`, `"ZYS"`, taken from the
+/// WAL-authenticated swap terms). The host MUST send the lock in exactly that
+/// asset (`source_asset == destination_asset == asset_type`) and MUST refuse
+/// an asset it does not serve (Phase 3.5b audit R1 `P1-02`).
 pub trait HostWalletCallback: Send + Sync {
     fn get_chain_tip(&self) -> CommonResult<u64>;
     fn is_chain_paused(&self) -> CommonResult<bool>;
     fn get_receive_address(&self) -> CommonResult<String>;
     fn estimate_fee(&self, amount: u64) -> CommonResult<u64>;
-    fn send_to_split_address(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<CommonLockReceipt>;
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt>;
     fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict>;
     fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt>;
 }
 
 /// Optional host-wallet extensions for two-phase locking, own-history
 /// reconciliation, sweep confirmation, and `R3-C-I-1` Bob recovery lookup.
+///
+/// `build_split_lock` and `own_outgoing_to_split` carry the swap's exact wire
+/// `asset_type`: build the lock only in that asset, and report only an
+/// outgoing transfer of that asset (Phase 3.5b audit R1 `P1-02`).
 pub trait HostWalletTwoPhaseCallback: Send + Sync {
-    fn build_split_lock(&self, split: CommonSplitAddress, amount: u64) -> CommonResult<Option<CommonBuiltLock>>;
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>>;
     fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt>;
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing>;
+    fn own_outgoing_to_split(&self, split: CommonSplitAddress, asset_type: String) -> CommonResult<CommonOwnOutgoing>;
     fn sweep_confirmed(&self, tx_hashes: Vec<String>, min_conf: u32) -> CommonResult<Option<String>>;
     fn incoming_amounts_for_split(
         &self,
@@ -119,10 +139,12 @@ pub trait HostHttpTransportCallback: Send + Sync {
 }
 
 /// Bridges `HostWalletCallback` + optional `HostWalletTwoPhaseCallback` into
-/// `parnote-sdk-core`'s `CryptoNoteChainWallet`.
+/// `parnote-sdk-core`'s `CryptoNoteChainWallet`, bound to one swap's exact
+/// wire `asset_type` (from its WAL-authenticated `SwapTerms`).
 pub struct CommonWalletBridge {
     pub core: Arc<dyn HostWalletCallback>,
     pub two_phase: Option<Arc<dyn HostWalletTwoPhaseCallback>>,
+    pub asset_type: String,
 }
 
 impl CryptoNoteChainWallet for CommonWalletBridge {
@@ -144,7 +166,7 @@ impl CryptoNoteChainWallet for CommonWalletBridge {
 
     async fn send_to_split_address(&self, split: &SplitAddress, amount: u64) -> CoreResult<LockReceipt> {
         self.core
-            .send_to_split_address(CommonSplitAddress::from_core(split), amount)
+            .send_to_split_address(CommonSplitAddress::from_core(split), self.asset_type.clone(), amount)
             .map(LockReceipt::from)
             .map_err(CoreError::from)
     }
@@ -166,7 +188,7 @@ impl CryptoNoteChainWallet for CommonWalletBridge {
     async fn build_split_lock(&self, split: &SplitAddress, amount: u64) -> CoreResult<Option<BuiltLock>> {
         match &self.two_phase {
             Some(tp) => tp
-                .build_split_lock(CommonSplitAddress::from_core(split), amount)
+                .build_split_lock(CommonSplitAddress::from_core(split), self.asset_type.clone(), amount)
                 .map(|opt| opt.map(BuiltLock::from))
                 .map_err(CoreError::from),
             None => Ok(None),
@@ -183,7 +205,7 @@ impl CryptoNoteChainWallet for CommonWalletBridge {
     async fn own_outgoing_to_split(&self, split: &SplitAddress) -> CoreResult<OwnOutgoing> {
         match &self.two_phase {
             Some(tp) => tp
-                .own_outgoing_to_split(CommonSplitAddress::from_core(split))
+                .own_outgoing_to_split(CommonSplitAddress::from_core(split), self.asset_type.clone())
                 .map(OwnOutgoing::from)
                 .map_err(CoreError::from),
             None => Ok(OwnOutgoing::Unknown),

@@ -423,11 +423,12 @@ impl HostWalletCallback for WalletRpcPool {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
         let key = split.address.clone();
         self.run_pinned_no_failover(&key, "send_to_split_address", false, move |w| {
-            w.wallet.send_to_split_address(split, amount)
+            w.wallet.send_to_split_address(split, asset_type, amount)
         })
     }
 
@@ -450,6 +451,7 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
         let split_addr = split.address.clone();
@@ -458,7 +460,7 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
             let tp = w.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
                 message: "two_phase required".into(),
             })?;
-            tp.build_split_lock(split, amount)
+            tp.build_split_lock(split, asset_type, amount)
         })?;
         // R2-M2-P1-01: Pin `built.tx_hash -> slot_idx` so `relay_lock(&built)` ALWAYS
         // executes on the exact worker slot that constructed the transaction!
@@ -509,7 +511,11 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
         })
     }
 
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
         // Reconcile strictly on the SAME pinned worker (even if it previously timed out
         // and just recovered) so reconciliation checks the exact wallet instance that
         // attempted the lock!
@@ -518,7 +524,7 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
             let tp = w.two_phase.as_ref().ok_or_else(|| CommonError::Wallet {
                 message: "two_phase required".into(),
             })?;
-            tp.own_outgoing_to_split(split)
+            tp.own_outgoing_to_split(split, asset_type)
         })
     }
 

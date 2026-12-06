@@ -173,7 +173,8 @@ fn le_hex(s: &curve25519_dalek::scalar::Scalar) -> Zeroizing<String> {
 ///
 /// - When `"balances"` is present, it MUST be a JSON array, and every matching
 ///   `asset_type` entry MUST carry a `u64` `"balance"` (otherwise returns `None`).
-/// - When `"balance"` is present, it MUST be a `u64` (otherwise returns `None`).
+/// - When `"balance"` is present, it MUST be a `u64` and `asset_type` MUST be
+///   `"ZPH"` (the legacy single-asset total); otherwise returns `None`.
 /// - When `"per_subaddress"` is present without valid `"balances"`/`"balance"`,
 ///   returns `None`.
 /// - Returns `Some(0)` ONLY when the result object is strictly empty (`{}`),
@@ -193,7 +194,12 @@ pub fn parse_get_balance_result(bal: &Value, asset_type: &str) -> Option<u64> {
         }
         return Some(total);
     }
+    // The top-level `"balance"` is the legacy single-asset (`ZPH`) total: it
+    // never answers for another asset (Phase 3.5b audit R1 Carbon `P2-05`).
     if let Some(balance_val) = bal.get("balance") {
+        if asset_type != "ZPH" {
+            return None;
+        }
         return balance_val.as_u64();
     }
     if bal.get("per_subaddress").is_some() {
@@ -591,10 +597,14 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
                 json!({"out": true, "pending": true, "pool": true, "failed": true, "account_index": 0}),
             )
             .await?;
+        // Only an outgoing transfer in this wallet's asset counts: a transfer
+        // of another asset to the same split address is never our lock
+        // (Phase 3.5b audit R1 `P1-01`).
         let pays = |e: &Value| {
-            e.get("destinations").and_then(Value::as_array).is_some_and(|d| {
-                d.iter().any(|x| x.get("address").and_then(Value::as_str) == Some(split.address.as_str()))
-            })
+            e.get("asset_type").and_then(Value::as_str) == Some(self.cfg.asset_type.as_str())
+                && e.get("destinations").and_then(Value::as_array).is_some_and(|d| {
+                    d.iter().any(|x| x.get("address").and_then(Value::as_str) == Some(split.address.as_str()))
+                })
         };
         let mut saw_missing_destinations = false;
         for part in ["out", "pending", "pool"] {

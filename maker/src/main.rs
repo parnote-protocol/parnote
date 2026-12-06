@@ -53,7 +53,7 @@ use parnote_maker::{
     engine::MakerDaemon,
     error::{HttpErrorCode, MakerError},
     http_api::{ApiClockAndTip, CachedApiClockTip, MakerAdminServer, MakerHttpServer},
-    pricing::{FeedUpdate, parse_reference_doc},
+    pricing::{FeedUpdate, feed_sample_utc, parse_reference_doc},
     risk::GLOBAL_SIGUSR1_KILL_SWITCH,
     sponsor::{ArkGroth16Verifier, HttpJitoBundleSubmitter, SponsorChainContext},
     wallet_pool::{WalletRpcPool, WalletWorker},
@@ -323,6 +323,22 @@ impl LiveWallet2Worker {
             })
     }
 
+    /// The wallet for a lock send or own-history lookup: the split's bound
+    /// asset, which must equal the SDK's `asset_type` (from the swap's
+    /// WAL-authenticated terms). Either missing or mismatched refuses before
+    /// any RPC (Phase 3.5b audit R1 `P1-02`).
+    fn lock_asset(&self, split_address: &str, asset_type: &str) -> CommonResult<String> {
+        let bound = self.bound_asset(split_address)?;
+        if bound != asset_type {
+            return Err(CommonError::Wallet {
+                message: format!(
+                    "lock asset_type {asset_type:?} does not match the split's bound asset {bound:?}"
+                ),
+            });
+        }
+        Ok(bound)
+    }
+
     /// The wallet for a lock check or sweep: the request's asset, which must
     /// match the split's binding when one exists (`Neg-2`).
     fn request_asset(&self, split_address: &str, asset_type: &str) -> CommonResult<String> {
@@ -418,9 +434,10 @@ impl HostWalletCallback for LiveWallet2Worker {
     fn send_to_split_address(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<CommonLockReceipt> {
-        let asset = self.bound_asset(&split.address)?;
+        let asset = self.lock_asset(&split.address, &asset_type)?;
         let core_split = split.to_core()?;
         self.with_wallet(&asset, |w| {
             let r = block_on(w.send_to_split_address(&core_split, amount))
@@ -475,9 +492,10 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
     fn build_split_lock(
         &self,
         split: CommonSplitAddress,
+        asset_type: String,
         amount: u64,
     ) -> CommonResult<Option<CommonBuiltLock>> {
-        let asset = self.bound_asset(&split.address)?;
+        let asset = self.lock_asset(&split.address, &asset_type)?;
         let core_split = split.to_core()?;
         self.with_wallet(&asset, |w| {
             let built =
@@ -498,8 +516,12 @@ impl HostWalletTwoPhaseCallback for LiveWallet2Worker {
         })
     }
 
-    fn own_outgoing_to_split(&self, split: CommonSplitAddress) -> CommonResult<CommonOwnOutgoing> {
-        let asset = self.bound_asset(&split.address)?;
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
+        let asset = self.lock_asset(&split.address, &asset_type)?;
         let core_split = split.to_core()?;
         self.with_wallet(&asset, |w| {
             let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
@@ -1238,11 +1260,14 @@ fn main() -> ExitCode {
             Arc::clone(&background_stop),
             move || match fetch_reference_doc(&url, &asset) {
                 Ok(doc) => {
-                    let _ = feed_daemon.set_asset_reserve_ratio(&asset, doc.reserve_ratio_bps);
-                    match feed_daemon.update_asset_reference_feed(
+                    // Audit R1 Fable `P2-2` / Carbon `P2-02`: age the sample by
+                    // the feed's own data time, and move the reserve ratio
+                    // only together with an accepted price sample.
+                    match feed_daemon.apply_asset_feed_doc(
                         &asset,
                         doc.mid_price_e8,
-                        now_unix_s(),
+                        doc.reserve_ratio_bps,
+                        feed_sample_utc(&doc, now_unix_s()),
                     ) {
                         Ok(FeedUpdate::Accepted) => {}
                         Ok(FeedUpdate::RegimeShiftConfirmed {
@@ -1482,13 +1507,19 @@ mod multi_asset_worker_tests {
         let w = worker(Arc::clone(&reg));
         assert!(w.bound_asset("ZEPHYRu").is_err(), "unbound split");
         assert!(
-            w.send_to_split_address(split("ZEPHYRu"), 1)
+            w.send_to_split_address(split("ZEPHYRu"), "ZPH".into(), 1)
                 .unwrap_err()
                 .to_string()
                 .contains("refusing to guess")
         );
-        assert!(w.build_split_lock(split("ZEPHYRu"), 1).is_err());
-        assert!(w.own_outgoing_to_split(split("ZEPHYRu")).is_err());
+        assert!(
+            w.build_split_lock(split("ZEPHYRu"), "ZPH".into(), 1)
+                .is_err()
+        );
+        assert!(
+            w.own_outgoing_to_split(split("ZEPHYRu"), "ZPH".into())
+                .is_err()
+        );
         let mut refused = 0;
         for bound in ["ZPH", "ZSD", "ZRS", "ZYS"] {
             let addr = format!("ZEPHYR{bound}");
@@ -1496,10 +1527,23 @@ mod multi_asset_worker_tests {
             assert_eq!(w.bound_asset(&addr).unwrap(), bound);
             for asked in ["ZPH", "ZSD", "ZRS", "ZYS"] {
                 let r = w.request_asset(&addr, asked);
+                // Phase 3.5b audit R1 `P1-02`: a lock send or own-history
+                // lookup must name the bound asset too.
+                let l = w.lock_asset(&addr, asked);
                 if asked == bound {
                     assert_eq!(r.unwrap(), bound);
+                    assert_eq!(l.unwrap(), bound);
                 } else {
                     assert!(r.is_err(), "{bound} <- {asked}");
+                    assert!(l.is_err(), "lock {bound} <- {asked}");
+                    assert!(
+                        w.send_to_split_address(split(&addr), asked.into(), 1)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("does not match the split's bound asset")
+                    );
+                    assert!(w.build_split_lock(split(&addr), asked.into(), 1).is_err());
+                    assert!(w.own_outgoing_to_split(split(&addr), asked.into()).is_err());
                     refused += 1;
                 }
             }
