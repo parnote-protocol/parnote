@@ -23,4 +23,18 @@ mod entrypoint {
     });
     pinocchio::no_allocator!();
     pinocchio::nostd_panic_handler!();
+
+    // Neodyme SECURITY.TXT V1 metadata embedded in `.rodata` (0 CU runtime overhead).
+    #[used]
+    static SECURITY_TXT: &[u8] = concat!(
+        "=======BEGIN SECURITY.TXT V1=======\0",
+        "name\0Parnote Pool\0",
+        "project_url\0https://parnote.org\0",
+        "contacts\0email:info@parnote.org\0",
+        "policy\0https://github.com/parnote-protocol/parnote/blob/main/SECURITY.md\0",
+        "source_code\0https://github.com/parnote-protocol/parnote\0",
+        "preferred_languages\0en\0",
+        "=======END SECURITY.TXT V1=======\0",
+    )
+    .as_bytes();
 }

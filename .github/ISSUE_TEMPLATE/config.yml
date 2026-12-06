@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ideas, Questions & Design Discussions
+    url: https://github.com/parnote-protocol/parnote/discussions
+    about: Start a discussion for feature ideas, protocol questions, or unverified hypotheses.
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/parnote-protocol/parnote/blob/main/SECURITY.md
+    about: Report cryptographic, circuit, on-chain, or key-management vulnerabilities privately to parnote-protocol@pm.me.

@@ -1,0 +1,89 @@
+name: Bug Report
+description: Report a verified bug with a commit SHA, exact file:line, and deterministic reproduction.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug.
+        - For **security vulnerabilities**, do **not** open a public issue; see `SECURITY.md` (`parnote-protocol@pm.me`).
+        - For **ideas, questions, or design proposals**, use GitHub Discussions instead.
+        - **AI-assisted reports** are welcome only with a commit SHA, exact `file:line`, and a minimal deterministic reproducing test or PoC command. Unverified static LLM output will be closed or moved to Discussions.
+
+  - type: input
+    id: commit_sha
+    attributes:
+      label: Commit SHA
+      description: Exact git commit SHA where the bug reproduces (`git rev-parse HEAD`).
+      placeholder: "e.g., 0123456789abcdef0123456789abcdef01234567"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Primary module affected by this bug.
+      options:
+        - chains/solana/parnote-pool
+        - chains/solana/parnote-escrow-ed25519
+        - chains/solana/parnote-cpi
+        - circuits
+        - sdk
+        - maker
+        - client
+        - oracle
+        - directory
+        - web
+        - spec/ref-state-machine
+        - tests
+    validations:
+      required: true
+
+  - type: input
+    id: file_line
+    attributes:
+      label: File and Line (`file:line`)
+      description: Exact repository-relative path and line number(s) of the fault.
+      placeholder: "e.g., sdk/parnote-sdk-core/src/pool.rs:142"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Deterministic Reproduction Command or Minimal Test
+      description: Exact command(s) or minimal test case that deterministically reproduces the bug.
+      placeholder: |
+        ```bash
+        cargo test --manifest-path sdk/Cargo.toml test_name -- --nocapture
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Output
+      description: Describe the expected behavior and paste the exact observed output or error trace.
+      placeholder: |
+        **Expected:**
+        ...
+
+        **Actual:**
+        ...
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Verification Checklist
+      options:
+        - label: I have verified this is not a security vulnerability (security issues go to `parnote-protocol@pm.me`).
+          required: true
+        - label: I have checked the Intentional Non-Issues in `SECURITY.md` and `CONTRIBUTING.md` (`DEPLOYER_FEE_RECIPIENT` §7.3 rent pre-funding, `DEVNET_TEST_ONLY` compile-time mainnet guard).
+          required: true
+        - label: I personally ran the reproduction command above and confirmed it fails on the stated commit SHA.
+          required: true

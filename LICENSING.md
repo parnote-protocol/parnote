@@ -26,5 +26,3 @@ The npm lock file of `web/` holds test tooling only (`@playwright/test` `1.65.2`
 ### Notice for `parnote-ffi-uniffi` Binaries
 
 All Parnote source code under `sdk/` is dual-licensed under `MIT OR Apache-2.0`. `parnote-sdk-core`, `parnote-ffi-common`, and `parnote-ffi-frb` have 100% permissive dependency trees with zero `MPL-2.0` dependencies. Compiled binaries of `sdk/parnote-ffi-uniffi` (Android `.so` and iOS static/dynamic libraries) statically link Mozilla's `uniffi*` crates, which are licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)** (weak file-level copyleft, compatible with linking into MIT, Apache-2.0, and proprietary mobile applications provided the unmodified `uniffi*` crate sources remain available under `MPL-2.0`).
-
-Full license texts will be added to each directory alongside its initial package manifest in Phase 0.

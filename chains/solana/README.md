@@ -86,7 +86,7 @@ The pool itself never reads `POOL_PROGRAM_ID`; it always uses the runtime progra
 | `PARNOTE_DEPLOYER_FEE_BPS` (decimal) | `parnote_escrow_ed25519::config::DEPLOYER_FEE_BPS` | `0` |
 | `PARNOTE_DEPLOYER_FEE_RECIPIENT` (base58 or 64 hex characters) | `parnote_escrow_ed25519::config::DEPLOYER_FEE_RECIPIENT` | the System program |
 
-The build fails at compile time for `DEPLOYER_FEE_BPS > 200`, unless a recipient other than the System program is set exactly when the fee is non-zero (a fee without a recipient, or a recipient with a zero fee), and for malformed values. A non-zero fee recipient MUST be a wallet (system-owned or a not-yet-existing address), never an executable program account: credits to it would fail and block `Claimed` settlements whenever the fee is rent-payable. Both variables are part of the build inputs and MUST be recorded with any verifiable build of a `--final` adapter deployment. With `0` bps the `deployer_fee_recipient` account of `settle_public` / `settle_to_pool` is the System program, passed read-only.
+The build fails at compile time for `DEPLOYER_FEE_BPS > 200`, unless a recipient other than the System program is set exactly when the fee is non-zero (a fee without a recipient, or a recipient with a zero fee), for denylisted known programs/sysvars, and for malformed values. A non-zero fee recipient should be a pre-funded, rent-exempt system-owned wallet (never an executable program or sysvar): under `ESCROW_ED25519.md` Section 7.3, if `DEPLOYER_FEE_RECIPIENT` is unpayable or `live_lamports + deployer_fee < rent_min`, the unpaid fee is swept to `fee_payer` and `Claimed` settlement still succeeds rather than reverting. Both variables are part of the build inputs and MUST be recorded with any verifiable build of a `--final` adapter deployment. With `0` bps the `deployer_fee_recipient` account of `settle_public` / `settle_to_pool` is the System program, passed read-only.
 
 ```bash
 PARNOTE_DEPLOYER_FEE_BPS=5 PARNOTE_DEPLOYER_FEE_RECIPIENT=<recipient> \
@@ -132,7 +132,7 @@ The 10 `AWS Kani` harnesses live in `parnote-pool/src/kani_proofs.rs` (6) and `p
 ```bash
 # Both exhaustive tests, then all 10 harnesses one at a time (fails on any failed check, unsatisfied cover or vacuous assertion)
 scripts/kani.sh
-# Anti-vacuity gate: 26 injected bugs, each must fail its harness (or exhaustive test) on the intended check;
+# Anti-vacuity gate: 32 injected bugs, each must fail its harness (or exhaustive test) on the intended check;
 # a concrete playback test is
 # printed when Kani's trace processing fits KANI_MEM_MAX (default 16G; see KANI_NO_PLAYBACK in the script)
 scripts/kani_mutation.sh

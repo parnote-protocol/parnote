@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Lightweight host Rust CI: runs `cargo fmt --check` and `cargo test` across
+# the host Rust workspaces without requiring SBF platform-tools, Kani, or
+# external network access.
+name: rust-ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sdk
+            dir: sdk
+            check_fmt: true
+          - name: maker
+            dir: maker
+            check_fmt: true
+          - name: oracle-verify
+            dir: oracle/parnote-oracle-verify
+            check_fmt: true
+          - name: oracle-services
+            dir: oracle/services
+            check_fmt: true
+          - name: directory
+            dir: directory
+            check_fmt: true
+          - name: client
+            dir: client
+            check_fmt: true
+          - name: spec-ref-state-machine
+            dir: spec/ref-state-machine
+            check_fmt: false
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Check formatting
+        if: ${{ matrix.check_fmt }}
+        run: cargo fmt --all -- --check
+      - name: Run unit tests
+        run: cargo test --locked

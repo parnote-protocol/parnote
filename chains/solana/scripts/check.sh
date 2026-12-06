@@ -67,7 +67,17 @@ sbf_build() { # <program manifest> <features> <log name> <ELF>
         exit 1
     fi
     readelf -h "$4" | grep -E 'Flags:\s+0x3' >/dev/null || { echo "FAIL: $4 is not SBPFv3"; exit 1; }
-    echo "$4: $(stat -c %s "$4") bytes, SBPFv3, sha256 $(sha256sum "$4" | cut -d' ' -f1)"
+    python3 -I - "$4" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+begin = b"=======BEGIN SECURITY.TXT V1=======\x00"
+end = b"=======END SECURITY.TXT V1=======\x00"
+i = data.find(begin)
+j = data.find(end, i + len(begin)) if i != -1 else -1
+if i == -1 or j == -1:
+    sys.exit(f"FAIL: {sys.argv[1]} missing SECURITY.TXT V1 markers")
+PY
+    echo "$4: $(stat -c %s "$4") bytes, SBPFv3, SECURITY.TXT V1 OK, sha256 $(sha256sum "$4" | cut -d' ' -f1)"
 }
 ELF=target/deploy/parnote_pool_program.so
 ESCROW_ELF=target/deploy/parnote_escrow_ed25519_program.so
