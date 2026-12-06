@@ -323,6 +323,9 @@ pub struct PendingRegimeShift {
     pub candidate_e8: u64,
     pub count: u8,
     pub first_seen_utc: i64,
+    /// Upstream sample time of the latest counted sample: a repeated poll of
+    /// the same cached upstream timestamp never advances `count`.
+    pub last_seen_utc: i64,
 }
 
 /// How an accepted reference sample was accepted.
@@ -475,7 +478,10 @@ pub fn apply_reference_feed_sample(
                     if within_bps(mid_price_e8, p.candidate_e8, FEED_REGIME_CONSISTENCY_BPS) =>
                 {
                     PendingRegimeShift {
-                        count: p.count.saturating_add(1),
+                        count: p
+                            .count
+                            .saturating_add(u8::from(updated_at_utc > p.last_seen_utc)),
+                        last_seen_utc: p.last_seen_utc.max(updated_at_utc),
                         ..p
                     }
                 }
@@ -483,6 +489,7 @@ pub fn apply_reference_feed_sample(
                     candidate_e8: mid_price_e8,
                     count: 1,
                     first_seen_utc: updated_at_utc,
+                    last_seen_utc: updated_at_utc,
                 },
             };
             if next.count >= FEED_REGIME_CONFIRM_SAMPLES {
@@ -1261,6 +1268,33 @@ mod p35b_tests {
         assert!(s.result.is_ok());
         c.assets[1].min_reference_price_e8 = Some(3_000_000_000);
         assert!(c.validate_assets().is_err(), "min above max is refused");
+    }
+
+    /// `W-20`: repeated polls of the same cached upstream timestamp never
+    /// advance a pending regime-shift candidate, so they cannot confirm it.
+    #[test]
+    fn w20_repeated_upstream_timestamp_never_confirms() {
+        let c = cfg();
+        let prev = Some(ReferenceFeed {
+            mid_price_e8: 5_000_000_000,
+            updated_at_utc: 1_000,
+        });
+        let mut pending = None;
+        for _ in 0..10 {
+            let s =
+                apply_reference_feed_sample(&c, "zephyr:ZPH", prev, pending, 5_600_000_000, 1_010);
+            assert!(s.result.is_err(), "a repeated sample never confirms");
+            pending = s.pending;
+        }
+        assert_eq!(pending.map(|p| p.count), Some(1));
+        let s = apply_reference_feed_sample(&c, "zephyr:ZPH", prev, pending, 5_600_000_000, 1_020);
+        assert!(s.result.is_err());
+        let s =
+            apply_reference_feed_sample(&c, "zephyr:ZPH", prev, s.pending, 5_600_000_000, 1_030);
+        assert!(matches!(
+            s.result,
+            Ok((_, FeedUpdate::RegimeShiftConfirmed { samples: 3, .. }))
+        ));
     }
 
     #[test]

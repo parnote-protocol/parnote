@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -320,6 +320,9 @@ struct PendingNegotiation {
     expires_at_utc: i64,
 }
 
+/// `ActiveSwapEntry::lock_seen_epoch` sentinel: target lock not yet seen sent.
+const LOCK_SEEN_UNSET: u64 = u64::MAX;
+
 /// Per-swap active state guarded by its own session `Mutex` so blocking
 /// `session.step(...)` network/wallet calls NEVER hold the global `MakerState`
 /// mutex (`M2-P1-10`).
@@ -342,8 +345,11 @@ struct ActiveSwapEntry {
     asset_chain_tag: Option<String>,
     wire_asset: Option<String>,
     /// Target-balance refresh epoch of `asset_chain_tag` when the maker first
-    /// saw this swap's target lock recorded as sent (audit R1 `P1-04`).
-    lock_seen_epoch: Mutex<Option<u64>>,
+    /// saw this swap's target lock recorded as sent (audit R1 `P1-04`), or
+    /// [`LOCK_SEEN_UNSET`] before that. An atomic, never a `Mutex`, so no
+    /// per-entry lock is ever taken under the global `MakerState` mutex
+    /// (audit R2 `R2-P1-01` AB-BA deadlock).
+    lock_seen_epoch: AtomicU64,
 }
 
 impl ActiveSwapEntry {
@@ -377,7 +383,7 @@ impl ActiveSwapEntry {
             diag: Mutex::new(StepDiag::default()),
             asset_chain_tag,
             wire_asset,
-            lock_seen_epoch: Mutex::new(None),
+            lock_seen_epoch: AtomicU64::new(LOCK_SEEN_UNSET),
         }
     }
 
@@ -390,13 +396,9 @@ impl ActiveSwapEntry {
             return true;
         };
         let current = balance_epochs.get(asset).copied().unwrap_or(0);
-        match *self
-            .lock_seen_epoch
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-        {
-            Some(seen) => current < seen.saturating_add(2),
-            None => true,
+        match self.lock_seen_epoch.load(Ordering::Acquire) {
+            LOCK_SEEN_UNSET => true,
+            seen => current < seen.saturating_add(2),
         }
     }
 }
@@ -2419,20 +2421,24 @@ impl MakerDaemon {
             let r = sess.step(wrapped, tp_arg);
             (r, sess.target_lock_sent().unwrap_or(false))
         };
-        if lock_sent_now {
-            let mut seen = entry
-                .lock_seen_epoch
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if seen.is_none() {
+        // Audit R2 `R2-P1-01`: read the epoch under `MakerState`, drop the
+        // guard, then latch it with a lock-free first-writer-wins CAS. No
+        // per-entry lock is ever held across the global mutex (or vice versa).
+        if lock_sent_now && entry.lock_seen_epoch.load(Ordering::Acquire) == LOCK_SEEN_UNSET {
+            let epoch = {
                 let g = self.lock_state();
-                let epoch = entry
+                entry
                     .asset_chain_tag
                     .as_ref()
                     .and_then(|a| g.target_balance_epoch.get(a).copied())
-                    .unwrap_or(0);
-                *seen = Some(epoch);
-            }
+                    .unwrap_or(0)
+            };
+            let _ = entry.lock_seen_epoch.compare_exchange(
+                LOCK_SEEN_UNSET,
+                epoch.min(LOCK_SEEN_UNSET - 1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         let step_ms = step_started.elapsed().as_millis();
 

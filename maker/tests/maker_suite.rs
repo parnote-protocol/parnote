@@ -6409,6 +6409,192 @@ fn p35b_r1_active_unlocked_sol_to_target_swap_stays_reserved() {
     }
 }
 
+/// Opens and confirms one `SOL -> asset` swap (maker-Bob) and publishes its
+/// `Open` escrow so the next maker step sends the target lock. `None` when
+/// init or confirm is refused.
+fn r2_open_active_sol_to_target(env: &TestEnv, asset: &str, key_index: u32) -> Option<String> {
+    let now = env.clock.now_utc();
+    let (body, _) = p35b_init_body(env, asset, "sol_to_zph", LAMPORTS_PER_SOL, key_index);
+    let init = env
+        .daemon
+        .handle_swap_init(&body, now, env.clock.target_tip(), None)
+        .ok()?;
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let taker_poks = env
+        .taker_client
+        .prove_swap_keys(CommonRole::Alice, ffi_terms)
+        .unwrap();
+    env.daemon
+        .handle_swap_confirm(
+            SwapConfirmRequest {
+                swap_id_hex: init.swap_id_hex.clone(),
+                session_token: init.session_token,
+                taker_poks: SwapPoksWire {
+                    spend_pok_hex: taker_poks.spend_pok_hex,
+                    view_pok_hex: taker_poks.view_pok_hex,
+                },
+            },
+            now,
+            env.clock.target_tip(),
+        )
+        .ok()?;
+    let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
+    env.rpc.state.lock().unwrap().accounts.insert(
+        terms.addresses(&env.esc_id).state,
+        (
+            env.esc_id,
+            encode_escrow_full_raw(
+                &terms,
+                &env.esc_id,
+                df,
+                Status::Open,
+                0,
+                START_TS,
+                0,
+                [0u8; 32],
+            ),
+        ),
+    );
+    Some(init.swap_id_hex)
+}
+
+/// Audit R2 `R2-P1-01`: `step_active_swap` latching `lock_seen_epoch` runs
+/// concurrently with every `MakerState`-holding reader of it
+/// (`compute_live_inventory_locked` through `status_snapshot`,
+/// `handle_swap_init` and `handle_swap_confirm`), with target balance
+/// refreshes and with `confirm_swap_user`, and nothing deadlocks. Before the
+/// fix the step held the per-entry `Mutex` while taking `MakerState`, and the
+/// readers held `MakerState` while taking the per-entry `Mutex` (AB-BA). The
+/// latch semantics survive: every locked swap stays reserved until two
+/// target balance refreshes after its lock.
+#[test]
+fn r2_p1_01_concurrent_step_and_inventory_never_deadlock() {
+    const SWAPS: u32 = 6;
+    const ASSET: &str = "zephyr:ZSD";
+    let _serial = serial_test();
+    let env = Arc::new(p35b_env(|_| {}));
+    let ids: Vec<String> = (0..SWAPS)
+        .map(|k| r2_open_active_sol_to_target(&env, ASSET, k).expect("swap opens"))
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(String, bool)>();
+
+    // One stepper per swap: the first step sends the target lock and latches
+    // `lock_seen_epoch`; later steps re-check it.
+    let start = Arc::new(std::sync::Barrier::new(ids.len() + 4));
+    let mut handles = Vec::new();
+    for id in &ids {
+        let (env, id, tx, start) = (
+            Arc::clone(&env),
+            id.clone(),
+            done_tx.clone(),
+            Arc::clone(&start),
+        );
+        handles.push(thread::spawn(move || {
+            start.wait();
+            let mut locked = false;
+            for _ in 0..4 {
+                let r = env.daemon.step_active_swap(
+                    &id,
+                    env.wallet.clone(),
+                    Some(env.wallet.clone()),
+                    env.clock.now_utc(),
+                );
+                if let Ok(step) = r {
+                    locked |= step.lock_tx_hash.is_some();
+                }
+            }
+            tx.send((id, locked)).unwrap();
+        }));
+    }
+    drop(done_tx);
+    // Readers holding `MakerState` across `compute_live_inventory_locked`.
+    {
+        let (env, stop, start) = (Arc::clone(&env), Arc::clone(&stop), Arc::clone(&start));
+        handles.push(thread::spawn(move || {
+            start.wait();
+            while !stop.load(Ordering::SeqCst) {
+                let _ = env.daemon.status_snapshot(env.clock.now_utc());
+            }
+        }));
+    }
+    {
+        let (env, stop, start) = (Arc::clone(&env), Arc::clone(&stop), Arc::clone(&start));
+        handles.push(thread::spawn(move || {
+            start.wait();
+            let mut k = 100u32;
+            while !stop.load(Ordering::SeqCst) && k < 108 {
+                let _ = r2_open_active_sol_to_target(&env, "zephyr:ZYS", k);
+                k += 1;
+            }
+        }));
+    }
+    // Target balance refreshes bump the epoch the steppers latch.
+    {
+        let (env, stop, start) = (Arc::clone(&env), Arc::clone(&stop), Arc::clone(&start));
+        handles.push(thread::spawn(move || {
+            start.wait();
+            while !stop.load(Ordering::SeqCst) {
+                env.daemon
+                    .update_target_inventory(ASSET, 10_000_000_000_000_000);
+                thread::yield_now();
+            }
+        }));
+    }
+    // `confirm_swap_user` takes `MakerState` then the per-swap session.
+    {
+        let (env, stop, start, ids) = (
+            Arc::clone(&env),
+            Arc::clone(&stop),
+            Arc::clone(&start),
+            ids.clone(),
+        );
+        handles.push(thread::spawn(move || {
+            start.wait();
+            while !stop.load(Ordering::SeqCst) {
+                for id in &ids {
+                    let _ = env.daemon.confirm_swap_user(
+                        id,
+                        CommonUserConfirmation::RefundFromReadyWithoutFullTimer,
+                    );
+                }
+                thread::yield_now();
+            }
+        }));
+    }
+
+    let mut locked = 0;
+    for _ in 0..ids.len() {
+        let (id, l) = done_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("R2-P1-01: a stepper made no progress (deadlock)");
+        assert!(l, "swap {id} sent its target lock");
+        locked += 1;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let (fin_tx, fin_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for h in handles {
+            h.join().unwrap();
+        }
+        fin_tx.send(()).unwrap();
+    });
+    fin_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("R2-P1-01: a reader made no progress (deadlock)");
+    assert_eq!(locked, SWAPS);
+
+    // Latch semantics: after the steppers latched, two further balance
+    // refreshes reflect every lock and release its reservation.
+    env.daemon
+        .update_target_inventory(ASSET, 10_000_000_000_000_000);
+    env.daemon
+        .update_target_inventory(ASSET, 10_000_000_000_000_000);
+    let status = env.daemon.status_snapshot(env.clock.now_utc());
+    assert_eq!(status["assets"][ASSET]["reserved_atomic"], "0", "{status}");
+}
+
 /// Phase 3.5b audit R1 `P1-06`: a sidecarless WAL recovery of a `SOL -> ZSD`
 /// swap derives the wire asset from the WAL-authenticated session (not from
 /// the missing sidecar `terms_hex`), repopulates `terms_hex`, and the resumed
