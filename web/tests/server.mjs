@@ -265,6 +265,11 @@ const services = createServer(async (req, res) => {
         ],
       };
       if (asset !== "zephyr:ZPH") payload.reserve_ratio_bps = mockMode === "multi" && asset === "zephyr:ZSD" ? "42150" : "54959";
+      // Mode "status": ZSD is "UNAVAILABLE", ZRS and ZYS carry values outside the spec allowlist.
+      if (mockMode === "status") {
+        const statuses = { "zephyr:ZSD": "UNAVAILABLE", "zephyr:ZRS": "<b>PAUSED-RAW</b>", "zephyr:ZYS": 7 };
+        if (asset in statuses) payload.asset_status = statuses[asset];
+      }
       json(res, 200, mockMode === "signed" ? { payload, signature: "00".repeat(64) } : payload);
     } else if (p === "/oracle/latest") {
       json(res, 200, JSON.parse(readFileSync(join(here, "../../sdk/parnote-sdk-wasm/tests/fixtures/oracle_dev_snapshot_seq147.json"), "utf8")));

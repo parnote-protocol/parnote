@@ -45,6 +45,8 @@ const DEAD_STATUSES = new Set([401, 403, 410]);
 const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
 const MAX_WALLET_FILE_BYTES = 65536;
 const LOOPBACK_SERVICE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//;
+// `asset_status` values of a maker quote (`spec/MAKER_API.md`, Section 4.1).
+const ASSET_STATUSES = new Set(["OK", "RESERVE_RATIO_WIDENED", "UNAVAILABLE"]);
 
 const state = {
   ready: false,
@@ -1363,7 +1365,11 @@ const HANDLERS = {
       q[k] = String(q[k]);
     }
     q.ok = true;
-    q.asset_status = typeof q.asset_status === "string" ? q.asset_status : "OK";
+    // Only the spec values reach the page. A pre-3.5b maker omits the field
+    // (implicitly "OK", as in the SDK client); any other value, of any type,
+    // is treated as "UNAVAILABLE" and never passed through raw.
+    if (q.asset_status === undefined) q.asset_status = "OK";
+    else if (!ASSET_STATUSES.has(q.asset_status)) q.asset_status = "UNAVAILABLE";
     if (q.reserve_ratio_bps !== undefined && !/^\d{1,12}$/.test(String(q.reserve_ratio_bps))) {
       throw new Error("MAKER: malformed reserve_ratio_bps");
     }

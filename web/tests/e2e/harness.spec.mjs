@@ -131,9 +131,32 @@ test("multi-asset quotes: each Zephyr asset shows its tag, quote and status; non
 
   // Neg-2 in the UI: a quote echoing another asset is never shown as this asset's price.
   await open("zrs-mismatch", false);
+  await expect(page.locator("#q-status")).toHaveText("OK");
   await page.selectOption("#swap-asset", "zephyr:ZRS");
   await expect(page.locator("#status-line")).toContainText('MAKER: quote is for "zephyr:ZPH", not zephyr:ZRS');
   await expect(page.locator("#q-best")).toHaveText("-");
+  // A failed fetch never leaves the previous asset's status behind.
+  await expect(page.locator("#q-status")).toHaveText("-");
+  await expect(page.locator("#q-status-row")).not.toHaveClass(/row-alert/);
+
+  // asset_status is allowlisted to the spec values: "UNAVAILABLE" and any
+  // unknown value show a fixed notice and no price, never the raw string.
+  await open("status", false);
+  await expect(page.locator("#q-status")).toHaveText("OK");
+  const unavailable = "UNAVAILABLE: the maker reports no quote for this asset";
+  for (const asset of ["zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"]) {
+    await page.selectOption("#swap-asset", asset);
+    await expect(page.locator("#q-asset")).toHaveText(asset);
+    await expect(page.locator("#q-status")).toHaveText(unavailable);
+    await expect(page.locator("#q-status-row")).toHaveClass(/row-alert/);
+    await expect(page.locator("#q-best")).toHaveText("-");
+    await expect(page.locator("#swap-btn")).toBeDisabled();
+  }
+  await expect(page.locator("body")).not.toContainText("PAUSED-RAW");
+  // Switching back to a healthy asset clears the alert.
+  await page.selectOption("#swap-asset", "zephyr:ZPH");
+  await expect(page.locator("#q-status")).toHaveText("OK");
+  await expect(page.locator("#q-status-row")).not.toHaveClass(/row-alert/);
 
   const api = (mode) => `${SVC}/mode/${mode}/maker`;
   // A maker that serves only ZPH answers INVALID_REQUEST for the others: a notice, not a price.
@@ -143,6 +166,16 @@ test("multi-asset quotes: each Zephyr asset shows its tag, quote and status; non
   const signed = await call(page, "quotes", { api: api("signed"), asset: "zephyr:ZYS" });
   expect([signed.ok, signed.asset, signed.bid_e8, signed.reserve_ratio_bps]).toEqual([true, "zephyr:ZYS", "3080000000", "54959"]);
   expect(await callErr(page, "quotes", { api: api("zrs-mismatch"), asset: "zephyr:ZRS" })).toContain("not zephyr:ZRS");
+  // The Worker passes only spec asset_status values to the page.
+  for (const [asset, status] of [
+    ["zephyr:ZPH", "OK"],
+    ["zephyr:ZSD", "UNAVAILABLE"],
+    ["zephyr:ZRS", "UNAVAILABLE"],
+    ["zephyr:ZYS", "UNAVAILABLE"],
+  ]) {
+    expect((await call(page, "quotes", { api: api("status"), asset })).asset_status).toBe(status);
+  }
+  expect((await call(page, "quotes", { api: api("multi"), asset: "zephyr:ZSD" })).asset_status).toBe("RESERVE_RATIO_WIDENED");
   // The Worker accepts only the SDK profile's swap assets, never a page string.
   for (const bad of ["ZSD", "zephyr:zsd", "monero:XMR", "zephyr:ZEPH", ""]) {
     expect(await callErr(page, "quotes", { api: api("multi"), asset: bad })).toContain("not a swap asset");

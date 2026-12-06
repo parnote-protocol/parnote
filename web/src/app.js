@@ -814,13 +814,28 @@ function reserveRatioText(bps) {
   return `, reserve ratio ${Math.floor(n / 100)}.${String(n % 100).padStart(2, "0")}%`;
 }
 
+/** `asset_status` values the page renders (`spec/MAKER_API.md`, Section 4.1);
+ *  the Worker already maps anything else to `UNAVAILABLE`, and the page
+ *  re-checks so a raw maker string is never shown. */
+const QUOTABLE_STATUSES = new Set(["OK", "RESERVE_RATIO_WIDENED"]);
+
 async function fetchQuotes() {
   const { tag, ticker } = selectedAsset();
   $("q-asset").textContent = tag;
   view.quote = null;
   $("q-best").textContent = "-";
+  // No status of a previous asset or attempt may outlive this fetch.
+  renderAssetStatus("-", true);
   const q = await call("quotes", { api: svc("/maker"), asset: tag });
   if ($("swap-asset").value !== tag) return; // the selection moved on meanwhile
+  if (q.ok && !QUOTABLE_STATUSES.has(q.asset_status)) {
+    // "UNAVAILABLE", or anything unknown: no price is shown or used.
+    renderAssetStatus("UNAVAILABLE: the maker reports no quote for this asset", false);
+    view.profile = null;
+    await renderPlan();
+    await renderMemoOutcome();
+    return;
+  }
   if (!q.ok) {
     renderAssetStatus(`${q.code}: ${q.notice}`, false);
     view.profile = null;
