@@ -318,6 +318,20 @@ impl UreqTransport {
             .build();
         UreqTransport { agent }
     }
+
+    /// Creates a transport whose connect-time DNS policy is the caller-supplied
+    /// `resolver` (for example an authority-scoped resolver that permits
+    /// loopback only for a local wallet-rpc and enforces [`is_public_ip`] on
+    /// every resolved address of remote daemons). Redirects stay disabled.
+    pub fn with_resolver(timeout: Duration, resolver: impl ureq::Resolver + 'static) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(timeout)
+            .redirects(0)
+            .resolver(resolver)
+            .user_agent("parnote-sdk/3")
+            .build();
+        UreqTransport { agent }
+    }
 }
 
 impl HttpTransport for UreqTransport {

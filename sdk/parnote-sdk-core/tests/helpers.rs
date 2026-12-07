@@ -177,7 +177,7 @@ fn program_pins_parse_final_programs() {
         let p = parse_program_data(&program_data(&so, 4_096, 0), so.len() as u32).unwrap();
         assert_eq!(
             parnote_sdk_core::hex::encode(&p.elf_sha256),
-            "ef511829556e0d954b1488fc2b484afcb7b44b069b92c1e9f45223d8478db3f8"
+            "b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97"
         );
     }
     assert!(parnote_sdk_core::pins::Pins::mainnet().is_err(), "unpinned mainnet fails closed");

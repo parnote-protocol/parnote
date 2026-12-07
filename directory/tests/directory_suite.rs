@@ -1138,6 +1138,15 @@ fn t3_2_ssrf_redirects_public_ip_resolver_socks5_deadline_and_chunked() {
         "fe80::1",
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
+        // O-F11b parity with the SDK's `is_public_ip`.
+        "0.0.0.0",
+        "0.1.2.3",
+        "2002:7f00:1::1",
+        "64:ff9b:1::1",
+        "fec0::1",
+        "::7f00:1",
+        "::a00:1",
+        "::8.8.8.8",
     ] {
         let ip: IpAddr = blocked.parse().unwrap();
         assert!(is_disallowed_public_ip(ip), "{blocked} must be blocked");

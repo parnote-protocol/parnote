@@ -28,7 +28,7 @@
 use std::{
     collections::BTreeSet,
     io::{self, ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -137,59 +137,12 @@ pub trait PoolStateRpc {
     fn get_account_info_raw(&self, pubkey_b58: &str) -> Result<Option<(String, Vec<u8>)>, String>;
 }
 
-/// Returns `true` if `ip` belongs to a loopback, RFC1918 private, link-local,
-/// CGNAT, benchmarking, multicast, unspecified, documentation, ULA, or reserved
-/// address block that clearnet directory probes must never connect to.
+/// Returns `true` if `ip` is not globally routable and clearnet directory probes
+/// must never connect to it. Delegates to the SDK's canonical
+/// [`parnote_sdk_core::platform::native::is_public_ip`] so the directory and the
+/// SDK enforce the exact same address policy (`O-F11b`).
 pub fn is_disallowed_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-    }
-}
-
-fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        // CGNAT 100.64.0.0/10
-        || (o[0] == 100 && (o[1] & 0xc0) == 64)
-        // IETF protocol assignments 192.0.0.0/24
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        // Benchmarking 198.18.0.0/15
-        || (o[0] == 198 && (o[1] & 0xfe) == 18)
-        // Future/reserved 240.0.0.0/4
-        || o[0] >= 240
-}
-
-fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
-    }
-    let seg = v6.segments();
-    // NAT64 well-known prefix 64:ff9b::/96
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-        let v4 = Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            (seg[6] & 0xff) as u8,
-            (seg[7] >> 8) as u8,
-            (seg[7] & 0xff) as u8,
-        );
-        return is_disallowed_ipv4(v4);
-    }
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        // ULA fc00::/7
-        || (seg[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (seg[0] & 0xffc0) == 0xfe80
-        // Documentation 2001:db8::/32
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+    !parnote_sdk_core::platform::native::is_public_ip(ip)
 }
 
 /// Connect-time DNS resolver rejecting private/loopback/link-local/CGNAT/ULA

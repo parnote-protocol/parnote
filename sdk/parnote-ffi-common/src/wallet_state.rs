@@ -694,14 +694,37 @@ impl WalletState {
         let mut staged_highest_key = self.highest_used_key;
         let mut staged_key_accounts = self.pool_key_view_accounts.clone();
 
-        let max_req = required_key_indices.iter().copied().max().unwrap_or(0);
+        // O-F11c: derive `0..=staged_highest_key + DEFAULT_GAP_LIMIT` contiguously
+        // and append only the discrete, deduplicated `required_key_indices` above
+        // that bound. Never extend the contiguous range up to `max(required)`, so a
+        // huge requested index (e.g. `u32::MAX`) costs one derivation, not billions.
+        let required: BTreeSet<u32> = required_key_indices.iter().copied().collect();
         let mut owner_keys: Vec<(u32, [u8; 32])> = Vec::new();
-        let ensure_owner_keys = |limit: u32, cache: &mut Vec<(u32, [u8; 32])>| -> CommonResult<()> {
-            let start_j = cache.len() as u32;
-            for j in start_j..=limit {
-                let sk = root.pool_sk(j).map_err(CommonError::from)?;
-                let pk = owner_pk(&sk).map_err(CommonError::from)?;
-                cache.push((j, pk));
+        let mut derived: BTreeSet<u32> = BTreeSet::new();
+        // Next contiguous index to derive (`u64` so `u32::MAX` can be covered).
+        let mut contiguous_next: u64 = 0;
+        let ensure_owner_keys = |limit: u32,
+                                 cache: &mut Vec<(u32, [u8; 32])>,
+                                 derived: &mut BTreeSet<u32>,
+                                 contiguous_next: &mut u64|
+         -> CommonResult<()> {
+            let mut push = |j: u32, cache: &mut Vec<(u32, [u8; 32])>| -> CommonResult<()> {
+                if derived.insert(j) {
+                    let sk = root.pool_sk(j).map_err(CommonError::from)?;
+                    let pk = owner_pk(&sk).map_err(CommonError::from)?;
+                    cache.push((j, pk));
+                }
+                Ok(())
+            };
+            while *contiguous_next <= u64::from(limit) {
+                push(*contiguous_next as u32, cache)?;
+                *contiguous_next += 1;
+            }
+            for &j in required.range(limit.saturating_add(1)..) {
+                if limit == u32::MAX {
+                    break;
+                }
+                push(j, cache)?;
             }
             Ok(())
         };
@@ -709,8 +732,8 @@ impl WalletState {
         let max_iters = self.records.len().saturating_mul(2).saturating_add(2);
         for _ in 0..max_iters {
             let prev_highest = staged_highest_key;
-            let limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT).max(max_req);
-            ensure_owner_keys(limit, &mut owner_keys)?;
+            let limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT);
+            ensure_owner_keys(limit, &mut owner_keys, &mut derived, &mut contiguous_next)?;
             let mut next_leaf = 0u64;
             for r in &self.records {
                 if !r.inserted {
@@ -727,8 +750,8 @@ impl WalletState {
                         if let Some(scanned) = scan_output_checked(sec, &owner_keys, cm, ct, li, &self.burned) {
                             if scanned.note.key_index >= staged_highest_key {
                                 staged_highest_key = scanned.note.key_index.saturating_add(1);
-                                let next_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT).max(max_req);
-                                ensure_owner_keys(next_limit, &mut owner_keys)?;
+                                let next_limit = staged_highest_key.saturating_add(DEFAULT_GAP_LIMIT);
+                                ensure_owner_keys(next_limit, &mut owner_keys, &mut derived, &mut contiguous_next)?;
                             }
                             let sk = root.pool_sk(scanned.note.key_index).map_err(CommonError::from)?;
                             let nf = real_nullifier(&sk, &scanned.note.cm, scanned.note.leaf_index)

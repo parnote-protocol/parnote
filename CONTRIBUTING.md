@@ -1,6 +1,6 @@
-# Contributing to Parnote Protocol
+# Contributing to Parnote
 
-Thank you for your interest in Parnote Protocol. To keep signal high across cryptographic circuits, on-chain programs, SDKs, and applications, please follow these guidelines before opening an issue or pull request.
+Thank you for your interest in Parnote. To keep signal high across cryptographic circuits, on-chain programs, SDKs, and applications, please follow these guidelines before opening an issue or pull request.
 
 ## Ideas vs. Issues
 

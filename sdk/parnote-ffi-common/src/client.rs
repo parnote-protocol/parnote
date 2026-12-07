@@ -1525,6 +1525,7 @@ impl CommonClient {
             pending_external_action: None,
             issued_cosign_blockhashes: Vec::new(),
             last_deployer_fee_recipient_unpayable: false,
+            escrow_funded_seen: false,
         }))
     }
 
@@ -1599,6 +1600,7 @@ impl CommonClient {
             pending_external_action: None,
             issued_cosign_blockhashes: Vec::new(),
             last_deployer_fee_recipient_unpayable: false,
+            escrow_funded_seen: false,
         }))
     }
 
@@ -1799,6 +1801,7 @@ impl CommonClient {
             pending_external_action: None,
             issued_cosign_blockhashes: Vec::new(),
             last_deployer_fee_recipient_unpayable: false,
+            escrow_funded_seen: false,
         }))
     }
 

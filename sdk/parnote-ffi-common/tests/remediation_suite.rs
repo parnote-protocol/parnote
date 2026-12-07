@@ -1067,3 +1067,70 @@ fn carbon_s2_h01_wallet_state_rescan_view_accounts_gap_extension_and_out_of_orde
         "unspent note on key_index 55 must block burning sk_55"
     );
 }
+
+/// O-F11c: `rescan_for_origin_receipt` must derive only the contiguous gap window
+/// plus discrete requested indices, so a huge requested key index (`u32::MAX`)
+/// completes quickly instead of deriving billions of keys (OOM / CPU DoS), while
+/// still discovering a real out-of-gap note on a discrete requested index.
+#[test]
+fn o_f11c_rescan_for_origin_receipt_huge_index_is_discrete_not_contiguous() {
+    use parnote_sdk_core::{
+        keys::WalletRoot,
+        mirror::{
+            chunk::{ReplayHead, SyncRecord},
+            tail::Verified,
+        },
+        note::{commitment, encryption, owner_pk},
+        pool::sync_step_raw,
+    };
+
+    let root = WalletRoot::from_bytes([0x6Bu8; 64]);
+    let mut rng = rand_core::OsRng;
+    let key_index = 77u32;
+    let amount = 123_456u64;
+    let sk = root.pool_sk(key_index).unwrap();
+    let pk = owner_pk(&sk).unwrap();
+    let mut blind = [0u8; 32];
+    blind[1] = 9;
+    let cm = commitment(amount, &pk, &blind).unwrap();
+    let view_pub = encryption::view_public(&root.note_view_secret_for(0));
+    let ct = encryption::encrypt(&mut rng, &view_pub, amount, &blind).unwrap();
+    let mut cm_1 = [0u8; 32];
+    cm_1[31] = 1;
+    let (nf_0, nf_1) = ([0xA1u8; 32], [0xA2u8; 32]);
+    let acc = sync_step_raw(&ReplayHead::genesis().acc, true, &cm, &cm_1, &nf_0, &nf_1, &ct, &[0u8; 89]);
+    let rec = SyncRecord {
+        slot: 10,
+        signature: [9u8; 64],
+        inserted: true,
+        leaf_idx: 0,
+        cm_0: cm,
+        cm_1,
+        nf_0,
+        nf_1,
+        ct_0: ct,
+        ct_1: [0u8; 89],
+        acc_after: acc,
+    };
+    let start_head = ReplayHead::genesis();
+    let mut new_head = start_head;
+    new_head.apply(&rec).unwrap();
+
+    let mut ws = WalletState::new(None, None).unwrap();
+    let (_, found, _) = ws
+        .apply_authenticated_records(&root, start_head, new_head, std::slice::from_ref(&rec), Verified::Head, &[0])
+        .unwrap();
+    assert_eq!(found, 0, "key 77 is outside the default gap window");
+    assert_eq!(ws.highest_used_key, 0);
+
+    let started = std::time::Instant::now();
+    ws.rescan_for_origin_receipt(&root, &[0], &[u32::MAX, key_index, u32::MAX, u32::MAX - 1, key_index]).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "huge required index must not trigger contiguous derivation ({elapsed:?})"
+    );
+    let hits: Vec<_> = ws.notes.iter().filter(|tn| tn.note.key_index == key_index && tn.note.cm == cm).collect();
+    assert_eq!(hits.len(), 1, "discrete requested index must still be scanned exactly once");
+    assert_eq!(ws.highest_used_key, key_index + 1);
+}

@@ -1,6 +1,6 @@
 # `parnote-sdk-elf-conformance`
 
-Runs `parnote-sdk-core` against the Gate 2 frozen ELFs (`d01e224`) in the mainnet-parity `LiteSVM` runtime of `tests/litesvm`:
+Runs `parnote-sdk-core` against the Gate 2 ELFs (frozen at `d01e224`, re-pinned at `39cd766` for the embedded `SECURITY.TXT V1`) in the mainnet-parity `LiteSVM` runtime of `tests/litesvm`:
 
 1. pins the pool ELF and the 0 / 5 / 200 bps escrow ELFs by SHA-256;
 2. compares every SDK instruction encoder with the independent Gate 2 harness encoder (program, every account meta, every data byte);

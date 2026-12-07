@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `parnote-sdk-core` against the Gate 2 frozen ELFs (`d01e224`).
+//! `parnote-sdk-core` against the Gate 2 ELFs, re-pinned at `39cd766` (embedded `SECURITY.TXT V1`).
 //!
-//! 1. Pins the four ELFs by SHA-256 (Gate 2 audit report, Section "ELFs under test").
+//! 1. Pins the four ELFs by SHA-256 (the `39cd766` `check.sh` build of the Gate 2 programs).
 //! 2. Static wire identity: every SDK instruction encoder equals the
 //!    independent Gate 2 harness encoder (program, every account meta with its
 //!    signer and writable flags, every data byte) for the three fixture swaps
@@ -44,10 +44,10 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 
 const ELF_PINS: [(&str, &str); 4] = [
-    ("deploy/parnote_pool_program.so", "ef511829556e0d954b1488fc2b484afcb7b44b069b92c1e9f45223d8478db3f8"),
-    ("deploy/parnote_escrow_ed25519_program.so", "b306642f4ca4f80fb9fa6a8ff65eaec7ab5d815a44bc102959dc991409757e5b"),
-    ("escrow-fee-selftest/deploy-5bps/parnote_escrow_ed25519_program.so", "8e618c9db61f02300508d7b66e801c93f9b8bc1c1f10e1b4d60ed853ef3f52f6"),
-    ("escrow-fee-selftest/deploy-200bps/parnote_escrow_ed25519_program.so", "c0542996cfdd4df1085629fbb8df0b2ac811fa207911897394d42b3bcae88f3c"),
+    ("deploy/parnote_pool_program.so", "b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97"),
+    ("deploy/parnote_escrow_ed25519_program.so", "8bd2835c3ef58135b236084634520f2fb438af0d22a887c1b88975d27aa89005"),
+    ("escrow-fee-selftest/deploy-5bps/parnote_escrow_ed25519_program.so", "18ed23b0de37a43c6889a71a71ff29e99f1571f1c3efc7b06413ac4afe513a20"),
+    ("escrow-fee-selftest/deploy-200bps/parnote_escrow_ed25519_program.so", "fed94a289f3a3ff3717998a17a75a6e4e476a81e5012b7a6f8ca96b031fe1520"),
 ];
 
 fn sp(a: &Address) -> Pubkey {
@@ -814,7 +814,7 @@ fn main() {
     for (rel, want) in ELF_PINS {
         let b = std::fs::read(target.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         let got = sdk::hex::encode(&Sha256::digest(&b));
-        assert_eq!(got, want, "{rel}: ELF is not the Gate 2 frozen build");
+        assert_eq!(got, want, "{rel}: ELF is not the pinned `39cd766` build");
         // C-P1-1: the SDK pin check over a ProgramData account holding this exact
         // .so (which ends in zero bytes) plus --max-len slack equals the file hash.
         let mut pd = 3u32.to_le_bytes().to_vec();

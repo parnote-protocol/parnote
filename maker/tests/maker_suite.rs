@@ -7640,7 +7640,8 @@ fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
     let mut buf = [0u8; 256];
     let n = slow_sockets[0].read(&mut buf).unwrap_or(0);
     assert!(
-        n == 0 || String::from_utf8_lossy(&buf[..n]).contains("408")
+        n == 0
+            || String::from_utf8_lossy(&buf[..n]).contains("408")
             || String::from_utf8_lossy(&buf[..n]).contains("400"),
         "slowloris socket must be closed or rejected after header deadline"
     );
@@ -7693,10 +7694,7 @@ fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
     )
     .unwrap()
     .serialize();
-    let swap_id_arr: [u8; 32] = hex::decode(&init.swap_id_hex)
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let swap_id_arr: [u8; 32] = hex::decode(&init.swap_id_hex).unwrap().try_into().unwrap();
     let alice_sk = env.taker_root.alice_refund_auth(0);
     let send_cosign = |ts: i64, seq: u64| {
         let pre = cosign_auth_preimage(&swap_id_arr, &msg_bytes, ts, seq);
@@ -7787,8 +7785,7 @@ fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
     settled_raw[168..184].copy_from_slice(&terms_z.asset_chain_tag.0);
     {
         let mut st = env.rpc.state.lock().unwrap();
-        st.accounts
-            .insert(addrs_z.state, (env.esc_id, settled_raw));
+        st.accounts.insert(addrs_z.state, (env.esc_id, settled_raw));
         // Simulate a dropped/unlanded close tx: broadcast succeeds, yet state_pda retains lamports.
         st.balances.insert(addrs_z.state, 4_500_000);
         st.drop_close_settled = true;
@@ -7825,4 +7822,606 @@ fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
         env.daemon.due_retention_closes(t_after_30d).is_empty(),
         "landed close tx with zeroed state_pda must be marked closed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Bundled re-audit 2026-12-07: O-F1, O-F2, O-F3, O-F8, O-F11 regressions
+// ---------------------------------------------------------------------------
+
+/// A maker daemon on its own data/head directories `<tag>-d`/`<tag>-h`, so a
+/// test can drop it and boot a fresh one on the same state (a restart).
+fn reaudit_daemon(env: &TestEnv, tag: &str) -> MakerDaemon {
+    let mut cfg = MakerConfig::dev_default(
+        env._tmp.path().join(format!("{tag}-d")),
+        env._tmp.path().join(format!("{tag}-h")),
+        env.esc_id.to_base58(),
+        50,
+    );
+    cfg.pow_bits = 4;
+    cfg.include_oracle_memo = true;
+    let d = MakerDaemon::new(
+        cfg,
+        &env.maker_root,
+        Arc::clone(&env.maker_client),
+        "MAKER_ZPH_ADDR".into(),
+        env.maker_client.wallet_public_solana_address(),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    d.update_reference_feed(5_000_000_000, START_TS).unwrap();
+    d.update_inventory(50 * LAMPORTS_PER_SOL, 10_000_000_000_000_000);
+    d
+}
+
+/// `/swap/init` + `/swap/confirm` of one `open_swap_public` swap on `d`.
+fn reaudit_init_confirm(
+    env: &TestEnv,
+    d: &MakerDaemon,
+    dir: &str,
+    kidx: u32,
+) -> (String, SwapTerms) {
+    let now = env.clock.now_utc();
+    let q = d
+        .handle_quote(dir, "zephyr:ZPH", Some(LAMPORTS_PER_SOL), None, now)
+        .unwrap();
+    let taker_role = if dir == "sol_to_zph" {
+        CommonRole::Alice
+    } else {
+        CommonRole::Bob
+    };
+    let offer = env.taker_client.new_swap_offer(taker_role).unwrap();
+    let mut body = json!({
+        "quote_id": q.quote_id,
+        "signed_quote": q.signed_quote,
+        "direction": dir,
+        "asset": "zephyr:ZPH",
+        "payout_amount": q.payout_amount,
+        "target_amount": q.target_amount,
+        "opening": "open_swap_public",
+        "taker_auth_pubkey": env.taker_client.wallet_swap_auth_address(taker_role, kidx),
+        "taker_offer": {
+            "spend_pub_hex": offer.spend_pub_hex,
+            "view_pub_hex": offer.view_pub_hex,
+            "salt_hex": offer.salt_hex,
+        },
+        "zeph_height_hint": env.clock.target_tip(),
+        "include_oracle_memo": true,
+        "pow": { "nonce_hex": q.pow_challenge.nonce_hex }
+    });
+    let rh: [u8; 32] = Sha256::digest(to_jcs_string(&body).unwrap().as_bytes()).into();
+    let mk = env.maker_root.maker_key().verifying_key().to_bytes();
+    let nonce: [u8; 16] = hex::decode(&q.pow_challenge.nonce_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    body["pow"]["solution_hex"] = json!(hex::encode(solve_pow(
+        &mk,
+        &nonce,
+        &rh,
+        q.pow_challenge.pow_bits
+    )));
+    let init = d
+        .handle_swap_init(&body, now, env.clock.target_tip(), None)
+        .unwrap();
+    let terms = SwapTerms::from_bytes(&hex::decode(&init.terms_hex).unwrap()).unwrap();
+    let ffi_terms = parnote_ffi_common::types::CommonSwapTerms::from_core(&terms);
+    let poks = env
+        .taker_client
+        .prove_swap_keys(taker_role, ffi_terms)
+        .unwrap();
+    d.handle_swap_confirm(
+        SwapConfirmRequest {
+            swap_id_hex: init.swap_id_hex.clone(),
+            session_token: init.session_token,
+            taker_poks: SwapPoksWire {
+                spend_pok_hex: poks.spend_pok_hex,
+                view_pok_hex: poks.view_pok_hex,
+            },
+        },
+        env.clock.now_utc(),
+        env.clock.target_tip(),
+    )
+    .unwrap();
+    (init.swap_id_hex, terms)
+}
+
+fn reaudit_put_open(env: &TestEnv, terms: &SwapTerms) {
+    let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, 50).unwrap();
+    env.rpc.state.lock().unwrap().accounts.insert(
+        terms.addresses(&env.esc_id).state,
+        (
+            env.esc_id,
+            encode_escrow_full_raw(
+                terms,
+                &env.esc_id,
+                df,
+                Status::Open,
+                0,
+                START_TS,
+                0,
+                [0u8; 32],
+            ),
+        ),
+    );
+}
+
+fn reaudit_sidecar_worker(env: &TestEnv, tag: &str, swap_id_hex: &str) -> Option<u64> {
+    let p = env
+        ._tmp
+        .path()
+        .join(format!("{tag}-d"))
+        .join("swaps")
+        .join(format!("{swap_id_hex}.json"));
+    let v: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+    v["wallet_worker_id"].as_u64()
+}
+
+/// Wraps the simulated target wallet and records, at every state-changing or
+/// reconciling split call, the `wallet_worker_id` the sidecar holds ON DISK.
+struct PinProbeWallet {
+    inner: Arc<SimTargetWallet>,
+    sidecar: std::path::PathBuf,
+    seen: Mutex<Vec<(String, Option<u64>)>>,
+}
+
+impl PinProbeWallet {
+    fn probe(&self, method: &str) {
+        let w = std::fs::read(&self.sidecar)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["wallet_worker_id"].as_u64());
+        self.seen.lock().unwrap().push((method.into(), w));
+    }
+    fn calls(&self, method: &str) -> Vec<Option<u64>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, w)| *w)
+            .collect()
+    }
+}
+
+impl HostWalletCallback for PinProbeWallet {
+    fn get_chain_tip(&self) -> CommonResult<u64> {
+        self.inner.get_chain_tip()
+    }
+    fn is_chain_paused(&self) -> CommonResult<bool> {
+        self.inner.is_chain_paused()
+    }
+    fn get_receive_address(&self) -> CommonResult<String> {
+        self.inner.get_receive_address()
+    }
+    fn estimate_fee(&self, a: u64) -> CommonResult<u64> {
+        self.inner.estimate_fee(a)
+    }
+    fn send_to_split_address(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<CommonLockReceipt> {
+        self.probe("send");
+        self.inner.send_to_split_address(split, asset_type, amount)
+    }
+    fn check_lock_output(&self, req: CommonLockCheckRequest) -> CommonResult<CommonLockVerdict> {
+        self.inner.check_lock_output(req)
+    }
+    fn sweep_split_output(&self, req: CommonSweepRequest) -> CommonResult<CommonSweepReceipt> {
+        self.inner.sweep_split_output(req)
+    }
+}
+
+impl HostWalletTwoPhaseCallback for PinProbeWallet {
+    fn build_split_lock(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+        amount: u64,
+    ) -> CommonResult<Option<CommonBuiltLock>> {
+        self.probe("build");
+        self.inner.build_split_lock(split, asset_type, amount)
+    }
+    fn relay_lock(&self, built: CommonBuiltLock) -> CommonResult<CommonLockReceipt> {
+        self.inner.relay_lock(built)
+    }
+    fn own_outgoing_to_split(
+        &self,
+        split: CommonSplitAddress,
+        asset_type: String,
+    ) -> CommonResult<CommonOwnOutgoing> {
+        self.probe("own_outgoing");
+        self.inner.own_outgoing_to_split(split, asset_type)
+    }
+    fn sweep_confirmed(
+        &self,
+        tx_hashes: Vec<String>,
+        min_conf: u32,
+    ) -> CommonResult<Option<String>> {
+        self.inner.sweep_confirmed(tx_hashes, min_conf)
+    }
+    fn incoming_amounts_for_split(
+        &self,
+        split: CommonSplitAddress,
+        view_key_hex: String,
+        restore_height: u64,
+    ) -> CommonResult<Vec<u64>> {
+        self.inner
+            .incoming_amounts_for_split(split, view_key_hex, restore_height)
+    }
+}
+
+type PinLog = Arc<Mutex<Vec<(String, Option<usize>)>>>;
+
+/// A simulated `WalletRpcPool::pre_pin_split`: honors the preferred worker
+/// when `honor_preferred`, else (or without one) picks `default_worker`.
+fn reaudit_pin_hook(
+    log: &PinLog,
+    default_worker: usize,
+    honor_preferred: bool,
+) -> parnote_maker::engine::SplitPrePinCallback {
+    let log = Arc::clone(log);
+    Arc::new(move |addr: &str, preferred: Option<usize>| {
+        log.lock().unwrap().push((addr.to_string(), preferred));
+        Ok(match preferred {
+            Some(p) if honor_preferred => p,
+            _ => default_worker,
+        })
+    })
+}
+
+/// Audit `O-F1`: on a multi-worker maker the split is pinned and the worker ID
+/// is fsynced into the sidecar BEFORE the lock is built, and a restarted maker
+/// restores that pin before any resumed swap is stepped.
+#[test]
+fn reaudit_o_f1_worker_pin_persisted_before_lock_and_restored_after_restart() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let tag = "of1";
+    let d1 = reaudit_daemon(&env, tag);
+    let log1: PinLog = Arc::new(Mutex::new(Vec::new()));
+    d1.set_split_pre_pin(reaudit_pin_hook(&log1, 1, true));
+    let (swap_id, terms) = reaudit_init_confirm(&env, &d1, "sol_to_zph", 0);
+    assert_eq!(reaudit_sidecar_worker(&env, tag, &swap_id), None);
+    reaudit_put_open(&env, &terms);
+    let probe = Arc::new(PinProbeWallet {
+        inner: Arc::clone(&env.wallet),
+        sidecar: env
+            ._tmp
+            .path()
+            .join(format!("{tag}-d/swaps/{swap_id}.json")),
+        seen: Mutex::new(Vec::new()),
+    });
+    let step = d1
+        .step_active_swap(
+            &swap_id,
+            probe.clone(),
+            Some(probe.clone()),
+            env.clock.now_utc(),
+        )
+        .unwrap();
+    assert_eq!(step.action, CommonSwapAction::Lock);
+    assert!(step.lock_tx_hash.is_some());
+    // The worker ID was already durable on disk when the lock was built.
+    assert_eq!(probe.calls("build"), vec![Some(1)]);
+    assert_eq!(reaudit_sidecar_worker(&env, tag, &swap_id), Some(1));
+    let split = log1.lock().unwrap()[0].0.clone();
+    assert!(
+        log1.lock()
+            .unwrap()
+            .iter()
+            .all(|(a, p)| *a == split && p.is_none())
+    );
+
+    // Restart: the new daemon's hook would pick worker 0 by default, but the
+    // persisted pin (worker 1) is restored at registration, before any step.
+    drop(d1);
+    let d2 = reaudit_daemon(&env, tag);
+    let log2: PinLog = Arc::new(Mutex::new(Vec::new()));
+    d2.set_split_pre_pin(reaudit_pin_hook(&log2, 0, true));
+    assert_eq!(*log2.lock().unwrap(), vec![(split.clone(), Some(1))]);
+    let builds_before = probe.calls("build").len();
+    d2.step_active_swap(
+        &swap_id,
+        probe.clone(),
+        Some(probe.clone()),
+        env.clock.now_utc(),
+    )
+    .unwrap();
+    assert_eq!(
+        probe.calls("build").len(),
+        builds_before,
+        "never a second lock"
+    );
+    assert_eq!(env.wallet.locked.lock().unwrap().len(), 1);
+    assert!(log2.lock().unwrap().iter().all(|(_, p)| *p == Some(1)));
+}
+
+/// Audit `O-F1`: when the persisted worker cannot be honored, no lock is built
+/// or reconciled on another worker; once it is available the swap proceeds
+/// on exactly that worker.
+#[test]
+fn reaudit_o_f1_persisted_worker_unavailable_fails_closed() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let tag = "of1m";
+    let d1 = reaudit_daemon(&env, tag);
+    let (swap_id, terms) = reaudit_init_confirm(&env, &d1, "sol_to_zph", 0);
+    drop(d1);
+    // The sidecar persists worker 7 (for example from before a crash).
+    let p = env
+        ._tmp
+        .path()
+        .join(format!("{tag}-d/swaps/{swap_id}.json"));
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    v["wallet_worker_id"] = json!(7);
+    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    reaudit_put_open(&env, &terms);
+    let probe = Arc::new(PinProbeWallet {
+        inner: Arc::clone(&env.wallet),
+        sidecar: p.clone(),
+        seen: Mutex::new(Vec::new()),
+    });
+
+    // Worker 7 is gone: the pool would pin worker 0 instead -> refused.
+    let d2 = reaudit_daemon(&env, tag);
+    let log2: PinLog = Arc::new(Mutex::new(Vec::new()));
+    d2.set_split_pre_pin(reaudit_pin_hook(&log2, 0, false));
+    let r = d2.step_active_swap(
+        &swap_id,
+        probe.clone(),
+        Some(probe.clone()),
+        env.clock.now_utc(),
+    );
+    assert!(
+        r.as_ref().map_or(true, |s| s.lock_tx_hash.is_none()),
+        "no lock on a mismatched worker: {r:?}"
+    );
+    assert!(probe.calls("build").is_empty() && probe.calls("send").is_empty());
+    assert!(env.wallet.locked.lock().unwrap().is_empty());
+    assert_eq!(reaudit_sidecar_worker(&env, tag, &swap_id), Some(7));
+    drop(d2);
+
+    // Worker 7 is back: the pin is honored and every split call runs with it.
+    let d3 = reaudit_daemon(&env, tag);
+    let log3: PinLog = Arc::new(Mutex::new(Vec::new()));
+    d3.set_split_pre_pin(reaudit_pin_hook(&log3, 0, true));
+    for _ in 0..3 {
+        let _ = d3.step_active_swap(
+            &swap_id,
+            probe.clone(),
+            Some(probe.clone()),
+            env.clock.now_utc(),
+        );
+    }
+    assert!(log3.lock().unwrap().iter().all(|(_, p)| *p == Some(7)));
+    assert!(!log3.lock().unwrap().is_empty());
+}
+
+/// Audit `O-F2`: strict `IpAddr` bucket parsing, the typed peer origin, and
+/// the engine honoring a clearnet bucket regardless of
+/// `trust_cloudflare_headers` while Tor never shares one griefing bucket.
+#[test]
+fn reaudit_o_f2_peer_origin_clearnet_tor_and_spoofed_bucket() {
+    use parnote_maker::{
+        http_api::public_peer_origin,
+        pow::{PeerOrigin, parse_and_canonicalize_peer_bucket},
+    };
+    let _serial = serial_test();
+    for spoof in [
+        "v4:1.2.3.0/24",
+        "v6:2001:0db8:0000:00::/56",
+        "tor",
+        "loopback",
+        " v4:9.9.9.0/24",
+    ] {
+        assert!(
+            parse_and_canonicalize_peer_bucket(spoof).is_err(),
+            "{spoof}"
+        );
+    }
+    assert_eq!(
+        parse_and_canonicalize_peer_bucket("203.0.113.10").unwrap(),
+        "v4:203.0.113.0/24"
+    );
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    // Direct clearnet peer: its own socket bucket (a forged header is ignored).
+    assert_eq!(
+        public_peer_origin(false, ip("198.51.100.7"), false, Some("v4:9.9.9.0/24")).unwrap(),
+        PeerOrigin::ClearnetBucket("v4:198.51.100.0/24".into())
+    );
+    // Tor listener: always Tor, whatever header arrives.
+    assert_eq!(
+        public_peer_origin(true, ip("127.0.0.1"), true, Some("203.0.113.9")).unwrap(),
+        PeerOrigin::Tor
+    );
+    // Trusted proxy: strict parse; a pre-canonicalized bucket is rejected.
+    assert!(public_peer_origin(false, ip("127.0.0.1"), true, Some("v4:1.2.3.0/24")).is_err());
+    assert!(public_peer_origin(false, ip("127.0.0.1"), true, Some("tor")).is_err());
+    assert_eq!(
+        public_peer_origin(false, ip("127.0.0.1"), true, Some("203.0.113.9")).unwrap(),
+        PeerOrigin::ClearnetBucket("v4:203.0.113.0/24".into())
+    );
+    assert_eq!(
+        public_peer_origin(false, ip("127.0.0.1"), true, None).unwrap(),
+        PeerOrigin::Loopback
+    );
+    assert_eq!(
+        public_peer_origin(false, ip("::1"), false, None).unwrap(),
+        PeerOrigin::Loopback
+    );
+
+    // Engine: one pending negotiation per bucket, `trust_cloudflare_headers` off.
+    let env = setup_env_with(50, true, |c| {
+        c.max_pending_per_bucket = 1;
+        c.trust_cloudflare_headers = false;
+    });
+    let now = env.clock.now_utc();
+    let tip = env.clock.target_tip();
+    let clearnet = PeerOrigin::ClearnetBucket("v4:198.51.100.0/24".into());
+    let (b0, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        0,
+    );
+    env.daemon
+        .handle_swap_init_from(&b0, now, tip, &clearnet)
+        .unwrap();
+    let (b1, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        1,
+    );
+    let err = env
+        .daemon
+        .handle_swap_init_from(&b1, now, tip, &clearnet)
+        .unwrap_err();
+    assert_eq!(
+        err.http_status_and_code().0,
+        429,
+        "the direct clearnet bucket is honored"
+    );
+    // Tor: two different takers never share a bucket (per-swap identity).
+    for k in [2u32, 3] {
+        let (b, _) = build_solved_init_body(
+            &env,
+            "sol_to_zph",
+            LAMPORTS_PER_SOL,
+            Some("open_swap_public"),
+            true,
+            k,
+        );
+        env.daemon
+            .handle_swap_init_from(&b, now, tip, &PeerOrigin::Tor)
+            .unwrap();
+    }
+    // A spoofed `v4:` string through the legacy raw-IP entry point is refused.
+    let (b4, _) = build_solved_init_body(
+        &env,
+        "sol_to_zph",
+        LAMPORTS_PER_SOL,
+        Some("open_swap_public"),
+        true,
+        4,
+    );
+    let err = env
+        .daemon
+        .handle_swap_init(&b4, now, tip, Some("v4:10.0.0.0/24"))
+        .unwrap_err();
+    assert_eq!(err.http_status_and_code().0, 400);
+}
+
+/// Audit `O-F3`: a `ZphToSol` swap's SOL outflow stays reserved until the
+/// escrow is observed funded ON CHAIN (never on the bare broadcast), and a
+/// restarted maker latches again from the chain instead of reserving the
+/// already-spent outflow forever.
+#[test]
+fn reaudit_o_f3_sol_lock_latches_on_funded_escrow_and_after_restart() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let tag = "of3";
+    let d1 = reaudit_daemon(&env, tag);
+    let (swap_id, terms) = reaudit_init_confirm(&env, &d1, "zph_to_sol", 0);
+    let now = env.clock.now_utc();
+    let reserved = d1.sol_reserved_lamports(now);
+    assert!(reserved > 0, "unreflected outflow is reserved");
+    // Remove whatever an opening broadcast lands, so the escrow is never
+    // observed funded (a dropped transaction).
+    let state = terms.addresses(&env.esc_id).state;
+    let step = d1
+        .step_active_swap(&swap_id, env.wallet.clone(), Some(env.wallet.clone()), now)
+        .unwrap();
+    assert!(
+        step.tx_signature_b58.is_some(),
+        "maker broadcast its opening: {step:?}"
+    );
+    env.rpc.state.lock().unwrap().accounts.remove(&state);
+    for _ in 0..3 {
+        d1.update_sol_inventory(50 * LAMPORTS_PER_SOL);
+    }
+    assert_eq!(
+        d1.sol_reserved_lamports(now),
+        reserved,
+        "a broadcast alone never releases the reservation"
+    );
+    // The escrow is funded on chain: the next step latches, and two SOL
+    // balance refreshes later the outflow counts as reflected.
+    reaudit_put_open(&env, &terms);
+    d1.step_active_swap(&swap_id, env.wallet.clone(), Some(env.wallet.clone()), now)
+        .unwrap();
+    d1.update_sol_inventory(50 * LAMPORTS_PER_SOL);
+    assert_eq!(d1.sol_reserved_lamports(now), reserved);
+    d1.update_sol_inventory(50 * LAMPORTS_PER_SOL);
+    assert_eq!(d1.sol_reserved_lamports(now), 0);
+
+    // Restart: the latch is re-derived from the funded escrow on chain.
+    drop(d1);
+    let d2 = reaudit_daemon(&env, tag);
+    assert_eq!(d2.sol_reserved_lamports(now), reserved);
+    d2.step_active_swap(&swap_id, env.wallet.clone(), Some(env.wallet.clone()), now)
+        .unwrap();
+    d2.update_sol_inventory(50 * LAMPORTS_PER_SOL);
+    d2.update_sol_inventory(50 * LAMPORTS_PER_SOL);
+    assert_eq!(
+        d2.sol_reserved_lamports(now),
+        0,
+        "no permanent double deduction after a restart"
+    );
+}
+
+/// Audit `O-F8`: a failing pending recovery is retried past
+/// `MAX_RECOVERY_RETRIES` (20) with a capped backoff, and recovers as soon as
+/// the fault clears.
+#[test]
+fn reaudit_o_f8_pending_recovery_never_parks() {
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let tag = "of8";
+    let d1 = reaudit_daemon(&env, tag);
+    let (swap_id, _terms) = reaudit_init_confirm(&env, &d1, "sol_to_zph", 0);
+    let (wal_path, _head) = d1.swap_wal_paths(&swap_id).unwrap();
+    drop(d1);
+    let wal = std::fs::read(&wal_path).unwrap();
+    std::fs::remove_file(&wal_path).unwrap();
+    std::fs::create_dir(&wal_path).unwrap(); // an unreadable WAL
+    let d2 = reaudit_daemon(&env, tag);
+    assert_eq!(d2.pending_recovery_count(), 1);
+    let mut now = env.clock.now_utc();
+    for _ in 0..30 {
+        now += 61;
+        assert_eq!(d2.retry_pending_recoveries(now), 0);
+    }
+    assert_eq!(d2.pending_recovery_count(), 1);
+    let max_attempts = d2
+        .alerts()
+        .iter()
+        .filter_map(|a| match a {
+            OperatorAlert::RecoveryRetryQueued {
+                swap_id_hex,
+                attempts,
+                ..
+            } if *swap_id_hex == swap_id => Some(*attempts),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    assert!(
+        max_attempts > 25,
+        "retries continue past the threshold: {max_attempts}"
+    );
+    // The fault clears: the very next due retry recovers the swap.
+    std::fs::remove_dir(&wal_path).unwrap();
+    std::fs::write(&wal_path, &wal).unwrap();
+    now += 61;
+    assert_eq!(d2.retry_pending_recoveries(now), 1);
+    assert_eq!(d2.pending_recovery_count(), 0);
 }

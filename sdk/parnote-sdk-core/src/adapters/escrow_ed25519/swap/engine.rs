@@ -1328,7 +1328,9 @@ impl<W: WalStorage> SwapSession<W> {
     /// `R3-F-P2-02` / `Carbon S2 M-01`: A `Confirmed` target-chain lock at
     /// `(S, V)` with no local `intent_lock` or `lock_tx` is chain-ahead
     /// evidence for Bob (e.g. a rolled-back WAL). Never adopt unconfirmed
-    /// `Pending` / mempool outputs here, which an attacker could RBF away.
+    /// `Pending` / mempool outputs here, which an attacker could RBF away;
+    /// `decide_open` instead returns `Wait` while such an output is visible
+    /// so a rolled-back Bob never double-locks (`O-F9`).
     fn check_bob_target_ahead<R: RngCore + CryptoRng>(&mut self, obs: &Observation, rng: &mut R) -> Result<()> {
         if self.role == Role::Bob
             && !self.st.intent_lock
@@ -1458,6 +1460,15 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
+    /// `O-F9`: Bob without `intent_lock` / `lock_tx` observes a `Pending`
+    /// (unconfirmed or mempool) target-chain lock at `(S, V)`.
+    fn pending_lock_without_intent(&self, obs: &Observation) -> bool {
+        self.role == Role::Bob
+            && !self.st.intent_lock
+            && self.st.lock_tx.is_none()
+            && matches!(obs.target.as_ref().map(|t| &t.lock), Some(LockVerdict::Pending { .. }))
+    }
+
     /// A confirmed lock for this swap seen on the target chain (`Carbon S2 M-01`).
     fn observed_confirmed_lock(obs: &Observation) -> Option<String> {
         match obs.target.as_ref().map(|t| &t.lock) {
@@ -1580,6 +1591,13 @@ impl<W: WalStorage> SwapSession<W> {
                 }
                 if self.st.lock_tx.is_some() || self.st.local_aborted || self.st.recovered || self.st.intent_lock {
                     return Ok(Action::Wait("waiting for Ready"));
+                }
+                // `O-F9`: an unconfirmed lock at `(S, V)` with no local intent may be
+                // our own lock from a rolled-back WAL. Never adopt it (see
+                // `check_bob_target_ahead`), but never lock a second time either:
+                // wait until it confirms (chain-ahead adoption) or disappears.
+                if self.pending_lock_without_intent(obs) {
+                    return Ok(Action::Wait("unconfirmed target-chain lock without local intent"));
                 }
                 if can_lock_now {
                     return Ok(Action::Lock);

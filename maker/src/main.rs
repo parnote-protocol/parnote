@@ -1227,6 +1227,16 @@ fn main() -> ExitCode {
         }));
     }
 
+    // Audit `O-F1`: pin every split to one wallet worker and fsync that worker
+    // ID into the swap sidecar before any lock is built or sent; restores the
+    // persisted pins of resumed swaps before the first tick steps them.
+    {
+        let pin_pool = Arc::clone(&wallet_pool);
+        daemon.set_split_pre_pin(Arc::new(move |split_addr, preferred| {
+            pin_pool.pre_pin_split(split_addr, preferred)
+        }));
+    }
+
     // Wire NEW-3 sponsorship (`ArkGroth16Verifier` + cached RootHistory/rent/blockhash + persistent
     // nullifier RPC checker + Jito, `R2-M2-P1-02`, `Fable S3 M2, L5`, `SVC-D-02`).
     let mut sponsor_ctx_refresh: Option<(

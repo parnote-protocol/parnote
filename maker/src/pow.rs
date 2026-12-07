@@ -62,23 +62,72 @@ pub fn canonicalize_ip_bucket(ip: IpAddr) -> String {
 
 /// Strictly parses a forwarded IP header (`CF-Connecting-IP`) via `IpAddr::from_str`
 /// and canonicalizes it into a `/24` IPv4 or `/56` IPv6 bucket key (`Fable S3 H1`).
-/// Rejects multi-valued, empty, or malformed strings.
+/// Rejects multi-valued, empty, or malformed strings, and every non-IP string:
+/// a pre-canonicalized `v4:`/`v6:` bucket, `"tor"` or `"loopback"` is refused,
+/// so a spoofed header can never select an arbitrary bucket (audit `O-F2`).
 pub fn parse_and_canonicalize_peer_bucket(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed == TOR_PEER_BUCKET
-        || trimmed == "loopback"
-        || trimmed.starts_with("v4:")
-        || trimmed.starts_with("v6:")
-    {
-        return Ok(trimmed.to_string());
-    }
-    let ip: IpAddr = trimmed.parse().map_err(|_| {
+    let ip: IpAddr = raw.trim().parse().map_err(|_| {
         MakerError::http(
             HttpErrorCode::InvalidRequest,
             "malformed forwarded client IP header",
         )
     })?;
     Ok(canonicalize_ip_bucket(ip))
+}
+
+/// Where a public request came from, decided ONLY by the HTTP layer from the
+/// listener and the socket peer (audit `O-F2`), never from a string a client
+/// could forge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerOrigin {
+    /// A clearnet client: the canonical `/24` IPv4 or `/56` IPv6 bucket of the
+    /// direct socket peer, or of `CF-Connecting-IP` from a trusted proxy.
+    ClearnetBucket(String),
+    /// The isolated Tor listener: `+pow_bits_tor` and the global caps apply,
+    /// and per-swap accounting stays on the taker's auth key (never one
+    /// shared `"tor"` bucket that two bad swaps could exhaust for every Tor
+    /// user).
+    Tor,
+    /// A local caller (loopback, or a trusted proxy that sent no client IP).
+    Loopback,
+}
+
+impl PeerOrigin {
+    /// The origin of a direct socket peer.
+    pub fn from_socket_ip(ip: IpAddr) -> Self {
+        match canonicalize_ip_bucket(ip) {
+            b if b == "loopback" => PeerOrigin::Loopback,
+            b => PeerOrigin::ClearnetBucket(b),
+        }
+    }
+
+    /// The origin named by a forwarded client IP (strict `IpAddr` parse).
+    pub fn from_client_ip(raw: &str) -> Result<Self> {
+        match parse_and_canonicalize_peer_bucket(raw)? {
+            b if b == "loopback" => Ok(PeerOrigin::Loopback),
+            b => Ok(PeerOrigin::ClearnetBucket(b)),
+        }
+    }
+
+    /// Maps the legacy optional raw client IP (`None` or empty: local).
+    pub fn from_optional_client_ip(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            Some(r) if !r.is_empty() => Self::from_client_ip(r),
+            _ => Ok(PeerOrigin::Loopback),
+        }
+    }
+
+    /// The clearnet bucket key, if any.
+    pub fn clearnet_bucket(&self) -> Option<&str> {
+        match self {
+            PeerOrigin::ClearnetBucket(b) => Some(b),
+            PeerOrigin::Tor | PeerOrigin::Loopback => None,
+        }
+    }
+
+    pub fn is_tor(&self) -> bool {
+        matches!(self, PeerOrigin::Tor)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,13 +441,28 @@ impl PowGate {
         cf_connecting_ip_https: Option<&str>,
     ) -> Result<String> {
         // 1. Stateless cryptographic PoW check FIRST (zero state mutation on invalid PoW!).
+        self.verify_pow_stateless(sol, request_hash, now_utc)?;
+        // 2. Strict `IpAddr` parse of the raw client IP (audit `O-F2`).
+        let origin = PeerOrigin::from_optional_client_ip(cf_connecting_ip_https)?;
+        self.verify_and_consume_origin(sol, request_hash, now_utc, &origin)
+    }
+
+    /// [`Self::verify_and_consume`] for a typed [`PeerOrigin`] (audit `O-F2`):
+    /// only a [`PeerOrigin::ClearnetBucket`] is charged a soft subnet bucket;
+    /// Tor and local origins are bounded by the global cap (and Tor by its
+    /// `+pow_bits_tor` challenge floor).
+    pub fn verify_and_consume_origin(
+        &mut self,
+        sol: &PowSolution,
+        request_hash: &[u8; 32],
+        now_utc: i64,
+        origin: &PeerOrigin,
+    ) -> Result<String> {
+        // 1. Stateless cryptographic PoW check FIRST (zero state mutation on invalid PoW!).
         let (nonce, expires_at, d) = self.verify_pow_stateless(sol, request_hash, now_utc)?;
 
-        // 2. Canonicalize peer bucket if present (rejecting malformed forwarded IP strings).
-        let canonical_bucket = match cf_connecting_ip_https {
-            Some(raw) if !raw.is_empty() => Some(parse_and_canonicalize_peer_bucket(raw)?),
-            _ => None,
-        };
+        // 2. The canonical clearnet bucket, if any.
+        let canonical_bucket = origin.clearnet_bucket().map(str::to_string);
 
         self.prune(now_utc);
 

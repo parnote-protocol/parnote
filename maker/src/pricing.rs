@@ -27,6 +27,48 @@ pub const INDICATIVE_QUOTE_DOMAIN: &[u8] = b"parnote-indicative-quote-v1\x00";
 pub const MAKER_QUOTE_DOMAIN: &[u8] = b"parnote-maker-quote-v1\x00";
 pub const REFERENCE_FEED_DOMAIN: &[u8] = b"parnote-reference-feed-v1\x00";
 
+/// The only reference-feed fields covered by the Ed25519 signature (audit
+/// `O-F4`): the integer and string fields the maker actually consumes. The
+/// float `*_usd` display fields are never signed (JCS refuses floats), so a
+/// real `maker-feed` document with them still verifies.
+pub const REFERENCE_FEED_SIGNED_FIELDS: [&str; 6] = [
+    "asset",
+    "mid_price_e8",
+    "reserve_ratio_bps",
+    "updated_at_utc",
+    "pr_timestamp",
+    "pr_height",
+];
+
+/// `REFERENCE_FEED_DOMAIN || JCS({k: doc[k] for k in REFERENCE_FEED_SIGNED_FIELDS if k in doc})`.
+/// Every signed field present must be a string, an integer, or `null`.
+/// `services/maker-feed/maker_feed.py` builds the identical preimage.
+pub fn reference_feed_signing_preimage(
+    doc: &serde_json::Map<String, Value>,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut signed = serde_json::Map::new();
+    for k in REFERENCE_FEED_SIGNED_FIELDS {
+        let Some(v) = doc.get(k) else { continue };
+        let ok = match v {
+            Value::String(_) | Value::Null => true,
+            Value::Number(n) => n.is_i64() || n.is_u64(),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!(
+                "signed reference feed field {k} must be a string, an integer, or null"
+            ));
+        }
+        signed.insert(k.to_string(), v.clone());
+    }
+    let jcs = to_jcs_string(&Value::Object(signed))
+        .map_err(|e| format!("canonicalize reference feed: {e}"))?;
+    let mut preimage = Vec::with_capacity(REFERENCE_FEED_DOMAIN.len() + jcs.len());
+    preimage.extend_from_slice(REFERENCE_FEED_DOMAIN);
+    preimage.extend_from_slice(jcs.as_bytes());
+    Ok(preimage)
+}
+
 /// Maker-signed quote echo sent back on `POST /swap/init` (`M2-P1-07`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignedQuoteEcho {
@@ -295,8 +337,11 @@ pub fn parse_reference_doc(
 }
 
 /// Parses a reference feed document, optionally verifies its pinned Ed25519
-/// signature over canonical JCS JSON (excluding `"signature_hex"`), and enforces
-/// `pr_timestamp` freshness against `max_pr_age_secs` (`SVC-D-03`).
+/// signature over [`reference_feed_signing_preimage`] (audit `O-F4`), and
+/// enforces `pr_timestamp` freshness against `max_pr_age_secs` (`SVC-D-03`).
+/// A signed feed must carry its own data time (`updated_at_utc` or
+/// `pr_timestamp`, both signed), so an old signed document can never be
+/// replayed as fresh.
 pub fn parse_and_verify_reference_doc(
     doc: &Value,
     expected_asset: &str,
@@ -317,18 +362,18 @@ pub fn parse_and_verify_reference_doc(
         let sig: [u8; 64] = sig_bytes
             .try_into()
             .map_err(|_| "reference feed signature_hex must be 64 bytes".to_string())?;
-        let mut unsigned = obj.clone();
-        unsigned.remove("signature_hex");
-        let jcs = to_jcs_string(&Value::Object(unsigned))
-            .map_err(|e| format!("canonicalize reference feed: {e}"))?;
-        let mut preimage = Vec::with_capacity(REFERENCE_FEED_DOMAIN.len() + jcs.len());
-        preimage.extend_from_slice(REFERENCE_FEED_DOMAIN);
-        preimage.extend_from_slice(jcs.as_bytes());
+        let preimage = reference_feed_signing_preimage(obj)?;
         if !verify_strict(pk, &preimage, &sig) {
             return Err("reference feed Ed25519 signature verification failed".to_string());
         }
     }
     let parsed = parse_reference_doc(doc, expected_asset)?;
+    if signing_pk.is_some() && parsed.data_utc.is_none() {
+        return Err(
+            "signed reference feed must carry a signed data time (updated_at_utc or pr_timestamp)"
+                .to_string(),
+        );
+    }
     if let Some(pr_ts) = parsed.pr_timestamp {
         if pr_ts > now_utc.saturating_add(60) {
             return Err(format!(
@@ -1493,7 +1538,10 @@ mod p35b_tests {
                 s.result.is_err(),
                 "sample {i}: 99% spoofed jump must never confirm"
             );
-            assert!(s.pending.is_none(), "hard ceiling must not accumulate pending shift");
+            assert!(
+                s.pending.is_none(),
+                "hard ceiling must not accumulate pending shift"
+            );
             pending = s.pending;
         }
         // 30% upward jump (3_000 bps > 2_500 bps ceiling) also blocked.
@@ -1530,20 +1578,52 @@ mod p35b_tests {
             parse_and_verify_reference_doc(&fresh_pr, "zephyr:ZSD", Some(&pk), now, 300).is_err(),
             "missing signature must fail when signing_pk is configured"
         );
-        let jcs = to_jcs_string(&fresh_pr).unwrap();
-        let mut preimage = Vec::from(REFERENCE_FEED_DOMAIN);
-        preimage.extend_from_slice(jcs.as_bytes());
+        let preimage = reference_feed_signing_preimage(fresh_pr.as_object().unwrap()).unwrap();
         let sig_hex = hex::encode(sk.sign(&preimage).to_bytes());
         let mut signed = fresh_pr.clone();
         signed["signature_hex"] = Value::String(sig_hex);
-        assert!(
-            parse_and_verify_reference_doc(&signed, "zephyr:ZSD", Some(&pk), now, 300).is_ok()
-        );
+        assert!(parse_and_verify_reference_doc(&signed, "zephyr:ZSD", Some(&pk), now, 300).is_ok());
         signed["mid_price_e8"] = Value::String("6163750005".into());
         assert!(
             parse_and_verify_reference_doc(&signed, "zephyr:ZSD", Some(&pk), now, 300).is_err(),
             "tampered payload must fail Ed25519 signature check"
         );
+
+        // Audit `O-F4`: only the integer/string fields are signed, so the float
+        // `*_usd` display fields of a real maker-feed document never break JCS,
+        // and an unsigned display field may change without breaking the signature.
+        let mut with_floats = fresh_pr.clone();
+        with_floats["zeph_usd"] = json!(0.0794);
+        with_floats["sol_usd"] = json!(61.6375);
+        let preimage = reference_feed_signing_preimage(with_floats.as_object().unwrap()).unwrap();
+        with_floats["signature_hex"] = Value::String(hex::encode(sk.sign(&preimage).to_bytes()));
+        assert!(
+            parse_and_verify_reference_doc(&with_floats, "zephyr:ZSD", Some(&pk), now, 300).is_ok()
+        );
+        with_floats["sol_usd"] = json!(70.5);
+        assert!(
+            parse_and_verify_reference_doc(&with_floats, "zephyr:ZSD", Some(&pk), now, 300).is_ok(),
+            "an unsigned display field is outside the signature"
+        );
+        with_floats["pr_timestamp"] = json!(now - 59);
+        assert!(
+            parse_and_verify_reference_doc(&with_floats, "zephyr:ZSD", Some(&pk), now, 300)
+                .is_err(),
+            "a signed integer field is covered"
+        );
+        // A float in a signed field is refused (never silently dropped).
+        let mut float_mid = fresh_pr.clone();
+        float_mid["mid_price_e8"] = json!(61.5);
+        assert!(reference_feed_signing_preimage(float_mid.as_object().unwrap()).is_err());
+        // A signed feed without any data time is refused.
+        let no_time = json!({"asset": "zephyr:ZSD", "mid_price_e8": "6163750004"});
+        let preimage = reference_feed_signing_preimage(no_time.as_object().unwrap()).unwrap();
+        let mut no_time_signed = no_time.clone();
+        no_time_signed["signature_hex"] = Value::String(hex::encode(sk.sign(&preimage).to_bytes()));
+        let err =
+            parse_and_verify_reference_doc(&no_time_signed, "zephyr:ZSD", Some(&pk), now, 300)
+                .unwrap_err();
+        assert!(err.contains("data time"), "{err}");
 
         // Cleartext .onion feed without signing pubkey is rejected.
         let mut c = cfg();
@@ -1551,5 +1631,42 @@ mod p35b_tests {
         assert!(c.validate().is_err());
         c.reference_feed_signing_pubkey_hex = Some(hex::encode(pk.0));
         assert!(c.validate().is_ok());
+    }
+
+    /// Audit `O-F4` cross-language vector: a document signed by
+    /// `parnote-devnet/services/maker-feed/maker_feed.py` (`signed()`, seed
+    /// `0x42` x 32) verifies here byte for byte, float display fields included.
+    #[test]
+    fn o_f4_maker_feed_python_signature_vector_verifies() {
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pk = Pubkey(sk.verifying_key().to_bytes());
+        assert_eq!(
+            hex::encode(pk.0),
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        );
+        let doc = json!({
+            "asset": "zephyr:ZSD",
+            "mid_price_e8": "6163750004",
+            "updated_at_utc": "2026-12-06T09:00:00Z",
+            "pr_timestamp": 1_765_011_540i64,
+            "reserve_ratio_bps": 52_000,
+            "pr_height": 635_280,
+            "zeph_usd": 0.0794,
+            "sol_usd": 61.6375,
+            "zsd_usd": 1.0001,
+            "pair": "ZSD per SOL (1e8)",
+            "source": "x",
+            "signature_hex": "c8836e79cc89797c53cc61448594dbd276e3f05b9fac75b900e716166d8d20127b6a4098b5443189006dd8dda4bf6abea9b7bcae6cff141e869768a9b059740f"
+        });
+        let preimage = reference_feed_signing_preimage(doc.as_object().unwrap()).unwrap();
+        assert_eq!(
+            preimage,
+            b"parnote-reference-feed-v1\x00{\"asset\":\"zephyr:ZSD\",\"mid_price_e8\":\"6163750004\",\"pr_height\":635280,\"pr_timestamp\":1765011540,\"reserve_ratio_bps\":52000,\"updated_at_utc\":\"2026-12-06T09:00:00Z\"}"
+        );
+        let now = 1_765_011_600i64;
+        let parsed =
+            parse_and_verify_reference_doc(&doc, "zephyr:ZSD", Some(&pk), now, 300).unwrap();
+        assert_eq!(parsed.mid_price_e8, 6_163_750_004);
+        assert_eq!(parsed.reserve_ratio_bps, Some(52_000));
     }
 }

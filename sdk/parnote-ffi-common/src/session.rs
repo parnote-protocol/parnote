@@ -105,6 +105,10 @@ pub struct SessionInner {
     pub pending_external_action: Option<EscrowIxKind>,
     pub issued_cosign_blockhashes: Vec<[u8; 32]>,
     pub last_deployer_fee_recipient_unpayable: bool,
+    /// Sticky: a quorum observation in this process has shown the escrow
+    /// funded on chain (any status other than `Unfunded`). Re-derived from
+    /// the chain on the first step after a restart (audit `O-F3`).
+    pub escrow_funded_seen: bool,
 }
 
 struct SessionOwnerGuard<'a> {
@@ -771,6 +775,25 @@ impl CommonSwapSession {
         Ok(inner.session.wal_state().lock_tx.is_some())
     }
 
+    /// The swap's target-chain split address string, derived from the
+    /// WAL-authenticated terms (lets an embedder restore a wallet-worker pin
+    /// before the first step after a restart, audit `O-F1`).
+    pub fn split_address(&self) -> CommonResult<String> {
+        let inner = self.lock_inner()?;
+        let (_, split) = inner.session.split().map_err(CommonError::from)?;
+        Ok(crate::types::CommonSplitAddress::from_core(&split).address)
+    }
+
+    /// `true` once the escrow has been observed funded on chain: a quorum
+    /// observation in this process showed `Open`, `Ready` or any settled
+    /// status, or the WAL durably records a settled terminal status. A
+    /// broadcast that never landed never makes this `true` (audit `O-F3`).
+    pub fn escrow_funded_on_chain(&self) -> CommonResult<bool> {
+        let inner = self.lock_inner()?;
+        let wal_settled = inner.session.wal_state().terminal.is_some_and(|t| t != Status::Unfunded);
+        Ok(inner.escrow_funded_seen || wal_settled)
+    }
+
     pub fn has_full_terms(&self) -> CommonResult<bool> {
         let inner = self.lock_inner()?;
         Ok(!inner.session.has_partial_terms())
@@ -807,6 +830,13 @@ impl CommonSwapSession {
         let asset_type = asset_wire_tag(inner.session.terms()).map_err(CommonError::from)?;
         let bridge = CommonWalletBridge { core: wallet, two_phase, asset_type };
         let obs = Self::observe_world(&mut inner, &bridge)?;
+        // Audit `O-F3`: latch the funded-on-chain evidence from the agreeing
+        // quorum only, never from a local broadcast.
+        if let Some(state) = obs.quorum.as_ref().and_then(|q| q.state.as_ref())
+            && state.status() != Status::Unfunded
+        {
+            inner.escrow_funded_seen = true;
+        }
 
         // P32-F-P2-02 / R3-P32-C-P2-2 / P32-R3-F-I-04: record durable on-chain
         // evidence in KeyIndexAllocator whenever quorum observes a relevant

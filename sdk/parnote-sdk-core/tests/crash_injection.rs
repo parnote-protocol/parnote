@@ -1961,7 +1961,11 @@ fn rolled_back_bob_treats_target_lock_as_chain_ahead_across_open_ready_refunded(
     let mut o_open = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
     o_open.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
     o_open.target.as_mut().unwrap().lock = LockVerdict::Pending { tx_hash: "tx-bob-mempool".into(), confirmations: 0 };
-    assert_eq!(bob_open.decide(&o_open, &mut rng).unwrap(), Action::Lock);
+    // O-F9: never adopt the Pending output, but never double-lock over it either.
+    assert_eq!(
+        bob_open.decide(&o_open, &mut rng).unwrap(),
+        Action::Wait("unconfirmed target-chain lock without local intent")
+    );
     assert!(!bob_open.is_recovered(), "unconfirmed Pending lock must not mark Bob recovered");
     assert_eq!(bob_open.wal_state().lock_tx, None, "unconfirmed Pending lock must not be adopted as lock_tx");
 
@@ -2327,4 +2331,66 @@ fn track2_sdk_core_protocol_and_track1_alignment_guards() {
         !sp_claimed_unp.accounts[4].is_writable,
         "Claimed settlement with unpayable deployer_fee_recipient must mark it read-only"
     );
+}
+
+/// O-F9 regression (storage rollback): Bob locks, then the WAL storage is rolled
+/// back to a snapshot taken before `INTENT_TARGET_LOCK`. While the target chain
+/// shows the resulting lock only as `Pending`, the resumed session must neither
+/// adopt it nor lock again: it returns `Wait` on every tick, never `Lock`. Once
+/// the lock confirms it is adopted as chain-ahead evidence.
+#[test]
+fn o_f9_rolled_back_bob_waits_on_pending_lock_without_intent_never_double_locks() {
+    let w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("o-f9-bob-pending-rollback");
+    let mut bob = SwapSession::create(
+        MemWal::default(),
+        [0x91; 32],
+        Role::Bob,
+        w.terms.clone(),
+        0,
+        None,
+        &w.bob.root.swap_seed(),
+        &w.params_b,
+        &mut rng,
+    )
+    .unwrap();
+    let mut o = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
+    o.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+    o.target.as_mut().unwrap().lock = LockVerdict::NotFound;
+
+    // Snapshot the durable storage before any lock intent is recorded.
+    let pre_intent = bob.wal().storage().clone();
+    assert_eq!(bob.decide(&o, &mut rng).unwrap(), Action::Lock);
+    let _ = bob.prepare(&Action::Lock, &bob.auth(), &mut rng).unwrap();
+    bob.mark_lock_built("tx-bob-real-lock", b"meta", &mut rng).unwrap();
+    assert!(bob.wal_state().intent_lock);
+    drop(bob);
+
+    // Storage rollback: resume from the pre-intent snapshot.
+    let mut rolled =
+        SwapSession::resume(pre_intent, [0x91; 32], w.swap_id(), &w.bob.root.swap_seed(), &w.params_b, &mut rng)
+            .unwrap();
+    assert!(!rolled.wal_state().intent_lock, "rollback must drop the local lock intent");
+
+    // The broadcast lock is visible but unconfirmed: Wait on every tick, never Lock.
+    for (i, conf) in [0u64, 1, 2, 5].into_iter().enumerate() {
+        o.monotonic_ms = 1_000 * (i as u64 + 1);
+        o.target.as_mut().unwrap().lock =
+            LockVerdict::Pending { tx_hash: "tx-bob-real-lock".into(), confirmations: conf };
+        let a = rolled.decide(&o, &mut rng).unwrap();
+        assert_ne!(a, Action::Lock, "must never double-lock over a Pending output");
+        assert_eq!(a, Action::Wait("unconfirmed target-chain lock without local intent"));
+        assert_eq!(rolled.wal_state().lock_tx, None, "a Pending output must never be adopted");
+        assert!(!rolled.is_recovered(), "a Pending output must never mark Bob recovered");
+    }
+
+    // Once it confirms, it is adopted as chain-ahead evidence (still no second lock).
+    o.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+        tx_hash: "tx-bob-real-lock".into(),
+        output_key: "out-key-real".into(),
+        amount: w.terms.target_amount,
+    };
+    assert_eq!(rolled.decide(&o, &mut rng).unwrap(), Action::Wait("waiting for Ready"));
+    assert!(rolled.is_recovered());
+    assert_eq!(rolled.wal_state().lock_tx.as_deref(), Some("tx-bob-real-lock"));
 }

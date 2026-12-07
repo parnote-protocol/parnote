@@ -505,8 +505,9 @@ fn post_json_rpc(
 
 /// Fetches a finalized recent blockhash across distinct-operator RPCs,
 /// requiring at least `SDK_QUORUM_MIN` (`2`) distinct operators (by `host_key`)
-/// to respond with valid finalized blockhashes whose `lastValidBlockHeight`
-/// values agree within `HEIGHT_SPREAD_MAX` (`Fable S2 M-1`). Prefers a
+/// to respond with valid finalized blockhashes whose mandatory `u64`
+/// `lastValidBlockHeight` values agree within `HEIGHT_SPREAD_MAX`
+/// (`Fable S2 M-1`, `O-F6`). Prefers a
 /// blockhash agreed by `>= 2` distinct operators when available.
 fn fetch_recent_blockhash(
     rpc_urls: &[String],
@@ -521,7 +522,7 @@ fn fetch_recent_blockhash(
     });
     let mut last_err = None;
     let mut seen_ops: BTreeSet<String> = BTreeSet::new();
-    let mut answers: Vec<([u8; 32], Option<u64>)> = Vec::new();
+    let mut answers: Vec<([u8; 32], u64)> = Vec::new();
     for url in rpc_urls {
         let wire = RpcEndpoint::parse(url)
             .map(|ep| ep.wire_url().to_string())
@@ -540,8 +541,20 @@ fn fetch_recent_blockhash(
                     let mut out = [0u8; 32];
                     out.copy_from_slice(&bytes);
                     if out != [0u8; 32] {
-                        let lvbh = val.get("lastValidBlockHeight").and_then(Value::as_u64);
-                        answers.push((out, lvbh));
+                        // `O-F6`: `lastValidBlockHeight` is mandatory and must be a
+                        // JSON `u64`; a response lacking it never counts toward quorum.
+                        if let Some(lvbh) = val.get("lastValidBlockHeight").and_then(Value::as_u64)
+                        {
+                            answers.push((out, lvbh));
+                            continue;
+                        }
+                        last_err = Some(CliError::rpc_quorum(
+                            "INVALID_LAST_VALID_BLOCK_HEIGHT",
+                            format!(
+                                "RPC {} returned a blockhash without a u64 lastValidBlockHeight",
+                                redact_url(url)
+                            ),
+                        ));
                         continue;
                     }
                 }
@@ -571,15 +584,12 @@ fn fetch_recent_blockhash(
         }
     }
     // Otherwise require agreeing lastValidBlockHeight within HEIGHT_SPREAD_MAX
-    // across at least 2 distinct operators (if LVBH was provided by both).
+    // across at least 2 distinct operators (every answer carries a u64 LVBH).
     for i in 0..answers.len() {
         for j in (i + 1)..answers.len() {
-            match (answers[i].1, answers[j].1) {
-                (Some(h1), Some(h2)) if h1.abs_diff(h2) <= HEIGHT_SPREAD_MAX => {
-                    return Ok(if h1 <= h2 { answers[i].0 } else { answers[j].0 });
-                }
-                (None, _) | (_, None) => return Ok(answers[i].0),
-                _ => {}
+            let (h1, h2) = (answers[i].1, answers[j].1);
+            if h1.abs_diff(h2) <= HEIGHT_SPREAD_MAX {
+                return Ok(if h1 <= h2 { answers[i].0 } else { answers[j].0 });
             }
         }
     }
@@ -755,6 +765,7 @@ pub fn confirm_signature_on_rpcs_with_policy(
 
 fn post_ephemeral_wallet_rpc_raw(
     ephemeral_base_url: &str,
+    resolver: &RecoveryScopedResolver,
     timeout: Duration,
     method: &str,
     payload: Zeroizing<Vec<u8>>,
@@ -762,7 +773,7 @@ fn post_ephemeral_wallet_rpc_raw(
     let url = format!("{}/json_rpc", ephemeral_base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
-        .resolver(PublicIpResolver { allow_private: true })
+        .resolver(resolver.clone())
         .timeout_connect(timeout.min(Duration::from_secs(10)))
         .timeout_read(timeout)
         .timeout(timeout)
@@ -805,6 +816,7 @@ fn post_ephemeral_wallet_rpc_raw(
 
 fn post_ephemeral_wallet_rpc(
     ephemeral_base_url: &str,
+    resolver: &RecoveryScopedResolver,
     timeout: Duration,
     id: u64,
     method: &str,
@@ -821,7 +833,96 @@ fn post_ephemeral_wallet_rpc(
             message: e.to_string(),
         })?,
     );
-    post_ephemeral_wallet_rpc_raw(ephemeral_base_url, timeout, method, body)
+    post_ephemeral_wallet_rpc_raw(ephemeral_base_url, resolver, timeout, method, body)
+}
+
+/// Returns the `host:port` authority that `ureq` passes to
+/// [`ureq::Resolver::resolve`] for `raw` (`host_str` keeps IPv6 brackets and
+/// lowercases domains; the port defaults per scheme).
+fn resolver_authority(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(format!("{host}:{port}"))
+}
+
+/// Connect-time, authority-scoped DNS policy for [`LiveRecoveryWallet2`]
+/// (`O-F6`). It runs on every connection, so a DNS rebind between the
+/// constructor's pre-check and the actual connect cannot reach a private IP:
+/// - `public_authorities` (`daemon_url`, `second_daemon_url`): when
+///   `enforce_public`, every resolved address must pass [`is_public_ip`].
+/// - `local_authorities` (`wallet_rpc_url`, `ephemeral_wallet_rpc_url`): may
+///   additionally resolve to loopback; other non-public addresses are refused.
+/// - Any other authority: public addresses only when `enforce_public`.
+///
+/// A daemon authority is always checked as public, even if it is also listed
+/// as local. With `enforce_public == false` every address is permitted.
+/// Resolution errors and empty answers always fail closed.
+#[derive(Clone, Debug)]
+pub struct RecoveryScopedResolver {
+    local_authorities: BTreeSet<String>,
+    public_authorities: BTreeSet<String>,
+    enforce_public: bool,
+}
+
+impl RecoveryScopedResolver {
+    /// Builds a resolver from the configured URLs (unparsable URLs are simply
+    /// not listed, so they fall back to the strict default policy).
+    pub fn new<'a>(
+        local_urls: impl IntoIterator<Item = &'a str>,
+        public_urls: impl IntoIterator<Item = &'a str>,
+        enforce_public: bool,
+    ) -> Self {
+        Self {
+            local_authorities: local_urls
+                .into_iter()
+                .filter_map(resolver_authority)
+                .collect(),
+            public_authorities: public_urls
+                .into_iter()
+                .filter_map(resolver_authority)
+                .collect(),
+            enforce_public,
+        }
+    }
+
+    /// Applies the scoped policy to already-resolved addresses for `netloc`.
+    pub fn check(&self, netloc: &str, addrs: &[std::net::SocketAddr]) -> std::io::Result<()> {
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("host '{netloc}' resolved to no addresses"),
+            ));
+        }
+        if !self.enforce_public {
+            return Ok(());
+        }
+        let key = netloc.trim().to_ascii_lowercase();
+        let loopback_ok =
+            !self.public_authorities.contains(&key) && self.local_authorities.contains(&key);
+        for a in addrs {
+            let ip = a.ip();
+            if is_public_ip(ip) || (loopback_ok && ip.is_loopback()) {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "resolved non-public IP {ip} for '{netloc}' is forbidden (DNS rebinding blocked)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ureq::Resolver for RecoveryScopedResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addrs: Vec<std::net::SocketAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+        self.check(netloc, &addrs)?;
+        Ok(addrs)
+    }
 }
 
 /// Live `Wallet2` bridge implementing `HostWalletCallback` +
@@ -837,6 +938,7 @@ pub struct LiveRecoveryWallet2 {
     cfg: Wallet2Config,
     ephemeral_wallet_rpc_url: String,
     timeout: Duration,
+    resolver: RecoveryScopedResolver,
 }
 
 /// Error returned by every lock-sending method of [`LiveRecoveryWallet2`].
@@ -904,18 +1006,38 @@ impl LiveRecoveryWallet2 {
                     && !host.ends_with(".onion")
                 {
                     let port = parsed.port_or_known_default().unwrap_or(443);
-                    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
-                        for addr in addrs {
-                            if !is_public_ip(addr.ip()) {
-                                return Err(CliError::safety_veto(
-                                    "TARGET_DAEMON_NON_PUBLIC_IP",
+                    // `O-F6`: fail closed on lookup errors and empty answers.
+                    // This is only an early, friendly check: the connect-time
+                    // `RecoveryScopedResolver` re-enforces it on every connection.
+                    let host = host.trim_start_matches('[').trim_end_matches(']');
+                    let addrs: Vec<std::net::SocketAddr> =
+                        std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+                            .map_err(|e| {
+                                CliError::safety_veto(
+                                    "TARGET_DAEMON_DNS_FAILED",
                                     format!(
-                                        "target daemon {} resolved to non-public IP {} while allow_private_urls is false",
-                                        redact_url(u),
-                                        addr.ip()
+                                        "target daemon {} DNS lookup failed: {e}",
+                                        redact_url(u)
                                     ),
-                                ));
-                            }
+                                )
+                            })?
+                            .collect();
+                    if addrs.is_empty() {
+                        return Err(CliError::safety_veto(
+                            "TARGET_DAEMON_DNS_FAILED",
+                            format!("target daemon {} resolved to no addresses", redact_url(u)),
+                        ));
+                    }
+                    for addr in addrs {
+                        if !is_public_ip(addr.ip()) {
+                            return Err(CliError::safety_veto(
+                                "TARGET_DAEMON_NON_PUBLIC_IP",
+                                format!(
+                                    "target daemon {} resolved to non-public IP {} while allow_private_urls is false",
+                                    redact_url(u),
+                                    addr.ip()
+                                ),
+                            ));
                         }
                     }
                 }
@@ -934,9 +1056,23 @@ impl LiveRecoveryWallet2 {
             allow_non_loopback_ephemeral_rpc: false,
             asset_type: "ZPH".into(),
         };
-        // Local ephemeral wallet-rpc is always loopback; daemon URLs were verified above,
-        // and UreqTransport enforces `.redirects(0)` and `MAX_RESP_BYTES + 1`.
-        let wallet = Wallet2::new(UreqTransport::with_timeout(timeout, true), cfg.clone(), &mut OsRng)
+        // `O-F6`: loopback is permitted only for the local wallet-rpc authorities;
+        // daemon authorities must resolve to public IPs at connect time (unless
+        // `allow_private_urls`). UreqTransport keeps `.redirects(0)` and the
+        // `MAX_RESP_BYTES + 1` cap.
+        let resolver = RecoveryScopedResolver::new(
+            [
+                cfg.wallet_rpc_url.as_str(),
+                cfg.ephemeral_wallet_rpc_url.as_str(),
+            ],
+            std::iter::once(daemon_url).chain(second_daemon_url),
+            !allow_private_urls,
+        );
+        let wallet = Wallet2::new(
+            UreqTransport::with_resolver(timeout, resolver.clone()),
+            cfg.clone(),
+            &mut OsRng,
+        )
             .map_err(|e| {
                 CliError::safety_veto(
                     "WALLET2_INIT_FAILED",
@@ -948,6 +1084,7 @@ impl LiveRecoveryWallet2 {
             cfg,
             ephemeral_wallet_rpc_url: ephemeral_wallet_rpc_url.to_string(),
             timeout,
+            resolver,
         })
     }
 }
@@ -1136,6 +1273,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
             );
             post_ephemeral_wallet_rpc_raw(
                 &self.ephemeral_wallet_rpc_url,
+                &self.resolver,
                 self.timeout,
                 "generate_from_keys",
                 Zeroizing::new(gen_json.as_bytes().to_vec()),
@@ -1145,6 +1283,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
                 let verify_addr = |rpc_id: u64| -> CommonResult<()> {
                     let v = post_ephemeral_wallet_rpc(
                         &self.ephemeral_wallet_rpc_url,
+                        &self.resolver,
                         self.timeout,
                         rpc_id,
                         "get_address",
@@ -1162,6 +1301,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
                 verify_addr(2)?;
                 post_ephemeral_wallet_rpc(
                     &self.ephemeral_wallet_rpc_url,
+                    &self.resolver,
                     self.timeout,
                     3,
                     "refresh",
@@ -1169,6 +1309,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
                 )?;
                 let inc = post_ephemeral_wallet_rpc(
                     &self.ephemeral_wallet_rpc_url,
+                    &self.resolver,
                     self.timeout,
                     4,
                     "incoming_transfers",
@@ -1176,6 +1317,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
                 )?;
                 let xfers = post_ephemeral_wallet_rpc(
                     &self.ephemeral_wallet_rpc_url,
+                    &self.resolver,
                     self.timeout,
                     5,
                     "get_transfers",
@@ -1217,6 +1359,7 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
 
             let _ = post_ephemeral_wallet_rpc(
                 &self.ephemeral_wallet_rpc_url,
+                &self.resolver,
                 self.timeout,
                 7,
                 "close_wallet",
@@ -2200,5 +2343,253 @@ mod bearer_rpc_tests {
             "{}",
             e.message
         );
+    }
+}
+
+#[cfg(test)]
+mod o_f6_tests {
+    use super::{LiveRecoveryWallet2, RecoveryScopedResolver, fetch_recent_blockhash};
+    use parnote_ffi_common::{
+        callbacks::HostHttpTransportCallback,
+        error::CommonResult,
+        types::{CommonHttpHeader, CommonHttpResponse},
+    };
+    use serde_json::{Value, json};
+    use std::{
+        collections::BTreeMap,
+        net::{IpAddr, SocketAddr},
+        sync::Arc,
+    };
+
+    fn sa(ip: &str, port: u16) -> SocketAddr {
+        SocketAddr::new(ip.parse::<IpAddr>().unwrap(), port)
+    }
+
+    fn resolver(enforce_public: bool) -> RecoveryScopedResolver {
+        RecoveryScopedResolver::new(
+            ["http://127.0.0.1:18082", "http://localhost:18083/json_rpc"],
+            ["https://daemon.example:18089", "https://Daemon2.Example"],
+            enforce_public,
+        )
+    }
+
+    #[test]
+    fn scoped_resolver_blocks_rebound_daemon_and_scopes_loopback_to_wallet_rpc() {
+        let r = resolver(true);
+        // Local wallet-rpc authorities may resolve to loopback (v4 and v6).
+        assert!(
+            r.check("127.0.0.1:18082", &[sa("127.0.0.1", 18082)])
+                .is_ok()
+        );
+        assert!(
+            r.check(
+                "localhost:18083",
+                &[sa("127.0.0.1", 18083), sa("::1", 18083)]
+            )
+            .is_ok()
+        );
+        // ...but never to other private ranges.
+        assert!(
+            r.check("localhost:18083", &[sa("192.168.1.5", 18083)])
+                .is_err()
+        );
+        // Loopback is scoped to the exact authority (host AND port).
+        assert!(r.check("localhost:9999", &[sa("127.0.0.1", 9999)]).is_err());
+        // Daemon authorities: public OK; a DNS rebind to any non-public address
+        // (even one address among several) is refused at connect time.
+        assert!(
+            r.check("daemon.example:18089", &[sa("93.184.216.34", 18089)])
+                .is_ok()
+        );
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.7",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+        ] {
+            let e = r
+                .check(
+                    "daemon.example:18089",
+                    &[sa("93.184.216.34", 18089), sa(bad, 18089)],
+                )
+                .expect_err(bad);
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{bad}");
+        }
+        // Default port + lowercased domain for the second daemon.
+        assert!(
+            r.check("daemon2.example:443", &[sa("127.0.0.1", 443)])
+                .is_err()
+        );
+        assert!(
+            r.check("daemon2.example:443", &[sa("1.1.1.1", 443)])
+                .is_ok()
+        );
+        // Unknown authorities: public only.
+        assert!(r.check("other.example:80", &[sa("127.0.0.1", 80)]).is_err());
+        assert!(r.check("other.example:80", &[sa("1.1.1.1", 80)]).is_ok());
+        // Empty answers always fail closed, even with private URLs allowed.
+        assert!(r.check("daemon.example:18089", &[]).is_err());
+        assert!(resolver(false).check("daemon.example:18089", &[]).is_err());
+        // allow_private_urls: anything goes.
+        assert!(
+            resolver(false)
+                .check("daemon.example:18089", &[sa("10.0.0.7", 18089)])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn daemon_authority_listed_as_local_is_still_public_only() {
+        let r = RecoveryScopedResolver::new(
+            ["http://shared.example:8080"],
+            ["http://shared.example:8080"],
+            true,
+        );
+        assert!(
+            r.check("shared.example:8080", &[sa("127.0.0.1", 8080)])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn scoped_resolver_runs_at_connect_time_via_ureq() {
+        // A real ureq connect to a daemon authority that resolves to loopback
+        // must fail in the resolver, before any TCP connect.
+        let r = resolver(true);
+        let agent = ureq::AgentBuilder::new().redirects(0).resolver(r).build();
+        let e = agent
+            .get("http://localhost:1/")
+            .call()
+            .expect_err("blocked");
+        assert!(e.to_string().contains("forbidden"), "{e}");
+    }
+
+    #[test]
+    fn daemon_dns_failure_fails_closed() {
+        let e = LiveRecoveryWallet2::new_with_options(
+            "https://does-not-exist.invalid:18089",
+            Some("https://also-not-there.invalid:18089"),
+            None,
+            "http://127.0.0.1:18082",
+            false,
+        )
+        .err()
+        .expect("DNS lookup failure must not allow the URL");
+        assert_eq!(e.code, "TARGET_DAEMON_DNS_FAILED", "{}", e.message);
+    }
+
+    /// Mock Solana RPC answering `getLatestBlockhash` with a per-host `value`.
+    struct BlockhashRpc(BTreeMap<&'static str, Value>);
+
+    impl HostHttpTransportCallback for BlockhashRpc {
+        fn get(&self, _url: String, _h: Vec<CommonHttpHeader>) -> CommonResult<CommonHttpResponse> {
+            Ok(CommonHttpResponse {
+                status: 404,
+                retry_after_s: None,
+                body: Vec::new(),
+            })
+        }
+        fn post(
+            &self,
+            url: String,
+            _h: Vec<CommonHttpHeader>,
+            _b: Vec<u8>,
+        ) -> CommonResult<CommonHttpResponse> {
+            let value = self
+                .0
+                .iter()
+                .find(|(host, _)| url.contains(*host))
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Value::Null);
+            let body = json!({"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": 1}, "value": value}});
+            Ok(CommonHttpResponse {
+                status: 200,
+                retry_after_s: None,
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    fn run(values: [(&'static str, Value); 2]) -> super::CliResult<[u8; 32]> {
+        let tp: Arc<dyn HostHttpTransportCallback> =
+            Arc::new(BlockhashRpc(values.into_iter().collect()));
+        fetch_recent_blockhash(
+            &[
+                "https://rpc-a.example/".into(),
+                "https://rpc-b.example/".into(),
+            ],
+            Some(&tp),
+            false,
+        )
+    }
+
+    #[test]
+    fn blockhash_quorum_requires_u64_last_valid_block_height_on_every_answer() {
+        let bh = bs58::encode([0x5Au8; 32]).into_string();
+        let bh2 = bs58::encode([0x6Bu8; 32]).into_string();
+        // Both carry a u64 LVBH -> OK (identical blockhash).
+        let ok = run([
+            (
+                "rpc-a",
+                json!({"blockhash": bh, "lastValidBlockHeight": 250u64}),
+            ),
+            (
+                "rpc-b",
+                json!({"blockhash": bh, "lastValidBlockHeight": 251u64}),
+            ),
+        ]);
+        assert_eq!(ok.expect("quorum"), [0x5Au8; 32]);
+        // Distinct blockhashes with close LVBH -> lower-LVBH hash.
+        let ok = run([
+            (
+                "rpc-a",
+                json!({"blockhash": bh, "lastValidBlockHeight": 260u64}),
+            ),
+            (
+                "rpc-b",
+                json!({"blockhash": bh2, "lastValidBlockHeight": 258u64}),
+            ),
+        ]);
+        assert_eq!(ok.expect("quorum"), [0x6Bu8; 32]);
+        // Missing, null, negative, fractional, string, or > u64 LVBH never counts
+        // toward quorum, even when the blockhashes agree.
+        for bad in [
+            json!({"blockhash": bh}),
+            json!({"blockhash": bh, "lastValidBlockHeight": null}),
+            json!({"blockhash": bh, "lastValidBlockHeight": -1}),
+            json!({"blockhash": bh, "lastValidBlockHeight": 1.5}),
+            json!({"blockhash": bh, "lastValidBlockHeight": "250"}),
+            serde_json::from_str::<Value>(&format!(
+                r#"{{"blockhash":"{bh}","lastValidBlockHeight":18446744073709551616}}"#
+            ))
+            .unwrap(),
+        ] {
+            let e = run([
+                (
+                    "rpc-a",
+                    json!({"blockhash": bh, "lastValidBlockHeight": 250u64}),
+                ),
+                ("rpc-b", bad.clone()),
+            ])
+            .expect_err("a response without a u64 lastValidBlockHeight must not satisfy quorum");
+            assert_eq!(
+                e.code, "INVALID_LAST_VALID_BLOCK_HEIGHT",
+                "{bad}: {}",
+                e.message
+            );
+        }
+        // Previously a (Some, None) pair short-circuited to success; now it fails.
+        let e = run([
+            (
+                "rpc-a",
+                json!({"blockhash": bh, "lastValidBlockHeight": 250u64}),
+            ),
+            ("rpc-b", json!({"blockhash": bh2})),
+        ])
+        .expect_err("missing LVBH");
+        assert_eq!(e.code, "INVALID_LAST_VALID_BLOCK_HEIGHT");
     }
 }

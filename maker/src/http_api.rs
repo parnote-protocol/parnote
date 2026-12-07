@@ -32,7 +32,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, PermissionsExt},
         io::AsRawFd,
@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 use crate::{
     engine::{HttpCosignRequest, MakerDaemon, SwapConfirmRequest},
     error::{HttpErrorCode, MakerError, Result},
-    pow::{TOR_PEER_BUCKET, canonicalize_ip_bucket, parse_and_canonicalize_peer_bucket},
+    pow::{PeerOrigin, TOR_PEER_BUCKET, canonicalize_ip_bucket},
 };
 
 const MAX_REQ_BODY_BYTES: usize = 256 * 1024;
@@ -792,6 +792,30 @@ fn write_error_with<W: Write>(
     )
 }
 
+/// Derives the typed [`PeerOrigin`] of a public request (audit `O-F2`):
+/// - the Tor listener is always [`PeerOrigin::Tor`] (any forwarded header is ignored);
+/// - a trusted proxy contributes `CF-Connecting-IP`, strictly parsed as an
+///   `IpAddr` (a `v4:`/`v6:` bucket string or `"tor"` is refused), or is a
+///   local caller when it sends none;
+/// - any other peer is bucketed by its own socket address (loopback is local).
+pub fn public_peer_origin(
+    is_tor_listener: bool,
+    peer_ip: IpAddr,
+    peer_is_trusted_proxy: bool,
+    cf_connecting_ip: Option<&str>,
+) -> Result<PeerOrigin> {
+    if is_tor_listener {
+        return Ok(PeerOrigin::Tor);
+    }
+    if peer_is_trusted_proxy {
+        return match cf_connecting_ip {
+            Some(raw) => PeerOrigin::from_client_ip(raw),
+            None => Ok(PeerOrigin::Loopback),
+        };
+    }
+    Ok(PeerOrigin::from_socket_ip(peer_ip))
+}
+
 fn handle_public_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
@@ -846,25 +870,20 @@ fn handle_public_connection(
     };
 
     let now_utc = clock_tip.now_utc();
-    // Fable S3 H1: honor CF-Connecting-IP ONLY on non-Tor listeners AND ONLY when
-    // `peer_addr` belongs to a trusted proxy; strictly parse via `IpAddr` and
-    // canonicalize into `/24` IPv4 or `/56` IPv6 subnet buckets.
-    let peer_bucket: Option<String> = if is_tor_listener {
-        Some(TOR_PEER_BUCKET.to_string())
-    } else if daemon.is_trusted_proxy_peer(peer_addr.ip()) {
-        match req.headers.get("cf-connecting-ip") {
-            Some(raw) => match parse_and_canonicalize_peer_bucket(raw) {
-                Ok(b) => Some(b),
-                Err(e) => return write_error(&mut stream, &e),
-            },
-            None => None,
-        }
-    } else if !peer_addr.ip().is_loopback() {
-        Some(canonicalize_ip_bucket(peer_addr.ip()))
-    } else {
-        None
+    // Fable S3 H1 / audit `O-F2`: the typed peer origin. `CF-Connecting-IP` is
+    // honored ONLY on non-Tor listeners AND ONLY when `peer_addr` belongs to a
+    // trusted proxy, strictly parsed via `IpAddr` into a `/24` IPv4 or `/56`
+    // IPv6 bucket; a direct clearnet peer is bucketed by its socket address.
+    let origin = public_peer_origin(
+        is_tor_listener,
+        peer_addr.ip(),
+        daemon.is_trusted_proxy_peer(peer_addr.ip()),
+        req.headers.get("cf-connecting-ip").map(String::as_str),
+    );
+    let origin = match origin {
+        Ok(o) => o,
+        Err(e) => return write_error(&mut stream, &e),
     };
-    let cf_ip = peer_bucket.as_deref();
 
     // W-3: CORS for an allowlisted browser origin (exact match only).
     let allowed_origin = req
@@ -942,7 +961,7 @@ fn handle_public_connection(
                 payout,
                 target_amt,
                 now_utc,
-                is_tor_listener,
+                origin.is_tor(),
             ) {
                 Ok(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
@@ -976,7 +995,7 @@ fn handle_public_connection(
                         "target chain tip unavailable or stale",
                     ));
                 };
-                match daemon.handle_swap_init(&parsed, now_utc, target_tip, cf_ip) {
+                match daemon.handle_swap_init_from(&parsed, now_utc, target_tip, &origin) {
                     Ok(resp) => {
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                         out.respond(200, "application/json", &bytes, None)
@@ -1040,7 +1059,7 @@ fn handle_public_connection(
                     ));
                 }
             };
-            match daemon.handle_sponsor_http(&parsed, now_utc, cf_ip) {
+            match daemon.handle_sponsor_http_from(&parsed, now_utc, &origin) {
                 Ok(sub) => {
                     let bytes = serde_json::to_vec(&sub).unwrap_or_default();
                     out.respond(200, "application/json", &bytes, None)
