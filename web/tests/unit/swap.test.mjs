@@ -611,3 +611,50 @@ test("W2-04: an error echoing the view key, thrown inside the observation, is re
   assert.equal(redactError(clean, guard), clean);
 });
 
+
+test("W2B-01: an initial open while a resumed swap's view-only wallet is active opens, and leaves the view alone", async () => {
+  // After a reload the resumed zph_to_sol swap observes through its
+  // view-only wallet before the browser Zephyr wallet is opened.
+  const lib = fakeLib();
+  const { s, state, guard } = session(lib);
+  const vw = await s.viewWallet({ swapId: "cd".repeat(16), address: JOINT, viewKey: VIEW, restoreHeight: 599990 });
+  assert.equal(s.joints, 1);
+  assert.equal(state.zephyr.wallet, null);
+  const z = await s.open({ server: "http://127.0.0.1:1", exportKey: async () => "11".repeat(32) });
+  assert.equal(z.state, "ready", "never BUSY: an initial open drops nothing");
+  assert.ok(lib.live.has(vw.worker), "the swap's view-only wallet survives");
+  assert.equal(s.joints, 1);
+  assert.throws(() => guard.check({ v: VIEW }), /SECRET_LEAK/, "its view key is still guarded");
+  // The same view is reused by the next observation (not rebuilt).
+  assert.equal(await s.viewWallet({ swapId: "cd".repeat(16), address: JOINT, viewKey: VIEW, restoreHeight: 599990 }), vw);
+  // A re-open (a wallet is installed) is still refused while the view lives.
+  await assert.rejects(s.open({ server: "x", exportKey: async () => "11".repeat(32) }), /BUSY/);
+});
+
+test("W2B-01: a failed initial open ends only its own wallet and key; the swap's view and its key stay", async () => {
+  const lib = fakeLib();
+  const { s, state, guard } = session(lib);
+  const vw = await s.viewWallet({ swapId: "cd".repeat(16), address: JOINT, viewKey: VIEW, restoreHeight: 599990 });
+  const orig = lib.restoreWalletFromKeys;
+  let made = null;
+  lib.restoreWalletFromKeys = async (...a) => {
+    made = await orig.apply(lib, a);
+    made.getPrimaryAddress = async () => {
+      throw new Error("NATIVE_ERROR: the wallet module failed");
+    };
+    return made;
+  };
+  const OWN = "11".repeat(32);
+  await assert.rejects(s.open({ server: "x", exportKey: async () => OWN }), /NATIVE_ERROR/);
+  assert.equal(state.zephyr.state, "error");
+  assert.ok(!lib.live.has(made.worker), "the newly created wallet was ended");
+  assert.ok(lib.live.has(vw.worker), "the swap's view-only wallet was not dropped");
+  assert.equal(s.joints, 1);
+  assert.throws(() => guard.check({ v: VIEW }), /SECRET_LEAK/, "the view key is still guarded");
+  assert.doesNotThrow(() => guard.check({ v: OWN }), "the failed open's own key is released");
+  assert.equal(guard.size, 1);
+  // The next open is again an initial open: it works with the view still active.
+  lib.restoreWalletFromKeys = orig;
+  assert.equal((await s.open({ server: "x", exportKey: async () => OWN })).state, "ready");
+  assert.ok(lib.live.has(vw.worker));
+});

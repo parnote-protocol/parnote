@@ -441,17 +441,22 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     // A re-open drops every library wallet: never while a swap leg uses one
     // (a lock or sweep relay, a joint sweep restore, a swap's view-only
     // wallet or its observation), or the swap driver would lose its leg
-    // while the wallet stays unlocked (W2-02).
-    if (relays > 0 || inFlight > 0 || joints.size > 0) throw new Error("BUSY: a Zephyr lock, sweep or swap observation is running");
-    if (state.zephyr.wallet) drop();
+    // while the wallet stays unlocked (W2-02). An initial open (no wallet
+    // installed: first open, after an error, or after a reload whose
+    // resumed swap already observes through a view-only wallet) drops
+    // nothing, so it is never refused for a running swap leg (W2B-01).
+    const reopen = Boolean(state.zephyr.wallet);
+    if (reopen && (relays > 0 || inFlight > 0 || joints.size > 0)) throw new Error("BUSY: a Zephyr lock, sweep or swap observation is running");
+    if (reopen) drop();
     const epoch = state.lockEpoch;
     const signal = abort.signal;
     state.zephyr = { ...zephyrIdle(), state: "loading" };
     onChange();
     let w = null;
+    let key = null;
     try {
       const l = await stepOf(epoch, signal, null, () => lib.load());
-      const key = await stepOf(epoch, signal, null, exportKey);
+      key = await stepOf(epoch, signal, null, exportKey);
       // The key exists as a JavaScript string from here on: guard it.
       guard.add(key);
       try {
@@ -465,9 +470,14 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
       onReady(epoch);
       return state.zephyr;
     } catch (e) {
+      // Only what this open created is undone: its own wallet and its own
+      // key hold. The swaps' view-only and joint wallets, and the keys they
+      // guard, are left alone (never drop() or guard.clear() here, W2B-01).
       if (w && state.zephyr.wallet !== w) end(w);
+      // An aborted open was dropped (drop() already cleared the guard, and a
+      // newer open may hold the same key again): release only otherwise.
+      if (key !== null && !signal.aborted) guard.delete(key);
       if (isCurrent(epoch) && !signal.aborted && state.zephyr.state === "loading") {
-        guard.clear();
         state.zephyr = { ...zephyrIdle(), state: "error", error: errorText(e) };
         onChange();
       }
