@@ -26,14 +26,22 @@
 //! | `negotiate_oracle_memo`, `claim_memo_allowed` | `ADR-005` (`ffi-common`, `swap::oracle_memo`) |
 //! | `lock_verdict_dual` | `ffi-common::evaluate_lock_verdict_dual` (Section 10.2) |
 //! | `verify_build_manifest`, `check_artifact` | signed web build manifest (signer and features pinned per build) |
+//! | [`WasmSwapSession`], `WasmClient::swap*` | `ffi-common::session::CommonSwapSession` (browser step driver, [`swap`]) |
+//! | `checkMakerQuote`, `makerInitBody`, `solveMakerPow`, `checkMakerInit`, `makerConfirmBody` | `spec/MAKER_API.md` taker side ([`negotiate`]) |
+//! | `zephyrLockVerdict` | `ffi-common::evaluate_lock_verdict{,_dual}` over the browser wallet's history ([`zephyr_view`]) |
 
 #![forbid(unsafe_code)]
 
 pub mod host;
+pub mod negotiate;
 pub mod profile;
 pub mod pure;
+pub mod swap;
 pub mod vault;
 pub mod wallet_file;
+pub mod zephyr_view;
+
+pub use swap::WasmSwapSession;
 
 use std::sync::Arc;
 
@@ -710,6 +718,40 @@ pub fn lock_verdict_dual(
     )
     .map(|v| v.to_string())
     .map_err(err)
+}
+
+/// The Section 10.2 lock verdict of a swap observation plan from the browser
+/// view-only wallet's history and the daemon answers ([`zephyr_view`]).
+/// `daemon_b_json` is `undefined` on the single-daemon Devnet.
+#[wasm_bindgen(js_name = zephyrLockVerdict)]
+pub fn zephyr_lock_verdict(
+    plan_json: &str,
+    view_key_hex: String,
+    history_json: &str,
+    daemon_a_json: &str,
+    daemon_b_json: Option<String>,
+    headers_a: &str,
+    headers_b: &str,
+) -> Result<String, JsError> {
+    let view_key_hex = Zeroizing::new(view_key_hex);
+    let parse = |s: &str, what: &str| {
+        serde_json::from_str::<Value>(s).map_err(|e| coded("ZEPHYR_VIEW", format!("{what}: {e}")))
+    };
+    let b = match daemon_b_json.as_deref() {
+        Some(s) => Some(parse(s, "daemon B")?),
+        None => None,
+    };
+    zephyr_view::lock_verdict(
+        &parse(plan_json, "plan")?,
+        &view_key_hex,
+        &parse(history_json, "history")?,
+        &parse(daemon_a_json, "daemon A")?,
+        b.as_ref(),
+        headers_a,
+        headers_b,
+    )
+    .map(|v| v.to_string())
+    .map_err(|e| coded("ZEPHYR_VIEW", e))
 }
 
 #[wasm_bindgen(js_name = verifyBuildManifest)]

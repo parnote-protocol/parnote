@@ -24,6 +24,10 @@ The module is instantiated only inside one dedicated Worker. `WasmWallet` keeps 
 
 The router runs inline on the Worker thread (`ffi-common` `RouterActor` without `native`); the Worker schedules swap steps ahead of cooperative wallet-sync slices (`CommonClient::sync_wallet_sliced_*`). A resumed swap session adopts the recovered-party rules of `ESCROW_ED25519.md` Section 6.4 item 5, because a browser has no trusted anti-rollback anchor for the WAL head.
 
+## Swap Session
+
+`WasmSwapSession` (`src/swap.rs`) wraps `ffi-common`'s `CommonSwapSession` for the browser. `step(observation)` runs one engine step: the Solana side inside the call, the Zephyr side from a target-chain view the Worker gathered beforehand (tip, pause flag, lock verdict, sweep confirmation, the logged outcome of an earlier lock or sweep). Every Zephyr write comes back as a deferred request (`BuildAndRelayLock`, `SweepJoint`; public fields only): the engine has already written its WAL intent, and it never decides a second lock. The joint keys leave Rust once, through `takeSweepKeys`. `src/negotiate.rs` checks the maker API answers (quote, `/swap/init`) and builds the request bodies (integer-only JCS, Section 5.1 proof of work). `src/zephyr_view.rs` rebuilds `incoming_transfers` entries from the browser wallet's history and the daemon's transaction (output keys by view-key derivation) for `evaluate_lock_verdict{,_dual}`. Shielded swap legs are not offered (no pool-flow proof builder in the SDK).
+
 ## Pinned Devnet Profile
 
 `src/profile.rs` compiles in the pool and escrow pins, the deployer fee recipient, the directory signer, the build-manifest signer and the default endpoints of the live Devnet. The oracle root comes from `parnote-oracle-verify` (`DEV_ROOT_PUBKEY`). The `e2e-local` feature permits loopback RPC legs for the local end-to-end suite and swaps the manifest signer for an ephemeral test key; `pure::verify_manifest` requires the manifest's `features` to be exactly `"none"` (published builds) or `"e2e-local"`, so neither build accepts the other's signed manifest. RPC URLs with any query string are refused (`#bearer=` tokens travel as headers).

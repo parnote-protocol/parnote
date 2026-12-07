@@ -339,6 +339,13 @@
                   <option value="zephyr:ZYS">ZYS (Zephyr yield share)</option>
                 </select>
               </div>
+              <div>
+                <label for="swap-dir">Direction</label>
+                <select id="swap-dir">
+                  <option value="sol_to_zph">Send SOL, receive the asset</option>
+                  <option value="zph_to_sol">Send the asset, receive SOL</option>
+                </select>
+              </div>
             </div>
             <div class="meta-grid single">
               <div class="meta-row"><span class="meta-key">Direction</span><span id="q-direction" class="meta-val">-</span></div>
@@ -358,8 +365,14 @@
               <button id="ics-btn" class="ghost" type="button" disabled>Download calendar reminder (.ics)</button>
               <button id="swap-btn" type="button" disabled>Start swap</button>
             </div>
-            <p class="note">Start swap stays disabled until this build carries the browser swap session. The Zephyr wallet below is the part of it that ships now.</p>
+            <p class="note">Start swap asks the maker for a binding quote, checks the signed escrow terms in the wallet Worker, writes the swap log, and then runs the swap step by step: the escrow on Solana and the lock or sweep on Zephyr. Public SOL only on Devnet.</p>
+            <p id="swap-msg" class="form-msg" role="status" aria-live="polite"></p>
             <ul id="swap-blockers" class="blockers" aria-label="Why swaps are blocked"></ul>
+          </div>
+          <div id="swap-live" class="frame" hidden>
+            <h3>Your swaps</h3>
+            <p class="note">Each swap resumes from its log after a reload: unlock this wallet again to continue. Keep this tab open until the swap shows Complete or Refunded.</p>
+            <div id="swap-cards" aria-live="polite"></div>
           </div>
           <div id="zw-frame" class="frame">
             <h3>Browser Zephyr wallet</h3>

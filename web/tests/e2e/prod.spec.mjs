@@ -741,7 +741,9 @@ test("swap UX: memo default on, all four Zephyr assets selectable, closed-tab wa
   await page.fill("#swap-amt", "0.5");
   await expect(page.locator("#swap-amt")).not.toHaveAttribute("aria-invalid", "true");
   const { blockers } = await call(page, "swap-blockers");
-  expect(blockers.join("\n")).toContain("no browser swap session");
+  // W-2: the build carries the browser swap session; what remains is environmental.
+  expect(blockers.join("\n")).not.toContain("no browser swap session");
+  expect(blockers.join("\n")).toContain("not connected");
   expect(blockers.join("\n")).toContain("browser Zephyr wallet is not open");
   expect(blockers.join("\n")).toContain("persistent storage");
   if (!(await call(page, "status")).idb_strict) expect(blockers.join("\n")).toContain("strict durability");

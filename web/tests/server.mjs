@@ -13,6 +13,9 @@
 //   maker quote, and two JSON-RPC legs in front of the local validator
 //   (`127.0.0.1` and `localhost`: distinct host keys) whose leg B can be
 //   switched to `410 Gone` to emulate a revoked soak token.
+// - :8413 also forwards the live swap suite's routes (`/maker/quote`,
+//   `/maker/swap/*`, `/zmock/*`) to the local test maker and mock Zephyr
+//   chain of tests/swap-maker.mjs on :8414 (W-2), when it runs.
 // - POST /__test/tamper on :8411 / :8412 serves a corrupted manifest or
 //   app.js until reset (integrity tests); `target=foreign-manifest` serves
 //   the other build's validly signed manifest (cross-build replay test).
@@ -210,6 +213,15 @@ const services = createServer(async (req, res) => {
       });
       r.on("error", (e) => json(res, 502, { error: String(e) }));
       r.end(raw);
+    } else if (p === "/maker/quote" || p.startsWith("/maker/swap/") || p.startsWith("/zmock/")) {
+      // The live swap suite's test maker and mock Zephyr chain (tests/swap-maker.mjs).
+      const raw = await body(req);
+      const up = httpRequest(`http://127.0.0.1:8414${p}${url.search}`, { method: req.method, headers: { "content-type": "application/json" } }, (u) => {
+        res.writeHead(u.statusCode, { "content-type": "application/json", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "cache-control": "no-store" });
+        u.pipe(res);
+      });
+      up.on("error", () => json(res, 503, { error: { code: "MAKER_DOWN", message: "the test maker (tests/swap-maker.mjs) is not running" } }));
+      up.end(req.method === "GET" ? undefined : raw);
     } else if (p === "/slow-rpc") {
       // A leg that answers only after 20 s (the lock-aborts-requests test).
       const t = setTimeout(() => json(res, 200, { jsonrpc: "2.0", id: 1, result: { blockHeight: 1 } }), 20_000);

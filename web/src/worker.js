@@ -15,6 +15,12 @@
 // proof-of-work chunks. The inactivity auto-lock is itself a queued job,
 // never a timer callback beside a job, and background work never holds it
 // off. A lock request aborts every in-flight asynchronous request at once.
+//
+// Swaps (W-2) run here too: `parnote-sdk-wasm`'s swap session steps the
+// shared mobile engine (Solana side inside each step), and this Worker runs
+// the Zephyr side (lock observation, lock transfer, joint sweep) in its own
+// Worker tree. Every swap step is a queued job; the joint and view keys stay
+// in this Worker under the secret guard.
 
 import init, * as sdk from "./pkg/parnote_sdk_wasm.js";
 import { TransactWitness } from "./lib/witness.js";
@@ -25,6 +31,7 @@ import { assetEvent, readWithProgress } from "./lib/progress.js";
 import { verifyBuildFeatures } from "./lib/build.js";
 import { DEVNET_RESTORE_HEIGHT, balanceView, createLazy, createSecretGuard, createZephyrSession, tickerOf, verifyDigest, zephyrIdle } from "./lib/zephyr.js";
 import { VAULT_ANCHOR_META_KEY, VAULT_ANCHOR_SLOT, createVaultStore } from "./lib/vault.js";
+import { createSwapDriver, swapView } from "./lib/swap.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -52,7 +59,7 @@ const MAX_AUTOLOCK_S = 3600;
 const DEFAULT_AUTOLOCK_S = 300;
 const HTTP_TIMEOUT_MS = 20000;
 const SYNC_HTTP_TIMEOUT_MS = 8000;
-const STATE_KEYS = ["burned-keys", "key-allocator"];
+const STATE_KEYS = ["burned-keys", "key-allocator", "swaps"];
 const DEAD_STATUSES = new Set([401, 403, 410]);
 // Transient: backed off and retried, never a permanent leg revocation.
 const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
@@ -125,6 +132,10 @@ const state = {
   // Verified bytes of the pinned zephyr.wasm, served to the library through
   // ZEPHYR_WASM_SHIM_URL (public code, not a secret).
   zephyrWasm: null,
+  // e2e-local only: the loopback mock Zephyr chain of the swap suite, and a
+  // device clock offset (the sweep jitter of the engine is minutes long).
+  zmock: null,
+  clockOffsetS: 0,
 };
 state.assets.zephyr = assetEvent("idle");
 
@@ -818,7 +829,7 @@ function makeHost(logName = walName) {
   return {
     httpPost: (url, headers, body) => xhr("POST", url, headers, body),
     httpGet: (url, headers) => xhr("GET", url, headers, null),
-    nowUtc: () => Math.floor(Date.now() / 1000),
+    nowUtc: () => Math.floor(Date.now() / 1000) + state.clockOffsetS,
     monoMs: () => Math.floor(performance.now() - t0),
     walAppend: (id, bytes) => {
       const name = logName(id);
@@ -1044,6 +1055,7 @@ function durationText(seconds) {
 }
 
 function dropClient() {
+  stopSwaps();
   if (state.client) {
     try {
       state.client.free();
@@ -1084,7 +1096,7 @@ function lockWallet(reason) {
 autoLock = createAutoLock({
   scheduler: jobs,
   isUnlocked: () => !!state.wallet,
-  secretInFlight: () => state.secretInFlight || state.secretHolds > 0,
+  secretInFlight: () => state.secretInFlight || state.secretHolds > 0 || swapsActive(),
   idleMs: () => Date.now() - state.lastActivity,
   timeoutMs: () => state.autoLockS * 1000,
   lock: () => lockWallet(`${durationText(state.autoLockS)} of inactivity`),
@@ -1177,6 +1189,12 @@ async function connect() {
   legBuckets.clear();
   state.client = new sdk.WasmClient(requireWallet(), makeHost(), JSON.stringify(endpointConfig()));
   state.client.setLiveEndpoints(JSON.stringify(state.liveEndpoints));
+  // In-flight swaps resume from their WAL as soon as the client is back
+  // (unlock, reload, endpoint change); each resume is its own queued job.
+  const c = state.client;
+  Promise.resolve()
+    .then(() => (state.client === c ? resumeSwaps() : []))
+    .catch((e) => post("swap-error", { message: errText(e) }));
   return { main_address: state.client.mainAddress(), gate: JSON.parse(state.client.quorumGate()) };
 }
 
@@ -1242,7 +1260,7 @@ function swapBlockers() {
     b.push("this browser's IndexedDB does not grant strict durability (durability: \"strict\"); the vault and device key could be lost on a crash");
   }
   if (state.zephyr.state !== "ready") b.push("the browser Zephyr wallet is not open: open it below to lock or sweep ZPH, ZSD, ZRS or ZYS");
-  b.push("this build has no browser swap session yet: the browser SDK cannot open, claim or refund an escrow");
+  if (!state.client) b.push("not connected: connect and verify the program pins first (Settings)");
   return b;
 }
 
@@ -1443,8 +1461,9 @@ const zephyrLib = createLazy(async () => {
  *  `zephyrAttach` before each scan, so an unreachable daemon is a failed
  *  scan, never a wallet that cannot open. `signal` (the session's lock
  *  abort) terminates a construction that is still running. */
-async function zephyrRestore(lib, privateSpendKey, restoreHeight, signal) {
-  return lib.restoreWalletFromKeys({ networkType: "mainnet", privateSpendKey, restoreHeight, proxyToWorker: true }, { signal });
+async function zephyrRestore(lib, privateSpendKey, restoreHeight, signal, extra = undefined) {
+  const keys = { ...(privateSpendKey ? { privateSpendKey } : {}), ...(extra && extra.primaryAddress ? { primaryAddress: extra.primaryAddress, privateViewKey: extra.privateViewKey } : {}) };
+  return lib.restoreWalletFromKeys({ networkType: "mainnet", ...keys, restoreHeight, proxyToWorker: true }, { signal });
 }
 
 /** Attaches the daemon once per wallet (retried on the next scan after a
@@ -1497,6 +1516,12 @@ async function zephyrOpen(msg) {
     server,
     exportKey: () => step(() => withSecretHold(async () => requireWallet().exportZephyrSpendKey(String(msg.password || ""))), "high"),
   });
+  // The swap destination is the SDK's own derivation of this address; the
+  // library must agree with it, or the wallet is not used for swaps.
+  if (state.client && state.zephyr.address && state.client.zephyrAddress() !== state.zephyr.address) {
+    zephyrDrop();
+    throw new Error("ZEPHYR_INTEGRITY: the library derived another Zephyr address than the SDK");
+  }
   return zephyrView();
 }
 
@@ -1573,10 +1598,489 @@ async function zephyrRelay({ kind, swapId, asset, address, amount = null, wallet
  *  wallet from its spend key (inside this Worker, guarded), syncs it from
  *  the swap's height hint and sweeps the asset to the browser wallet's own
  *  address. `open` replaces the library constructor in the test harness. */
-async function zephyrSweepJoint({ swapId, asset, jointSpendKey, restoreHeight, open = null }) {
+async function zephyrSweepJoint({ swapId, asset, jointSpendKey, jointViewKey = null, jointAddress = null, destination = null, restoreHeight, open = null }) {
   requireZephyrWal();
   const id = zephyrSwapId(swapId);
-  return zephyrSession.sweepJoint({ swapId: id, asset: tickerOf(asset), jointSpendKey, restoreHeight, openJoint: open });
+  return zephyrSession.sweepJoint({ swapId: id, asset: tickerOf(asset), jointSpendKey, jointViewKey, jointAddress, destination, restoreHeight, openJoint: open });
+}
+
+// ------------------------------------------------------------ swaps (W-2) --
+//
+// The browser swap session: `parnote-sdk-wasm`'s `WasmSwapSession` (the
+// shared mobile engine) driven by lib/swap.js. The Solana side runs inside
+// each step (one queued job, synchronous RPC legs); the Zephyr side runs
+// here, in the Worker tree only: the lock observation (a view-only wallet of
+// the split address plus the daemon's transaction, judged by the SDK's
+// Section 10.2 predicate), the lock transfer and the joint sweep (the
+// write-ahead-logged Zephyr session). The joint keys and the view key never
+// leave this Worker (secret guard); the page receives `swap` views only.
+//
+// A swap is listed in a public sidecar (`state-swaps-<address>.bin`, a
+// SlotFile): swap id, role, key index, direction, asset, phase. The WAL is
+// the authority: a resume re-reads the WAL-authenticated terms and checks
+// that they carry this wallet's own authority for the listed role and key
+// index; the destinations are re-derived (the wallet's own Zephyr address and
+// derived main account), never read from the sidecar.
+
+/** Active swap drivers: swap id -> { session, driver, record }. */
+const swaps = new Map();
+
+function swapRecordView(rec) {
+  return swapView(rec);
+}
+
+function postSwap(rec) {
+  post("swap", { swap: swapRecordView(rec) });
+}
+
+function loadSwapIndex() {
+  const name = stateName("swaps");
+  const bytes = state.slotFiles.has(name) ? state.slotFiles.get(name).load() : state.memState.get(name) || null;
+  if (!bytes || !bytes.length) return [];
+  const v = JSON.parse(new TextDecoder().decode(bytes));
+  if (!v || v.v !== 1 || !Array.isArray(v.swaps)) throw new Error("SWAP_INDEX: the swap list is unreadable");
+  return v.swaps;
+}
+
+function saveSwapIndex(list) {
+  if (!state.writer) throw new Error("READ_ONLY: another tab holds this wallet; this tab is read-only");
+  const name = stateName("swaps");
+  const bytes = new TextEncoder().encode(JSON.stringify({ v: 1, swaps: list }));
+  if (state.slotFiles.has(name)) state.slotFiles.get(name).write(bytes);
+  else state.memState.set(name, bytes);
+}
+
+/** Updates (or adds) one sidecar entry: public fields only. */
+function indexPut(rec) {
+  const list = loadSwapIndex().filter((e) => e.swap_id !== rec.id);
+  list.push({
+    swap_id: rec.id,
+    role: rec.role,
+    key_index: rec.keyIndex,
+    t0_profile: rec.t0Profile,
+    direction: rec.direction,
+    asset: rec.asset,
+    payout: rec.payout,
+    target_amount: rec.targetAmount,
+    created_at: rec.createdAt,
+    phase: rec.phase,
+    outcome: rec.outcome || null,
+    status: rec.status || "active",
+  });
+  saveSwapIndex(list.slice(-64));
+}
+
+function zephyrBase() {
+  return String(state.zephyr.server || serviceBase("zephyr_rpc")).replace(/\/+$/, "");
+}
+
+/** One daemon request (JSON over a simple POST: no preflight). */
+async function daemonCall(path, body) {
+  const r = await fetch(`${zephyrBase()}${path}`, { method: "POST", body: JSON.stringify(body), credentials: "omit", cache: "no-store", signal: netSignal() });
+  if (!r.ok) throw new Error(`ZEPHYR: the daemon answered ${r.status} to ${path}`);
+  return r.json();
+}
+
+/** The target tip and pause flag (the SDK's `wallet2` rule: synchronized,
+ *  not busy, online, trusted, status OK). */
+async function zephyrTip() {
+  if (state.zmock) {
+    const t = await mockGet("/zmock/tip");
+    return { tip: Number.isSafeInteger(t.height) ? t.height : null, paused: !!t.paused };
+  }
+  const i = await daemonCall("/get_info", {});
+  const ok = i && i.status === "OK" && i.untrusted !== true;
+  return {
+    tip: ok && Number.isSafeInteger(i.height) ? i.height : null,
+    paused: !ok || i.synchronized !== true || i.busy_syncing !== false || i.offline !== false,
+  };
+}
+
+async function mockGet(path) {
+  const r = await fetch(`${state.zmock}${path}`, { credentials: "omit", cache: "no-store", signal: netSignal() });
+  if (!r.ok) throw new Error(`ZEPHYR: the mock chain answered ${r.status}`);
+  return r.json();
+}
+
+async function mockPost(path, body) {
+  const r = await fetch(`${state.zmock}${path}`, { method: "POST", body: JSON.stringify(body), credentials: "omit", cache: "no-store", signal: netSignal() });
+  if (!r.ok) throw new Error(`ZEPHYR: the mock chain answered ${r.status}`);
+  return r.json();
+}
+
+/** The e2e mock chain's wallet double (same four methods as the library's
+ *  wallet, so the real write-ahead-logged relay flow runs unchanged). */
+function mockWallet(from) {
+  const txOf = (r, asset) => ({ hash: r.hash, sourceAsset: asset, destinationAsset: asset, destinations: [{ address: r.address, amount: BigInt(r.amount) }], amount: BigInt(r.amount), fee: BigInt(r.fee) });
+  return {
+    async prepareTransfer({ asset, destinations }) {
+      const r = await mockPost("/zmock/prepare", { kind: "transfer", from, asset, address: destinations[0].address, amount: destinations[0].amount.toString() });
+      return { token: r.token, build: { multipleTxs: false, txs: [txOf(r, asset)] } };
+    },
+    async prepareSweepUnlocked({ asset, address }) {
+      const r = await mockPost("/zmock/prepare", { kind: "sweep", from, asset, address });
+      return { token: r.token, build: { multipleTxs: false, txs: [txOf(r, asset)] } };
+    },
+    async relayPrepared(token) {
+      const r = await mockPost("/zmock/relay", { token });
+      if (!r.accepted) throw Object.assign(new Error("ZephyrWalletError"), { name: "ZephyrWalletError", code: "TX_REJECTED", diagnostic: "MOCK_REJECTED" });
+      return { complete: true, txs: [{ hash: r.hash, outcome: "accepted", notRelayed: false }] };
+    },
+    async discardPrepared() {
+      return true;
+    },
+    async sync() {
+      return { numBlocksFetched: 0, receivedMoney: false };
+    },
+    async close() {},
+  };
+}
+
+/** The target-chain view of one swap before a step. */
+async function observeSwap(rec, plan, viewKey) {
+  const epoch = rec.epoch;
+  const out = await zephyrTip();
+  if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked during the observation");
+  if (!plan) return out;
+  if (state.zmock) {
+    const q = new URLSearchParams({ address: plan.split_address, asset: plan.asset, amount: plan.target_amount, min_conf: String(plan.min_conf) });
+    out.lock = await mockGet(`/zmock/verdict?${q}`);
+    if (plan.sweep_query) {
+      const c = await mockGet(`/zmock/confirmed?${new URLSearchParams({ hashes: plan.sweep_query.tx_hashes.join(","), min_conf: String(plan.sweep_query.min_conf) })}`);
+      out.sweep_confirmed = c.tx_hash || null;
+    }
+    return out;
+  }
+  if (viewKey) {
+    const vw = await zephyrSession.viewWallet({ swapId: rec.id, address: plan.split_address, viewKey, restoreHeight: plan.restore_height });
+    await zephyrSession.stepOf(epoch, () => vw.sync());
+    const txs = await zephyrSession.stepOf(epoch, () => vw.getTxs({ direction: "incoming", accountIndex: 0 }));
+    const history = txs.map((t) => ({
+      hash: t.hash,
+      is_locked: !!t.isLocked,
+      incoming: (t.incoming || []).map((i) => ({ amount: String(i.amount), asset: i.asset, account_index: i.accountIndex, subaddress_index: i.subaddressIndex })),
+    }));
+    const hashes = history.map((h) => h.hash);
+    const daemon = hashes.length ? await daemonCall("/get_transactions", { txs_hashes: hashes, decode_as_json: true }) : { status: "OK", untrusted: false, txs: [] };
+    if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked during the observation");
+    // Devnet: one Zephyr daemon (the recorded single-zephyrd waiver).
+    out.lock = JSON.parse(sdk.zephyrLockVerdict(JSON.stringify(plan), viewKey, JSON.stringify(history), JSON.stringify(daemon), undefined, "", ""));
+  }
+  if (plan.sweep_query) {
+    const d = await daemonCall("/get_transactions", { txs_hashes: plan.sweep_query.tx_hashes });
+    const hit = (d.txs || []).find((t) => d.status === "OK" && t.in_pool === false && Number(t.confirmations) >= plan.sweep_query.min_conf && plan.sweep_query.tx_hashes.includes(t.tx_hash));
+    out.sweep_confirmed = hit ? hit.tx_hash : null;
+  }
+  return out;
+}
+
+function swapWalText(id) {
+  const name = `zwal-${id}.log`;
+  if (!state.opfsHandles.has(name)) return "";
+  return new TextDecoder().decode(readAll(opfsHandle(name)));
+}
+
+/** Starts the driver of an open or resumed session. */
+function startSwap(session, rec) {
+  const old = swaps.get(rec.id);
+  if (old) {
+    old.driver.stop();
+    try {
+      old.session.free();
+    } catch (_) {
+      /* freed */
+    }
+  }
+  const driver = createSwapDriver({
+    session,
+    swap: rec,
+    epoch: rec.epoch,
+    isCurrent: (epoch) => zephyrEpoch(epoch) && !!state.client && swaps.get(rec.id) === entry,
+    observe: (plan, viewKey) => observeSwap(rec, plan, viewKey),
+    readWal: async () => {
+      await opfsOpen(`zwal-${rec.id}.log`);
+      return swapWalText(rec.id);
+    },
+    runStep: (fn) =>
+      step(() => {
+        applyGate();
+        try {
+          return fn();
+        } finally {
+          applyGate();
+        }
+      }, "high"),
+    relayLock: ({ swapId, asset, address, amount }) => zephyrRelay({ kind: "lock", swapId, asset: `zephyr:${asset}`, address, amount, wallet: state.zmock ? mockWallet(state.zephyr.address) : null }),
+    sweepJoint: ({ swapId, asset, restoreHeight, address, destination }, keys) =>
+      zephyrSweepJoint({
+        swapId,
+        asset: `zephyr:${asset}`,
+        jointSpendKey: keys.spend_key_hex,
+        jointViewKey: keys.view_key_hex,
+        jointAddress: address,
+        destination,
+        restoreHeight,
+        open: state.zmock ? async () => mockWallet(address) : null,
+      }),
+    guard: secretGuard,
+    zephyrReady: () => state.zephyr.state === "ready" && !!state.zephyr.address,
+    onUpdate: (r) => {
+      if (r.phase === "complete" || r.phase === "refunded") r.status = "done";
+      try {
+        indexPut(r);
+      } catch (_) {
+        /* read-only or locked: the view still updates */
+      }
+      postSwap(r);
+    },
+  });
+  const entry = { session, driver, record: rec };
+  swaps.set(rec.id, entry);
+  postSwap(rec);
+  driver.start();
+  return entry;
+}
+
+function newRecord(fields) {
+  return {
+    phase: "negotiate",
+    txs: [],
+    zephyrTxs: [],
+    lastAction: null,
+    outcome: null,
+    error: null,
+    status: "active",
+    createdAt: Math.floor(Date.now() / 1000),
+    updatedAt: Math.floor(Date.now() / 1000),
+    epoch: state.lockEpoch,
+    ...fields,
+  };
+}
+
+/** Stops every driver and frees every session (lock, wallet switch, client
+ *  rebuild). A resumed session starts from its WAL. */
+function stopSwaps() {
+  for (const { driver, session } of swaps.values()) {
+    driver.stop();
+    try {
+      session.free();
+    } catch (_) {
+      /* freed */
+    }
+  }
+  swaps.clear();
+}
+
+/** `true` while a swap still needs this tab (an engine step may have to sign
+ *  a claim, a refund or a settlement): the inactivity auto-lock waits, as a
+ *  closed tab cannot claim or refund. */
+function swapsActive() {
+  for (const { record } of swaps.values()) if (record.status !== "done" && record.status !== "failed") return true;
+  return false;
+}
+
+/** Resumes every listed, unfinished swap from its WAL (after connect). */
+async function resumeSwaps() {
+  const c = state.client;
+  if (!c || !state.writer || !state.opfs) return [];
+  let list;
+  try {
+    list = loadSwapIndex();
+  } catch (e) {
+    post("swap-error", { message: errText(e) });
+    return [];
+  }
+  const out = [];
+  for (const e of list) {
+    if (e.status === "done" || e.status === "failed" || swaps.has(e.swap_id)) continue;
+    const rec = newRecord({
+      id: e.swap_id,
+      role: e.role,
+      keyIndex: e.key_index,
+      t0Profile: e.t0_profile,
+      direction: e.direction,
+      asset: e.asset,
+      payout: e.payout,
+      targetAmount: e.target_amount,
+      createdAt: e.created_at,
+      phase: e.phase || "lock",
+      resumed: true,
+    });
+    try {
+      await openWal(e.swap_id);
+      const session = await step(() => {
+        if (state.client !== c) throw new Error("LOCKED: the client changed");
+        return c.swapResume(JSON.stringify({ swap_id_hex: e.swap_id, role: e.role, key_index: e.key_index, t0_profile: e.t0_profile, settle_destination: c.mainAddress() }));
+      }, "high");
+      if (session.asset() !== e.asset || session.role() !== e.role) {
+        session.free();
+        throw new Error("SWAP_RESUME: the swap log does not match the listed swap");
+      }
+      rec.stateAddress = session.stateAddress();
+      startSwap(session, rec);
+      out.push(rec.id);
+    } catch (err) {
+      rec.error = errText(err);
+      postSwap(rec);
+    }
+  }
+  return out;
+}
+
+/** The maker request of a negotiation (abortable; a non-2xx answer carries
+ *  the maker's error envelope code). */
+async function makerFetch(url, body = null) {
+  const r = await fetch(url, {
+    method: body ? "POST" : "GET",
+    body: body ? JSON.stringify(body) : undefined,
+    headers: body ? { "content-type": "application/json" } : undefined,
+    credentials: "omit",
+    cache: "no-store",
+    signal: netSignal(),
+  });
+  let doc = null;
+  try {
+    doc = await r.json();
+  } catch (_) {
+    doc = null;
+  }
+  if (!r.ok) {
+    const e = doc && typeof doc.error === "object" && doc.error ? doc.error : {};
+    const code = typeof e.code === "string" && /^[A-Z_]{2,40}$/.test(e.code) ? e.code : `HTTP_${r.status}`;
+    throw new Error(`MAKER: ${code}${typeof e.message === "string" ? ` (${e.message.slice(0, 160)})` : ""}`);
+  }
+  if (!doc || typeof doc !== "object") throw new Error("MAKER: the answer is not a JSON object");
+  return doc;
+}
+
+/** The maker proof of work in chunks, each its own low-priority job. */
+async function makerPow(quote, requestHash, alive) {
+  const chunk = 20000;
+  const budget = 2 ** (Number(quote.pow_bits) + 6);
+  for (let start = 0; start < budget; start += chunk) {
+    const s = await step(() => {
+      alive();
+      return sdk.solveMakerPow(quote.maker_key, quote.pow_nonce_hex, requestHash, Number(quote.pow_bits), start, chunk);
+    }, "low");
+    if (s !== undefined && s !== null) return s;
+  }
+  throw new Error("MAKER: the proof of work exceeded its budget");
+}
+
+function negotiationProgress(stage, extra = {}) {
+  post("swap-progress", { stage, ...extra });
+}
+
+/** Start swap: quote, negotiate (PoW, init, terms check, proofs), open the
+ *  durable session (WAL first), confirm with the maker, then drive it. */
+async function swapStart(msg) {
+  requireWriter();
+  const c = requireClient();
+  const blockers = swapBlockers();
+  if (blockers.length) throw new Error(`SWAP_BLOCKED: ${blockers[0]}`);
+  const epoch = state.lockEpoch;
+  const alive = () => {
+    if (!zephyrEpoch(epoch) || state.client !== c) throw new Error("LOCKED: the wallet was locked during the negotiation");
+  };
+  const asset = swapAsset(msg.asset);
+  const direction = msg.direction === "zph_to_sol" ? "zph_to_sol" : msg.direction === "sol_to_zph" ? "sol_to_zph" : null;
+  if (!direction) throw new Error("SWAP: direction must be sol_to_zph or zph_to_sol");
+  const payout = amountArg(msg.payout_lamports);
+  if (!sdk.devnetSwapCapOk(payout)) throw new Error("SWAP: the amount exceeds the Devnet per-swap cap");
+  const base = String(serviceBase("maker_api", msg.api)).replace(/\/+$/, "");
+  negotiationProgress("quote");
+  const raw = await makerFetch(`${base}/quote?${new URLSearchParams({ direction, asset, payout_amount: payout })}`);
+  alive();
+  const quote = JSON.parse(sdk.checkMakerQuote(JSON.stringify(raw), direction, asset, payout, Math.floor(Date.now() / 1000)));
+  const { tip } = await zephyrTip();
+  alive();
+  if (tip === null) throw new Error("ZEPHYR: the Zephyr daemon reports no tip; try again");
+  const role = quote.role;
+  const keyIndex = await step(() => {
+    alive();
+    return c.swapKeyIndex(role);
+  }, "high");
+  let opened = false;
+  try {
+    const offer = JSON.parse(c.swapOffer(role));
+    const takerOffer = { auth: c.swapAuthAddress(role, keyIndex), ...offer, zeph_height_hint: tip, include_oracle_memo: msg.memo !== false };
+    const { body, request_hash_hex: requestHash } = JSON.parse(sdk.makerInitBody(JSON.stringify(quote), JSON.stringify(takerOffer)));
+    negotiationProgress("negotiate", { pow_bits: quote.pow_bits });
+    body.pow.solution_hex = await makerPow(quote, requestHash, alive);
+    const init = await makerFetch(`${base}/swap/init`, body);
+    alive();
+    const agreed = JSON.parse(sdk.checkMakerInit(JSON.stringify(init), JSON.stringify(quote), JSON.stringify(takerOffer)));
+    const rec = newRecord({
+      id: agreed.swap_id_hex,
+      role,
+      keyIndex,
+      t0Profile: quote.t0_profile,
+      direction,
+      asset,
+      payout: quote.payout_amount,
+      targetAmount: quote.target_amount,
+      stateAddress: agreed.state_pda,
+      epoch,
+    });
+    const [token, poks] = await step(() => {
+      alive();
+      const t = c.swapCheckTerms(role, JSON.stringify(agreed.terms), JSON.stringify(agreed.maker_poks), quote.t0_profile, tip);
+      return [t, c.swapProveKeys(role, JSON.stringify(agreed.terms))];
+    }, "high");
+    await openWal(rec.id);
+    alive();
+    // Listed before the WAL exists, so a crash right after the open still resumes it.
+    indexPut(rec);
+    const session = await step(() => {
+      alive();
+      return c.swapOpen(
+        JSON.stringify({
+          role,
+          terms: agreed.terms,
+          key_index: keyIndex,
+          opening: role === "alice" ? "open_swap_public" : null,
+          t0_profile: quote.t0_profile,
+          settle_destination: c.mainAddress(),
+          checked_terms_token: JSON.parse(token),
+          include_oracle_memo: agreed.include_oracle_memo,
+          oracle_memo: agreed.oracle_memo,
+        }),
+      );
+    }, "high");
+    opened = true;
+    try {
+      await makerFetch(`${base}/swap/confirm`, JSON.parse(sdk.makerConfirmBody(agreed.swap_id_hex, agreed.session_token, poks)));
+      alive();
+    } catch (e) {
+      // The maker never confirmed: the swap never starts (the escrow is not
+      // opened by this wallet and the maker does not lock).
+      try {
+        session.free();
+      } catch (_) {
+        /* freed */
+      }
+      rec.status = "failed";
+      rec.error = errText(e);
+      try {
+        indexPut(rec);
+      } catch (_) {
+        /* locked */
+      }
+      throw e;
+    }
+    negotiationProgress("started", { swap_id: rec.id });
+    startSwap(session, rec);
+    return swapRecordView(rec);
+  } catch (e) {
+    if (!opened) {
+      try {
+        if (state.client === c) c.swapAbandonKey(role, keyIndex);
+      } catch (_) {
+        /* the allocator recycles it on expiry */
+      }
+    }
+    throw e;
+  }
 }
 
 // ----------------------------------------------------------------- sync ----
@@ -2003,6 +2507,30 @@ const HANDLERS = {
     return { blockers: swapBlockers() };
   },
 
+  // Live browser swaps (W-2). Start is detached: it orchestrates queued
+  // jobs (maker requests, proof of work, terms checks, the session open)
+  // and never holds the queue itself.
+  "swap-start": Object.assign((msg) => swapStart(msg), { detached: true }),
+
+  "swap-list"() {
+    const live = [...swaps.values()].map((e) => swapRecordView(e.record));
+    let listed = [];
+    try {
+      if (state.walletAddr) listed = loadSwapIndex();
+    } catch (_) {
+      listed = [];
+    }
+    return { swaps: live, listed: listed.filter((e) => !swaps.has(e.swap_id)) };
+  },
+
+  "swap-refund-confirm"(msg) {
+    const e = swaps.get(String(msg.swapId || "").toLowerCase());
+    if (!e) throw new Error("SWAP: no active swap with this id");
+    e.session.confirmRefundWithoutTimer();
+    e.driver.start();
+    return swapRecordView(e.record);
+  },
+
   // Indicative maker quote for one swap asset (Phase 3.5b). The asset must be
   // a swap asset of the SDK profile (never a free page string), and the
   // maker's answer must echo exactly that asset (`Neg-2` in the UI: a quote
@@ -2333,6 +2861,31 @@ const E2E_HANDLERS = {
       wal = "";
     }
     return { result: result || null, error, calls, wal, guarded: secretGuard.size };
+  },
+
+  // The swap suite's loopback mock Zephyr chain (lock verdicts, relays,
+  // confirmations): replaces the daemon and the library wallets of the swap
+  // legs; the write-ahead-logged relay flow, the guard and the epochs stay real.
+  "swap-zephyr-mock"(msg) {
+    const base = msg.api === null ? null : String(msg.api);
+    if (base !== null && !LOOPBACK_SERVICE.test(`${base}/`)) throw new Error("CONFIG: the mock chain is loopback-only");
+    state.zmock = base;
+    return { zmock: state.zmock };
+  },
+
+  // Headless engines may refuse `navigator.storage.persist()` (no user
+  // engagement) or strict IndexedDB durability: the swap suite records the
+  // real answer and then lifts only these two blockers for its own profile.
+  "test-durable-grant"() {
+    const real = { persisted: state.persisted, idb_strict: state.idbStrict === true };
+    state.persisted = true;
+    state.idbStrict = true;
+    return real;
+  },
+
+  "test-clock-offset"(msg) {
+    state.clockOffsetS = Math.max(0, Math.min(7200, Math.floor(Number(msg.seconds) || 0)));
+    return { offset: state.clockOffsetS };
   },
 
   "zephyr-guard-probe"(msg) {

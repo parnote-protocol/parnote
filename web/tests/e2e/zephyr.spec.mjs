@@ -103,8 +103,8 @@ test("open: the wallet derives in the Worker, shows its address and per-asset ro
   }
   const { blockers } = await call(page, "swap-blockers");
   expect(blockers.join("\n")).not.toContain("browser Zephyr wallet is not open");
-  expect(blockers.join("\n")).toContain("no browser swap session");
-  await expect(page.locator("#swap-btn")).toBeDisabled();
+  expect(blockers.join("\n")).not.toContain("no browser swap session");
+  if (blockers.length) await expect(page.locator("#swap-btn")).toBeDisabled();
   const z = await call(page, "zephyr-status");
   expect(z.state).toBe("ready");
   expect(z.address).toBe(address);

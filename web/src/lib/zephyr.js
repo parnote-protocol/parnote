@@ -15,13 +15,19 @@
 //   intent durably, relay, log the outcome. Nothing is relayed unless its
 //   intent record was synced first, and an `unknown` relay outcome is
 //   reported as in doubt, never rebuilt (a second build could double-spend
-//   the lock amount into two transactions). The library rejects
+//   the lock amount into two transactions). A build whose fee exceeds the
+//   relay fee ceiling (`MAX_RELAY_FEE_ATOMIC` per transaction and in total)
+//   is discarded before anything is logged or relayed. The library rejects
 //   `relayPrepared` when nothing was accepted; that rejection is logged as
 //   "rejected" only when it proves nothing was sent, otherwise "in-doubt";
 // - `createZephyrSession`: the open / lock-transfer / sweep lifecycle of the
 //   library wallets under the Worker's lock epoch: a lock aborts a running
 //   restore, terminates every library worker and ends every wallet the
 //   session started, and every step re-checks the epoch after each await.
+//   The swap legs (W-2) run under the same session: the joint sweep restores
+//   the swap's joint wallet (split address, view key, spend key) inside a
+//   lock-aware step, and the lock observation keeps one view-only wallet per
+//   swap (split address and view key only), ended by a lock like the rest.
 
 /** The V2 Zephyr assets a swap may lock or sweep. */
 export const ZEPHYR_ASSETS = Object.freeze(["ZPH", "ZSD", "ZRS", "ZYS"]);
@@ -33,6 +39,26 @@ export const ATOMIC_DECIMALS = 12;
  *  chain continues the KS2 snapshot at 481,800, so a wallet derived from a
  *  Parnote root has no Devnet output below it. */
 export const DEVNET_RESTORE_HEIGHT = 481800;
+
+/** The relay fee ceiling, in atomic units of the transferred asset: no lock
+ *  or sweep transaction may pay more than 0.01 coin in fees, and a sweep's
+ *  transactions not more than 0.05 coin together (Zephyr fees are about
+ *  0.0003 coin per transaction). */
+export const MAX_RELAY_FEE_ATOMIC = 10_000_000_000n;
+export const MAX_RELAY_TOTAL_FEE_ATOMIC = 50_000_000_000n;
+
+/** Throws before any log or relay when a build pays more than the ceiling. */
+export function checkRelayFees(txs, { maxFee = MAX_RELAY_FEE_ATOMIC, maxTotal = MAX_RELAY_TOTAL_FEE_ATOMIC } = {}) {
+  let total = 0n;
+  for (const t of txs) {
+    const fee = typeof t.fee === "bigint" ? t.fee : null;
+    if (fee === null || fee < 0n) throw new Error("ZEPHYR_FEE: the build does not state its fee");
+    if (fee > maxFee) throw new Error(`ZEPHYR_FEE: a transaction fee of ${formatAtomic(fee)} exceeds the ${formatAtomic(maxFee)} ceiling`);
+    total += fee;
+  }
+  if (total > maxTotal) throw new Error(`ZEPHYR_FEE: the fees of ${formatAtomic(total)} exceed the ${formatAtomic(maxTotal)} ceiling`);
+  return total;
+}
 
 /** `zephyr:ZSD` -> `ZSD`; anything that is not one of the four assets throws. */
 export function tickerOf(tag) {
@@ -128,17 +154,23 @@ export function messageText(payload) {
 /** The secrets the Worker currently holds. `check(payload)` throws
  *  `SECRET_LEAK` if the message text contains any of them (in either hex
  *  case). Secrets shorter than 32 characters are refused: they are not keys
- *  and would match by accident. */
+ *  and would match by accident. Holds are counted: two holders of the same
+ *  key (a swap's view-only wallet and its observation step) each `add` and
+ *  `delete` it, and the key stays guarded until the last one lets go. */
 export function createSecretGuard() {
-  const secrets = new Set();
+  const secrets = new Map();
   return {
     add(s) {
       const t = String(s || "");
       if (t.length < 32) throw new Error("SECRET_GUARD: a guarded secret has at least 32 characters");
-      secrets.add(t.toLowerCase());
+      const k = t.toLowerCase();
+      secrets.set(k, (secrets.get(k) || 0) + 1);
     },
     delete(s) {
-      secrets.delete(String(s || "").toLowerCase());
+      const k = String(s || "").toLowerCase();
+      const n = secrets.get(k) || 0;
+      if (n <= 1) secrets.delete(k);
+      else secrets.set(k, n - 1);
     },
     clear() {
       secrets.clear();
@@ -149,7 +181,7 @@ export function createSecretGuard() {
     check(payload) {
       if (!secrets.size) return;
       const text = messageText(payload).toLowerCase();
-      for (const s of secrets) if (text.includes(s)) throw new Error("SECRET_LEAK: a message carrying secret key material was refused");
+      for (const s of secrets.keys()) if (text.includes(s)) throw new Error("SECRET_LEAK: a message carrying secret key material was refused");
     },
   };
 }
@@ -205,7 +237,7 @@ function describeTxs(build) {
  *  `onStage(stage, info)` reports "build", "log", "relay", "logged", "done".
  *  Returns `{ status: "complete" | "in-doubt" | "rejected", txs }`; throws
  *  before any relay if the build does not match the request. */
-export async function runRelayFlow({ wallet, kind, asset, address, amount = null, wal, onStage = () => {}, alive = () => {} }) {
+export async function runRelayFlow({ wallet, kind, asset, address, amount = null, wal, onStage = () => {}, alive = () => {}, maxFee = MAX_RELAY_FEE_ATOMIC, maxTotal = MAX_RELAY_TOTAL_FEE_ATOMIC }) {
   if (!ZEPHYR_ASSETS.includes(asset)) throw new Error(`ASSET: ${asset} is not a Zephyr swap asset`);
   if (typeof address !== "string" || address.length < 90) throw new Error("ADDRESS: a Zephyr destination address is required");
   if (kind !== "lock" && kind !== "sweep") throw new Error(`ZEPHYR: unknown relay kind ${kind}`);
@@ -231,6 +263,7 @@ export async function runRelayFlow({ wallet, kind, asset, address, amount = null
         throw new Error("ZEPHYR: the built lock does not pay exactly the requested amount to the swap address");
       }
     }
+    checkRelayFees(build.txs, { maxFee, maxTotal });
     const txs = describeTxs(build);
     onStage("log", { txs });
     wal.append(walRecord(`${kind}-intent`, { asset, address, amount: amount === null ? null : amount.toString(), txs }));
@@ -322,6 +355,8 @@ const LOCKED_TEXT = "LOCKED: the wallet was locked";
 export function createZephyrSession({ state, lib, guard, restore, attach = async () => {}, openWal, mapError = (e) => e, errorText = (e) => String((e && e.message) || e), onChange = () => {}, onReady = () => {}, onStep = () => {}, restoreHeight = DEVNET_RESTORE_HEIGHT }) {
   let abort = new AbortController();
   const joints = new Set();
+  // swap id -> the view-only wallet of its split address (also in `joints`).
+  const views = new Map();
   let relays = 0;
 
   const isCurrent = (epoch) => state.lockEpoch === epoch && !!state.wallet;
@@ -380,6 +415,7 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     end(w);
     for (const jw of joints) end(jw);
     joints.clear();
+    views.clear();
     if (lib.loaded && lib.value && typeof lib.value.terminateWorker === "function") {
       try {
         Promise.resolve(lib.value.terminateWorker()).catch(() => {});
@@ -394,7 +430,7 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
   async function open({ server, exportKey }) {
     if (!state.wallet) throw new Error("LOCKED: unlock the wallet first");
     if (state.zephyr.state === "loading") throw new Error("BUSY: the browser Zephyr wallet is already opening");
-    if (relays > 0 || joints.size > 0) throw new Error("BUSY: a Zephyr lock or sweep is running");
+    if (relays > 0 || joints.size > views.size) throw new Error("BUSY: a Zephyr lock or sweep is running");
     if (state.zephyr.wallet) drop();
     const epoch = state.lockEpoch;
     const signal = abort.signal;
@@ -454,25 +490,32 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     }
   }
 
-  /** The `SOL -> Zephyr` sweep after a claim: restores the swap's joint
-   *  wallet from its spend key (guarded), syncs it and sweeps the asset to
-   *  the open wallet's own address. `openJoint` replaces `restore` in the
-   *  test harness. The joint wallet is registered at once, so a lock ends
-   *  it even mid-scan. */
-  async function sweepJoint({ swapId, asset, jointSpendKey, restoreHeight: height, openJoint = null }) {
+  /** The swap sweep (`SOL -> Zephyr` after a claim, or `Zephyr -> SOL`
+   *  after a refund): restores the swap's joint wallet from its split
+   *  address, view key and spend key (all guarded), syncs it and sweeps the
+   *  asset to the open wallet's own address. `destination`, when given, must
+   *  be that address. `openJoint` replaces `restore` in the test harness.
+   *  The restore runs as a lock-aware step on the session's abort signal (a
+   *  lock aborts the construction and terminates its worker at once, and a
+   *  wallet that still arrives is ended), and the joint wallet is registered
+   *  at once, so a lock ends it even mid-scan. */
+  async function sweepJoint({ swapId, asset, jointSpendKey, jointViewKey = null, jointAddress = null, destination = null, restoreHeight: height, openJoint = null }) {
     const epoch = state.lockEpoch;
     const signal = abort.signal;
     const z = state.zephyr;
     if (z.state !== "ready" || !z.address) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first (it receives the sweep)");
+    if (destination !== null && destination !== z.address) throw new Error("SWAP: the sweep destination is not this wallet's own Zephyr address");
     check(epoch, signal);
     guard.add(jointSpendKey);
+    if (jointViewKey) guard.add(jointViewKey);
     let jw = null;
     try {
       if (openJoint) {
-        jw = await openJoint();
+        jw = await stepOf(epoch, signal, null, () => openJoint(), { owns: true });
       } else {
         const l = await stepOf(epoch, signal, null, () => lib.load());
-        jw = await restore(l, jointSpendKey, Math.max(0, Number(height) || 0), signal);
+        const extra = jointViewKey && jointAddress ? { primaryAddress: jointAddress, privateViewKey: jointViewKey } : undefined;
+        jw = await stepOf(epoch, signal, null, () => restore(l, jointSpendKey, Math.max(0, Number(height) || 0), signal, extra), { owns: true });
       }
       joints.add(jw);
       check(epoch, signal, jw);
@@ -494,7 +537,51 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
         } else end(jw);
       }
       guard.delete(jointSpendKey);
+      if (jointViewKey) guard.delete(jointViewKey);
     }
+  }
+
+  /** The view-only wallet of a swap's split address (lock observation): one
+   *  per swap, kept across observations (each re-syncs it), registered like
+   *  a joint wallet so a lock ends it, restored as a lock-aware step. The
+   *  view key is guarded while the wallet lives. Returns the wallet. */
+  async function viewWallet({ swapId, address, viewKey, restoreHeight: height, openView = null }) {
+    const epoch = state.lockEpoch;
+    const signal = abort.signal;
+    check(epoch, signal);
+    const have = views.get(swapId);
+    if (have && have.address === address && have.viewKey === viewKey) return have.wallet;
+    if (have) endView(swapId);
+    guard.add(viewKey);
+    let vw = null;
+    try {
+      if (openView) vw = await stepOf(epoch, signal, null, () => openView(), { owns: true });
+      else {
+        const l = await stepOf(epoch, signal, null, () => lib.load());
+        vw = await stepOf(epoch, signal, null, () => restore(l, null, Math.max(0, Number(height) || 0), signal, { primaryAddress: address, privateViewKey: viewKey }), { owns: true });
+      }
+      joints.add(vw);
+      check(epoch, signal, vw);
+      if (!openView) await stepOf(epoch, signal, vw, () => attach(vw));
+      views.set(swapId, { wallet: vw, address, viewKey });
+      return vw;
+    } catch (e) {
+      if (vw) {
+        joints.delete(vw);
+        end(vw);
+      }
+      guard.delete(viewKey);
+      throw mapError(e);
+    }
+  }
+
+  function endView(swapId) {
+    const v = views.get(swapId);
+    if (!v) return;
+    views.delete(swapId);
+    joints.delete(v.wallet);
+    end(v.wallet);
+    guard.delete(v.viewKey);
   }
 
   return {
@@ -504,6 +591,9 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     open,
     relay,
     sweepJoint,
+    viewWallet,
+    endView,
+    stepOf: (epoch, fn) => stepOf(epoch, abort.signal, null, fn),
     get signal() {
       return abort.signal;
     },

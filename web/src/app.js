@@ -322,6 +322,9 @@ const view = {
   zephyr: null,
   step: null,
   mode: "create",
+  // Live swaps (W-2): swap id -> the Worker's public view.
+  swaps: new Map(),
+  negotiation: null,
 };
 
 function onWorkerMessage(m) {
@@ -356,6 +359,12 @@ function onWorkerMessage(m) {
     renderAssets(m.name);
   } else if (m.type === "zephyr") {
     renderZephyr(m);
+  } else if (m.type === "swap") {
+    renderSwap(m.swap);
+  } else if (m.type === "swap-progress") {
+    renderNegotiation(m);
+  } else if (m.type === "swap-error") {
+    say(`Swap: ${humanError(m).text}`, "err");
   } else if (m.type === "zephyr-step") {
     formMsg("zw-msg", `Zephyr ${m.kind}: ${ZEPHYR_STAGE_TEXT[m.stage] || m.stage}${m.status ? ` (${m.status})` : ""}`, m.status && m.status !== "complete" ? "err" : "");
   } else if (m.type === "progress") {
@@ -654,6 +663,9 @@ const SESSION_INPUTS = ["zw-pass", "export-pass", "xfer-to", "unshield-to", "fau
 const FORM_MSGS = ["zw-msg", "unlock-msg", "create-msg", "restore-msg", "import-msg", "ext-msg", "bk-msg", "fund-msg", "shield-msg", "xfer-msg", "unshield-msg", "rename-msg", "export-msg", "ep-msg", "faucet-out"];
 
 function renderLocked() {
+  view.swaps.clear();
+  view.negotiation = null;
+  renderSwapCards();
   const wasOpen = view.stage === "open" || view.stage === "backup";
   view.stage = "locked";
   $("wallet-locked").hidden = false;
@@ -1507,6 +1519,11 @@ function wire() {
     else act(renderPlan);
   });
   $("swap-amt").addEventListener("change", () => act(renderPlan));
+  $("swap-dir").addEventListener("change", () => {
+    pickProfile();
+    act(renderPlan);
+  });
+  $("swap-btn").addEventListener("click", () => act(startSwap, { btn: $("swap-btn"), msg: "swap-msg", writer: true }));
   $("ics-btn").addEventListener("click", () => act(downloadIcs));
   wireForm("zw-form", () => act(openZephyr, { btn: $("zw-open"), msg: "zw-msg" }));
   $("zw-refresh").addEventListener("click", () => act(async () => renderZephyr(await call("zephyr-sync")), { btn: $("zw-refresh"), msg: "zw-msg" }));
@@ -1777,21 +1794,35 @@ async function fetchQuotes() {
     return;
   }
   view.quote = q;
-  const ann = q.announcement_summary || q;
-  const profiles = (ann.timelock_profiles || q.timelock_profiles || []).slice();
-  profiles.sort((a, b) => b.t2_offset - a.t2_offset);
-  view.profile = profiles[0] || null;
+  pickProfile();
   $("q-best").textContent = `Bid ${fmtE8(q.bid_e8)} / ask ${fmtE8(q.ask_e8)} ${ticker} per SOL (indicative)`;
   $("q-best").title = `bid_e8 ${q.bid_e8}, ask_e8 ${q.ask_e8} (${ticker} per SOL x 1e8)`;
-  $("q-direction").textContent = view.profile
-    ? view.profile.direction === 1
-      ? `You send SOL and receive ${ticker} (you are the SOL sender)`
-      : `You send ${ticker} and receive SOL (you are the SOL receiver)`
-    : "-";
   renderAssetStatus(`${q.asset_status}${reserveRatioText(q.reserve_ratio_bps)}`, q.asset_status === "OK");
   renderOracleLine();
   await renderPlan();
   await renderMemoOutcome();
+}
+
+/** The selected direction's timelock profile: the longest the maker
+ *  publishes for it, or (a maker that publishes none) the spec defaults,
+ *  shown as estimates until the signed terms fix them. */
+function pickProfile() {
+  const q = view.quote;
+  const { ticker } = selectedAsset();
+  const sending = $("swap-dir").value !== "zph_to_sol";
+  const dirNum = sending ? 1 : 2;
+  if (!q) {
+    view.profile = null;
+    $("q-direction").textContent = "-";
+    return;
+  }
+  const ann = q.announcement_summary || q;
+  const all = (ann.timelock_profiles || q.timelock_profiles || []).slice();
+  const mine = all.filter((p) => p.direction === dirNum);
+  const list = mine.length ? mine : all.map((p) => ({ ...p, direction: dirNum }));
+  list.sort((a, b) => b.t2_offset - a.t2_offset);
+  view.profile = list[0] || { direction: dirNum, t0_offset: 3600, claim_window: 1800, t2_offset: 14400, estimated: true };
+  $("q-direction").textContent = sending ? `You send SOL and receive ${ticker} (you are the SOL sender)` : `You send ${ticker} and receive SOL (you are the SOL receiver)`;
 }
 
 /** The SOL amount of the swap form, or `null` (with an inline message) when
@@ -1956,6 +1987,163 @@ function downloadIcs() {
     "",
   ].join("\r\n");
   download(ics, "parnote-swap.ics", "text/calendar");
+}
+
+// ------------------------------------------------------------ live swaps ---
+
+const PHASE_TEXT = {
+  quote: "Quote",
+  negotiate: "Negotiate",
+  lock: "Lock",
+  confirming: "Confirming",
+  ready: "Ready",
+  claim: "Claim / Settle",
+  complete: "Complete",
+  refunded: "Refunded",
+};
+const PHASE_ORDER = ["quote", "negotiate", "lock", "confirming", "ready", "claim", "complete"];
+const SOLANA_EXPLORER = "https://explorer.solana.com/tx/";
+const ACTION_TEXT = {
+  open_swap_public: "Escrow opened",
+  set_ready: "Set ready",
+  claim: "Claim",
+  refund: "Refund",
+  punish: "Punish",
+  settle_public: "Settlement",
+  close_unfunded: "Close",
+  close_settled_state: "Close",
+};
+
+async function startSwap() {
+  const lamports = checkSwapAmount();
+  if (lamports === null) throw coded("AMOUNT", "enter a valid SOL amount");
+  const { tag } = selectedAsset();
+  const direction = $("swap-dir").value === "zph_to_sol" ? "zph_to_sol" : "sol_to_zph";
+  formMsg("swap-msg", "Asking the maker for a binding quote...");
+  view.negotiation = { stage: "quote", asset: tag, direction, payout: lamports };
+  renderSwapCards();
+  try {
+    const v = await call("swap-start", { asset: tag, direction, payout_lamports: lamports, memo: $("memo-toggle").checked, api: svc("/maker") });
+    view.negotiation = null;
+    renderSwap(v);
+    formMsg("swap-msg", `Swap ${v.swap_id.slice(0, 12)}... started. It runs in the Worker; keep this tab open.`, "ok");
+  } catch (e) {
+    view.negotiation = null;
+    renderSwapCards();
+    throw e;
+  }
+}
+
+function renderNegotiation(m) {
+  if (m.stage === "started") {
+    view.negotiation = null;
+  } else if (view.negotiation) {
+    view.negotiation.stage = m.stage;
+    formMsg("swap-msg", m.stage === "negotiate" ? `Negotiating: solving the maker's proof of work (${m.pow_bits} bits) and checking the signed terms...` : "Asking the maker for a binding quote...");
+  }
+  renderSwapCards();
+}
+
+function renderSwap(v) {
+  if (!v || !v.swap_id) return;
+  view.swaps.set(v.swap_id, v);
+  renderSwapCards();
+}
+
+function stepper(phase) {
+  const refunded = phase === "refunded";
+  const at = refunded ? PHASE_ORDER.length - 1 : PHASE_ORDER.indexOf(phase);
+  return el(
+    "ol",
+    { class: "stepper", "aria-label": "Swap progress" },
+    ...PHASE_ORDER.map((p, i) => {
+      const last = i === PHASE_ORDER.length - 1;
+      const cls = refunded && last ? "is-refunded" : i < at || (phase === "complete" && last) ? "is-done" : i === at ? "is-current" : "";
+      const label = refunded && last ? PHASE_TEXT.refunded : PHASE_TEXT[p];
+      return el("li", { class: cls || null, "data-phase": p, "aria-current": i === at && !refunded ? "step" : null }, label);
+    }),
+  );
+}
+
+function pairText(direction, asset) {
+  const t = String(asset || "").replace(/^zephyr:/, "");
+  return direction === "zph_to_sol" ? `${t} to SOL` : `SOL to ${t}`;
+}
+
+function swapStatusText(v) {
+  if (v.error) return `Retrying after an error: ${humanError({ message: v.error }).text}`;
+  if (v.needs_user) return `Needs your decision: ${v.needs_user}`;
+  if (v.phase === "complete") return v.outcome === "alice_got_target" ? "Complete: the swept funds are in your browser Zephyr wallet." : "Complete: the SOL is in your wallet.";
+  if (v.phase === "refunded") return `Ended without the exchange (${String(v.outcome || "").replace(/_/g, " ")}).`;
+  if (v.waiting_for) return `Waiting: ${v.waiting_for}.`;
+  const a = v.action || {};
+  if (a.type === "escrow") return `${ACTION_TEXT[a.kind] || a.kind} sent.`;
+  if (a.type === "deferred") return "Running the Zephyr leg in the Worker...";
+  return "Running.";
+}
+
+function lockText(v) {
+  const l = v.lock;
+  if (!l || !l.verdict) return "not observed yet";
+  if (l.verdict === "confirmed") return `confirmed${l.tx_hash ? ` (${l.tx_hash.slice(0, 16)}...)` : ""}`;
+  if (l.verdict === "pending") return `seen, ${l.confirmations ?? 0} confirmations${l.tx_hash ? ` (${l.tx_hash.slice(0, 16)}...)` : ""}`;
+  if (l.verdict === "rejected") return "rejected (an output that does not match the swap)";
+  return "not found yet";
+}
+
+function txList(v) {
+  const items = [];
+  for (const t of v.txs || []) {
+    const label = ACTION_TEXT[t.kind] || t.kind;
+    items.push(el("li", {}, `${label}: `, el("a", { href: `${SOLANA_EXPLORER}${t.signature}?cluster=devnet`, target: "_blank", rel: "noopener noreferrer", title: t.signature }, `${t.signature.slice(0, 16)}...`)));
+  }
+  for (const t of v.zephyr_txs || []) items.push(el("li", { title: t.hash }, `Zephyr ${t.kind} (${t.status}): ${t.hash.slice(0, 16)}...`));
+  return items.length ? el("ol", { class: "swap-txs" }, ...items) : el("span", {}, "none yet");
+}
+
+function swapCard(v) {
+  const card = el(
+    "article",
+    { class: "swap-card", "data-swap": v.swap_id, "data-phase": v.phase },
+    el("div", { class: "swap-card-head" }, el("h4", {}, pairText(v.direction, v.asset)), el("span", { class: `pill ${v.phase === "complete" ? "pill-ok" : v.phase === "refunded" || v.error ? "pill-warn" : ""}` }, PHASE_TEXT[v.phase] || v.phase)),
+    stepper(v.phase),
+    el(
+      "div",
+      { class: "meta-grid single" },
+      metaRow("Swap ID", `${v.swap_id.slice(0, 16)}...`, v.swap_id),
+      metaRow("Amount", `${sol(v.payout_lamports)} for ${fmtAtomic(v.target_amount)} ${String(v.asset).replace(/^zephyr:/, "")}`),
+      metaRow("Role", v.role === "alice" ? "SOL sender" : "SOL receiver"),
+      metaRow("Status", swapStatusText(v)),
+      metaRow("Zephyr lock", lockText(v)),
+      el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, "Transactions"), el("span", { class: "meta-val" }, txList(v))),
+      v.resumed ? metaRow("Resumed", "from the swap log after a reload") : null,
+    ),
+  );
+  if (v.needs_user) {
+    const b = el("button", { type: "button", class: "ghost", "data-refund": v.swap_id }, "Refund without the full timer");
+    b.addEventListener("click", () => act(async () => renderSwap(await call("swap-refund-confirm", { swapId: v.swap_id })), { btn: b, writer: true }));
+    card.append(el("div", { class: "row-actions" }, b));
+  }
+  return card;
+}
+
+function renderSwapCards() {
+  const cards = [];
+  const n = view.negotiation;
+  if (n) {
+    cards.push(
+      el(
+        "article",
+        { class: "swap-card", "data-swap": "negotiating", "data-phase": n.stage },
+        el("div", { class: "swap-card-head" }, el("h4", {}, pairText(n.direction, n.asset)), el("span", { class: "pill" }, PHASE_TEXT[n.stage] || n.stage)),
+        stepper(n.stage),
+      ),
+    );
+  }
+  const list = [...view.swaps.values()].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+  for (const v of list) cards.push(swapCard(v));
+  $("swap-cards").replaceChildren(...cards);
+  $("swap-live").hidden = cards.length === 0;
 }
 
 // --------------------------------------------------------------- oracle ---

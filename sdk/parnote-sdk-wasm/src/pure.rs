@@ -542,6 +542,17 @@ pub fn latest_safe_return(
     Ok(json!({ "deadline": deadline, "latest_safe_return": deadline.saturating_sub(margin_s), "why": why }))
 }
 
+/// The Zephyr standard address of a private spend key (the `ADR-004` key of
+/// the root): `S = k G`, `v = H_s(k)`, `V = v G` (the CryptoNote rule the
+/// browser Zephyr library applies to the same key).
+pub fn zephyr_primary_address(spend_key: &[u8]) -> Result<String, String> {
+    let hex_key = Zeroizing::new(parnote_sdk_core::hex::encode(spend_key));
+    let spend = parnote_ffi_common::types::scalar_from_hex(&hex_key).map_err(|e| e.to_string())?;
+    let spend_pub = parnote_sdk_core::crypto::ed25519::mul_base(&spend);
+    let view = parnote_sdk_core::crypto::ed25519::h_s(&[spend_key]);
+    parnote_sdk_core::wallet::SplitAddress::new(spend_pub, &view).map(|a| a.address).map_err(|e| e.to_string())
+}
+
 /// Devnet per-swap size cap of the web wallet.
 pub fn devnet_swap_cap_ok(payout_lamports: u64) -> bool {
     payout_lamports > 0 && payout_lamports <= profile::DEVNET_SWAP_CAP_LAMPORTS
