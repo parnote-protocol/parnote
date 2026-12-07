@@ -28,24 +28,38 @@ jobs:
           - name: sdk
             dir: sdk
             check_fmt: true
+            install_vector_deps: true
+            test_args: ""
           - name: maker
             dir: maker
             check_fmt: true
+            install_vector_deps: false
+            test_args: ""
           - name: oracle-verify
             dir: oracle/parnote-oracle-verify
             check_fmt: true
+            install_vector_deps: false
+            test_args: ""
           - name: oracle-services
             dir: oracle/services
             check_fmt: true
+            install_vector_deps: false
+            test_args: ""
           - name: directory
             dir: directory
             check_fmt: true
+            install_vector_deps: false
+            test_args: ""
           - name: client
             dir: client
             check_fmt: true
+            install_vector_deps: false
+            test_args: "--features devnet"
           - name: spec-ref-state-machine
             dir: spec/ref-state-machine
             check_fmt: false
+            install_vector_deps: false
+            test_args: ""
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
@@ -57,8 +71,12 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+      - name: Install spec vector Node dependencies
+        if: ${{ matrix.install_vector_deps }}
+        working-directory: spec/vectors/gen
+        run: npm ci
       - name: Check formatting
         if: ${{ matrix.check_fmt }}
         run: cargo fmt --all -- --check
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --locked ${{ matrix.test_args }}
