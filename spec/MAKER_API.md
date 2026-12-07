@@ -240,8 +240,8 @@ Verified by `spec/vectors/gen/xcheck_oracle_memo.py`:
   "expires_at": 1796350060,
   "include_oracle_memo": true,
   "maker_poks": {
-    "spend_pok_hex": "<192-char hex>",
-    "view_pok_hex": "<192-char hex>"
+    "spend_pok_hex": "<128-char hex>",
+    "view_pok_hex": "<128-char hex>"
   },
   "oracle_memo": "PNQ1:ZPH:<STATE_PDA_B58>:4966224481:5041090935",
   "session_token": "<opaque base64url token>",
@@ -281,8 +281,8 @@ After verifying `terms_hex` and `maker_poks`, the taker posts its own `PartyPoks
   "session_token": "<opaque token>",
   "swap_id_hex": "<64-char hex>",
   "taker_poks": {
-    "spend_pok_hex": "<192-char hex>",
-    "view_pok_hex": "<192-char hex>"
+    "spend_pok_hex": "<128-char hex>",
+    "view_pok_hex": "<128-char hex>"
   }
 }
 ```
