@@ -284,11 +284,18 @@ impl LiveWallet2Worker {
                 allow_non_loopback_ephemeral_rpc: false,
                 asset_type: (*asset).into(),
             };
-            let hot =
-                Wallet2::new(UreqTransport::with_timeout(Duration::from_secs(15), true), cfg.clone(), &mut OsRng)
-                    .map_err(|e| format!("Wallet2 hot config validation ({asset}): {e}"))?;
-            let eph = Wallet2::new(UreqTransport::with_timeout(rpc_timeout, true), cfg, &mut OsRng)
-                .map_err(|e| format!("Wallet2 ephemeral config validation ({asset}): {e}"))?;
+            let hot = Wallet2::new(
+                UreqTransport::with_timeout(Duration::from_secs(15), true),
+                cfg.clone(),
+                &mut OsRng,
+            )
+            .map_err(|e| format!("Wallet2 hot config validation ({asset}): {e}"))?;
+            let eph = Wallet2::new(
+                UreqTransport::with_timeout(rpc_timeout, true),
+                cfg,
+                &mut OsRng,
+            )
+            .map_err(|e| format!("Wallet2 ephemeral config validation ({asset}): {e}"))?;
             hot_wallets.insert(asset.to_string(), hot);
             ephemeral_wallets.insert(asset.to_string(), eph);
         }
@@ -1257,11 +1264,7 @@ fn main() -> ExitCode {
                 let ctx_read = Arc::clone(&cached_ctx);
                 let rpcs_for_ctx = sol_rpcs.clone();
                 daemon.set_sponsor_context_provider(Arc::new(move || {
-                    if let Some(c) = ctx_read
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                    {
+                    if let Some(c) = ctx_read.lock().unwrap_or_else(|p| p.into_inner()).clone() {
                         return Ok(c);
                     }
                     fetch_live_sponsor_context(&rpcs_for_ctx, pool_pid, jito_tip_lamports)

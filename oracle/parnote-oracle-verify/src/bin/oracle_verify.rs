@@ -188,7 +188,10 @@ impl HttpSolanaReplayRpc {
         if let Some(err) = v.get("error")
             && !err.is_null()
         {
-            return Err(format!("RPC {} {method} returned error: {err}", self.redacted));
+            return Err(format!(
+                "RPC {} {method} returned error: {err}",
+                self.redacted
+            ));
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }

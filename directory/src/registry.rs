@@ -649,7 +649,11 @@ pub fn verify_ranking_document(doc: &Value, signer_pubkey: &Pubkey) -> Result<()
         .get("registry_sha256")
         .and_then(Value::as_str)
         .ok_or_else(|| "ranking doc missing registry_sha256".to_string())?;
-    if reg_sha.len() != 64 || !reg_sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if reg_sha.len() != 64
+        || !reg_sha
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err("ranking doc registry_sha256 must be 64 lowercase hex chars".into());
     }
     let generated_at = pay_obj
@@ -706,9 +710,7 @@ pub fn verify_ranking_document_strict(
     }
     let expires_at = pay_obj["expires_at"].as_i64().expect("validated i64");
     if now_utc >= expires_at {
-        return Err(format!(
-            "ranking doc expired ({now_utc} >= {expires_at})"
-        ));
+        return Err(format!("ranking doc expired ({now_utc} >= {expires_at})"));
     }
     Ok(())
 }

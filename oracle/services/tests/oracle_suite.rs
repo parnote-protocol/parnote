@@ -2635,7 +2635,10 @@ fn t3_1_oracle_api_bounded_store_and_expired_chain_gap_recovery() {
     {
         let g = store.read().unwrap();
         assert_eq!(g.latest_sequence(), Some(4));
-        assert!(g.stored_count() <= 3, "by_seq must stay bounded at capacity 3");
+        assert!(
+            g.stored_count() <= 3,
+            "by_seq must stay bounded at capacity 3"
+        );
         assert!(g.get(1).is_none(), "oldest seq 1 must have been evicted");
         assert!(g.get(4).is_some(), "latest seq 4 must remain present");
     }

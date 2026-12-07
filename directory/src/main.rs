@@ -139,8 +139,11 @@ fn run_probe(
     let rpc_refs: Vec<&dyn PoolStateRpc> =
         rpc_clients.iter().map(|c| c as &dyn PoolStateRpc).collect();
 
-    let transport =
-        UreqDirectoryTransport::new_with_policy(anon_proxy, anon_proxy.is_some(), allow_private_urls)?;
+    let transport = UreqDirectoryTransport::new_with_policy(
+        anon_proxy,
+        anon_proxy.is_some(),
+        allow_private_urls,
+    )?;
     let quote_policy = IndicativeQuotePolicy {
         expected_env: env.as_str().to_string(),
         expected_cluster_genesis_hash: cfg.cluster_genesis_hash.clone(),
@@ -220,14 +223,23 @@ fn validate_probed_bundle(
             now_utc,
             allow_private_urls,
         )
-        .map_err(|e| format!("probed maker '{}' announcement re-verify failed: {e}", pm.endpoint))?;
+        .map_err(|e| {
+            format!(
+                "probed maker '{}' announcement re-verify failed: {e}",
+                pm.endpoint
+            )
+        })?;
         if ann.maker_key.to_base58() != pm.maker_key_b58 {
             return Err(format!(
                 "probed maker '{}' maker_key_b58 does not match signed announcement",
                 pm.endpoint
             ));
         }
-        let norm_ep = pm.endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+        let norm_ep = pm
+            .endpoint
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
         if !ann
             .endpoints
             .iter()

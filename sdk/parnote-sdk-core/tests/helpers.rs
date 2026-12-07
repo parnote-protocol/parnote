@@ -517,14 +517,14 @@ fn carbon_s2_m04_circuit_breaker_caps_retry_after_and_saturates() {
 #[cfg(feature = "native")]
 #[test]
 fn carbon_s2_h03_ureq_transport_blocks_private_and_redirects() {
+    use parnote_sdk_core::platform::{
+        HttpTransport, TransportError, block_on,
+        native::{PublicIpResolver, UreqTransport},
+    };
     use std::{
         io::{Read, Write},
         net::TcpListener,
         time::Duration,
-    };
-    use parnote_sdk_core::platform::{
-        HttpTransport, TransportError, block_on,
-        native::{PublicIpResolver, UreqTransport},
     };
     use ureq::Resolver;
 

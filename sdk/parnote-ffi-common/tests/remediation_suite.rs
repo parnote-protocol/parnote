@@ -970,7 +970,10 @@ fn inline_runtime_fails_closed_without_host_clock_and_refuses_reentrancy() {
 fn carbon_s2_h01_wallet_state_rescan_view_accounts_gap_extension_and_out_of_order() {
     use parnote_sdk_core::{
         keys::WalletRoot,
-        mirror::{chunk::{ReplayHead, SyncRecord}, tail::Verified},
+        mirror::{
+            chunk::{ReplayHead, SyncRecord},
+            tail::Verified,
+        },
         note::{commitment, encryption, owner_pk, receipt::check_disclosable},
         pool::sync_step_raw,
     };
@@ -990,7 +993,40 @@ fn carbon_s2_h01_wallet_state_rescan_view_accounts_gap_extension_and_out_of_orde
         let view_sec = root.note_view_secret_for(view_account);
         let view_pub = encryption::view_public(&view_sec);
         let ct = encryption::encrypt(&mut rng, &view_pub, amount, &blind).unwrap();
-        let cm_1 = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sig_byte.max(1)];
+        let cm_1 = [
+            0u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            sig_byte.max(1),
+        ];
         let nf_0 = [sig_byte.wrapping_add(100); 32];
         let nf_1 = [sig_byte.wrapping_add(150); 32];
         acc = sync_step_raw(&acc, true, &cm, &cm_1, &nf_0, &nf_1, &ct, &[0u8; 89]);
@@ -1031,9 +1067,8 @@ fn carbon_s2_h01_wallet_state_rescan_view_accounts_gap_extension_and_out_of_orde
 
     // Sync ONLY view_account = [0]: should discover r1 (key_index = 15, persona 0),
     // advancing highest_used_key to 16. Persona 1's r0 & r2 are not yet scanned.
-    let (applied, found0, _) = ws
-        .apply_authenticated_records(&root, start_head, new_head, &recs, Verified::Head, &[0])
-        .unwrap();
+    let (applied, found0, _) =
+        ws.apply_authenticated_records(&root, start_head, new_head, &recs, Verified::Head, &[0]).unwrap();
     assert_eq!(applied, 4);
     assert_eq!(found0, 1);
     assert_eq!(ws.highest_used_key, 16);
@@ -1041,9 +1076,8 @@ fn carbon_s2_h01_wallet_state_rescan_view_accounts_gap_extension_and_out_of_orde
     // Vector 1 + 2 + 3: Now switch to view_account = [1] with ZERO new tail records!
     // Must rescan records[0..], discover r2 (key_index=1) AND out-of-order r0 (key_index=25)
     // via gap-extension fixed-point rescan, advancing highest_used_key to 26!
-    let (applied2, found1, _) = ws
-        .apply_authenticated_records(&root, new_head, new_head, &[], Verified::Head, &[1])
-        .unwrap();
+    let (applied2, found1, _) =
+        ws.apply_authenticated_records(&root, new_head, new_head, &[], Verified::Head, &[1]).unwrap();
     assert_eq!(applied2, 0);
     assert_eq!(found1, 2, "must discover both persona-1 notes including out-of-order key_index=25");
     assert_eq!(ws.highest_used_key, 26);

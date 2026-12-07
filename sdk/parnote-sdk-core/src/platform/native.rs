@@ -281,10 +281,7 @@ impl ureq::Resolver for PublicIpResolver {
                 if !is_public_ip(a.ip()) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        alloc::format!(
-                            "resolved non-public IP {} forbidden when allow_private_urls is false",
-                            a.ip()
-                        ),
+                        alloc::format!("resolved non-public IP {} forbidden when allow_private_urls is false", a.ip()),
                     ));
                 }
             }

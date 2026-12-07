@@ -1151,7 +1151,11 @@ fn t3_2_ssrf_redirects_public_ip_resolver_socks5_deadline_and_chunked() {
         let ip: IpAddr = blocked.parse().unwrap();
         assert!(is_disallowed_public_ip(ip), "{blocked} must be blocked");
     }
-    for allowed in ["93.184.216.34", "1.1.1.1", "2606:2800:220:1:248:1893:25c8:1946"] {
+    for allowed in [
+        "93.184.216.34",
+        "1.1.1.1",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ] {
         let ip: IpAddr = allowed.parse().unwrap();
         assert!(!is_disallowed_public_ip(ip), "{allowed} must be allowed");
     }
@@ -1176,7 +1180,10 @@ fn t3_2_ssrf_redirects_public_ip_resolver_socks5_deadline_and_chunked() {
         .get_indicative_quote(&format!("http://127.0.0.1:{port}"), false)
         .unwrap_err();
     assert!(
-        err_priv.contains("SSRF") || err_priv.contains("non-public") || err_priv.contains("PermissionDenied") || err_priv.contains("Dns"),
+        err_priv.contains("SSRF")
+            || err_priv.contains("non-public")
+            || err_priv.contains("PermissionDenied")
+            || err_priv.contains("Dns"),
         "expected PublicIpResolver block, got: {err_priv}"
     );
     // Even with allow_private = true, 302 redirect is strictly forbidden!
@@ -1286,8 +1293,7 @@ fn t3_2_ssrf_redirects_public_ip_resolver_socks5_deadline_and_chunked() {
 #[test]
 fn t3_2_probed_file_freshness_ranking_strict_and_mirror_pool_activity() {
     use parnote_directory::{
-        prober::probe_mirror_with_quorum_refresh,
-        registry::verify_ranking_document_strict,
+        prober::probe_mirror_with_quorum_refresh, registry::verify_ranking_document_strict,
     };
     use std::{sync::Mutex, time::Duration};
 
@@ -1310,13 +1316,18 @@ fn t3_2_probed_file_freshness_ranking_strict_and_mirror_pool_activity() {
         state: Mutex<(u64, [u8; 32])>,
     }
     impl PoolStateRpc for DynamicPoolRpc {
-        fn endpoint_url(&self) -> &str { &self.url }
+        fn endpoint_url(&self) -> &str {
+            &self.url
+        }
         fn get_account_info_raw(&self, pk: &str) -> Result<Option<(String, Vec<u8>)>, String> {
             if pk != self.pool_pda {
                 return Ok(None);
             }
             let (idx, acc) = *self.state.lock().unwrap();
-            Ok(Some((self.pool_id.to_base58(), build_valid_pool_state_bytes(idx, acc))))
+            Ok(Some((
+                self.pool_id.to_base58(),
+                build_valid_pool_state_bytes(idx, acc),
+            )))
         }
     }
     let rpc1 = DynamicPoolRpc {
@@ -1383,11 +1394,54 @@ fn t3_2_probed_file_freshness_ranking_strict_and_mirror_pool_activity() {
     let out = signer
         .build_and_sign(&[], &[probed], &[], false, NOW_UTC, 600)
         .unwrap();
-    verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &out.registry_sha256, NOW_UTC + 10).unwrap();
-    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Prod, &out.registry_sha256, NOW_UTC + 10).is_err());
-    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &"00".repeat(32), NOW_UTC + 10).is_err());
-    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &out.registry_sha256, NOW_UTC + 600).is_err());
-    assert!(verify_ranking_document_strict(&out.ranking_json, &pk, DirectoryEnv::Dev, &out.registry_sha256, NOW_UTC - 61).is_err());
+    verify_ranking_document_strict(
+        &out.ranking_json,
+        &pk,
+        DirectoryEnv::Dev,
+        &out.registry_sha256,
+        NOW_UTC + 10,
+    )
+    .unwrap();
+    assert!(
+        verify_ranking_document_strict(
+            &out.ranking_json,
+            &pk,
+            DirectoryEnv::Prod,
+            &out.registry_sha256,
+            NOW_UTC + 10
+        )
+        .is_err()
+    );
+    assert!(
+        verify_ranking_document_strict(
+            &out.ranking_json,
+            &pk,
+            DirectoryEnv::Dev,
+            &"00".repeat(32),
+            NOW_UTC + 10
+        )
+        .is_err()
+    );
+    assert!(
+        verify_ranking_document_strict(
+            &out.ranking_json,
+            &pk,
+            DirectoryEnv::Dev,
+            &out.registry_sha256,
+            NOW_UTC + 600
+        )
+        .is_err()
+    );
+    assert!(
+        verify_ranking_document_strict(
+            &out.ranking_json,
+            &pk,
+            DirectoryEnv::Dev,
+            &out.registry_sha256,
+            NOW_UTC - 61
+        )
+        .is_err()
+    );
 
     // 3. `parnote-directory sign --probed-file` rejects stale and future probed bundles!
     let dir = temp_dir("probed_freshness");
@@ -1434,20 +1488,33 @@ fn t3_2_probed_file_freshness_ranking_strict_and_mirror_pool_activity() {
         let res = Command::new(bin)
             .args([
                 "sign",
-                "--env", "dev",
-                "--config", cfg_path.to_str().unwrap(),
-                "--probed-file", bad.to_str().unwrap(),
-                "--key-file", key_path.to_str().unwrap(),
-                "--state-file", state_path.to_str().unwrap(),
-                "--out-registry", out_reg.to_str().unwrap(),
-                "--out-ranking", out_rank.to_str().unwrap(),
-                "--expected-pubkey", &dir_pk.to_base58(),
+                "--env",
+                "dev",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--probed-file",
+                bad.to_str().unwrap(),
+                "--key-file",
+                key_path.to_str().unwrap(),
+                "--state-file",
+                state_path.to_str().unwrap(),
+                "--out-registry",
+                out_reg.to_str().unwrap(),
+                "--out-ranking",
+                out_rank.to_str().unwrap(),
+                "--expected-pubkey",
+                &dir_pk.to_base58(),
                 "--init-genesis",
-                "--now-utc", &NOW_UTC.to_string(),
+                "--now-utc",
+                &NOW_UTC.to_string(),
             ])
             .output()
             .unwrap();
-        assert!(!res.status.success(), "must reject stale/future probed file {}", bad.display());
+        assert!(
+            !res.status.success(),
+            "must reject stale/future probed file {}",
+            bad.display()
+        );
     }
     let _ = fs::remove_dir_all(&dir);
 }

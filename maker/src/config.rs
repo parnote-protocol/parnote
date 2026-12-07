@@ -1014,7 +1014,11 @@ impl MakerConfig {
             };
             let is_onion = parsed
                 .host_str()
-                .map(|h| h.trim_end_matches('.').to_ascii_lowercase().ends_with(".onion"))
+                .map(|h| {
+                    h.trim_end_matches('.')
+                        .to_ascii_lowercase()
+                        .ends_with(".onion")
+                })
                 .unwrap_or(false);
             let has_signing_pk = self.reference_feed_signing_pubkey_hex.is_some();
             if is_onion && !has_signing_pk {

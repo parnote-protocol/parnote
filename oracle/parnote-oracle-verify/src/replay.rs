@@ -623,10 +623,11 @@ pub fn replay_verify_snapshot(
 
     let sol_usd_at_last_swap_e8 = match sol_usd_obj.get("sol_usd_at_last_swap_e8") {
         Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(
-            s.parse::<u64>()
-                .map_err(|_| "snapshot sol_usd.sol_usd_at_last_swap_e8 not u64 string".to_string())?,
-        ),
+        Some(Value::String(s)) => {
+            Some(s.parse::<u64>().map_err(|_| {
+                "snapshot sol_usd.sol_usd_at_last_swap_e8 not u64 string".to_string()
+            })?)
+        }
         Some(_) => {
             return Err("snapshot sol_usd.sol_usd_at_last_swap_e8 must be string or null".into());
         }

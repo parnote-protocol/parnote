@@ -303,9 +303,8 @@ impl MakerHttpServer {
         let conn_tracker = Arc::new(ActiveConnTracker::default());
 
         // Fixed bounded worker pool (`M2-P1-10`, `SVC-02`).
-        let (tx, rx) = mpsc::sync_channel::<(TcpStream, SocketAddr, Option<ConnPermit>)>(
-            HTTP_QUEUE_CAPACITY,
-        );
+        let (tx, rx) =
+            mpsc::sync_channel::<(TcpStream, SocketAddr, Option<ConnPermit>)>(HTTP_QUEUE_CAPACITY);
         let shared_rx = Arc::new(Mutex::new(rx));
         let mut worker_handles = Vec::with_capacity(HTTP_WORKER_THREADS);
         for _ in 0..HTTP_WORKER_THREADS {
@@ -353,8 +352,7 @@ impl MakerHttpServer {
                             match conn_tracker.try_acquire(bucket, limit) {
                                 Some(p) => Some(p),
                                 None => {
-                                    let _ =
-                                        stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                                     let _ = write_response(
                                         &mut stream,
                                         429,
@@ -1084,10 +1082,7 @@ fn handle_admin_connection(
     if !verify_admin_peer_uid(&stream) {
         return write_error(
             &mut stream,
-            &MakerError::http(
-                HttpErrorCode::PowInvalid,
-                "admin socket peer UID mismatch",
-            ),
+            &MakerError::http(HttpErrorCode::PowInvalid, "admin socket peer UID mismatch"),
         );
     }
     let started = Instant::now();

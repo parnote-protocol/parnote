@@ -521,7 +521,10 @@ impl UreqDirectoryTransport {
                         .call()
                         .map_err(|e| format!("GET {url}: {e}"))?;
                     if (300..400).contains(&resp.status()) {
-                        return Err(format!("GET {url}: redirects forbidden (HTTP {})", resp.status()));
+                        return Err(format!(
+                            "GET {url}: redirects forbidden (HTTP {})",
+                            resp.status()
+                        ));
                     }
                     read_body_capped(resp.into_reader(), MAX_RESPONSE_BYTES)?
                 }
@@ -539,7 +542,10 @@ impl UreqDirectoryTransport {
                 .call()
                 .map_err(|e| format!("GET {url}: {e}"))?;
             if (300..400).contains(&resp.status()) {
-                return Err(format!("GET {url}: redirects forbidden (HTTP {})", resp.status()));
+                return Err(format!(
+                    "GET {url}: redirects forbidden (HTTP {})",
+                    resp.status()
+                ));
             }
             read_body_capped(resp.into_reader(), MAX_RESPONSE_BYTES)?
         };
@@ -564,7 +570,10 @@ impl UreqDirectoryTransport {
                         .send_bytes(body)
                         .map_err(|e| format!("POST {url}: {e}"))?;
                     if (300..400).contains(&resp.status()) {
-                        return Err(format!("POST {url}: redirects forbidden (HTTP {})", resp.status()));
+                        return Err(format!(
+                            "POST {url}: redirects forbidden (HTTP {})",
+                            resp.status()
+                        ));
                     }
                     read_body_capped(resp.into_reader(), MAX_RESPONSE_BYTES)?
                 }
@@ -583,7 +592,10 @@ impl UreqDirectoryTransport {
                 .send_bytes(body)
                 .map_err(|e| format!("POST {url}: {e}"))?;
             if (300..400).contains(&resp.status()) {
-                return Err(format!("POST {url}: redirects forbidden (HTTP {})", resp.status()));
+                return Err(format!(
+                    "POST {url}: redirects forbidden (HTTP {})",
+                    resp.status()
+                ));
             }
             read_body_capped(resp.into_reader(), MAX_RESPONSE_BYTES)?
         };
@@ -663,14 +675,12 @@ pub fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Stri
         if hex_size.is_empty() || !hex_size.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("malformed chunk size '{hex_size}'"));
         }
-        let chunk_len = usize::from_str_radix(hex_size, 16)
-            .map_err(|_| "chunk size overflow".to_string())?;
+        let chunk_len =
+            usize::from_str_radix(hex_size, 16).map_err(|_| "chunk size overflow".to_string())?;
         pos += crlf_rel + 2;
         if chunk_len == 0 {
             // Optional trailer headers followed by terminating CRLF (or immediate CRLF).
-            if raw[pos..].starts_with(b"\r\n")
-                || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n")
-            {
+            if raw[pos..].starts_with(b"\r\n") || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
                 return Ok(out);
             }
             return Err("malformed chunked body: missing terminating CRLF".into());

@@ -119,8 +119,12 @@ impl AdapterMonitor {
         if let Some(prev_pin) = self.state.last_verified_clean_pin.get(&adapter.program_id)
             && *prev_pin != cur_pin
         {
-            self.state.last_verified_clean_slot.remove(&adapter.program_id);
-            self.state.last_verified_clean_pin.remove(&adapter.program_id);
+            self.state
+                .last_verified_clean_slot
+                .remove(&adapter.program_id);
+            self.state
+                .last_verified_clean_pin
+                .remove(&adapter.program_id);
             dirty = true;
         }
 
@@ -157,8 +161,12 @@ impl AdapterMonitor {
             } else {
                 // Pin / registry_sha256 explicitly updated -> clear sticky quarantine & stale clean slot!
                 self.state.quarantined.remove(&adapter.program_id);
-                self.state.last_verified_clean_slot.remove(&adapter.program_id);
-                self.state.last_verified_clean_pin.remove(&adapter.program_id);
+                self.state
+                    .last_verified_clean_slot
+                    .remove(&adapter.program_id);
+                self.state
+                    .last_verified_clean_pin
+                    .remove(&adapter.program_id);
                 dirty = true;
             }
         }

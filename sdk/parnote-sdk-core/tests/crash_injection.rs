@@ -2244,7 +2244,8 @@ fn track2_sdk_core_protocol_and_track1_alignment_guards() {
     assert_eq!(bob.decide(&o_bob, &mut rng).unwrap(), Action::Lock);
     let _ = bob.prepare(&Action::Lock, &bob.auth(), &mut rng).unwrap();
     bob.mark_lock_built("real-built-tx-hash", b"meta-bytes", &mut rng).unwrap();
-    o_bob.target.as_mut().unwrap().lock = LockVerdict::Pending { tx_hash: "dust-unrelated-tx".into(), confirmations: 1 };
+    o_bob.target.as_mut().unwrap().lock =
+        LockVerdict::Pending { tx_hash: "dust-unrelated-tx".into(), confirmations: 1 };
     assert_eq!(bob.decide(&o_bob, &mut rng).unwrap(), Action::RelayLock);
     assert_eq!(bob.wal_state().lock_tx, None, "mismatched tx hash must not be adopted");
 
@@ -2293,12 +2294,7 @@ fn track2_sdk_core_protocol_and_track1_alignment_guards() {
         "Alice must recover front-run Unfunded state via OpenSwapPublic before cutoff"
     );
 
-    let sr_unp = parnote_sdk_core::escrow::ix::set_ready_ex(
-        &w.params_a.deployment,
-        &w.terms,
-        alice.addresses(),
-        true,
-    );
+    let sr_unp = parnote_sdk_core::escrow::ix::set_ready_ex(&w.params_a.deployment, &w.terms, alice.addresses(), true);
     assert!(!sr_unp.accounts[3].is_writable, "unpayable bob_claim_auth must be read-only in set_ready_ex");
 
     let sp_ref = parnote_sdk_core::escrow::ix::settle_public_ex(

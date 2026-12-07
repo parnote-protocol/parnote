@@ -854,7 +854,11 @@ pub fn extract_escrow_events_for_accounting(
         .instructions
         .iter()
         .enumerate()
-        .filter_map(|(idx, ix)| registered_adapters.contains_key(&ix.program_id).then_some(idx))
+        .filter_map(|(idx, ix)| {
+            registered_adapters
+                .contains_key(&ix.program_id)
+                .then_some(idx)
+        })
         .collect();
     if escrow_indices.len() <= 1 {
         return (Vec::new(), true);

@@ -614,13 +614,7 @@ impl SponsorController {
         rent_lamports: u64,
         now_utc: i64,
     ) -> Result<()> {
-        self.reserve_lease_with_nullifiers(
-            swap_id_hex,
-            requester_id,
-            rent_lamports,
-            None,
-            now_utc,
-        )
+        self.reserve_lease_with_nullifiers(swap_id_hex, requester_id, rent_lamports, None, now_utc)
     }
 
     /// Atomically reserves a rent lease and optional input nullifiers (`nf_0`, `nf_1`)
@@ -1070,7 +1064,9 @@ impl SponsorController {
             ));
         }
         if !ctx.recent_blockhashes.is_empty()
-            && !ctx.recent_blockhashes.contains(&tx1.message.recent_blockhash)
+            && !ctx
+                .recent_blockhashes
+                .contains(&tx1.message.recent_blockhash)
         {
             return Err(MakerError::http(
                 HttpErrorCode::InvalidRequest,

@@ -854,7 +854,14 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         txs_by_sig.insert(si.signature.clone(), raw_tx);
         sigs.push(si);
     }
-    let indexed = index_window(&parsed_txs, &reg_map, &BTreeMap::new(), 200_000, 250_000, 500_000_000);
+    let indexed = index_window(
+        &parsed_txs,
+        &reg_map,
+        &BTreeMap::new(),
+        200_000,
+        250_000,
+        500_000_000,
+    );
     let health_map = BTreeMap::from([(
         adapter_pid.to_string(),
         evaluate_adapter_legs(&adapter, &[obs_pd.clone(), obs_pd], None, 250_000),
@@ -880,9 +887,21 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         indexed: &indexed,
         sol_usd: &SolUsdInput {
             feeds: vec![
-                SolUsdSample { source: "coinbase".into(), price_e8: 16_000_000_000, timestamp: ts - 5 },
-                SolUsdSample { source: "kraken".into(), price_e8: 16_010_000_000, timestamp: ts - 4 },
-                SolUsdSample { source: "pyth".into(), price_e8: 15_995_000_000, timestamp: ts - 2 },
+                SolUsdSample {
+                    source: "coinbase".into(),
+                    price_e8: 16_000_000_000,
+                    timestamp: ts - 5,
+                },
+                SolUsdSample {
+                    source: "kraken".into(),
+                    price_e8: 16_010_000_000,
+                    timestamp: ts - 4,
+                },
+                SolUsdSample {
+                    source: "pyth".into(),
+                    price_e8: 15_995_000_000,
+                    timestamp: ts - 2,
+                },
             ],
             pyth_cluster: "devnet".into(),
             pyth_price_e8: Some(15_995_000_000),
@@ -893,11 +912,24 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         },
     })
     .unwrap();
-    assert_eq!(payload_full_sol["sol_usd"]["sol_usd_at_last_swap_e8"], json!("14000000000"));
+    assert_eq!(
+        payload_full_sol["sol_usd"]["sol_usd_at_last_swap_e8"],
+        json!("14000000000")
+    );
     assert_eq!(payload_full_sol["sol_usd"]["max_feed_age_s"], json!(30));
-    assert_eq!(payload_full_sol["sol_usd"]["trade_time_sol_usd_by_slot"]["200300"], json!("15500000000"));
+    assert_eq!(
+        payload_full_sol["sol_usd"]["trade_time_sol_usd_by_slot"]["200300"],
+        json!("15500000000")
+    );
 
-    let raw_snap = sign_payload_envelope(&dev_root, &del_sk, OracleEnv::Dev, genesis, ts, &payload_full_sol);
+    let raw_snap = sign_payload_envelope(
+        &dev_root,
+        &del_sk,
+        OracleEnv::Dev,
+        genesis,
+        ts,
+        &payload_full_sol,
+    );
     let verified = verify_snapshot_raw(&raw_snap, &policy_dev, None, ts + 10).unwrap();
     let sigs_by_addr = BTreeMap::from([(adapter_pid.to_string(), sigs)]);
     let rpc_ok_1 = MockStandardRpc {
@@ -939,7 +971,10 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         &ReplayContext::default(),
     )
     .unwrap_err();
-    assert!(!dup_err.contains("SECRET_KEY_ONE"), "leaked secret: {dup_err}");
+    assert!(
+        !dup_err.contains("SECRET_KEY_ONE"),
+        "leaked secret: {dup_err}"
+    );
     let bad_genesis_err = replay_verify_snapshot(
         &verified,
         &adapters_file,
@@ -948,13 +983,37 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         &ReplayContext::default(),
     )
     .unwrap_err();
-    assert!(!bad_genesis_err.contains("SECRET_KEY_ONE"), "leaked secret: {bad_genesis_err}");
+    assert!(
+        !bad_genesis_err.contains("SECRET_KEY_ONE"),
+        "leaked secret: {bad_genesis_err}"
+    );
     let bad_url_err = host_key("https://bad host/v1?api-key=SUPERSECRET").unwrap_err();
-    assert!(!bad_url_err.contains("SUPERSECRET"), "leaked secret: {bad_url_err}");
+    assert!(
+        !bad_url_err.contains("SUPERSECRET"),
+        "leaked secret: {bad_url_err}"
+    );
 
     // 4. Multi-escrow tx still counts in eligible_swap_count without accepting memos!
-    let t1 = encode_swap_terms_v3_minimal("zephyr:ZPH", &alice_auth, &bob_auth, LAMPORTS_PER_SOL, 20_000_000, 50_000_000_000_000, 11).unwrap();
-    let t2 = encode_swap_terms_v3_minimal("zephyr:ZPH", &alice_auth, &bob_auth, LAMPORTS_PER_SOL, 20_000_000, 50_000_000_000_000, 22).unwrap();
+    let t1 = encode_swap_terms_v3_minimal(
+        "zephyr:ZPH",
+        &alice_auth,
+        &bob_auth,
+        LAMPORTS_PER_SOL,
+        20_000_000,
+        50_000_000_000_000,
+        11,
+    )
+    .unwrap();
+    let t2 = encode_swap_terms_v3_minimal(
+        "zephyr:ZPH",
+        &alice_auth,
+        &bob_auth,
+        LAMPORTS_PER_SOL,
+        20_000_000,
+        50_000_000_000_000,
+        22,
+    )
+    .unwrap();
     let d1 = decode_swap_terms_v3(&t1, adapter_pid).unwrap();
     let d2 = decode_swap_terms_v3(&t2, adapter_pid).unwrap();
     let mut open1 = vec![0x00u8];
@@ -978,7 +1037,10 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
     });
     let mut claim_data = vec![0x02u8];
     claim_data.extend_from_slice(&[0x55u8; 32]);
-    let memo1 = format!("PNQ1:ZPH:{}:4991055603:5041090935", d1.expected_state_pda_b58);
+    let memo1 = format!(
+        "PNQ1:ZPH:{}:4991055603:5041090935",
+        d1.expected_state_pda_b58
+    );
     let multi_claim_json = json!({
         "slot": 200_400,
         "meta": { "err": null, "innerInstructions": [], "logMessages": [] },
@@ -999,10 +1061,22 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         parse_raw_solana_tx_json(&multi_init_json, &reg_map).unwrap(),
         parse_raw_solana_tx_json(&multi_claim_json, &reg_map).unwrap(),
     ];
-    let multi_indexed = index_window(&multi_txs, &reg_map, &BTreeMap::new(), 200_000, 250_000, 500_000_000);
-    assert!(multi_indexed.bilateral_claims.is_empty(), "multi-escrow memos must never be accepted");
+    let multi_indexed = index_window(
+        &multi_txs,
+        &reg_map,
+        &BTreeMap::new(),
+        200_000,
+        250_000,
+        500_000_000,
+    );
+    assert!(
+        multi_indexed.bilateral_claims.is_empty(),
+        "multi-escrow memos must never be accepted"
+    );
     assert_eq!(
-        multi_indexed.eligible_swaps_by_adapter.get(&(adapter_pid.to_string(), "ZPH".to_string())),
+        multi_indexed
+            .eligible_swaps_by_adapter
+            .get(&(adapter_pid.to_string(), "ZPH".to_string())),
         Some(&2),
         "both swaps in multi-escrow txs must count in eligible_swap_count"
     );
@@ -1013,11 +1087,24 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
         tx_calls: Cell<usize>,
     }
     impl StandardSolanaRpc for CountingRpc<'_> {
-        fn endpoint_url(&self) -> &str { self.inner.endpoint_url() }
-        fn get_genesis_hash(&self) -> Result<String, String> { self.inner.get_genesis_hash() }
-        fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> { self.inner.get_blockhash_at_slot(slot) }
-        fn get_account_info_raw(&self, pk: &str) -> Result<Option<(String, Vec<u8>)>, String> { self.inner.get_account_info_raw(pk) }
-        fn get_signatures_for_address(&self, a: &str, b: Option<&str>, l: usize) -> Result<Vec<RpcSignatureInfo>, String> {
+        fn endpoint_url(&self) -> &str {
+            self.inner.endpoint_url()
+        }
+        fn get_genesis_hash(&self) -> Result<String, String> {
+            self.inner.get_genesis_hash()
+        }
+        fn get_blockhash_at_slot(&self, slot: u64) -> Result<String, String> {
+            self.inner.get_blockhash_at_slot(slot)
+        }
+        fn get_account_info_raw(&self, pk: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+            self.inner.get_account_info_raw(pk)
+        }
+        fn get_signatures_for_address(
+            &self,
+            a: &str,
+            b: Option<&str>,
+            l: usize,
+        ) -> Result<Vec<RpcSignatureInfo>, String> {
             self.inner.get_signatures_for_address(a, b, l)
         }
         fn get_transaction_raw(&self, sig: &str) -> Result<Option<Value>, String> {
@@ -1025,7 +1112,10 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
             self.inner.get_transaction_raw(sig)
         }
     }
-    let counting = CountingRpc { inner: &rpc_ok_1, tx_calls: Cell::new(0) };
+    let counting = CountingRpc {
+        inner: &rpc_ok_1,
+        tx_calls: Cell::new(0),
+    };
     let cached = BoundedCachedRpc::new(&counting, 2);
     let _ = cached.get_transaction_raw("sigInit7").unwrap();
     let _ = cached.get_transaction_raw("sigInit7").unwrap();

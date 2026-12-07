@@ -243,8 +243,8 @@ impl SnapshotStore {
         // tip is absent or already expired, recover cleanly from missing/expired
         // intermediate files by re-anchoring on the highest freshly valid
         // snapshot strictly newer than `cur_latest_seq`.
-        let tip_is_expired_or_absent = cur_latest_seq.is_none()
-            || cur_latest_expires_at.is_some_and(|exp| now_utc >= exp);
+        let tip_is_expired_or_absent =
+            cur_latest_seq.is_none() || cur_latest_expires_at.is_some_and(|exp| now_utc >= exp);
         if tip_is_expired_or_absent {
             for (_seq, (raw, _)) in by_decl_seq.iter().rev() {
                 if let Ok(v) = verify_snapshot_raw(raw, policy, None, now_utc)

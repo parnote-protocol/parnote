@@ -382,10 +382,7 @@ impl WalletRpcPool {
     ) -> CommonResult<T> {
         let ephemeral = EPHEMERAL_METHODS.contains(&method);
         let slot = &self.slots[slot_idx];
-        if !ephemeral
-            && !allow_unhealthy_reconcile
-            && !slot.worker.healthy.load(Ordering::SeqCst)
-        {
+        if !ephemeral && !allow_unhealthy_reconcile && !slot.worker.healthy.load(Ordering::SeqCst) {
             return Err(CommonError::Wallet {
                 message: format!(
                     "pinned wallet-rpc worker {} is unhealthy for {method}; refusing failover to prevent double-lock",
@@ -547,10 +544,7 @@ impl HostWalletTwoPhaseCallback for WalletRpcPool {
                     .entry(split_addr)
                     .or_default()
                     .push(built.tx_hash.clone());
-                by_split
-                    .values()
-                    .flat_map(|v| v.iter().cloned())
-                    .collect()
+                by_split.values().flat_map(|v| v.iter().cloned()).collect()
             };
             let mut txm = self
                 .pinned_by_tx_hash

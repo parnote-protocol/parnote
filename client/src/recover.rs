@@ -957,7 +957,13 @@ impl LiveRecoveryWallet2 {
         target_wallet_rpc_url: Option<&str>,
         ephemeral_wallet_rpc_url: &str,
     ) -> CliResult<Self> {
-        Self::new_with_options(daemon_url, None, target_wallet_rpc_url, ephemeral_wallet_rpc_url, true)
+        Self::new_with_options(
+            daemon_url,
+            None,
+            target_wallet_rpc_url,
+            ephemeral_wallet_rpc_url,
+            true,
+        )
     }
 
     /// Creates a persistent `Wallet2` bridge with optional secondary daemon
@@ -1073,12 +1079,12 @@ impl LiveRecoveryWallet2 {
             cfg.clone(),
             &mut OsRng,
         )
-            .map_err(|e| {
-                CliError::safety_veto(
-                    "WALLET2_INIT_FAILED",
-                    format!("failed initializing Wallet2 recovery bridge: {e}"),
-                )
-            })?;
+        .map_err(|e| {
+            CliError::safety_veto(
+                "WALLET2_INIT_FAILED",
+                format!("failed initializing Wallet2 recovery bridge: {e}"),
+            )
+        })?;
         Ok(Self {
             wallet: Mutex::new(wallet),
             cfg,
@@ -1209,8 +1215,12 @@ impl HostWalletTwoPhaseCallback for LiveRecoveryWallet2 {
             asset_type,
             ..self.cfg.clone()
         };
-        let w = Wallet2::new(UreqTransport::with_timeout(self.timeout, true), cfg, &mut OsRng)
-            .map_err(CommonError::from)?;
+        let w = Wallet2::new(
+            UreqTransport::with_timeout(self.timeout, true),
+            cfg,
+            &mut OsRng,
+        )
+        .map_err(CommonError::from)?;
         let core_split = split.to_core()?;
         let o = block_on(w.own_outgoing_to_split(&core_split)).map_err(CommonError::from)?;
         Ok(match o {
@@ -1609,21 +1619,23 @@ pub fn run_seed_only_recovery_with_wallet(
         && wallet_override.is_none()
         && cfg.second_target_daemon_url.is_none()
         && !cfg.unsafe_single_target_daemon;
-    let live_wallet: Option<Arc<LiveRecoveryWallet2>> =
-        if (cfg.execute_sweep || cfg.execute_settle) && wallet_override.is_none() && !missing_second_daemon {
-            match cfg.ephemeral_wallet_rpc_url.as_deref() {
-                Some(eph) => Some(Arc::new(LiveRecoveryWallet2::new_with_options(
-                    &cfg.target_daemon_url,
-                    cfg.second_target_daemon_url.as_deref(),
-                    cfg.target_wallet_rpc_url.as_deref(),
-                    eph,
-                    cfg.allow_private_urls,
-                )?)),
-                None => None,
-            }
-        } else {
-            None
-        };
+    let live_wallet: Option<Arc<LiveRecoveryWallet2>> = if (cfg.execute_sweep || cfg.execute_settle)
+        && wallet_override.is_none()
+        && !missing_second_daemon
+    {
+        match cfg.ephemeral_wallet_rpc_url.as_deref() {
+            Some(eph) => Some(Arc::new(LiveRecoveryWallet2::new_with_options(
+                &cfg.target_daemon_url,
+                cfg.second_target_daemon_url.as_deref(),
+                cfg.target_wallet_rpc_url.as_deref(),
+                eph,
+                cfg.allow_private_urls,
+            )?)),
+            None => None,
+        }
+    } else {
+        None
+    };
     let wallet_cb = || -> CliResult<Arc<dyn HostWalletCallback>> {
         if let Some(w) = &wallet_override {
             Ok(Arc::clone(w))

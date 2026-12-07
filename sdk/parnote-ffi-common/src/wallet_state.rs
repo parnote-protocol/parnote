@@ -499,8 +499,11 @@ impl WalletState {
             }
             _ => (start_head, &[]),
         };
-        let req_accounts: BTreeSet<u32> =
-            if view_accounts.is_empty() { [0u32].into_iter().collect() } else { view_accounts.iter().copied().collect() };
+        let req_accounts: BTreeSet<u32> = if view_accounts.is_empty() {
+            [0u32].into_iter().collect()
+        } else {
+            view_accounts.iter().copied().collect()
+        };
         let has_new_view_account = req_accounts.iter().any(|a| !self.scanned_view_accounts.contains(a));
 
         if auth_recs.is_empty() && !has_new_view_account {
