@@ -874,10 +874,10 @@ fn swap_ux_latest_safe_return_and_devnet_cap() {
 #[test]
 fn profile_matches_live_devnet() {
     let p = profile::profile_json();
-    assert_eq!(p["pool"]["program_id"], "DSRza3fXMUFMJZawn58Pq6rb97QoHMFczMj9s96CMfha");
-    assert_eq!(p["pool"]["pool_state"], "3aKhfJosH2G1ESJ192V8tntZidJr2HHTTdAg3hPg7GgP");
-    assert_eq!(p["escrow"]["program_id"], "4fNuwwzj4g5uZeQYKbo3YhExmaJ9kGC9ts2rywifBj7Q");
-    assert_eq!(p["escrow"]["secondary"]["program_id"], "BfL8oCpXk7E32gDRv5LqU4DLuXCJRygwhCowcczvcUac");
+    assert_eq!(p["pool"]["program_id"], "E7bCK8KNgiTyDQ1aMBSYLN13PqtMRi6U9epGm1FbPiVX");
+    assert_eq!(p["pool"]["pool_state"], "8JQTpyJgEzEi3Z5vVXLLDtEUZGHXLSFJ7wXA3YXrfaHW");
+    assert_eq!(p["escrow"]["program_id"], "DctaTSeR4Mpeo46h13qbo9jVvKeG3oYLFBdmnpsaNkEy");
+    assert_eq!(p["escrow"]["secondary"]["program_id"], "H6ckXLTtyA3CKiZNwNHqYktyWS3NzhbXbzY7biuxte98");
     assert_eq!(p["oracle_root_pubkey"], "Dbwbot2XH6J9JDhvgBZT7iJsxxMupQj1Dq5g7qHiD1zp");
     assert_eq!(p["directory_pubkey"], "CkLMJoAbPg5yLcuaKUVQKwFW573bmGwzwhHRxAP8roaq");
     assert_eq!(p["asset_tags"]["adr004_chain_tag"], "ZPH");

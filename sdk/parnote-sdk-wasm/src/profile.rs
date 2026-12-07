@@ -16,19 +16,19 @@ use serde_json::{Value, json};
 pub const NETWORK: &str = "devnet";
 
 /// `parnote-pool` (`--final`), Devnet.
-pub const POOL_PROGRAM_ID: &str = "DSRza3fXMUFMJZawn58Pq6rb97QoHMFczMj9s96CMfha";
-pub const POOL_ELF_LEN: u32 = 42_896;
-pub const POOL_ELF_SHA256: &str = "e962915e713592bf57c6888e2b5002f854ef9b66078729ed273aa5cb63e447f0";
+pub const POOL_PROGRAM_ID: &str = "E7bCK8KNgiTyDQ1aMBSYLN13PqtMRi6U9epGm1FbPiVX";
+pub const POOL_ELF_LEN: u32 = 44_048;
+pub const POOL_ELF_SHA256: &str = "b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97";
 /// `PoolState` PDA of the Devnet pool (display only; the SDK derives it).
-pub const POOL_STATE_PDA: &str = "3aKhfJosH2G1ESJ192V8tntZidJr2HHTTdAg3hPg7GgP";
+pub const POOL_STATE_PDA: &str = "8JQTpyJgEzEi3Z5vVXLLDtEUZGHXLSFJ7wXA3YXrfaHW";
 
 /// Primary escrow adapter (`parnote-escrow-ed25519`, 50 bps, `--final`).
-pub const ESCROW_PROGRAM_ID: &str = "4fNuwwzj4g5uZeQYKbo3YhExmaJ9kGC9ts2rywifBj7Q";
-pub const ESCROW_ELF_LEN: u32 = 50_752;
-pub const ESCROW_ELF_SHA256: &str = "11d32a7c43ef57ebd73ccff4230176d3a6eca29ae6985c33959a770a69ccd428";
+pub const ESCROW_PROGRAM_ID: &str = "DctaTSeR4Mpeo46h13qbo9jVvKeG3oYLFBdmnpsaNkEy";
+pub const ESCROW_ELF_LEN: u32 = 53_784;
+pub const ESCROW_ELF_SHA256: &str = "bcbb908527114bf0dc66ccab3d2ea6c838a094b150284040c3dfbf73ba2ebf12";
 pub const ESCROW_FEE_BPS: u16 = 50;
 /// Secondary escrow adapter (100 bps, `--final`), listed for display.
-pub const ESCROW2_PROGRAM_ID: &str = "BfL8oCpXk7E32gDRv5LqU4DLuXCJRygwhCowcczvcUac";
+pub const ESCROW2_PROGRAM_ID: &str = "H6ckXLTtyA3CKiZNwNHqYktyWS3NzhbXbzY7biuxte98";
 pub const ESCROW2_FEE_BPS: u16 = 100;
 /// Devnet deployer fee recipient compiled into both adapters.
 pub const DEPLOYER_FEE_RECIPIENT: &str = "AEUEzpf4jVWny16Jhxn8KJKqAtcAWDAoHxkyeJyjJBVc";

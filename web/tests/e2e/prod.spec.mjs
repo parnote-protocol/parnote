@@ -79,8 +79,8 @@ test("boots under the strict CSP with a verified signed build and Parnote brandi
   expect(s.profile.build_features).toBe("none");
   expect(s.profile.manifest_signer_pubkey).toBe("2sqrNxSPxWFDpkTadTzKjLYgYgB7g87vDBn9Tqcf1waM");
   expect(typeof s.idb_strict).toBe("boolean");
-  expect(s.profile.pool.program_id).toBe("DSRza3fXMUFMJZawn58Pq6rb97QoHMFczMj9s96CMfha");
-  expect(s.profile.escrow.program_id).toBe("4fNuwwzj4g5uZeQYKbo3YhExmaJ9kGC9ts2rywifBj7Q");
+  expect(s.profile.pool.program_id).toBe("E7bCK8KNgiTyDQ1aMBSYLN13PqtMRi6U9epGm1FbPiVX");
+  expect(s.profile.escrow.program_id).toBe("DctaTSeR4Mpeo46h13qbo9jVvKeG3oYLFBdmnpsaNkEy");
   expect(s.profile.oracle_root_pubkey).toBe("Dbwbot2XH6J9JDhvgBZT7iJsxxMupQj1Dq5g7qHiD1zp");
 });
 
@@ -640,7 +640,7 @@ test("Section 8.1: deterministic wallet + passphrase derives a root; passphrase 
   const text = new TextDecoder().decode(new Uint8Array(message));
   expect(text).toContain(`Wallet: ${mw.address}`);
   expect(text).toContain("Network: devnet");
-  expect(text).toContain("Pool: DSRza3fXMUFMJZawn58Pq6rb97QoHMFczMj9s96CMfha");
+  expect(text).toContain("Pool: E7bCK8KNgiTyDQ1aMBSYLN13PqtMRi6U9epGm1FbPiVX");
 });
 
 test("Section 8.1: a tampered second signature is refused as BAD_SIGNATURE", async ({ page }) => {

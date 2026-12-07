@@ -18,13 +18,13 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const POOL = "DSRza3fXMUFMJZawn58Pq6rb97QoHMFczMj9s96CMfha";
-const ESCROW = "4fNuwwzj4g5uZeQYKbo3YhExmaJ9kGC9ts2rywifBj7Q";
-const POOL_SHA = "e962915e713592bf57c6888e2b5002f854ef9b66078729ed273aa5cb63e447f0";
-const ESCROW_SHA = "11d32a7c43ef57ebd73ccff4230176d3a6eca29ae6985c33959a770a69ccd428";
+const POOL = "E7bCK8KNgiTyDQ1aMBSYLN13PqtMRi6U9epGm1FbPiVX";
+const ESCROW = "DctaTSeR4Mpeo46h13qbo9jVvKeG3oYLFBdmnpsaNkEy";
+const POOL_SHA = "b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97";
+const ESCROW_SHA = "bcbb908527114bf0dc66ccab3d2ea6c838a094b150284040c3dfbf73ba2ebf12";
 // PDAs of the Devnet pool program (`GATE3_CHAOS_REPORT.md` Section 13.3).
-const POOL_STATE = "3aKhfJosH2G1ESJ192V8tntZidJr2HHTTdAg3hPg7GgP";
-const POOL_VAULT = "9KbgkJr6urrxHaJncphgn2Qp2AVMnZ1SYbp24WhkyztE";
+const POOL_STATE = "8JQTpyJgEzEi3Z5vVXLLDtEUZGHXLSFJ7wXA3YXrfaHW";
+const POOL_VAULT = "ZeyyMGYU3hreVfCmzTSiVVzfMBo9mCYYEizCMroR9rD";
 const SYSTEM = "11111111111111111111111111111111";
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 const RPC = "http://127.0.0.1:8899";
