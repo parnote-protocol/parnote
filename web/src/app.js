@@ -24,6 +24,14 @@ const $ = (id) => document.getElementById(id);
 const SERVICES = new URLSearchParams(location.search).get("services");
 const svc = (path) => (SERVICES ? `${SERVICES}${path}` : undefined);
 const LAMPORTS = 1_000_000_000n;
+/** The slippage the user accepts between the displayed indicative price and
+ *  the maker's binding quote (W2-01): 1.00%, in basis points. */
+const SWAP_SLIPPAGE_BPS = 100n;
+/** The highest claim stipend a swap may carry (W2-01): 0.01 SOL. */
+const MAX_CLAIM_STIPEND_LAMPORTS = 10_000_000n;
+/** Indicative prices are whole asset units per SOL x 1e8; a Zephyr asset has
+ *  12 decimals: atomic = lamports x price_e8 / 1e5. */
+const E8_LAMPORTS_PER_ATOMIC = 100_000n;
 const E8 = 100_000_000n;
 const FEE_RESERVE = 5_000_000n; // ~0.005 SOL kept public for network fees
 const SOLANA_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -1753,7 +1761,7 @@ function clearQuoteView() {
   view.quote = null;
   view.profile = null;
   view.plan = null;
-  for (const id of ["q-best", "q-receive", "q-direction", "q-profile", "q-return", "q-cap"]) {
+  for (const id of ["q-best", "q-receive", "q-bound", "q-direction", "q-profile", "q-return", "q-cap"]) {
     $(id).textContent = "-";
     $(id).removeAttribute("title");
   }
@@ -1861,9 +1869,39 @@ function renderReceive(lamports) {
   out.title = `${assetE8} ${ticker} x 1e8`;
 }
 
+/** The price bounds the user approves with `Start swap` (W2-01), from the
+ *  displayed indicative quote: sending SOL, the binding quote must give at
+ *  least the bid amount less the slippage; sending the Zephyr asset, it may
+ *  ask at most the ask amount plus the slippage. `null` without a quote. */
+function priceBounds(lamports) {
+  const q = view.quote;
+  if (!q || !view.profile || lamports === null) return null;
+  const sending = view.profile.direction === 1;
+  const atomic = (BigInt(lamports) * BigInt(sending ? q.bid_e8 : q.ask_e8)) / E8_LAMPORTS_PER_ATOMIC;
+  const bounds = { max_claim_stipend_lamports: MAX_CLAIM_STIPEND_LAMPORTS.toString() };
+  if (sending) bounds.min_target_amount = ((atomic * (10_000n - SWAP_SLIPPAGE_BPS)) / 10_000n).toString();
+  else bounds.max_target_amount = ((atomic * (10_000n + SWAP_SLIPPAGE_BPS) + 9_999n) / 10_000n).toString();
+  return bounds;
+}
+
+function renderBound(lamports) {
+  const out = $("q-bound");
+  const b = priceBounds(lamports);
+  if (!b) {
+    out.textContent = "-";
+    return;
+  }
+  const { ticker } = selectedAsset();
+  const pct = `${SWAP_SLIPPAGE_BPS / 100n}.${String(SWAP_SLIPPAGE_BPS % 100n).padStart(2, "0")}%`;
+  out.textContent = b.min_target_amount
+    ? `At least ${fmtAtomic(b.min_target_amount)} ${ticker} (indicative less ${pct}), claim stipend at most ${sol(MAX_CLAIM_STIPEND_LAMPORTS)}`
+    : `At most ${fmtAtomic(b.max_target_amount)} ${ticker} (indicative plus ${pct}), claim stipend at most ${sol(MAX_CLAIM_STIPEND_LAMPORTS)}`;
+}
+
 async function renderPlan() {
   const lamports = checkSwapAmount();
   renderReceive(lamports);
+  renderBound(lamports);
   if (!view.profile || lamports === null) {
     const b = await call("swap-blockers");
     renderBlockers(b.blockers.concat(lamports === null ? ["enter a valid SOL amount"] : []), false);
@@ -2019,11 +2057,15 @@ async function startSwap() {
   if (lamports === null) throw coded("AMOUNT", "enter a valid SOL amount");
   const { tag } = selectedAsset();
   const direction = $("swap-dir").value === "zph_to_sol" ? "zph_to_sol" : "sol_to_zph";
+  // The bounds shown under "Price bound" are the ones approved here: a
+  // binding quote or signed terms outside them are refused in the Worker.
+  const bounds = priceBounds(lamports);
+  if (!bounds || (view.profile.direction === 1) !== (direction === "sol_to_zph")) throw coded("SWAP_BOUNDS", "refresh the quote before starting a swap");
   formMsg("swap-msg", "Asking the maker for a binding quote...");
   view.negotiation = { stage: "quote", asset: tag, direction, payout: lamports };
   renderSwapCards();
   try {
-    const v = await call("swap-start", { asset: tag, direction, payout_lamports: lamports, memo: $("memo-toggle").checked, api: svc("/maker") });
+    const v = await call("swap-start", { asset: tag, direction, payout_lamports: lamports, ...bounds, memo: $("memo-toggle").checked, api: svc("/maker") });
     view.negotiation = null;
     renderSwap(v);
     formMsg("swap-msg", `Swap ${v.swap_id.slice(0, 12)}... started. It runs in the Worker; keep this tab open.`, "ok");

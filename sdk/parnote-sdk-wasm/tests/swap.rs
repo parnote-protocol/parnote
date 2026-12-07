@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `W-2` gate tests of the browser swap session bindings: the maker API
 //! taker side (JCS and PoW against the `MAKER_API.md` Section 5.1 vector,
-//! quote and init checks), the observed wallet that defers every
-//! target-chain write to the Worker, and the Section 10.2 lock verdict
-//! rebuilt from a browser wallet history and a daemon transaction.
+//! quote and init checks, the user-approved price bounds of `W2-01`), the
+//! observed wallet that defers every target-chain write to the Worker, the
+//! observation plan of a resumed, already settled swap (`W2-03`), and the
+//! Section 10.2 lock verdict rebuilt from a browser wallet history and a
+//! daemon transaction.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,9 +26,9 @@ use parnote_sdk_core::{
     wallet::{SplitAddress, cryptonote::write_varint},
 };
 use parnote_sdk_wasm::{
-    negotiate::{self, QuoteRequest, TakerOffer},
+    negotiate::{self, PriceBounds, QuoteRequest, TakerOffer},
     profile,
-    swap::{Deferred, Learned, ObservedWallet, TargetView},
+    swap::{Deferred, Learned, ObservedWallet, TargetView, observe_plan_json},
     zephyr_view,
 };
 use serde_json::{Value, json};
@@ -118,8 +120,18 @@ fn quote(direction: &str, asset: &str) -> Value {
     })
 }
 
+/// Bounds about 1% around the fixture's `target_amount` (4,966,224,481,000)
+/// and twice its stipend, as the page derives them from the indicative quote.
+fn bounds() -> PriceBounds {
+    PriceBounds {
+        min_target_amount: Some(4_916_562_236_190),
+        max_target_amount: Some(5_015_886_725_810),
+        max_claim_stipend: 10_000_000,
+    }
+}
+
 fn req(direction: &str, asset: &str) -> QuoteRequest {
-    QuoteRequest { direction: direction.into(), asset: asset.into(), payout_amount: 100_000_000 }
+    QuoteRequest { direction: direction.into(), asset: asset.into(), payout_amount: 100_000_000, bounds: bounds() }
 }
 
 #[test]
@@ -160,6 +172,58 @@ fn quote_check_accepts_the_requested_quote_and_refuses_every_mismatch() {
     let mut rr = r();
     rr.payout_amount = 2_000_000_000;
     assert!(negotiate::check_quote(&q, &rr, 1_900_000_000).unwrap_err().contains("cap"));
+}
+
+#[test]
+fn quote_check_refuses_a_lowball_or_inflated_quote_outside_the_user_approved_bounds() {
+    let check = |direction: &str, f: &dyn Fn(&mut Value), b: PriceBounds| {
+        let mut q = quote(direction, "zephyr:ZPH");
+        f(&mut q);
+        let mut r = req(direction, "zephyr:ZPH");
+        r.bounds = b;
+        negotiate::check_quote(&q, &r, 1_900_000_000)
+    };
+    // Inside the bounds: accepted, and the bounds travel with the checked quote.
+    let ok = check("sol_to_zph", &|_| {}, bounds()).unwrap();
+    assert_eq!(PriceBounds::parse(&ok["bounds"]).unwrap(), bounds());
+    check("zph_to_sol", &|_| {}, bounds()).unwrap();
+
+    // sol_to_zph: a maker answering target_amount = 1 (Alice's SOL for one
+    // atom) or anything just below the approved minimum is refused.
+    let e = check("sol_to_zph", &|q| q["target_amount"] = json!("1"), bounds()).unwrap_err();
+    assert!(e.contains("below the user-approved minimum"), "{e}");
+    let e = check("sol_to_zph", &|q| q["target_amount"] = json!("4916562236189"), bounds()).unwrap_err();
+    assert!(e.contains("below"), "{e}");
+    // zph_to_sol: an inflated target_amount (Bob's unlocked Zephyr for dust
+    // SOL) or anything just above the approved maximum is refused.
+    let e = check("zph_to_sol", &|q| q["target_amount"] = json!("4966224481000000"), bounds()).unwrap_err();
+    assert!(e.contains("above the user-approved maximum"), "{e}");
+    let e = check("zph_to_sol", &|q| q["target_amount"] = json!("5015886725811"), bounds()).unwrap_err();
+    assert!(e.contains("above"), "{e}");
+    // An inflated claim stipend is refused in both directions.
+    for d in ["sol_to_zph", "zph_to_sol"] {
+        let e = check(d, &|q| q["claim_stipend_lamports"] = json!("500000000"), bounds()).unwrap_err();
+        assert!(e.contains("claim_stipend"), "{e}");
+    }
+    // The taker's own side must be bounded: no minimum for Alice, no maximum
+    // for Bob, and the quote is refused whatever it says.
+    let no_min = PriceBounds { min_target_amount: None, ..bounds() };
+    assert!(check("sol_to_zph", &|_| {}, no_min).unwrap_err().contains("min_target_amount"));
+    let zero_min = PriceBounds { min_target_amount: Some(0), ..bounds() };
+    assert!(check("sol_to_zph", &|_| {}, zero_min).unwrap_err().contains("min_target_amount"));
+    let no_max = PriceBounds { max_target_amount: None, ..bounds() };
+    assert!(check("zph_to_sol", &|_| {}, no_max).unwrap_err().contains("max_target_amount"));
+    // The other side's bound is optional.
+    check("sol_to_zph", &|_| {}, no_max).unwrap();
+    check("zph_to_sol", &|_| {}, no_min).unwrap();
+
+    // Parsing: decimal strings, the stipend bound is mandatory.
+    let parsed = PriceBounds::parse(&json!({ "min_target_amount": "7", "max_claim_stipend_lamports": "9" })).unwrap();
+    assert_eq!(parsed, PriceBounds { min_target_amount: Some(7), max_target_amount: None, max_claim_stipend: 9 });
+    assert!(PriceBounds::parse(&json!({ "min_target_amount": "7" })).is_err());
+    assert!(PriceBounds::parse(&json!({ "min_target_amount": 7, "max_claim_stipend_lamports": "9" })).is_err());
+    assert!(PriceBounds::parse(&json!({ "min_target_amount": "-1", "max_claim_stipend_lamports": "9" })).is_err());
+    assert!(PriceBounds::parse(&json!("7")).is_err());
 }
 
 struct Parties {
@@ -283,6 +347,35 @@ fn init_check_binds_terms_to_the_quote_and_the_takers_own_offer_in_both_directio
         let mut t5 = t.clone();
         t5.zeph_height_hint = offer.zeph_height_hint + 1;
         assert!(negotiate::check_init(&init_for(&t5), &q, &offer).unwrap_err().contains("height hint"));
+    }
+}
+
+#[test]
+fn init_check_refuses_signed_terms_outside_the_user_approved_bounds() {
+    let p = Parties { alice_root: WalletRoot::from_bytes([5; 64]), bob_root: WalletRoot::from_bytes([6; 64]) };
+    for (direction, role) in [("sol_to_zph", "alice"), ("zph_to_sol", "bob")] {
+        let t = terms_for(&p, "zephyr:ZPH");
+        let offer = offer_of(&t, role);
+        let q = checked_quote(direction, "zephyr:ZPH");
+        negotiate::check_init(&init_for(&t), &q, &offer).unwrap();
+
+        // Bounds tightened past the terms: the terms are refused even though
+        // they match the quote.
+        let mut tight = q.clone();
+        if role == "alice" {
+            tight["bounds"]["min_target_amount"] = json!((t.target_amount + 1).to_string());
+            assert!(negotiate::check_init(&init_for(&t), &tight, &offer).unwrap_err().contains("below"));
+        } else {
+            tight["bounds"]["max_target_amount"] = json!((t.target_amount - 1).to_string());
+            assert!(negotiate::check_init(&init_for(&t), &tight, &offer).unwrap_err().contains("above"));
+        }
+        let mut stipend = q.clone();
+        stipend["bounds"]["max_claim_stipend_lamports"] = json!((t.claim_stipend - 1).to_string());
+        assert!(negotiate::check_init(&init_for(&t), &stipend, &offer).unwrap_err().contains("claim_stipend"));
+        // A quote that lost its bounds is never trusted.
+        let mut bare = q.clone();
+        bare.as_object_mut().unwrap().remove("bounds");
+        assert!(negotiate::check_init(&init_for(&t), &bare, &offer).unwrap_err().contains("price bounds"));
     }
 }
 
@@ -512,4 +605,48 @@ fn lock_verdict_from_browser_history_matches_the_section_10_2_predicate() {
     let mut d = daemon(&hash, &tx, 12);
     d["status"] = json!("BUSY");
     assert!(zephyr_view::lock_verdict(&plan, &vk, &history(&hash, amount, "ZSD", false), &d, None, "", "").is_err());
+}
+
+// ------------------------------------------------- observe plan (W2-03) --
+
+#[test]
+fn observe_plan_carries_the_sweep_query_of_a_resumed_settled_swap() {
+    // Nothing learned yet: no plan.
+    assert!(observe_plan_json(&Learned::default()).is_none());
+
+    // A swap resumed after its escrow was Claimed or Refunded: the engine
+    // reads the sweep receipt and asks for the sweep's depth, and never asks
+    // for a lock check. The plan still carries the sweep query.
+    let (w, learned) = wallet(
+        TargetView::parse(
+            &json!({ "tip": 600_100, "paused": false, "sweep_receipt": { "tx_hashes": ["ef".repeat(32)] } })
+                .to_string(),
+        )
+        .unwrap(),
+    );
+    w.sweep_split_output(sweep_req("ZSD")).unwrap();
+    assert_eq!(w.sweep_confirmed(vec!["ef".repeat(32)], 10).unwrap(), None);
+    let l = learned.lock().unwrap();
+    assert!(l.plan.is_none());
+    let plan = observe_plan_json(&l).expect("a sweep-only plan");
+    assert_eq!(plan["sweep_query"], json!({ "tx_hashes": ["ef".repeat(32)], "min_conf": 10 }));
+    for k in ["split_address", "asset", "target_amount", "min_conf", "restore_height", "bound_tx_hash"] {
+        assert!(plan[k].is_null(), "{k} must be null in a sweep-only plan");
+    }
+    drop(l);
+
+    // The next step sees the Worker's confirmation of that hash.
+    let (w2, _) = wallet(
+        TargetView::parse(&json!({ "tip": 600_120, "paused": false, "sweep_confirmed": "ef".repeat(32) }).to_string())
+            .unwrap(),
+    );
+    assert_eq!(w2.sweep_confirmed(vec!["ef".repeat(32)], 10).unwrap(), Some("ef".repeat(32)));
+
+    // With a lock-check request the plan keeps its lock fields and the query.
+    let (w3, learned3) = wallet(TargetView::parse(&json!({ "tip": 600_010, "paused": false }).to_string()).unwrap());
+    let _ = w3.check_lock_output(lock_req("ZSD"));
+    let _ = w3.sweep_confirmed(vec!["ef".repeat(32)], 10);
+    let plan = observe_plan_json(&learned3.lock().unwrap()).unwrap();
+    assert_eq!(plan["split_address"], json!(split().address));
+    assert_eq!(plan["sweep_query"]["min_conf"], 10);
 }

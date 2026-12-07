@@ -31,7 +31,7 @@ import { assetEvent, readWithProgress } from "./lib/progress.js";
 import { verifyBuildFeatures } from "./lib/build.js";
 import { DEVNET_RESTORE_HEIGHT, balanceView, createLazy, createSecretGuard, createZephyrSession, tickerOf, verifyDigest, zephyrIdle } from "./lib/zephyr.js";
 import { VAULT_ANCHOR_META_KEY, VAULT_ANCHOR_SLOT, createVaultStore } from "./lib/vault.js";
-import { createSwapDriver, swapView } from "./lib/swap.js";
+import { createSwapDriver, observeTarget, priceBoundsArg, swapView } from "./lib/swap.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -1736,42 +1736,49 @@ function mockWallet(from) {
   };
 }
 
-/** The target-chain view of one swap before a step. */
+/** The target-chain view of one swap before a step. A sweep-only plan (a
+ *  swap resumed after its escrow was already Claimed or Refunded) has no
+ *  split address: only the sweep is confirmed (W2-03). The whole
+ *  observation is a tracked swap-leg operation, so a Zephyr re-open waits
+ *  for it (W2-02). */
 async function observeSwap(rec, plan, viewKey) {
   const epoch = rec.epoch;
-  const out = await zephyrTip();
-  if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked during the observation");
-  if (!plan) return out;
-  if (state.zmock) {
-    const q = new URLSearchParams({ address: plan.split_address, asset: plan.asset, amount: plan.target_amount, min_conf: String(plan.min_conf) });
-    out.lock = await mockGet(`/zmock/verdict?${q}`);
-    if (plan.sweep_query) {
-      const c = await mockGet(`/zmock/confirmed?${new URLSearchParams({ hashes: plan.sweep_query.tx_hashes.join(","), min_conf: String(plan.sweep_query.min_conf) })}`);
-      out.sweep_confirmed = c.tx_hash || null;
-    }
-    return out;
-  }
-  if (viewKey) {
-    const vw = await zephyrSession.viewWallet({ swapId: rec.id, address: plan.split_address, viewKey, restoreHeight: plan.restore_height });
-    await zephyrSession.stepOf(epoch, () => vw.sync());
-    const txs = await zephyrSession.stepOf(epoch, () => vw.getTxs({ direction: "incoming", accountIndex: 0 }));
-    const history = txs.map((t) => ({
-      hash: t.hash,
-      is_locked: !!t.isLocked,
-      incoming: (t.incoming || []).map((i) => ({ amount: String(i.amount), asset: i.asset, account_index: i.accountIndex, subaddress_index: i.subaddressIndex })),
-    }));
-    const hashes = history.map((h) => h.hash);
-    const daemon = hashes.length ? await daemonCall("/get_transactions", { txs_hashes: hashes, decode_as_json: true }) : { status: "OK", untrusted: false, txs: [] };
+  const alive = () => {
     if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked during the observation");
-    // Devnet: one Zephyr daemon (the recorded single-zephyrd waiver).
-    out.lock = JSON.parse(sdk.zephyrLockVerdict(JSON.stringify(plan), viewKey, JSON.stringify(history), JSON.stringify(daemon), undefined, "", ""));
-  }
-  if (plan.sweep_query) {
-    const d = await daemonCall("/get_transactions", { txs_hashes: plan.sweep_query.tx_hashes });
-    const hit = (d.txs || []).find((t) => d.status === "OK" && t.in_pool === false && Number(t.confirmations) >= plan.sweep_query.min_conf && plan.sweep_query.tx_hashes.includes(t.tx_hash));
-    out.sweep_confirmed = hit ? hit.tx_hash : null;
-  }
-  return out;
+  };
+  const deps = state.zmock
+    ? {
+        tip: zephyrTip,
+        alive,
+        lockVerdict: (p) => mockGet(`/zmock/verdict?${new URLSearchParams({ address: p.split_address, asset: p.asset, amount: p.target_amount, min_conf: String(p.min_conf) })}`),
+        sweepConfirmed: async (q) => (await mockGet(`/zmock/confirmed?${new URLSearchParams({ hashes: q.tx_hashes.join(","), min_conf: String(q.min_conf) })}`)).tx_hash || null,
+      }
+    : {
+        tip: zephyrTip,
+        alive,
+        lockVerdict: async (p, vk) => {
+          if (!vk) return undefined;
+          const vw = await zephyrSession.viewWallet({ swapId: rec.id, address: p.split_address, viewKey: vk, restoreHeight: p.restore_height });
+          await zephyrSession.stepOf(epoch, () => vw.sync());
+          const txs = await zephyrSession.stepOf(epoch, () => vw.getTxs({ direction: "incoming", accountIndex: 0 }));
+          const history = txs.map((t) => ({
+            hash: t.hash,
+            is_locked: !!t.isLocked,
+            incoming: (t.incoming || []).map((i) => ({ amount: String(i.amount), asset: i.asset, account_index: i.accountIndex, subaddress_index: i.subaddressIndex })),
+          }));
+          const hashes = history.map((h) => h.hash);
+          const daemon = hashes.length ? await daemonCall("/get_transactions", { txs_hashes: hashes, decode_as_json: true }) : { status: "OK", untrusted: false, txs: [] };
+          alive();
+          // Devnet: one Zephyr daemon (the recorded single-zephyrd waiver).
+          return JSON.parse(sdk.zephyrLockVerdict(JSON.stringify(p), vk, JSON.stringify(history), JSON.stringify(daemon), undefined, "", ""));
+        },
+        sweepConfirmed: async (q) => {
+          const d = await daemonCall("/get_transactions", { txs_hashes: q.tx_hashes });
+          const hit = (d.txs || []).find((t) => d.status === "OK" && t.in_pool === false && Number(t.confirmations) >= q.min_conf && q.tx_hashes.includes(t.tx_hash));
+          return hit ? hit.tx_hash : null;
+        },
+      };
+  return zephyrSession.track(() => observeTarget(plan, viewKey, deps));
 }
 
 function swapWalText(id) {
@@ -1825,7 +1832,12 @@ function startSwap(session, rec) {
     guard: secretGuard,
     zephyrReady: () => state.zephyr.state === "ready" && !!state.zephyr.address,
     onUpdate: (r) => {
-      if (r.phase === "complete" || r.phase === "refunded") r.status = "done";
+      if (r.phase === "complete" || r.phase === "refunded") {
+        r.status = "done";
+        // A finished swap observes nothing more: its view-only wallet ends,
+        // so it no longer holds the Zephyr session (re-open, W2-02).
+        zephyrSession.endView(r.id);
+      }
       try {
         indexPut(r);
       } catch (_) {
@@ -1987,11 +1999,14 @@ async function swapStart(msg) {
   if (!direction) throw new Error("SWAP: direction must be sol_to_zph or zph_to_sol");
   const payout = amountArg(msg.payout_lamports);
   if (!sdk.devnetSwapCapOk(payout)) throw new Error("SWAP: the amount exceeds the Devnet per-swap cap");
+  // The user-approved price bounds (W2-01): checked again in Rust against
+  // the binding quote and the signed terms, before any key, WAL or escrow.
+  const bounds = priceBoundsArg(direction, msg);
   const base = String(serviceBase("maker_api", msg.api)).replace(/\/+$/, "");
   negotiationProgress("quote");
   const raw = await makerFetch(`${base}/quote?${new URLSearchParams({ direction, asset, payout_amount: payout })}`);
   alive();
-  const quote = JSON.parse(sdk.checkMakerQuote(JSON.stringify(raw), direction, asset, payout, Math.floor(Date.now() / 1000)));
+  const quote = JSON.parse(sdk.checkMakerQuote(JSON.stringify(raw), direction, asset, payout, JSON.stringify(bounds), Math.floor(Date.now() / 1000)));
   const { tip } = await zephyrTip();
   alive();
   if (tip === null) throw new Error("ZEPHYR: the Zephyr daemon reports no tip; try again");

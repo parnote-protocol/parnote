@@ -10,10 +10,15 @@
 //   guarded while they exist in JavaScript (no message may carry a split
 //   key, view key or scalar), a lock between any two awaits stops the tick;
 // - the joint sweep restore aborts on a lock (LOCKED, no worker left), the
-//   sweep refuses a foreign destination, and the relay fee ceiling.
+//   sweep refuses a foreign destination, and the relay fee ceiling;
+// - W-2b blind audit fixes: the user-approved price bounds of swap-start
+//   (W2-01), a Zephyr re-open never kills a running swap driver and only a
+//   real lock stops it (W2-02), a resumed settled swap still confirms its
+//   sweep (W2-03), and an error echoing a guarded key is redacted before
+//   the page sees it (W2-04).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PHASES, createSwapDriver, lastRelay, lockInDoubt, nextPhase, ownOutgoingFromWal, sweepReceiptFromWal, swapView, tickDelay, walRecords } from "../../src/lib/swap.js";
+import { PHASES, REDACTED_ERROR, createSwapDriver, lastRelay, lockInDoubt, nextPhase, observeTarget, ownOutgoingFromWal, priceBoundsArg, redactError, sweepReceiptFromWal, swapView, tickDelay, walRecords } from "../../src/lib/swap.js";
 import { MAX_RELAY_FEE_ATOMIC, checkRelayFees, createLazy, createSecretGuard, createZephyrSession, runRelayFlow, walRecord, zephyrIdle } from "../../src/lib/zephyr.js";
 
 const H1 = "a1".repeat(32);
@@ -104,13 +109,13 @@ test("tick delays: deferred work runs at once, done stops", () => {
 
 // -------------------------------------------------------------- driver ----
 
-function fakeSession(script) {
+function fakeSession(script, { plan = { split_address: JOINT, asset: "ZSD", target_amount: "5", min_conf: 10, restore_height: 599990 } } = {}) {
   const calls = [];
   let i = 0;
   let keys = null;
   return {
     calls,
-    observePlan: () => JSON.stringify({ split_address: JOINT, asset: "ZSD", target_amount: "5", min_conf: 10, restore_height: 599990 }),
+    observePlan: () => (plan ? JSON.stringify(plan) : undefined),
     lockViewKey: () => VIEW,
     step(obs) {
       calls.push(JSON.parse(obs));
@@ -126,7 +131,7 @@ function fakeSession(script) {
   };
 }
 
-function driverFor(session, { wal = "", epoch = { v: 1 }, observe = async () => ({ tip: 600010, paused: false, lock: { verdict: "confirmed", tx_hash: H1 } }), relayLock = async () => ({ status: "complete", txs: [{ hash: H1 }] }), sweepJoint = async () => ({ status: "complete", txs: [{ hash: H2 }] }), zephyrReady = () => true } = {}) {
+function driverFor(session, { wal = "", epoch = { v: 1 }, observe = async () => ({ tip: 600010, paused: false, lock: { verdict: "confirmed", tx_hash: H1 } }), relayLock = async () => ({ status: "complete", txs: [{ hash: H1 }] }), sweepJoint = async () => ({ status: "complete", txs: [{ hash: H2 }] }), zephyrReady = () => true, schedule = () => null, expectViewKey = true } = {}) {
   const guard = createSecretGuard();
   const posted = [];
   const swap = { id: "cd".repeat(32), role: "alice", asset: "zephyr:ZSD", phase: "negotiate", txs: [], zephyrTxs: [] };
@@ -138,9 +143,11 @@ function driverFor(session, { wal = "", epoch = { v: 1 }, observe = async () => 
     isCurrent: (e) => e === epoch.v,
     observe: async (plan, vk) => {
       seen.observeGuardSize = guard.size;
-      assert.equal(vk, VIEW);
-      // The view key is guarded while the observation holds it.
-      assert.throws(() => guard.check({ type: "swap", leak: vk }), /SECRET_LEAK/);
+      if (expectViewKey) {
+        assert.equal(vk, VIEW);
+        // The view key is guarded while the observation holds it.
+        assert.throws(() => guard.check({ type: "swap", leak: vk }), /SECRET_LEAK/);
+      } else assert.equal(vk, null, "a sweep-only plan has no view key");
       return observe(plan, vk);
     },
     readWal: async () => wal,
@@ -159,7 +166,7 @@ function driverFor(session, { wal = "", epoch = { v: 1 }, observe = async () => 
       guard.check(v);
       posted.push(v);
     },
-    schedule: () => null,
+    schedule,
   });
   return { d, guard, posted, swap, seen };
 }
@@ -391,3 +398,216 @@ test("fee ceiling: a build that pays more than the ceiling is discarded before a
   assert.deepEqual(calls, ["prepare", "discard"], "nothing logged, nothing relayed, the build discarded");
   assert.equal(wal.chunks.length, 0);
 });
+
+// ------------------------------------------ W-2b blind audit fixes ----
+
+const SWEEP_STEP = st({ type: "deferred" }, { deferred: { type: "SweepJoint", asset: "ZSD", split_address: JOINT, restore_height: 599990, destination_address: ADDR } });
+
+/** Runs a started driver until `done()` holds (the manual clock fires every
+ *  scheduled tick at once). */
+async function runUntil(done, timers, limit = 50) {
+  for (let i = 0; i < limit && !done(); i++) {
+    await flush();
+    const t = timers.shift();
+    if (t) t();
+  }
+}
+
+test("W2-01: swap-start needs the user-approved bound of the taker's own side", () => {
+  const ok = priceBoundsArg("sol_to_zph", { min_target_amount: "6363720000000", max_claim_stipend_lamports: "10000000" });
+  assert.deepEqual(ok, { min_target_amount: "6363720000000", max_target_amount: null, max_claim_stipend_lamports: "10000000" });
+  assert.deepEqual(priceBoundsArg("zph_to_sol", { max_target_amount: 78707081691n, max_claim_stipend_lamports: "10000000" }).max_target_amount, "78707081691");
+  // The protective side is mandatory, a zero minimum bounds nothing.
+  assert.throws(() => priceBoundsArg("sol_to_zph", { max_target_amount: "9", max_claim_stipend_lamports: "1" }), /SWAP_BOUNDS: approve a minimum/);
+  assert.throws(() => priceBoundsArg("sol_to_zph", { min_target_amount: "0", max_claim_stipend_lamports: "1" }), /SWAP_BOUNDS/);
+  assert.throws(() => priceBoundsArg("zph_to_sol", { min_target_amount: "9", max_claim_stipend_lamports: "1" }), /SWAP_BOUNDS: approve a maximum send/);
+  assert.throws(() => priceBoundsArg("sol_to_zph", { min_target_amount: "9" }), /claim stipend/);
+  // Only decimal strings (or bigints) below 2^64.
+  for (const bad of [9, "9.5", "-1", "0x10", "18446744073709551616", " 9"]) {
+    assert.throws(() => priceBoundsArg("sol_to_zph", { min_target_amount: bad, max_claim_stipend_lamports: "1" }), /SWAP_BOUNDS/, String(bad));
+  }
+  assert.throws(() => priceBoundsArg("sideways", { min_target_amount: "9", max_target_amount: "9", max_claim_stipend_lamports: "1" }), /direction/);
+});
+
+test("W2-01: worker.js checks the binding quote against the approved bounds before any key, WAL or escrow", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("../../src/worker.js", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function swapStart("), src.indexOf("// ----------------------------------------------------------------- sync ----"));
+  const at = (needle) => {
+    const i = body.indexOf(needle);
+    assert.ok(i > 0, `swapStart contains ${needle}`);
+    return i;
+  };
+  const bounds = at("priceBoundsArg(direction, msg)");
+  const check = at("sdk.checkMakerQuote(JSON.stringify(raw), direction, asset, payout, JSON.stringify(bounds),");
+  assert.ok(bounds < at("makerFetch("), "the bounds are parsed before the maker is asked");
+  for (const later of ["c.swapKeyIndex(role)", "sdk.checkMakerInit(", "await openWal(", "c.swapOpen("]) assert.ok(check < at(later), `the quote check precedes ${later}`);
+  const app = await readFile(new URL("../../src/app.js", import.meta.url), "utf8");
+  assert.match(app, /call\("swap-start", \{ asset: tag, direction, payout_lamports: lamports, \.\.\.bounds,/);
+});
+
+test("W2-02: a LOCKED error while the epoch is current (a Zephyr session reset) is retried, never stops the driver", async () => {
+  const timers = [];
+  const sess = fakeSession([st({ type: "wait", reason: "waiting for Ready" })]);
+  let observations = 0;
+  const { d, posted } = driverFor(sess, {
+    schedule: (fn) => (timers.push(fn), timers.length),
+    observe: async () => {
+      // The first observation dies with the session's LOCKED text, as when a
+      // re-open dropped the library wallets under it.
+      if (++observations === 1) throw new Error("LOCKED: the wallet was locked");
+      return { tip: 600010, paused: false };
+    },
+  });
+  d.start();
+  await runUntil(() => sess.calls.length > 0, timers);
+  assert.equal(d.stopped, false, "the wallet is still unlocked: the driver keeps its deadlines");
+  assert.equal(sess.calls.length, 1, "the next tick stepped the engine");
+  assert.ok(posted.some((v) => /LOCKED/.test(v.error || "")), "the failure was shown, then retried");
+});
+
+test("W2-02: a real lock (epoch change) still stops the driver at once", async () => {
+  const timers = [];
+  const epoch = { v: 1 };
+  const sess = fakeSession([st({ type: "wait", reason: "x" })]);
+  const { d } = driverFor(sess, { epoch, schedule: (fn) => (timers.push(fn), timers.length), observe: async () => ((epoch.v = 2), { tip: 1, paused: false }) });
+  d.start();
+  await runUntil(() => d.stopped, timers);
+  assert.equal(d.stopped, true);
+  assert.equal(timers.length, 0, "nothing more is scheduled");
+  assert.equal(sess.calls.length, 0);
+});
+
+test("W2-02: a Zephyr re-open during a sweepJoint restore is refused and the swap driver completes the sweep", async () => {
+  const lib = fakeLib();
+  const { s, state } = session(lib);
+  await s.open({ server: "http://127.0.0.1:1", exportKey: async () => "11".repeat(32) });
+  lib.gate.restore = [];
+  const timers = [];
+  const sess = fakeSession([SWEEP_STEP, st({ type: "wait", reason: "sweep sent" })]);
+  const { d, swap } = driverFor(sess, {
+    schedule: (fn) => (timers.push(fn), timers.length),
+    sweepJoint: (req, keys) => s.sweepJoint({ swapId: "ab".repeat(16), asset: "ZSD", jointSpendKey: keys.spend_key_hex, jointViewKey: keys.view_key_hex, jointAddress: req.address, destination: req.destination, restoreHeight: 1 }),
+  });
+  d.start();
+  for (let i = 0; i < 10 && lib.gate.restore.length === 0; i++) await flush();
+  assert.equal(lib.gate.restore.length, 1, "the joint restore is in flight (not yet registered)");
+  assert.equal(s.joints, 0);
+  assert.equal(s.inFlight, 1);
+  // The page asks to re-open the Zephyr wallet meanwhile: refused, nothing dropped.
+  await assert.rejects(s.open({ server: "x", exportKey: async () => "11".repeat(32) }), /BUSY/);
+  assert.equal(state.zephyr.state, "ready", "the open wallet was not dropped");
+  lib.gate.restore.shift()();
+  await runUntil(() => sess.calls.length >= 2, timers);
+  assert.equal(d.stopped, false);
+  assert.equal(swap.error, null);
+  assert.equal(swap.zephyrTxs.at(-1).kind, "sweep");
+  assert.deepEqual(sess.calls[1].sweep_receipt, null, "the mock WAL is empty; the receipt comes from the next tick's log");
+  assert.equal(s.inFlight, 0);
+  // Once the swap leg is done, a re-open works again.
+  lib.gate.restore = null;
+  await s.open({ server: "x", exportKey: async () => "11".repeat(32) });
+});
+
+test("W2-02: a re-open is refused while a swap's view-only wallet lives or its restore runs", async () => {
+  const lib = fakeLib();
+  const { s } = session(lib);
+  await s.open({ server: "http://127.0.0.1:1", exportKey: async () => "11".repeat(32) });
+  lib.gate.restore = [];
+  const viewing = s.viewWallet({ swapId: "cd".repeat(16), address: JOINT, viewKey: VIEW, restoreHeight: 599990 });
+  for (let i = 0; i < 5; i++) await flush();
+  await assert.rejects(s.open({ server: "x", exportKey: async () => "11".repeat(32) }), /BUSY/, "restore in flight");
+  lib.gate.restore.shift()();
+  await viewing;
+  await assert.rejects(s.open({ server: "x", exportKey: async () => "11".repeat(32) }), /BUSY/, "the view-only wallet lives");
+  // A tracked observation holds the session too.
+  s.endView("cd".repeat(16));
+  let release;
+  const tracked = s.track(() => new Promise((r) => (release = r)));
+  await assert.rejects(s.open({ server: "x", exportKey: async () => "11".repeat(32) }), /BUSY/, "observation in flight");
+  release();
+  await tracked;
+  lib.gate.restore = null;
+  await s.open({ server: "x", exportKey: async () => "11".repeat(32) });
+});
+
+test("W2-03: a sweep-only plan skips the lock observation and still confirms the sweep", async () => {
+  const plan = { split_address: null, asset: null, target_amount: null, min_conf: null, restore_height: null, sweep_query: { tx_hashes: [H2], min_conf: 10 } };
+  const seen = [];
+  const out = await observeTarget(plan, null, {
+    tip: async () => ({ tip: 600200, paused: false }),
+    lockVerdict: async () => assert.fail("no lock check without a split address"),
+    sweepConfirmed: async (q) => (seen.push(q), H2),
+  });
+  assert.deepEqual(seen, [{ tx_hashes: [H2], min_conf: 10 }]);
+  assert.deepEqual(out, { tip: 600200, paused: false, sweep_confirmed: H2 });
+  // A full plan observes both; no plan observes only the tip.
+  const full = await observeTarget({ ...plan, split_address: JOINT }, VIEW, { tip: async () => ({ tip: 1, paused: false }), lockVerdict: async (_, vk) => ({ verdict: "confirmed", vk }), sweepConfirmed: async () => null });
+  assert.equal(full.lock.vk, VIEW);
+  assert.equal(full.sweep_confirmed, null);
+  assert.deepEqual(await observeTarget(null, null, { tip: async () => ({ tip: 2, paused: false }) }), { tip: 2, paused: false });
+});
+
+test("W2-03: a swap resumed after Claimed or Refunded confirms its sweep and completes (auto-lock no longer held)", async () => {
+  const plan = { split_address: null, sweep_query: { tx_hashes: [H2], min_conf: 10 } };
+  const sess = fakeSession([st({ type: "wait", reason: "sweep sent" }), st({ type: "done", outcome: "alice_got_target" })], { plan });
+  const wal = text(walRecord("sweep-intent", { asset: "ZSD", address: ADDR, amount: null, txs: [{ hash: H2 }] }), walRecord("sweep-relayed", { status: "complete" }));
+  let confirmed = false;
+  const { d, swap } = driverFor(sess, {
+    wal,
+    expectViewKey: false,
+    observe: (p, vk) => observeTarget(p, vk, { tip: async () => ({ tip: 600300, paused: false }), lockVerdict: async () => assert.fail("no lock check"), sweepConfirmed: async () => (confirmed ? H2 : null) }),
+  });
+  swap.phase = "claim";
+  await d.tick();
+  assert.equal(sess.calls[0].sweep_confirmed, null);
+  assert.deepEqual(sess.calls[0].sweep_receipt, { tx_hashes: [H2] });
+  confirmed = true;
+  const last = await d.tick();
+  assert.equal(sess.calls[1].sweep_confirmed, H2, "the confirmation reached the engine");
+  assert.equal(last.action.type, "done");
+  assert.equal(swap.phase, "complete");
+});
+
+test("W2-04: an error echoing a joint key, thrown inside the sweep, is redacted before note({ error })", async () => {
+  for (const leak of [SPEND, VIEW.toUpperCase()]) {
+    const timers = [];
+    const sess = fakeSession([SWEEP_STEP]);
+    const { d, posted, guard } = driverFor(sess, {
+      schedule: (fn) => (timers.push(fn), timers.length),
+      sweepJoint: async () => {
+        throw new Error(`NATIVE_ERROR: restore failed for key ${leak}`);
+      },
+    });
+    d.start();
+    await runUntil(() => posted.some((v) => v.error), timers);
+    const err = posted.find((v) => v.error).error;
+    assert.equal(err, REDACTED_ERROR);
+    assert.ok(posted.every((v) => !JSON.stringify(v).toLowerCase().includes(leak.toLowerCase())));
+    d.stop();
+    for (let i = 0; i < 10; i++) await flush();
+    assert.equal(guard.size, 0, "the holds are still released");
+  }
+});
+
+test("W2-04: an error echoing the view key, thrown inside the observation, is redacted before note({ error })", async () => {
+  const timers = [];
+  const sess = fakeSession([st({ type: "wait", reason: "x" })]);
+  const { d, posted, guard } = driverFor(sess, {
+    schedule: (fn) => (timers.push(fn), timers.length),
+    observe: async (_, vk) => {
+      throw new Error(`ZEPHYR: view wallet ${vk} refused`);
+    },
+  });
+  d.start();
+  await runUntil(() => posted.some((v) => v.error), timers);
+  assert.equal(posted.find((v) => v.error).error, REDACTED_ERROR);
+  assert.ok(posted.every((v) => !JSON.stringify(v).includes(VIEW)));
+  d.stop();
+  for (let i = 0; i < 10; i++) await flush();
+  assert.equal(guard.size, 0);
+  // redactError passes a clean error through unchanged.
+  const clean = new Error("ZEPHYR: daemon down");
+  assert.equal(redactError(clean, guard), clean);
+});
+

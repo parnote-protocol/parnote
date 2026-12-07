@@ -353,13 +353,14 @@
               <div class="meta-row"><span class="meta-key">Your balance (browser Zephyr wallet)</span><span id="q-zbal" class="meta-val">open the Zephyr wallet below</span></div>
               <div class="meta-row"><span class="meta-key">Indicative price</span><span id="q-best" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">You would receive</span><span id="q-receive" class="meta-val">-</span></div>
+              <div class="meta-row"><span class="meta-key">Price bound (you approve it with Start swap)</span><span id="q-bound" class="meta-val">-</span></div>
               <div id="q-status-row" class="meta-row"><span class="meta-key">Maker status</span><span id="q-status" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Oracle (verified in the Worker)</span><span id="swap-oracle" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Timelocks (longest)</span><span id="q-profile" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Latest safe return</span><span id="q-return" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Devnet cap</span><span id="q-cap" class="meta-val">-</span></div>
             </div>
-            <p class="note">The maker price is indicative only: the binding price is fixed in the signed escrow terms of a swap. A swap locks exactly the selected asset; any other Zephyr asset sent to the swap address is rejected.</p>
+            <p class="note">The maker price is indicative only: the binding price is fixed in the signed escrow terms of a swap, and the wallet refuses a binding quote or signed terms outside the price bound shown above. A swap locks exactly the selected asset; any other Zephyr asset sent to the swap address is rejected.</p>
             <div class="row-actions">
               <button id="quotes-btn" type="button" class="ghost" data-busy="Refreshing...">Refresh quote</button>
               <button id="ics-btn" class="ghost" type="button" disabled>Download calendar reminder (.ics)</button>

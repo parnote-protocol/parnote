@@ -35,6 +35,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { COMMON_HEADERS, contentType, routeHeaders } from "../scripts/csp.mjs";
+import { PRICES_E8 } from "./prices.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const VALIDATOR = process.env.PARNOTE_LOCAL_RPC || "http://127.0.0.1:8899";
@@ -257,12 +258,8 @@ const services = createServer(async (req, res) => {
       json(res, 200, { ok: true, message: "Starter Pack queued (mock)", zephyr_address: b.zephyr_address });
     } else if (p === "/maker/quote/indicative") {
       const asset = url.searchParams.get("asset") || "zephyr:ZPH";
-      const prices = {
-        "zephyr:ZPH": [76008493934, 77927803654],
-        "zephyr:ZSD": [6428000000, 6590000000],
-        "zephyr:ZRS": [130200000000, 133500000000],
-        "zephyr:ZYS": [3080000000, 3158000000],
-      };
+      // Shared with the test maker's binding quote (tests/prices.mjs).
+      const prices = PRICES_E8;
       if (!prices[asset] || (mockMode === "zph-only" && asset !== "zephyr:ZPH")) {
         json(res, 400, { error: { code: "INVALID_REQUEST", message: "invalid request parameters", correlation_id: "mk-0" } });
         return;

@@ -317,6 +317,44 @@ pub struct Learned {
     pub sweep_query: Option<(Vec<String>, u32)>,
 }
 
+/// The observation plan of [`WasmSwapSession::observe_plan`] (public data):
+/// the engine's last lock-check request and the sweep hashes it waits on.
+///
+/// A session resumed after the escrow was already `Claimed` or `Refunded`
+/// never asks for a lock check (the engine only sweeps and waits for the
+/// sweep's depth), so the plan may carry the sweep query alone: the lock
+/// fields are then `null` and the Worker skips the lock observation but
+/// still confirms the sweep (`W2-03`). `None` only when there is neither.
+pub fn observe_plan_json(l: &Learned) -> Option<Value> {
+    let sweep_query = l.sweep_query.as_ref().map(|(h, c)| json!({ "tx_hashes": h, "min_conf": c }));
+    match l.plan.as_ref() {
+        Some(p) => Some(json!({
+            "split_address": p.split.address,
+            "asset": p.asset_type,
+            "target_amount": p.target_amount.to_string(),
+            "min_conf": p.target_min_conf,
+            "zeph_height_hint": p.zeph_height_hint,
+            "restore_height": p.zeph_height_hint.saturating_sub(SDK_HINT_RESCAN_MARGIN),
+            "bound_tx_hash": p.bound_tx_hash,
+            "bound_output_key": p.bound_output_key,
+            "sweep_query": sweep_query,
+        })),
+        None => sweep_query.map(|q| {
+            json!({
+                "split_address": null,
+                "asset": null,
+                "target_amount": null,
+                "min_conf": null,
+                "zeph_height_hint": null,
+                "restore_height": null,
+                "bound_tx_hash": null,
+                "bound_output_key": null,
+                "sweep_query": q,
+            })
+        }),
+    }
+}
+
 fn learned(m: &Mutex<Learned>) -> CommonResult<MutexGuard<'_, Learned>> {
     m.lock().map_err(|_| CommonError::Other { message: "swap observation mutex poisoned".into() })
 }
@@ -571,24 +609,7 @@ impl WasmSwapSession {
     /// on. `undefined` until the first step has run.
     #[wasm_bindgen(js_name = observePlan)]
     pub fn observe_plan(&self) -> Result<Option<String>, JsError> {
-        let l = self.learned()?;
-        let Some(p) = l.plan.as_ref() else {
-            return Ok(None);
-        };
-        Ok(Some(
-            json!({
-                "split_address": p.split.address,
-                "asset": p.asset_type,
-                "target_amount": p.target_amount.to_string(),
-                "min_conf": p.target_min_conf,
-                "zeph_height_hint": p.zeph_height_hint,
-                "restore_height": p.zeph_height_hint.saturating_sub(SDK_HINT_RESCAN_MARGIN),
-                "bound_tx_hash": p.bound_tx_hash,
-                "bound_output_key": p.bound_output_key,
-                "sweep_query": l.sweep_query.as_ref().map(|(h, c)| json!({ "tx_hashes": h, "min_conf": c })),
-            })
-            .to_string(),
-        ))
+        Ok(observe_plan_json(&*self.learned()?).map(|v| v.to_string()))
     }
 
     /// The split address's view key (hex) of the last lock-check request:
@@ -917,19 +938,25 @@ fn offer_of(v: &Value) -> Result<crate::negotiate::TakerOffer, JsError> {
 }
 
 /// Checks a `GET /quote` answer (`MAKER_API.md` Section 3) for the requested
-/// direction, asset and payout on the pinned deployment.
+/// direction, asset and payout on the pinned deployment, inside the
+/// user-approved price bounds (`bounds_json`: `min_target_amount`,
+/// `max_target_amount`, `max_claim_stipend_lamports`, `W2-01`).
 #[wasm_bindgen(js_name = checkMakerQuote)]
 pub fn check_maker_quote(
     raw_json: &str,
     direction: &str,
     asset: &str,
     payout_lamports: &str,
+    bounds_json: &str,
     now_utc: f64,
 ) -> Result<String, JsError> {
+    let bounds = crate::negotiate::PriceBounds::parse(&parse_json(bounds_json, "price bounds")?)
+        .map_err(|e| coded("SWAP_BOUNDS", e))?;
     let req = crate::negotiate::QuoteRequest {
         direction: direction.into(),
         asset: asset.into(),
         payout_amount: pure::parse_u64_amount(payout_lamports).map_err(|e| coded("AMOUNT", e))?,
+        bounds,
     };
     crate::negotiate::check_quote(&parse_json(raw_json, "quote")?, &req, now_utc as i64)
         .map(|v| v.to_string())

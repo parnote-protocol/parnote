@@ -9,15 +9,19 @@
 //! - [`check_quote`]: a `GET /quote` answer for exactly the requested
 //!   direction, asset and amount, on the pinned escrow deployment, with a
 //!   single-use PoW challenge bound to the echoed maker-signed quote
-//!   (`SignedQuoteEcho.quote_id == pow.nonce_hex`, `Fable S3 L7`);
+//!   (`SignedQuoteEcho.quote_id == pow.nonce_hex`, `Fable S3 L7`), and
+//!   within the user-approved [`PriceBounds`] (`W2-01`): the maker cannot
+//!   swap a lowball or inflated binding quote for the indicative price the
+//!   user saw;
 //! - [`init_body`]: the `POST /swap/init` body and its Section 5.1
 //!   `request_hash = SHA256(JCS(body))` (integer-only RFC 8785 JCS, [`jcs`]);
 //! - [`solve_maker_pow`]: the Section 5.1 maker proof of work, in bounded
 //!   chunks the Worker schedules as low-priority jobs;
 //! - [`check_init`]: the `/swap/init` answer: `terms_hex` decodes, carries the
 //!   taker's own offer and authority in its role's slots, the quoted amounts,
-//!   asset, stipend, depth and claim window, and its `swap_id_hex` and
-//!   `state_pda` are the ones the terms derive on the pinned escrow program.
+//!   asset, stipend, depth and claim window (again within the user-approved
+//!   price bounds), and its `swap_id_hex` and `state_pda` are the ones the
+//!   terms derive on the pinned escrow program.
 //!
 //! The quorum-clock profile floors, the counterparty proofs of knowledge and
 //! the memo are then checked by `ffi-common` (`check_agreed_terms`,
@@ -164,19 +168,111 @@ fn reject_floats(v: &Value) -> Result<(), String> {
     }
 }
 
+// --------------------------------------------------------- price bounds ----
+
+/// The price bounds the user approved before `Start swap` (`W2-01`): the
+/// page derives them from the indicative quote it displayed, with an
+/// explicit slippage tolerance, and every binding quote and every set of
+/// signed terms must stay inside them.
+///
+/// - `sol_to_zph` (taker Alice sends `SOL`, receives the target asset):
+///   `min_target_amount` is required, and a quote or terms below it are
+///   refused (a maker answering `target_amount = 1` gets nothing);
+/// - `zph_to_sol` (taker Bob sends the target asset, receives `SOL`):
+///   `max_target_amount` is required, and a quote or terms above it are
+///   refused (a maker cannot ask the whole unlocked balance for dust);
+/// - in both directions `claim_stipend` may not exceed
+///   `max_claim_stipend`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PriceBounds {
+    pub min_target_amount: Option<u64>,
+    pub max_target_amount: Option<u64>,
+    pub max_claim_stipend: u64,
+}
+
+fn opt_digits(v: Option<&Value>, what: &str) -> Result<Option<u64>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        some => digits_u64(some, what).map(Some),
+    }
+}
+
+impl PriceBounds {
+    /// Parses `{ min_target_amount, max_target_amount,
+    /// max_claim_stipend_lamports }` (decimal strings; the target bounds may
+    /// be absent or `null`, the stipend bound may not).
+    pub fn parse(v: &Value) -> Result<Self, String> {
+        if !v.is_object() {
+            return Err("the price bounds must be a JSON object".into());
+        }
+        Ok(Self {
+            min_target_amount: opt_digits(v.get("min_target_amount"), "min_target_amount")?,
+            max_target_amount: opt_digits(v.get("max_target_amount"), "max_target_amount")?,
+            max_claim_stipend: digits_u64(v.get("max_claim_stipend_lamports"), "max_claim_stipend_lamports")?,
+        })
+    }
+
+    /// The bounds as JSON (the shape [`PriceBounds::parse`] reads).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "min_target_amount": self.min_target_amount.map(|v| v.to_string()),
+            "max_target_amount": self.max_target_amount.map(|v| v.to_string()),
+            "max_claim_stipend_lamports": self.max_claim_stipend.to_string(),
+        })
+    }
+
+    /// Refuses a `target_amount` or `claim_stipend` outside the bounds, and
+    /// bounds that do not protect the taker's own side of `direction`.
+    pub fn check(&self, direction: &str, target_amount: u64, claim_stipend: u64) -> Result<(), String> {
+        match taker_role(direction)? {
+            "alice" if self.min_target_amount.unwrap_or(0) == 0 => {
+                return Err("a sol_to_zph swap needs a positive user-approved min_target_amount".into());
+            }
+            "bob" if self.max_target_amount.is_none() => {
+                return Err("a zph_to_sol swap needs a user-approved max_target_amount".into());
+            }
+            _ => {}
+        }
+        if let Some(min) = self.min_target_amount
+            && target_amount < min
+        {
+            return Err(format!(
+                "target_amount {target_amount} is below the user-approved minimum {min} (price bound, W2-01)"
+            ));
+        }
+        if let Some(max) = self.max_target_amount
+            && target_amount > max
+        {
+            return Err(format!(
+                "target_amount {target_amount} is above the user-approved maximum {max} (price bound, W2-01)"
+            ));
+        }
+        if claim_stipend > self.max_claim_stipend {
+            return Err(format!(
+                "claim_stipend {claim_stipend} lamports is above the user-approved maximum {} (price bound, W2-01)",
+                self.max_claim_stipend
+            ));
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------- quote ----
 
-/// What the taker asked `GET /quote` for.
+/// What the taker asked `GET /quote` for, and the price bounds the user
+/// approved for it.
 #[derive(Debug, Clone)]
 pub struct QuoteRequest {
     pub direction: String,
     pub asset: String,
     pub payout_amount: u64,
+    pub bounds: PriceBounds,
 }
 
 /// Checks a `GET /quote` answer (`spec/MAKER_API.md` Section 3) against the
-/// request and the pinned deployment, and returns the normalized quote the
-/// later steps use (amounts as decimal strings).
+/// request, its user-approved price bounds and the pinned deployment, and
+/// returns the normalized quote the later steps use (amounts as decimal
+/// strings, the bounds carried along for [`check_init`]).
 pub fn check_quote(raw: &Value, req: &QuoteRequest, now_utc: i64) -> Result<Value, String> {
     reject_floats(raw)?;
     taker_role(&req.direction)?;
@@ -214,6 +310,7 @@ pub fn check_quote(raw: &Value, req: &QuoteRequest, now_utc: i64) -> Result<Valu
         return Err("the quote has target_amount 0".into());
     }
     let stipend = digits_u64(raw.get("claim_stipend_lamports"), "claim_stipend_lamports")?;
+    req.bounds.check(&req.direction, target, stipend)?;
     let min_conf = uint(raw.get("target_min_conf"), "target_min_conf")?;
     if min_conf == 0 || min_conf > 1_000 {
         return Err(format!("target_min_conf {min_conf} is out of range"));
@@ -265,6 +362,7 @@ pub fn check_quote(raw: &Value, req: &QuoteRequest, now_utc: i64) -> Result<Valu
         "pow_nonce_hex": nonce,
         "pow_bits": bits,
         "expires_at": expires_at,
+        "bounds": req.bounds.to_json(),
     }))
 }
 
@@ -396,6 +494,10 @@ pub fn check_init(raw: &Value, quote: &Value, offer: &TakerOffer) -> Result<Valu
     if t.claim_stipend.to_string() != qs("claim_stipend") {
         return Err("the terms do not carry the quoted claim stipend".into());
     }
+    // The signed terms are what the escrow enforces: they must sit inside
+    // the user-approved bounds themselves, not only through the quote.
+    let bounds = PriceBounds::parse(quote.get("bounds").ok_or("checked quote lacks the user-approved price bounds")?)?;
+    bounds.check(&qs("direction"), t.target_amount, t.claim_stipend)?;
     if u64::from(t.target_min_conf) != qu("target_min_conf") || u64::from(t.claim_window) != qu("claim_window") {
         return Err("the terms do not carry the quoted depth and claim window".into());
     }

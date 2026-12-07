@@ -31,6 +31,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
+import { PRICES_E8, atomicAt } from "./prices.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PKG = process.env.PARNOTE_WASM_PKG || join(here, "../build/pkg-e2e");
@@ -41,7 +42,6 @@ const LEGS = [
   { url: "http://127.0.0.1:8413/rpc-a", operator_id: "local-a", caps: ["quorum", "bulk"], rps_cap: 50 },
   { url: "http://localhost:8413/rpc-b", operator_id: "local-b", caps: ["quorum", "bulk"], rps_cap: 50 },
 ];
-const PRICE_ATOMIC_PER_LAMPORT = 50_000n; // 50 coins per SOL
 const POW_BITS = 8;
 const STIPEND = 5_000_000n;
 const MIN_CONF = 10;
@@ -249,6 +249,10 @@ function quote(url) {
   if (!["sol_to_zph", "zph_to_sol"].includes(direction) || !/^zephyr:(ZPH|ZSD|ZRS|ZYS)$/.test(asset) || payout <= 0n) return null;
   const nonce = randomBytes(16).toString("hex");
   const now = Math.floor(Date.now() / 1000);
+  // Priced on the indicative quote the page displayed (tests/prices.mjs):
+  // the taker sending SOL gets the bid, the taker sending Zephyr pays the ask.
+  const [bid, ask] = PRICES_E8[asset];
+  const price = direction === "sol_to_zph" ? bid : ask;
   const q = {
     quote_id: nonce,
     direction,
@@ -257,11 +261,11 @@ function quote(url) {
     escrow_program_id: profile.escrow.program_id,
     deployer_fee_bps: profile.escrow.deployer_fee_bps,
     deployer_fee_lamports: ((payout * BigInt(profile.escrow.deployer_fee_bps)) / 10000n).toString(),
-    bid_e8: "5000000000",
-    ask_e8: "5000000000",
-    price_e8: "5000000000",
+    bid_e8: String(bid),
+    ask_e8: String(ask),
+    price_e8: String(price),
     payout_amount: payout.toString(),
-    target_amount: (payout * PRICE_ATOMIC_PER_LAMPORT).toString(),
+    target_amount: atomicAt(payout, price).toString(),
     claim_stipend_lamports: STIPEND.toString(),
     target_min_conf: MIN_CONF,
     t0_offset_s: 3600,
@@ -380,7 +384,8 @@ function drive(id) {
     const plan = planText ? JSON.parse(planText) : null;
     const obs = { tip: chain.height, paused: false };
     if (plan) {
-      obs.lock = chain.verdict({ address: plan.split_address, asset: plan.asset, amount: plan.target_amount, min_conf: plan.min_conf });
+      // A sweep-only plan (a settled swap resumed, W2-03) has no split address.
+      if (plan.split_address) obs.lock = chain.verdict({ address: plan.split_address, asset: plan.asset, amount: plan.target_amount, min_conf: plan.min_conf });
       if (plan.sweep_query) obs.sweep_confirmed = chain.confirmed(plan.sweep_query.tx_hashes, plan.sweep_query.min_conf);
     }
     obs.own_outgoing = e.lockTx ? { status: "found", tx_hash: e.lockTx } : { status: e.lockTried ? "unknown" : "not_found" };

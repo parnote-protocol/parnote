@@ -346,6 +346,10 @@ const LOCKED_TEXT = "LOCKED: the wallet was locked";
  *    onReady(epoch) the wallet is open (start the first sync);
  *    onStep(info)   swap-leg progress (`zephyr-step`).
  *
+ *  A re-open is refused (BUSY) while any swap leg uses the session: a lock
+ *  or sweep relay, a joint or view-only restore in flight, a swap's
+ *  view-only wallet or a tracked observation (W2-02).
+ *
  *  A lock (or a re-open) calls `drop()`: it aborts every running restore,
  *  ends the open wallet and every joint wallet the session started,
  *  terminates every library worker (`terminateWorker`) and resets the view.
@@ -358,6 +362,10 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
   // swap id -> the view-only wallet of its split address (also in `joints`).
   const views = new Map();
   let relays = 0;
+  // Swap-leg operations whose library wallet is not registered yet (a joint
+  // or view-only restore in progress) or that span several steps: a re-open
+  // must not drop the session under them (W2-02).
+  let inFlight = 0;
 
   const isCurrent = (epoch) => state.lockEpoch === epoch && !!state.wallet;
 
@@ -430,7 +438,11 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
   async function open({ server, exportKey }) {
     if (!state.wallet) throw new Error("LOCKED: unlock the wallet first");
     if (state.zephyr.state === "loading") throw new Error("BUSY: the browser Zephyr wallet is already opening");
-    if (relays > 0 || joints.size > views.size) throw new Error("BUSY: a Zephyr lock or sweep is running");
+    // A re-open drops every library wallet: never while a swap leg uses one
+    // (a lock or sweep relay, a joint sweep restore, a swap's view-only
+    // wallet or its observation), or the swap driver would lose its leg
+    // while the wallet stays unlocked (W2-02).
+    if (relays > 0 || inFlight > 0 || joints.size > 0) throw new Error("BUSY: a Zephyr lock, sweep or swap observation is running");
     if (state.zephyr.wallet) drop();
     const epoch = state.lockEpoch;
     const signal = abort.signal;
@@ -509,6 +521,9 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     guard.add(jointSpendKey);
     if (jointViewKey) guard.add(jointViewKey);
     let jw = null;
+    // Counted before the restore starts (the joint wallet registers only
+    // once it exists), released in `finally`.
+    inFlight++;
     try {
       if (openJoint) {
         jw = await stepOf(epoch, signal, null, () => openJoint(), { owns: true });
@@ -526,6 +541,7 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     } catch (e) {
       throw mapError(e);
     } finally {
+      inFlight--;
       if (jw) {
         joints.delete(jw);
         if (openJoint) {
@@ -554,6 +570,7 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     if (have) endView(swapId);
     guard.add(viewKey);
     let vw = null;
+    inFlight++;
     try {
       if (openView) vw = await stepOf(epoch, signal, null, () => openView(), { owns: true });
       else {
@@ -572,6 +589,19 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
       }
       guard.delete(viewKey);
       throw mapError(e);
+    } finally {
+      inFlight--;
+    }
+  }
+
+  /** Runs `fn` (a swap observation spanning several library calls) as an
+   *  in-flight swap-leg operation: a re-open waits for it (W2-02). */
+  async function track(fn) {
+    inFlight++;
+    try {
+      return await fn();
+    } finally {
+      inFlight--;
     }
   }
 
@@ -593,6 +623,7 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     sweepJoint,
     viewWallet,
     endView,
+    track,
     stepOf: (epoch, fn) => stepOf(epoch, abort.signal, null, fn),
     get signal() {
       return abort.signal;
@@ -602,6 +633,9 @@ export function createZephyrSession({ state, lib, guard, restore, attach = async
     },
     get relays() {
       return relays;
+    },
+    get inFlight() {
+      return inFlight;
     },
   };
 }

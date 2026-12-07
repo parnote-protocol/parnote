@@ -164,6 +164,77 @@ export function swapView(s) {
 
 const LOCKED = "LOCKED: the wallet was locked during the swap step";
 
+/** What the page sees instead of an error whose text carried guarded key
+ *  material (`W2-04`). */
+export const REDACTED_ERROR = "SWAP: a Zephyr step failed; its error carried key material and was withheld";
+
+/** `e`, or a generic error when its text carries a secret `guard` holds.
+ *  Called while the step that held the secret still holds it (before its
+ *  `finally` releases the hold), so a library error echoing a key is caught
+ *  even when the hold would drop to zero right after. */
+export function redactError(e, guard) {
+  const text = String((e && e.message) || e);
+  try {
+    guard.check(text);
+    return e;
+  } catch (_) {
+    return new Error(REDACTED_ERROR);
+  }
+}
+
+const DIGITS = /^(0|[1-9]\d{0,19})$/;
+
+/** The user-approved price bounds of a `swap-start` request (`W2-01`), as
+ *  decimal strings for `checkMakerQuote`. The page derives them from the
+ *  indicative quote it displayed, with an explicit slippage tolerance. The
+ *  taker's own side is mandatory: a positive `min_target_amount` when it
+ *  sends SOL (`sol_to_zph`), a `max_target_amount` when it sends the Zephyr
+ *  asset (`zph_to_sol`); `max_claim_stipend_lamports` always. */
+export function priceBoundsArg(direction, msg) {
+  const opt = (k) => {
+    const v = msg ? msg[k] : undefined;
+    if (v === undefined || v === null || v === "") return null;
+    const t = typeof v === "bigint" ? v.toString() : typeof v === "string" ? v : null;
+    if (t === null || !DIGITS.test(t) || BigInt(t) >= 2n ** 64n) throw new Error(`SWAP_BOUNDS: ${k} must be a decimal amount string`);
+    return t;
+  };
+  const b = { min_target_amount: opt("min_target_amount"), max_target_amount: opt("max_target_amount"), max_claim_stipend_lamports: opt("max_claim_stipend_lamports") };
+  if (b.max_claim_stipend_lamports === null) throw new Error("SWAP_BOUNDS: approve a maximum claim stipend before the swap");
+  if (direction === "sol_to_zph" && (b.min_target_amount === null || b.min_target_amount === "0")) throw new Error("SWAP_BOUNDS: approve a minimum receive amount (refresh the quote)");
+  if (direction === "zph_to_sol" && b.max_target_amount === null) throw new Error("SWAP_BOUNDS: approve a maximum send amount (refresh the quote)");
+  if (direction !== "sol_to_zph" && direction !== "zph_to_sol") throw new Error("SWAP_BOUNDS: unknown direction");
+  return b;
+}
+
+/** The target-chain view of one swap before a step, from an observation
+ *  plan (`WasmSwapSession.observePlan`). Injected:
+ *
+ *    tip()                     { tip, paused } of the Zephyr chain;
+ *    alive()                   throws once the swap's lock epoch ended;
+ *    lockVerdict(plan, key)    the lock verdict of the split address (or
+ *                              `undefined` when it cannot be observed);
+ *    sweepConfirmed(query)     the first sweep hash at `query.min_conf`, or null.
+ *
+ *  A plan without a split address (a swap resumed after its escrow was
+ *  already `Claimed` or `Refunded`: the engine only waits for its sweep)
+ *  skips the lock observation and still confirms the sweep (`W2-03`). */
+export async function observeTarget(plan, viewKey, { tip, alive = () => {}, lockVerdict, sweepConfirmed }) {
+  const out = await tip();
+  alive();
+  if (!plan) return out;
+  if (plan.split_address) {
+    const lock = await lockVerdict(plan, viewKey);
+    alive();
+    if (lock !== undefined) out.lock = lock;
+  }
+  const q = plan.sweep_query;
+  if (q && Array.isArray(q.tx_hashes) && q.tx_hashes.length > 0) {
+    out.sweep_confirmed = (await sweepConfirmed(q)) || null;
+    alive();
+  }
+  return out;
+}
+
 /** Drives one swap. Injected:
  *
  *    session   the `WasmSwapSession` (observePlan, lockViewKey, step, takeSweepKeys);
@@ -229,6 +300,9 @@ export function createSwapDriver({ session, swap, epoch, isCurrent, observe, rea
         alive();
         note({ zephyrTxs: swap.zephyrTxs.concat((r.txs || []).map((t) => ({ kind: "sweep", hash: t.hash, status: r.status }))) });
         return r;
+      } catch (e) {
+        // Checked while both joint keys are still guarded (W2-04).
+        throw redactError(e, guard);
       } finally {
         guard.delete(keys.spend_key_hex);
         guard.delete(keys.view_key_hex);
@@ -243,11 +317,15 @@ export function createSwapDriver({ session, swap, epoch, isCurrent, observe, rea
     alive();
     const plan = session.observePlan();
     const parsedPlan = plan ? JSON.parse(plan) : null;
-    const viewKey = parsedPlan ? session.lockViewKey() : null;
+    // A sweep-only plan (W2-03) has no split address and no view key.
+    const viewKey = parsedPlan && parsedPlan.split_address ? session.lockViewKey() : null;
     if (viewKey) guard.add(viewKey);
     let target;
     try {
       target = await observe(parsedPlan, viewKey);
+    } catch (e) {
+      // Checked while the view key is still guarded (W2-04).
+      throw redactError(e, guard);
     } finally {
       if (viewKey) guard.delete(viewKey);
     }
@@ -288,12 +366,17 @@ export function createSwapDriver({ session, swap, epoch, isCurrent, observe, rea
       failures = 0;
       delay = tickDelay(step);
     } catch (e) {
-      const text = String((e && e.message) || e);
-      if (/^LOCKED/.test(text) || stopped) {
+      // Only a real lock (or a wallet switch, or stop()) ends the driver. A
+      // LOCKED error while the epoch is still current comes from a Zephyr
+      // session reset (a re-open dropped the library wallets): the swap
+      // keeps its deadlines, so the driver retries (W2-02).
+      if (stopped || !isCurrent(epoch)) {
         stopped = true;
         return;
       }
       failures++;
+      // Last line of defence: any secret still held is never posted.
+      const text = String((redactError(e, guard) || {}).message || REDACTED_ERROR);
       note({ error: text.slice(0, 300) });
       delay = Math.min(60000, 2000 * 2 ** Math.min(failures, 5));
     } finally {

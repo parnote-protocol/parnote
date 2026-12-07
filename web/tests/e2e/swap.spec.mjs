@@ -121,7 +121,8 @@ test("ZPH -> SOL: the browser locks, a reload resumes the swap from its WAL, the
   const chain = await (await fetch(`${SVC}/zmock/state`)).json();
   // The relayed lock pays exactly the target amount of exactly ZPH (the ledger is shared across runs).
   const lock = chain.outputs.find((o) => o.hash === before.zephyr_txs[0].hash);
-  expect(lock).toEqual(expect.objectContaining({ asset: "ZPH", amount: "5000000000000" }));
+  // 0.1 SOL at the ZPH ask of tests/prices.mjs (779.27803654 ZPH per SOL).
+  expect(lock).toEqual(expect.objectContaining({ asset: "ZPH", amount: "77927803654000" }));
 
   // Reload mid-swap: the page and the Worker restart; the swap is in the
   // OPFS WAL and the sidecar only.
