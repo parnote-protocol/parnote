@@ -6,7 +6,7 @@ Thank you for your interest in Parnote. To keep signal high across cryptographic
 
 - **Ideas, questions, and design proposals (`IDEA`):** Use [GitHub Discussions](https://github.com/parnote-protocol/parnote/discussions). Do not open an issue for feature requests, open-ended questions, or unverified hypotheses.
 - **Bug reports (`ISSUE`):** Use the structured Bug Report form in GitHub Issues. Every bug report must include a commit SHA, exact `file:line`, and a minimal deterministic reproduction.
-- **Security vulnerabilities:** Do **not** open a public GitHub issue or discussion. Follow [`SECURITY.md`](./SECURITY.md) and report responsibly to `parnote-protocol@pm.me`.
+- **Security vulnerabilities:** Do **not** open a public GitHub issue or discussion. Follow [`SECURITY.md`](./SECURITY.md) and report responsibly to `info@parnote.org`.
 
 ## AI-Assisted Report Policy
 

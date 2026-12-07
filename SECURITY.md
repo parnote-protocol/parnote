@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities responsibly to **`parnote-protocol@pm.me`**.
+Please report security vulnerabilities responsibly to **`info@parnote.org`**.
 
 Do not open public GitHub issues for unpatched cryptographic, circuit, on-chain program, or key-management vulnerabilities.
 
@@ -10,7 +10,7 @@ Do not open public GitHub issues for unpatched cryptographic, circuit, on-chain 
 
 Git commits and release tags are signed with a dedicated Ed25519 signing key (separate from the email encryption key):
 
-- **Identity:** `Parnote Protocol <parnote-protocol@pm.me>`
+- **Identity:** `Parnote <info@parnote.org>`
 - **Key ID:** `B13E9086F3E37DA3`
 - **Fingerprint:** `4EEEFC621BFC8E5EA6A7B8A8B13E9086F3E37DA3`
 
