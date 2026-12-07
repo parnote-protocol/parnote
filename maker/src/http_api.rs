@@ -779,7 +779,9 @@ fn write_error_with<W: Write>(
             "correlation_id": cid,
         }
     }))
-    .unwrap_or_default();
+    .unwrap_or_else(|_| {
+        br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec()
+    });
     write_response_with(
         stream,
         status,
@@ -834,7 +836,7 @@ fn handle_public_connection(
                 &mut stream,
                 431,
                 "application/json",
-                br#"{"error":{"code":"INVALID_REQUEST","message":"request headers exceed 8 KiB limit"}}"#,
+                br#"{"error":{"code":"HEADERS_TOO_LARGE","message":"request headers exceed 8 KiB limit"}}"#,
                 None,
             );
             let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -845,7 +847,7 @@ fn handle_public_connection(
                 &mut stream,
                 413,
                 "application/json",
-                br#"{"error":{"code":"INVALID_REQUEST","message":"request body exceeds 256 KiB limit"}}"#,
+                br#"{"error":{"code":"PAYLOAD_TOO_LARGE","message":"request body exceeds 256 KiB limit"}}"#,
                 None,
             );
         }
@@ -854,8 +856,8 @@ fn handle_public_connection(
                 &mut stream,
                 408,
                 "application/json",
-                br#"{"error":{"code":"INVALID_REQUEST","message":"request timeout"}}"#,
-                None,
+                br#"{"error":{"code":"REQUEST_TIMEOUT","message":"request timeout"}}"#,
+                Some(1),
             );
         }
         Err(ReadRequestErr::Malformed) => {
@@ -922,7 +924,7 @@ fn handle_public_connection(
                 {
                     out.respond(200, "application/octet-stream", &raw_wire, None)
                 } else {
-                    let bytes = serde_json::to_vec(&json_body).unwrap_or_default();
+                    let bytes = serde_json::to_vec(&json_body).unwrap_or_else(|_| br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec());
                     out.respond(200, "application/json", &bytes, None)
                 }
             }
@@ -932,7 +934,7 @@ fn handle_public_connection(
             let asset = req.query.get("asset").map(String::as_str);
             match daemon.handle_indicative_quote(asset, now_utc) {
                 Ok(val) => {
-                    let bytes = serde_json::to_vec(&val).unwrap_or_default();
+                    let bytes = serde_json::to_vec(&val).unwrap_or_else(|_| br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec());
                     out.respond(200, "application/json", &bytes, None)
                 }
                 Err(e) => out.error(&e),
@@ -962,7 +964,7 @@ fn handle_public_connection(
                 origin.is_tor(),
             ) {
                 Ok(resp) => {
-                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec());
                     out.respond(200, "application/json", &bytes, None)
                 }
                 Err(e) => out.error(&e),
@@ -972,7 +974,7 @@ fn handle_public_connection(
             if req.query.get("probe").map(String::as_str) == Some("1") {
                 match daemon.handle_init_probe() {
                     Ok(resp) => {
-                        let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                        let bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec());
                         out.respond(200, "application/json", &bytes, None)
                     }
                     Err(e) => out.error(&e),
@@ -995,7 +997,7 @@ fn handle_public_connection(
                 };
                 match daemon.handle_swap_init_from(&parsed, now_utc, target_tip, &origin) {
                     Ok(resp) => {
-                        let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                        let bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec());
                         out.respond(200, "application/json", &bytes, None)
                     }
                     Err(e) => out.error(&e),
@@ -1040,7 +1042,10 @@ fn handle_public_connection(
                         "signature_hex": hex::encode(res.signature_bytes),
                         "signer_pubkey": res.signer_pubkey,
                     }))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|_| {
+                        br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#
+                            .to_vec()
+                    });
                     out.respond(200, "application/json", &bytes, None)
                 }
                 Err(e) => out.error(&e),
@@ -1059,7 +1064,7 @@ fn handle_public_connection(
             };
             match daemon.handle_sponsor_http_from(&parsed, now_utc, &origin) {
                 Ok(sub) => {
-                    let bytes = serde_json::to_vec(&sub).unwrap_or_default();
+                    let bytes = serde_json::to_vec(&sub).unwrap_or_else(|_| br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec());
                     out.respond(200, "application/json", &bytes, None)
                 }
                 Err(e) => out.error(&e),
@@ -1177,7 +1182,9 @@ fn handle_admin_connection(
         }
         ("GET", "/admin/status") => {
             let status = daemon.status_snapshot(now_utc);
-            let bytes = serde_json::to_vec(&status).unwrap_or_default();
+            let bytes = serde_json::to_vec(&status).unwrap_or_else(|_| {
+                br#"{"error":{"code":"INTERNAL_ERROR","message":"serialization error"}}"#.to_vec()
+            });
             write_response(&mut stream, 200, "application/json", &bytes, None)
         }
         _ => write_error(

@@ -96,6 +96,7 @@ impl SnapshotStore {
     }
 
     /// Publishes an already-verified signed snapshot directly (unit-test helper).
+    #[cfg(test)]
     pub fn publish_signed(&mut self, sequence: u64, signed_json: String) {
         self.by_seq.insert(sequence, signed_json);
         self.latest_seq = Some(self.latest_seq.map_or(sequence, |cur| cur.max(sequence)));
