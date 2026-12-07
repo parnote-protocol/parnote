@@ -21,13 +21,16 @@ import {
   balanceView,
   createLazy,
   createSecretGuard,
+  createZephyrSession,
   formatAtomic,
   messageText,
   parseAtomic,
+  relayErrorStatus,
   runRelayFlow,
   tickerOf,
   verifyDigest,
   walRecord,
+  zephyrIdle,
 } from "../../src/lib/zephyr.js";
 
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -215,7 +218,20 @@ function makeWal() {
   };
 }
 
-function makeWallet({ asset = "ZPH", outcome = "accepted", amount = 2n * 10n ** 12n, split = false, wrongAmount = false, wrongAsset = false, otherAddress = false } = {}) {
+/** As myzephyr-ts `ZephyrWalletError`: an Error with a fixed `code` and an
+ *  optional fixed `diagnostic` (no native or daemon text). */
+function zephyrWalletError(code, diagnostic) {
+  return Object.assign(new Error("ZephyrWalletError"), { name: "ZephyrWalletError", code, ...(diagnostic ? { diagnostic } : {}) });
+}
+
+/** The library's rejection for a single-transaction relay with nothing
+ *  accepted, by scripted outcome. */
+const RELAY_REJECTIONS = {
+  unknown: ["RELAY_UNKNOWN", "NO_ANSWER"],
+  rejected: ["TX_REJECTED", "DOUBLE_SPEND"],
+};
+
+function makeWallet({ asset = "ZPH", outcome = "accepted", relayError = null, amount = 2n * 10n ** 12n, split = false, wrongAmount = false, wrongAsset = false, otherAddress = false } = {}) {
   const calls = [];
   const tx = (a) => ({
     hash: "cd".repeat(32),
@@ -238,7 +254,10 @@ function makeWallet({ asset = "ZPH", outcome = "accepted", amount = 2n * 10n ** 
     },
     async relayPrepared(token) {
       calls.push(["relayPrepared", token]);
-      return { complete: outcome === "accepted", txs: [{ hash: "cd".repeat(32), outcome, notRelayed: false, ...(outcome === "rejected" ? { code: "DAEMON_ERROR", diagnostic: "TX_REJECTED" } : {}) }] };
+      // The real relayPrepared rejects when nothing was accepted (accepted === 0).
+      if (relayError) throw relayError;
+      if (outcome !== "accepted") throw zephyrWalletError(...RELAY_REJECTIONS[outcome]);
+      return { complete: true, txs: [{ hash: "cd".repeat(32), outcome: "accepted", notRelayed: false }] };
     },
     async discardPrepared(token) {
       calls.push(["discardPrepared", token]);
@@ -285,10 +304,54 @@ test("lock: an unknown relay outcome is in doubt (logged, never rebuilt)", async
 
 test("lock: a rejected relay is reported with the fixed library code", async () => {
   const wal = makeWal();
-  const r = await runRelayFlow({ wallet: makeWallet({ asset: "ZSD", outcome: "rejected" }), kind: "lock", asset: "ZSD", address: ADDR, amount: 2n * 10n ** 12n, wal });
+  const wallet = makeWallet({ asset: "ZSD", outcome: "rejected" });
+  const r = await runRelayFlow({ wallet, kind: "lock", asset: "ZSD", address: ADDR, amount: 2n * 10n ** 12n, wal });
   assert.equal(r.status, "rejected");
-  assert.equal(r.txs[0].code, "DAEMON_ERROR");
-  assert.equal(wal.records()[1].outcomes[0].diagnostic, "TX_REJECTED");
+  assert.equal(r.txs[0].code, "TX_REJECTED");
+  assert.equal(r.txs[0].outcome, "rejected");
+  assert.equal(wal.records()[1].outcomes[0].diagnostic, "DOUBLE_SPEND");
+  assert.equal(wal.synced.length, 2, "the outcome record was synced");
+  assert.deepEqual(wallet.calls.map((c) => c[0]), ["prepareTransfer", "relayPrepared", "discardPrepared"], "a rejected token is discarded");
+});
+
+test("W-F3: relayPrepared rejections map to in-doubt or rejected; the outcome is always logged and synced", async () => {
+  const cases = [
+    [zephyrWalletError("RELAY_UNKNOWN", "NO_ANSWER"), "in-doubt"],
+    [zephyrWalletError("RELAY_UNKNOWN", "HTTP_STATUS"), "in-doubt"],
+    [zephyrWalletError("WALLET_CLOSED"), "in-doubt"],
+    [zephyrWalletError("NATIVE_ERROR", "WORKER_FAILED"), "in-doubt"],
+    [zephyrWalletError("NATIVE_ERROR", "RELAY_RECORD_FAILED"), "in-doubt"],
+    [zephyrWalletError("INVALID_CONFIG", "RELAY_TOKEN_VOID"), "in-doubt"],
+    [new TypeError("postMessage failed"), "in-doubt"],
+    ["a thrown string", "in-doubt"],
+    [zephyrWalletError("TX_REJECTED", "FEE_TOO_LOW"), "rejected"],
+    [zephyrWalletError("DAEMON_ERROR", "DAEMON_BUSY"), "rejected"],
+    [zephyrWalletError("DAEMON_ERROR", "DAEMON_UNREACHABLE"), "rejected"],
+    [zephyrWalletError("TX_NOT_POSSIBLE", "PRICING_RECORD_AGE"), "rejected"],
+  ];
+  for (const [err, want] of cases) {
+    assert.equal(relayErrorStatus(err), want, String(err && err.code));
+    for (const kind of ["lock", "sweep"]) {
+      const wal = makeWal();
+      const wallet = makeWallet({ asset: "ZRS", relayError: err });
+      const r = await runRelayFlow({ wallet, kind, asset: "ZRS", address: ADDR, amount: kind === "lock" ? 2n * 10n ** 12n : null, wal });
+      assert.equal(r.status, want, `${kind} ${String(err && err.code)}`);
+      const recs = wal.records();
+      assert.deepEqual(recs.map((x) => x.event), [`${kind}-intent`, `${kind}-relayed`]);
+      assert.equal(recs[1].status, want);
+      assert.deepEqual(wal.synced, [1, 2], "intent synced before the relay, outcome synced after");
+      assert.equal(r.txs[0].outcome, want === "in-doubt" ? "unknown" : "rejected");
+      if (err && err.code) assert.equal(recs[1].outcomes[0].code, err.code);
+      assert.equal(wallet.calls.filter((c) => c[0] === "relayPrepared").length, 1, "never relayed twice");
+      assert.equal(wallet.calls.filter((c) => c[0] === "discardPrepared").length, want === "rejected" ? 1 : 0, "an in-doubt token is kept");
+    }
+  }
+  // Only fixed identifiers reach the log: free text in an error never does.
+  const wal = makeWal();
+  const odd = Object.assign(new Error("secret text"), { code: "RELAY_UNKNOWN", diagnostic: "has spaces and a key a1a1" });
+  await runRelayFlow({ wallet: makeWallet({ relayError: odd }), kind: "lock", asset: "ZPH", address: ADDR, amount: 2n * 10n ** 12n, wal });
+  assert.ok(!wal.log.join("").includes("spaces"));
+  assert.ok(!wal.log.join("").includes("secret text"));
 });
 
 test("lock: a build that does not match the request is discarded before any log or relay", async () => {
@@ -373,4 +436,245 @@ test("worker.js: the library is never imported statically and every message pass
   assert.ok(!/zephyrLib|zephyr-prefetch|zephyrOpen/.test(boot));
   assert.match(src, /proxyToWorker: true/);
   assert.match(src, /createScriptURL: \(u\) => \(zephyrWorkerUrl !== null && u === zephyrWorkerUrl \? u : null\)/);
+});
+
+// ------------------------------------------- session vs lock (W-F2) ----
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  return { promise, resolve, reject };
+}
+
+/** A myzephyr-ts double that tracks its live child workers: a construction
+ *  starts one, `terminate()` / `terminateWorker()` end them, and an aborted
+ *  signal terminates a running construction (CONSTRUCTION_ABORTED). Each
+ *  step can be held open by the test. */
+function fakeLibrary({ ignoreSignal = false } = {}) {
+  const live = new Set();
+  const gates = { restore: null, address: null, sync: null };
+  const counts = { terminateWorker: 0, restores: 0 };
+  const libWallet = (worker) => ({
+    ...makeWallet({ asset: "ZYS" }),
+    worker,
+    async getPrimaryAddress() {
+      if (gates.address) await gates.address.promise;
+      if (!live.has(worker)) throw zephyrWalletError("WALLET_CLOSED");
+      return ADDR;
+    },
+    async sync() {
+      if (gates.sync) await gates.sync.promise;
+      if (!live.has(worker)) throw zephyrWalletError("WALLET_CLOSED");
+      return { numBlocksFetched: 0, receivedMoney: false };
+    },
+    async setDaemonConnection() {},
+    async terminate() {
+      live.delete(worker);
+    },
+    async close() {
+      live.delete(worker);
+    },
+  });
+  const lib = {
+    live,
+    gates,
+    counts,
+    async restoreWalletFromKeys(cfg, { signal } = {}) {
+      counts.restores++;
+      if (signal && signal.aborted && !ignoreSignal) throw zephyrWalletError("NATIVE_ERROR", "CONSTRUCTION_ABORTED");
+      const worker = Symbol("zephyr.worker.js");
+      // With ignoreSignal the construction escapes terminateWorker (the
+      // worst-case race): its worker becomes live only when it resolves.
+      if (!ignoreSignal) live.add(worker);
+      const aborted = new Promise((_, reject) => {
+        if (signal && !ignoreSignal)
+          signal.addEventListener("abort", () => {
+            live.delete(worker);
+            reject(zephyrWalletError("NATIVE_ERROR", "CONSTRUCTION_ABORTED"));
+          });
+      });
+      aborted.catch(() => {});
+      if (gates.restore) await Promise.race([gates.restore.promise, aborted]);
+      live.add(worker);
+      return libWallet(worker);
+    },
+    async terminateWorker() {
+      counts.terminateWorker++;
+      live.clear();
+    },
+  };
+  return lib;
+}
+
+function makeSession(fake) {
+  const state = { lockEpoch: 0, wallet: { unlocked: true }, zephyr: zephyrIdle() };
+  const guard = createSecretGuard();
+  const wals = [];
+  const session = createZephyrSession({
+    state,
+    lib: createLazy(async () => fake),
+    guard,
+    restore: (lib, key, height, signal) => lib.restoreWalletFromKeys({ networkType: "mainnet", privateSpendKey: key, restoreHeight: height, proxyToWorker: true }, { signal }),
+    openWal: async () => {
+      const w = makeWal();
+      wals.push(w);
+      return w;
+    },
+  });
+  const lock = () => {
+    state.lockEpoch++;
+    state.wallet = null;
+    session.drop();
+  };
+  return { state, guard, session, lock, wals };
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+test("W-F2: a lock mid-restore aborts the construction: never ready, no child worker left", async () => {
+  const fake = fakeLibrary();
+  fake.gates.restore = deferred();
+  const { state, guard, session, lock } = makeSession(fake);
+  const opening = session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(state.zephyr.state, "loading");
+  assert.equal(fake.live.size, 1, "the construction's worker is running");
+  assert.equal(guard.size, 1);
+  lock();
+  await assert.rejects(opening, /LOCKED/);
+  fake.gates.restore.resolve();
+  await tick();
+  assert.notEqual(state.zephyr.state, "ready");
+  assert.equal(state.zephyr.wallet, null);
+  assert.equal(fake.live.size, 0, "no child worker survives the lock");
+  assert.equal(guard.size, 0, "the spend key is no longer held");
+  assert.equal(fake.counts.terminateWorker, 1);
+});
+
+test("W-F2: a lock mid-getPrimaryAddress ends the restored wallet and never installs it", async () => {
+  const fake = fakeLibrary();
+  fake.gates.address = deferred();
+  const { state, session, lock } = makeSession(fake);
+  const opening = session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(fake.live.size, 1);
+  lock();
+  fake.gates.address.resolve();
+  await assert.rejects(opening, /LOCKED/);
+  await tick();
+  assert.notEqual(state.zephyr.state, "ready");
+  assert.equal(state.zephyr.wallet, null);
+  assert.equal(fake.live.size, 0);
+});
+
+test("W-F2: a construction that ignores the signal and resolves after the lock is ended at once", async () => {
+  const fake = fakeLibrary({ ignoreSignal: true });
+  fake.gates.restore = deferred();
+  const { state, session, lock } = makeSession(fake);
+  const opening = session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  for (let i = 0; i < 5; i++) await tick();
+  lock();
+  // The worker of this construction survives terminateWorker in the double:
+  // it reaches the session only when the restore resolves.
+  fake.gates.restore.resolve();
+  await assert.rejects(opening, /LOCKED/);
+  await tick();
+  assert.notEqual(state.zephyr.state, "ready");
+  assert.equal(fake.live.size, 0, "the late wallet was terminated");
+});
+
+test("W-F2: a lock while the key is exported (or the library loads) never restores", async () => {
+  const fake = fakeLibrary();
+  const { state, session, lock } = makeSession(fake);
+  const gate = deferred();
+  const opening = session.open({
+    server: "http://127.0.0.1:1",
+    exportKey: async () => {
+      await gate.promise;
+      return KEY;
+    },
+  });
+  await tick();
+  lock();
+  gate.resolve();
+  await assert.rejects(opening, /LOCKED/);
+  assert.equal(fake.counts.restores, 0);
+  assert.equal(state.zephyr.state, "closed");
+});
+
+test("W-F2: open, then a lock ends the wallet; re-open after unlock works", async () => {
+  const fake = fakeLibrary();
+  const { state, guard, session, lock } = makeSession(fake);
+  await session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  assert.equal(state.zephyr.state, "ready");
+  assert.equal(state.zephyr.address, ADDR);
+  assert.equal(fake.live.size, 1);
+  lock();
+  assert.equal(state.zephyr.state, "closed");
+  assert.equal(fake.live.size, 0);
+  assert.equal(guard.size, 0);
+  state.wallet = { unlocked: true };
+  await session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  assert.equal(state.zephyr.state, "ready");
+});
+
+test("W-F2: a lock mid-sweep ends the registered joint wallet and never relays", async () => {
+  const fake = fakeLibrary();
+  const { state, guard, session, lock } = makeSession(fake);
+  await session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  fake.gates.sync = deferred();
+  const jointKey = "5e".repeat(32);
+  const sweeping = session.sweepJoint({ swapId: "ee".repeat(16), asset: "ZYS", jointSpendKey: jointKey, restoreHeight: 481800 });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(fake.live.size, 2, "the open wallet and the joint wallet");
+  assert.equal(session.joints, 1, "the joint wallet is registered");
+  lock();
+  assert.equal(fake.live.size, 0, "the lock ended the joint wallet mid-scan");
+  fake.gates.sync.resolve();
+  await assert.rejects(sweeping, /LOCKED|WALLET_CLOSED/);
+  assert.equal(session.joints, 0);
+  assert.equal(session.relays, 0);
+  assert.equal(guard.size, 0);
+  assert.equal(state.zephyr.state, "closed");
+});
+
+test("W-F2: a lock while the swap's WAL opens stops the relay before any build", async () => {
+  const fake = fakeLibrary();
+  const { state, session, lock } = makeSession(fake);
+  await session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  const wallet = makeWallet();
+  const gate = deferred();
+  const s2 = createZephyrSession({
+    state,
+    lib: createLazy(async () => fake),
+    guard: createSecretGuard(),
+    restore: async () => null,
+    openWal: async () => {
+      await gate.promise;
+      return makeWal();
+    },
+  });
+  const relaying = s2.relay({ kind: "lock", swapId: "ab".repeat(16), asset: "ZPH", address: ADDR, amount: 2n * 10n ** 12n, wallet });
+  await tick();
+  lock();
+  gate.resolve();
+  await assert.rejects(relaying, /LOCKED/);
+  assert.deepEqual(wallet.calls, [], "nothing was built or relayed");
+});
+
+test("W-F2: a re-open is refused while a lock transfer or sweep runs", async () => {
+  const fake = fakeLibrary();
+  const { session } = makeSession(fake);
+  await session.open({ server: "http://127.0.0.1:1", exportKey: async () => KEY });
+  fake.gates.sync = deferred();
+  const sweeping = session.sweepJoint({ swapId: "ee".repeat(16), asset: "ZYS", jointSpendKey: "5e".repeat(32), restoreHeight: 1 });
+  for (let i = 0; i < 5; i++) await tick();
+  await assert.rejects(session.open({ server: "x", exportKey: async () => KEY }), /BUSY/);
+  fake.gates.sync.resolve();
+  const r = await sweeping;
+  assert.equal(r.status, "complete");
 });

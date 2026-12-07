@@ -301,3 +301,51 @@ test("SDH-01: overdue deadline locks at pump() top before background job and on 
   assert.equal(st.unlocked, false);
   assert.equal(st.errors, 0, "auto-lock abort does not emit a spurious sync-error");
 });
+
+test("W-F6: a queued or running user job keeps isDue()/lockIfDue() false at slice boundaries", async () => {
+  const { clock, st, scheduler, auto, drain } = harness();
+  assert.equal(scheduler.userActivityPending, false);
+  // A slow background slice runs past the deadline while the user queues a job.
+  let userRan = null;
+  scheduler.schedule(() => {
+    clock.t = 9000;
+    scheduler.schedule(() => {
+      userRan = st.unlocked;
+    });
+    assert.equal(scheduler.userActivityPending, true, "a queued user job is pending activity");
+    assert.equal(auto.isDue(), false, "never due while a user job is queued");
+    assert.equal(auto.lockIfDue(), false, "the slice boundary does not lock");
+  }, "low");
+  await drain();
+  assert.equal(userRan, true, "the user job ran on an unlocked wallet");
+  assert.equal(st.locks, 0);
+  assert.equal(scheduler.userActivityPending, false);
+  // The internal lock check is a high job without activity: it never counts.
+  clock.t = 20_000;
+  assert.equal(auto.tick(), true);
+  assert.equal(scheduler.userActivityPending, false, "the queued lock check is not user activity");
+  assert.equal(auto.isDue(), true);
+  await drain();
+  assert.equal(st.locks, 1);
+});
+
+test("W-F6: a running user job is pending activity until it settles", async () => {
+  const { clock, st, scheduler, auto, drain } = harness();
+  let release;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  let seen = null;
+  scheduler.schedule(async () => {
+    await gate;
+  });
+  await drain();
+  clock.t = 60_000;
+  seen = [scheduler.userActivityPending, auto.isDue(), auto.lockIfDue()];
+  assert.deepEqual(seen, [true, false, false]);
+  release();
+  await new Promise((r) => setImmediate(r));
+  await drain();
+  assert.equal(scheduler.userActivityPending, false);
+  assert.equal(st.locks, 0);
+});

@@ -23,25 +23,8 @@ import { SlotFile, pickSlots, readAll, walAppendVerified } from "./lib/storage.j
 import { MAX_WALLETS, cleanName, defaultName, findByAddress, isWalletKey, newWalletId, pickWallet, publicIndex, reconcileIndex } from "./lib/wallets.js";
 import { assetEvent, readWithProgress } from "./lib/progress.js";
 import { verifyBuildFeatures } from "./lib/build.js";
-import { DEVNET_RESTORE_HEIGHT, balanceView, createLazy, createSecretGuard, runRelayFlow, tickerOf, verifyDigest } from "./lib/zephyr.js";
-import {
-  VAULT_ANCHOR_META_KEY,
-  VAULT_ANCHOR_SLOT,
-  VAULT_ENVELOPE_VERSION,
-  addressCommitment,
-  emptyAnchor,
-  encodeAnchorBytes,
-  indexAad,
-  mergeAnchors,
-  nextIndexSeq,
-  nextVaultSeq,
-  parseAnchorBytes,
-  parseAnchorObject,
-  vaultAad,
-  verifyIndexEnvelope,
-  verifyUnlockedAddress,
-  verifyVaultEnvelope,
-} from "./lib/vault.js";
+import { DEVNET_RESTORE_HEIGHT, balanceView, createLazy, createSecretGuard, createZephyrSession, tickerOf, verifyDigest, zephyrIdle } from "./lib/zephyr.js";
+import { VAULT_ANCHOR_META_KEY, VAULT_ANCHOR_SLOT, createVaultStore } from "./lib/vault.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -144,10 +127,6 @@ const state = {
   zephyrWasm: null,
 };
 state.assets.zephyr = assetEvent("idle");
-
-function zephyrIdle() {
-  return { state: "closed", wallet: null, address: null, server: null, balances: null, height: null, daemonHeight: null, syncing: false, syncError: null, syncedAt: null, progress: null, error: null };
-}
 
 /** Secrets currently held in this Worker's JavaScript heap (the Zephyr
  *  private spend key while the browser Zephyr wallet is open). No message
@@ -464,28 +443,6 @@ async function idbKeys(store) {
   }
 }
 
-/** Several puts in ONE strict-durability transaction (all or nothing), then
- *  an independent read-back of each. A new wallet's vault record and the
- *  index that lists it are written together. */
-async function idbPutMany(store, entries) {
-  const db = await idb();
-  try {
-    await new Promise((resolve, reject) => {
-      const tx = strictTx(db, store);
-      for (const [key, value] of entries) tx.objectStore(store).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error("STORAGE: IndexedDB write failed"));
-      tx.onabort = () => reject(tx.error || new Error("STORAGE: IndexedDB transaction aborted"));
-    });
-  } finally {
-    db.close();
-  }
-  for (const [key, value, compare] of entries) {
-    const back = await idbGet(store, key);
-    if (compare && !compare(back, value)) throw new Error("STORAGE: read-back after a strict write did not match");
-  }
-}
-
 function sameBytes(a, b) {
   if (!a || !b || a.byteLength !== b.byteLength) return false;
   const x = new Uint8Array(a);
@@ -526,120 +483,87 @@ const sameRecord = (b, rec) =>
   b.vault_seq === rec.vault_seq &&
   b.address_commitment === rec.address_commitment;
 
-/** Reads the monotonic vault anchor from OPFS (`SlotFile`) and IndexedDB
- *  `meta`, taking the high-water sequence across both backends. */
-async function loadVaultAnchor() {
-  let opfsAnchor = emptyAnchor();
-  if (state.writer && state.opfs) {
-    const sf = await openSlotFile(VAULT_ANCHOR_SLOT);
-    opfsAnchor = parseAnchorBytes(sf.load());
-  } else if (state.opfs) {
-    const dir = await navigator.storage.getDirectory();
-    const bytesOf = async (name) => {
-      try {
-        return new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer());
-      } catch (_) {
-        return new Uint8Array(0);
-      }
-    };
-    const picked = pickSlots(
-      VAULT_ANCHOR_SLOT,
-      await bytesOf(`${VAULT_ANCHOR_SLOT}.a`),
-      await bytesOf(`${VAULT_ANCHOR_SLOT}.b`),
-      sha256Bytes,
-    );
-    opfsAnchor = parseAnchorBytes(picked.exists ? picked.payload : null);
-  }
-  const metaObj = await idbGet("meta", VAULT_ANCHOR_META_KEY).catch(() => null);
-  const idbAnchor = parseAnchorObject(metaObj);
-  return mergeAnchors(opfsAnchor, idbAnchor);
+/** The OPFS copy of the monotonic vault anchor (bytes, or null). The
+ *  writer tab reads its `SlotFile`; a read-only tab reads both slots
+ *  without taking the write lock. */
+async function readOpfsAnchor() {
+  if (!state.opfs) return null;
+  if (state.writer) return (await openSlotFile(VAULT_ANCHOR_SLOT)).load();
+  const dir = await navigator.storage.getDirectory();
+  const bytesOf = async (name) => {
+    try {
+      return new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer());
+    } catch (_) {
+      return new Uint8Array(0);
+    }
+  };
+  const picked = pickSlots(VAULT_ANCHOR_SLOT, await bytesOf(`${VAULT_ANCHOR_SLOT}.a`), await bytesOf(`${VAULT_ANCHOR_SLOT}.b`), sha256Bytes);
+  return picked.exists ? picked.payload : null;
 }
 
-/** Persists the monotonic vault anchor to OPFS first (flushed), then
- *  IndexedDB `meta`. */
-async function saveVaultAnchor(anchor) {
+/** Vault records and the `meta` anchor in ONE strict-durability IndexedDB
+ *  transaction over both stores (all or nothing), then an independent
+ *  read-back of each. */
+async function idbCommitVault(entries, anchor) {
   requireWriter();
-  const bytes = encodeAnchorBytes(anchor);
-  if (state.opfs) {
-    const sf = await openSlotFile(VAULT_ANCHOR_SLOT);
-    sf.write(bytes);
+  const db = await idb();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = strictTx(db, ["vault", "meta"]);
+      const vault = tx.objectStore("vault");
+      for (const [key, value] of entries) vault.put(value, key);
+      tx.objectStore("meta").put(anchor, VAULT_ANCHOR_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("STORAGE: IndexedDB write failed"));
+      tx.onabort = () => reject(tx.error || new Error("STORAGE: IndexedDB transaction aborted"));
+    });
+  } finally {
+    db.close();
   }
-  await idbPut("meta", VAULT_ANCHOR_META_KEY, anchor, (b) => !!b && b.index_seq === anchor.index_seq);
+  for (const [key, value] of entries) {
+    if (!sameRecord(await idbGet("vault", key), value)) throw new Error("STORAGE: read-back after a strict write did not match");
+  }
+  const back = await idbGet("meta", VAULT_ANCHOR_META_KEY);
+  if (!back || back.index_seq !== anchor.index_seq) throw new Error("STORAGE: read-back after a strict write did not match");
 }
+
+/** The vault store (lib/vault.js): IndexedDB records and `meta` anchor are
+ *  committed first, the OPFS anchor second; the two anchor copies are merged
+ *  by high-water mark on every load. */
+const vaultStore = createVaultStore({
+  writer: () => state.writer,
+  readOpfsAnchor,
+  opfsSlot: async () => (state.writer && state.opfs ? openSlotFile(VAULT_ANCHOR_SLOT) : null),
+  readMetaAnchor: () => idbGet("meta", VAULT_ANCHOR_META_KEY).catch(() => null),
+  vaultGet: (key) => idbGet("vault", key),
+  vaultKeys: () => idbKeys("vault"),
+  commit: idbCommitVault,
+  wrap,
+  unwrap,
+  sha256Hex: (b) => sdk.sha256Hex(b),
+  reconcileIndex,
+  isWalletKey,
+  pickWallet,
+});
 
 /** The wallet index, reconciled with the wallet records that really exist
  *  (lib/wallets.js). A legacy single-vault store (key `main`) is adopted as
  *  "Wallet 1"; nothing is written until the next wallet change. */
-async function loadIndex(anchorArg) {
-  const anchor = anchorArg || (await loadVaultAnchor());
-  const keys = await idbKeys("vault");
-  let raw = null;
-  if (keys.includes("index")) {
-    const rec = await idbGet("vault", "index");
-    const env = verifyIndexEnvelope(rec, anchor);
-    try {
-      raw = JSON.parse(new TextDecoder().decode(await unwrap(rec, env.aad)));
-    } catch (e) {
-      if (errCode(e) === "VAULT_ROLLBACK_OR_SWAP_DETECTED") throw e;
-      // An unreadable index (for example after the device key was lost) is
-      // rebuilt from the records themselves: no wallet record is ever lost.
-      raw = null;
-    }
-  }
-  return reconcileIndex(raw, keys);
+function loadIndex(anchor) {
+  return vaultStore.loadIndex(anchor);
 }
 
-async function indexRecord(index, seq) {
-  const wrapped = await wrap(new TextEncoder().encode(JSON.stringify(index)), indexAad(seq));
-  return { v: VAULT_ENVELOPE_VERSION, vault_seq: seq, ...wrapped };
-}
-
-async function saveIndex(index, anchorArg) {
+async function saveIndex(index, anchor) {
   requireWriter();
-  const anchor = anchorArg || (await loadVaultAnchor());
-  const seq = nextIndexSeq(anchor);
-  const rec = await indexRecord(index, seq);
-  anchor.index_seq = seq;
-  await saveVaultAnchor(anchor);
-  await idbPutMany("vault", [["index", rec, sameRecord]]);
+  await vaultStore.saveIndex(index, anchor);
 }
 
-/** Stores a new wallet record (v2 authenticated envelope) and the index
- *  listing it in one transaction, persisting the OPFS/meta anchor first. */
+/** Stores a new wallet record (v2 authenticated envelope), the index
+ *  listing it and the anchor pinning both in one IndexedDB transaction,
+ *  then the OPFS anchor. */
 async function saveNewWallet(index, id, sealed, address) {
   requireWriter();
-  const anchor = await loadVaultAnchor();
-  const walletSeq = nextVaultSeq(anchor, id);
-  const idxSeq = nextIndexSeq(anchor);
-  const commit = addressCommitment(address, sdk.sha256Hex);
-  const wrapped = await wrap(sealed, vaultAad(walletSeq, commit));
-  const rec = { v: VAULT_ENVELOPE_VERSION, vault_seq: walletSeq, address_commitment: commit, ...wrapped };
-  const idxRec = await indexRecord(index, idxSeq);
-  anchor.index_seq = idxSeq;
-  anchor.wallets[id] = { vault_seq: walletSeq, address_commitment: commit };
-  await saveVaultAnchor(anchor);
-  await idbPutMany("vault", [
-    [id, rec, sameRecord],
-    ["index", idxRec, sameRecord],
-  ]);
-}
-
-async function loadVault(id, anchorArg) {
-  if (!isWalletKey(id)) throw new Error("NO_VAULT: that wallet is not saved in this browser");
-  const rec = await idbGet("vault", id);
-  if (!rec) return null;
-  const anchor = anchorArg || (await loadVaultAnchor());
-  const meta = verifyVaultEnvelope(rec, id, anchor);
-  let bytes;
-  try {
-    bytes = await unwrap(rec, meta.aad);
-  } catch (e) {
-    if (meta.version === VAULT_ENVELOPE_VERSION) {
-      throw new Error("VAULT_ROLLBACK_OR_SWAP_DETECTED: vault envelope authentication failed; recover from your recovery phrase");
-    }
-    throw e;
-  }
-  return { bytes, meta };
+  await vaultStore.saveNewWallet(index, id, sealed, address);
 }
 
 async function saveEndpoints(list) {
@@ -1517,20 +1441,10 @@ const zephyrLib = createLazy(async () => {
 /** A full wallet from a private spend key (the view key follows from it)
  *  in its own library worker, derived offline. The daemon is attached by
  *  `zephyrAttach` before each scan, so an unreachable daemon is a failed
- *  scan, never a wallet that cannot open. */
-async function zephyrRestore(lib, privateSpendKey, restoreHeight) {
-  return lib.restoreWalletFromKeys({ networkType: "mainnet", privateSpendKey, restoreHeight, proxyToWorker: true });
-}
-
-/** Ends a library wallet at once: its worker is terminated without waiting
- *  for a running scan (nothing is persisted; the wallet is re-derived). */
-function zephyrEnd(w) {
-  if (!w) return;
-  try {
-    Promise.resolve(w.terminate()).catch(() => w.close().catch(() => {}));
-  } catch (_) {
-    w.close().catch(() => {});
-  }
+ *  scan, never a wallet that cannot open. `signal` (the session's lock
+ *  abort) terminates a construction that is still running. */
+async function zephyrRestore(lib, privateSpendKey, restoreHeight, signal) {
+  return lib.restoreWalletFromKeys({ networkType: "mainnet", privateSpendKey, restoreHeight, proxyToWorker: true }, { signal });
 }
 
 /** Attaches the daemon once per wallet (retried on the next scan after a
@@ -1542,14 +1456,35 @@ async function zephyrAttach(w, server, attached) {
 }
 const zephyrAttached = new WeakSet();
 
-/** Ends the browser Zephyr wallet (lock, or a re-open): its library worker,
- *  and with it the wallet's key and memory, is terminated at once, even in
- *  the middle of a scan. The page view is reset at once. */
+/** The open / lock / sweep lifecycle under the lock epoch (lib/zephyr.js):
+ *  a lock aborts a running restore, ends every wallet the session started
+ *  and terminates every library worker. */
+const zephyrSession = createZephyrSession({
+  state,
+  lib: zephyrLib,
+  guard: secretGuard,
+  restore: zephyrRestore,
+  attach: (w) => zephyrAttach(w, state.zephyr.server, zephyrAttached),
+  openWal: async (id) => {
+    const name = `zwal-${id}.log`;
+    await opfsOpen(name);
+    const host = makeHost(() => name);
+    return { append: (b) => host.walAppend(id, b), sync: () => host.walSync(id) };
+  },
+  mapError: zephyrErr,
+  errorText: errText,
+  onChange: postZephyr,
+  onReady: (epoch) => zephyrSync(epoch).catch(() => {}),
+  onStep: ({ swapId, kind, stage, info }) =>
+    post("zephyr-step", { swap_id: swapId, kind, stage, ...(info && info.status ? { status: info.status } : {}), ...(info && info.txs ? { txs: info.txs.map((t) => t.hash) } : {}) }),
+});
+
+/** Ends the browser Zephyr wallet (lock, or a re-open): every running
+ *  restore is aborted and every library worker, and with it the wallet's
+ *  key and memory, is terminated at once, even in the middle of a scan. The
+ *  page view is reset at once. */
 function zephyrDrop() {
-  const w = state.zephyr.wallet;
-  state.zephyr = zephyrIdle();
-  secretGuard.clear();
-  zephyrEnd(w);
+  zephyrSession.drop();
 }
 
 /** Opens the deterministic browser Zephyr wallet of the unlocked wallet:
@@ -1557,45 +1492,12 @@ function zephyrDrop() {
  *  restored in the library from the Devnet restore height. */
 async function zephyrOpen(msg) {
   requireWallet();
-  if (state.zephyr.state === "loading") throw new Error("BUSY: the browser Zephyr wallet is already opening");
-  if (state.zephyr.wallet) zephyrDrop();
-  const epoch = state.lockEpoch;
-  const alive = () => {
-    if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked");
-  };
   const server = serviceBase("zephyr_rpc", msg.api);
-  state.zephyr = { ...zephyrIdle(), state: "loading" };
-  postZephyr();
-  try {
-    const lib = await zephyrLib.load();
-    alive();
-    // The key exists as a JavaScript string from here on: guard it.
-    const key = await step(() => withSecretHold(async () => requireWallet().exportZephyrSpendKey(String(msg.password || ""))), "high");
-    alive();
-    secretGuard.add(key);
-    let w;
-    try {
-      w = await zephyrRestore(lib, key, DEVNET_RESTORE_HEIGHT);
-    } catch (e) {
-      throw zephyrErr(e);
-    }
-    if (!zephyrEpoch(epoch)) {
-      zephyrEnd(w);
-      throw new Error("LOCKED: the wallet was locked");
-    }
-    const address = await w.getPrimaryAddress();
-    state.zephyr = { ...zephyrIdle(), state: "ready", wallet: w, address, server };
-    postZephyr();
-    zephyrSync(epoch).catch(() => {});
-    return zephyrView();
-  } catch (e) {
-    if (zephyrEpoch(epoch)) {
-      if (!state.zephyr.wallet) secretGuard.clear();
-      state.zephyr = { ...zephyrIdle(), state: "error", error: errText(e) };
-      postZephyr();
-    }
-    throw e;
-  }
+  await zephyrSession.open({
+    server,
+    exportKey: () => step(() => withSecretHold(async () => requireWallet().exportZephyrSpendKey(String(msg.password || ""))), "high"),
+  });
+  return zephyrView();
 }
 
 /** One sync of the open wallet, outside the job queue (a sync is long and
@@ -1647,37 +1549,24 @@ async function zephyrSync(epoch = state.lockEpoch) {
   return zephyrView();
 }
 
+function zephyrSwapId(swapId) {
+  const id = String(swapId || "").toLowerCase();
+  if (!/^[0-9a-f]{16,64}$/.test(id)) throw new Error("SWAP: a swap id is 16 to 64 hexadecimal characters");
+  return id;
+}
+
+function requireZephyrWal() {
+  requireWriter();
+  if (!state.opfs) throw new Error(`STORAGE: ${state.ephemeralReason}; a Zephyr lock or sweep needs a durable write-ahead log`);
+}
+
 /** The Zephyr leg of a swap (internal: the swap session calls it; the page
  *  never names a destination or a key). Logs to `zwal-<swapId>.log`, synced
  *  before and after the relay, and posts `zephyr-step` progress. */
 async function zephyrRelay({ kind, swapId, asset, address, amount = null, wallet = null }) {
-  requireWriter();
-  if (!state.opfs) throw new Error(`STORAGE: ${state.ephemeralReason}; a Zephyr lock or sweep needs a durable write-ahead log`);
-  const id = String(swapId || "").toLowerCase();
-  if (!/^[0-9a-f]{16,64}$/.test(id)) throw new Error("SWAP: a swap id is 16 to 64 hexadecimal characters");
-  const w = wallet || state.zephyr.wallet;
-  if (!w) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first");
-  const epoch = state.lockEpoch;
-  const name = `zwal-${id}.log`;
-  await opfsOpen(name);
-  const host = makeHost(() => name);
-  const wal = { append: (b) => host.walAppend(id, b), sync: () => host.walSync(id) };
-  try {
-    return await runRelayFlow({
-      wallet: w,
-      kind,
-      asset: tickerOf(asset),
-      address,
-      amount,
-      wal,
-      alive: () => {
-        if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked");
-      },
-      onStage: (stage, info) => post("zephyr-step", { swap_id: id, kind, stage, ...(info && info.status ? { status: info.status } : {}), ...(info && info.txs ? { txs: info.txs.map((t) => t.hash) } : {}) }),
-    });
-  } catch (e) {
-    throw zephyrErr(e);
-  }
+  requireZephyrWal();
+  const id = zephyrSwapId(swapId);
+  return zephyrSession.relay({ kind, swapId: id, asset: tickerOf(asset), address, amount, wallet });
 }
 
 /** The `SOL -> Zephyr` sweep after a claim: restores the swap's joint
@@ -1685,26 +1574,9 @@ async function zephyrRelay({ kind, swapId, asset, address, amount = null, wallet
  *  the swap's height hint and sweeps the asset to the browser wallet's own
  *  address. `open` replaces the library constructor in the test harness. */
 async function zephyrSweepJoint({ swapId, asset, jointSpendKey, restoreHeight, open = null }) {
-  const z = state.zephyr;
-  if (z.state !== "ready" || !z.address) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first (it receives the sweep)");
-  secretGuard.add(jointSpendKey);
-  let jw = null;
-  try {
-    const height = Math.max(0, Number(restoreHeight) || 0);
-    jw = open ? await open() : await zephyrRestore(await zephyrLib.load(), jointSpendKey, height);
-    post("zephyr-step", { swap_id: String(swapId), kind: "sweep", stage: "sync" });
-    if (!open) await zephyrAttach(jw, z.server, zephyrAttached);
-    await jw.sync();
-    return await zephyrRelay({ kind: "sweep", swapId, asset, address: z.address, wallet: jw });
-  } catch (e) {
-    throw zephyrErr(e);
-  } finally {
-    if (jw) {
-      if (open) await jw.close();
-      else zephyrEnd(jw);
-    }
-    secretGuard.delete(jointSpendKey);
-  }
+  requireZephyrWal();
+  const id = zephyrSwapId(swapId);
+  return zephyrSession.sweepJoint({ swapId: id, asset: tickerOf(asset), jointSpendKey, restoreHeight, openJoint: open });
 }
 
 // ----------------------------------------------------------------- sync ----
@@ -1883,47 +1755,17 @@ const HANDLERS = {
 
   // Unlocks one saved wallet (`walletId`; default: the last used one).
   async unlock(msg) {
-    const anchor = await loadVaultAnchor();
-    const index = await loadIndex(anchor);
-    const entry = pickWallet(index, msg.walletId);
-    const loaded = await loadVault(entry.id, anchor);
-    if (!loaded) throw new Error("NO_VAULT: no wallet is saved in this browser");
-    const w = sdk.WasmWallet.unlock(loaded.bytes, String(msg.password || ""));
+    let w = null;
     let keep = false;
     try {
-      const address = w.solanaAddress();
-      const commit = verifyUnlockedAddress(address, loaded.meta, entry, entry.id, anchor, sdk.sha256Hex);
-      const anchorMissing = !anchor.wallets[entry.id];
-      if (anchorMissing) {
-        anchor.wallets[entry.id] = {
-          vault_seq: Math.max(1, loaded.meta.vault_seq),
-          address_commitment: commit,
-        };
-      }
-      // A legacy record learns its address and kind at its first unlock.
-      const changed = entry.address !== address || entry.kind !== w.kind() || index.last_used !== entry.id;
-      entry.address = address;
-      entry.kind = w.kind();
-      index.last_used = entry.id;
-      if (state.writer) {
-        if (changed) {
-          try {
-            await saveIndex(index, anchor);
-          } catch (_) {
-            /* the index is a convenience: the unlock stands */
-          }
-        } else if (anchorMissing) {
-          try {
-            await saveVaultAnchor(anchor);
-          } catch (_) {
-            /* best-effort anchor write on legacy adoption */
-          }
-        }
-      }
+      const { entry } = await vaultStore.unlock(msg.walletId, (bytes) => {
+        w = sdk.WasmWallet.unlock(bytes, String(msg.password || ""));
+        return { address: w.solanaAddress(), kind: w.kind() };
+      });
       keep = true;
       return installWallet(w, entry.id);
     } finally {
-      if (!keep) freeWallet(w);
+      if (!keep && w) freeWallet(w);
     }
   },
 
@@ -2454,7 +2296,11 @@ const E2E_HANDLERS = {
       },
       async relayPrepared() {
         calls.push("relayPrepared");
-        return { complete: outcome === "accepted", txs: [{ hash: "ab".repeat(32), outcome, notRelayed: false }] };
+        // As myzephyr-ts: with nothing accepted in this call, relayPrepared
+        // rejects with a ZephyrWalletError (a fixed code and diagnostic).
+        if (outcome === "unknown") throw Object.assign(new Error("ZephyrWalletError"), { name: "ZephyrWalletError", code: "RELAY_UNKNOWN", diagnostic: "NO_ANSWER" });
+        if (outcome === "rejected") throw Object.assign(new Error("ZephyrWalletError"), { name: "ZephyrWalletError", code: "TX_REJECTED", diagnostic: "DOUBLE_SPEND" });
+        return { complete: true, txs: [{ hash: "ab".repeat(32), outcome: "accepted", notRelayed: false }] };
       },
       async discardPrepared() {
         calls.push("discardPrepared");

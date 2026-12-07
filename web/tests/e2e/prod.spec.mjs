@@ -315,31 +315,44 @@ test("multi-wallet vault: a single vault stored by an older build is adopted and
   await booted(page);
   const w = await call(page, "create", { password: PASSWORD });
   await call(page, "lock");
-  // Rebuild the pre-multi-wallet layout: the one record under `main`, no index.
-  await page.evaluate(
-    (id) =>
+  // Rebuild the pre-multi-wallet, pre-v2 layout of an older build: one
+  // unversioned `{ iv, ct }` record (no AAD) under `main`, no index and no
+  // anchor in IndexedDB `meta` or OPFS. Leave the wallet page first, so the
+  // Worker releases its OPFS handles.
+  await page.goto(new URL("/favicon.svg", PROD).href);
+  await page.evaluate(async (id) => {
+    const dir = await navigator.storage.getDirectory();
+    for await (const n of dir.keys()) if (n.startsWith("vault-anchor.bin")) await dir.removeEntry(n);
+    const db = await new Promise((resolve, reject) => {
+      const rq = indexedDB.open("parnote-wallet");
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => reject(rq.error);
+    });
+    const get = (store, key) =>
       new Promise((resolve, reject) => {
-        const rq = indexedDB.open("parnote-wallet");
-        rq.onsuccess = () => {
-          const tx = rq.result.transaction("vault", "readwrite");
-          const st = tx.objectStore("vault");
-          const g = st.get(id);
-          g.onsuccess = () => {
-            st.put(g.result, "main");
-            st.delete(id);
-            st.delete("index");
-          };
-          tx.oncomplete = () => {
-            rq.result.close();
-            resolve();
-          };
-          tx.onerror = () => reject(tx.error);
-        };
-      }),
-    w.id,
-  );
-  await page.reload();
-  await page.waitForFunction(() => /Build verified/.test(document.getElementById("pill-integrity").textContent));
+        const rq = db.transaction(store, "readonly").objectStore(store).get(key);
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      });
+    const rec = await get("vault", id);
+    const key = await get("meta", "device-key");
+    const aad = new TextEncoder().encode(`parnote-vault-v2:${rec.vault_seq}:${rec.address_commitment}`);
+    const sealed = await crypto.subtle.decrypt({ name: "AES-GCM", iv: rec.iv, additionalData: aad }, key, rec.ct);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, sealed));
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(["vault", "meta"], "readwrite");
+      const st = tx.objectStore("vault");
+      st.put({ iv, ct }, "main");
+      st.delete(id);
+      st.delete("index");
+      tx.objectStore("meta").delete("vault-anchor");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }, w.id);
+  await booted(page);
   let v = await call(page, "vault-status");
   expect(v.wallets).toEqual([{ id: "main", name: "Wallet 1", address: null, kind: null, created_at: null, backed_up: null }]);
   await expect(page.locator("#unlock-wallet option")).toHaveText(["Wallet 1"]);
@@ -356,6 +369,30 @@ test("multi-wallet vault: a single vault stored by an older build is adopted and
   await finishBackup(page, { backup: "phrase" });
   await expect(page.locator("#backup-reminder")).toBeHidden();
   expect((await call(page, "vault-status")).wallets[0].backed_up).toBe(true);
+  // The first unlock upgraded the record to a v2 envelope on disk, so the
+  // anchor pin it wrote never refuses it: a second unlock works (W-F1).
+  const stored = await page.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        const rq = indexedDB.open("parnote-wallet");
+        rq.onsuccess = () => {
+          const g = rq.result.transaction("vault", "readonly").objectStore("vault").get("main");
+          g.onsuccess = () => {
+            rq.result.close();
+            resolve({ v: g.result.v, vault_seq: g.result.vault_seq });
+          };
+          g.onerror = () => reject(g.error);
+        };
+        rq.onerror = () => reject(rq.error);
+      }),
+  );
+  expect(stored).toEqual({ v: 2, vault_seq: 1 });
+  await call(page, "lock");
+  expect((await call(page, "unlock", { password: PASSWORD })).solana_address).toBe(w.solana_address);
+  await call(page, "lock");
+  await page.reload();
+  await page.waitForFunction(() => /Build verified/.test(document.getElementById("pill-integrity").textContent));
+  expect((await call(page, "unlock", { password: PASSWORD })).solana_address).toBe(w.solana_address);
 });
 
 test("Step 2 after Create wallet is mandatory: backup choices, numbered phrase grid, explicit confirmation", async ({ page }) => {

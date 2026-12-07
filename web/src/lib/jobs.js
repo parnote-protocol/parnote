@@ -68,6 +68,11 @@ export function createScheduler({
     get userBusy() {
       return high.length > 0 || (running !== null && running.priority === "high");
     },
+    /** A user-activity job is running or queued (the internal lock check
+     *  is a high-priority job that is not activity, so it never counts). */
+    get userActivityPending() {
+      return high.some((x) => x.activity) || Boolean(running && running.activity);
+    },
     get queued() {
       return high.length + low.length;
     },
@@ -79,7 +84,10 @@ export function createScheduler({
  *  and sync-slice boundaries without waiting for `setInterval`. */
 export function createAutoLock({ scheduler, isUnlocked, secretInFlight, idleMs, timeoutMs, lock }) {
   let checkQueued = false;
-  const due = () => isUnlocked() && !secretInFlight() && idleMs() > timeoutMs();
+  // Never due while a user job is queued or running: a job the user started
+  // before the deadline must not be locked out from under it at a slice
+  // boundary (`lockIfDue`) or by the queued check.
+  const due = () => isUnlocked() && !secretInFlight() && !scheduler.userActivityPending && idleMs() > timeoutMs();
   return {
     isDue() {
       return due();

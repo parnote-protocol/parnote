@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Sealed vault anti-rollback and address-commitment helpers (wallet Worker
-// only; pure functions, no I/O).
+// only). Pure functions, plus `createVaultStore`, which orders the vault and
+// anchor writes over I/O the caller injects (unit-tested with doubles).
 //
 // Each v2 vault record binds `{ v: 2, vault_seq, address_commitment }` as
 // AES-GCM Additional Authenticated Data (AAD), and the multi-wallet index
@@ -231,4 +232,218 @@ export function verifyIndexEnvelope(rec, anchor) {
     throw new Error("VAULT_ROLLBACK_OR_SWAP_DETECTED: unversioned wallet index cannot replace a versioned index");
   }
   return { version: 1, vault_seq: 0, aad: null };
+}
+
+function anchorCovers(a, b) {
+  if (a.index_seq < b.index_seq) return false;
+  for (const [id, e] of Object.entries(b.wallets)) {
+    const x = a.wallets[id];
+    if (!x || x.vault_seq < e.vault_seq || x.address_commitment !== e.address_commitment) return false;
+  }
+  return true;
+}
+
+/** Vault storage over injected I/O (the Worker passes IndexedDB, OPFS and
+ *  WebCrypto; the unit tests pass in-memory doubles). `io`:
+ *
+ *    writer()                  this tab holds the write locks;
+ *    readOpfsAnchor()          the OPFS anchor bytes, or null;
+ *    opfsSlot()                the writable OPFS `SlotFile` of the anchor
+ *                              (synchronous `load()` / `write(bytes)`), or
+ *                              null when this tab cannot write OPFS;
+ *    readMetaAnchor()          the IndexedDB `meta` anchor object, or null;
+ *    vaultGet(key), vaultKeys()
+ *    commit(entries, anchor)   puts every `[key, record]` of `entries` into
+ *                              the `vault` store and `anchor` into `meta`
+ *                              in ONE strict-durability transaction (both
+ *                              or neither), then reads them back;
+ *    wrap(bytes, aad), unwrap(rec, aad), sha256Hex(bytes)
+ *    reconcileIndex(raw, keys), isWalletKey(key), pickWallet(index, id)
+ *
+ *  Write order: the IndexedDB transaction (records and `meta` anchor) is
+ *  committed FIRST and the OPFS anchor is written SECOND. A crash between
+ *  the two leaves the OPFS anchor stale by one step, which `loadAnchor()`
+ *  tolerates: the two copies are merged by high-water mark, so the newer
+ *  `meta` anchor and the records committed with it agree. The opposite
+ *  order could leave an anchor that is ahead of the stored records, a
+ *  permanent false rollback alarm. A writer tab repairs a stale OPFS copy
+ *  on the next load. */
+export function createVaultStore(io) {
+  const clone = (a) => validateAnchor(a);
+
+  /** Merges the OPFS copy with `anchor` and writes the result back, with no
+   *  await between the read and the write, so the OPFS copy never moves
+   *  backwards even when two operations interleave. */
+  async function writeOpfsAnchor(anchor) {
+    const sf = await io.opfsSlot();
+    if (!sf) return;
+    const cur = parseAnchorBytes(sf.load());
+    if (anchorCovers(cur, anchor)) return;
+    sf.write(encodeAnchorBytes(mergeAnchors(cur, anchor)));
+  }
+
+  async function loadAnchor() {
+    const opfsAnchor = parseAnchorBytes(await io.readOpfsAnchor());
+    const metaAnchor = parseAnchorObject(await io.readMetaAnchor());
+    const merged = mergeAnchors(opfsAnchor, metaAnchor);
+    if (io.writer() && !anchorCovers(opfsAnchor, merged)) {
+      try {
+        await writeOpfsAnchor(merged);
+      } catch (_) {
+        /* best effort: the merged anchor is used either way */
+      }
+    }
+    return merged;
+  }
+
+  /** IndexedDB (records + `meta` anchor, one transaction) first, OPFS
+   *  second. Returns the anchor now in force. */
+  async function commit(entries, anchor) {
+    const next = clone(anchor);
+    await io.commit(entries, next);
+    await writeOpfsAnchor(next);
+    return next;
+  }
+
+  async function indexRecord(index, seq) {
+    const wrapped = await io.wrap(enc.encode(JSON.stringify(index)), indexAad(seq));
+    return { v: VAULT_ENVELOPE_VERSION, vault_seq: seq, ...wrapped };
+  }
+
+  /** The wallet index, reconciled with the wallet records that really exist.
+   *  Fails closed when the anchor records an index that is missing while
+   *  wallet records exist, or when a v2 index does not authenticate. Only an unversioned legacy index that
+   *  cannot be read is rebuilt from the records. */
+  async function loadIndex(anchorArg) {
+    const anchor = anchorArg || (await loadAnchor());
+    const keys = await io.vaultKeys();
+    let raw = null;
+    if (keys.includes("index")) {
+      const rec = await io.vaultGet("index");
+      const env = verifyIndexEnvelope(rec, anchor);
+      try {
+        raw = JSON.parse(dec.decode(await io.unwrap(rec, env.aad)));
+      } catch (_) {
+        if (env.version === VAULT_ENVELOPE_VERSION) {
+          throw new Error("VAULT_ROLLBACK_OR_SWAP_DETECTED: wallet index authentication failed; recover from your recovery phrase");
+        }
+        raw = null;
+      }
+    } else if (anchor.index_seq > 0 && keys.some((k) => io.isWalletKey(k))) {
+      // Wallet records without the index the anchor records: an index was
+      // deleted (or rolled back to none) to hide or swap records. A store
+      // without any wallet record (site data cleared while the OPFS anchor
+      // survived) holds nothing to roll back to and loads as empty, so the
+      // wallet can still be restored from its recovery phrase.
+      throw new Error(
+        `VAULT_ROLLBACK_OR_SWAP_DETECTED: the wallet index is missing but the anchor records index sequence ${anchor.index_seq}; recover from your recovery phrase`,
+      );
+    }
+    return io.reconcileIndex(raw, keys);
+  }
+
+  async function saveIndex(index, anchorArg) {
+    const anchor = clone(anchorArg || (await loadAnchor()));
+    const seq = nextIndexSeq(anchor);
+    const rec = await indexRecord(index, seq);
+    anchor.index_seq = seq;
+    return commit([["index", rec]], anchor);
+  }
+
+  /** A new wallet record (v2 envelope), the index listing it and the anchor
+   *  pinning both, in one IndexedDB transaction. */
+  async function saveNewWallet(index, id, sealed, address) {
+    const anchor = clone(await loadAnchor());
+    const walletSeq = nextVaultSeq(anchor, id);
+    const idxSeq = nextIndexSeq(anchor);
+    const commitment = addressCommitment(address, io.sha256Hex);
+    const wrapped = await io.wrap(sealed, vaultAad(walletSeq, commitment));
+    const rec = { v: VAULT_ENVELOPE_VERSION, vault_seq: walletSeq, address_commitment: commitment, ...wrapped };
+    const idxRec = await indexRecord(index, idxSeq);
+    anchor.index_seq = idxSeq;
+    anchor.wallets[id] = { vault_seq: walletSeq, address_commitment: commitment };
+    return commit(
+      [
+        [id, rec],
+        ["index", idxRec],
+      ],
+      anchor,
+    );
+  }
+
+  async function loadVault(id, anchorArg) {
+    if (!io.isWalletKey(id)) throw new Error("NO_VAULT: that wallet is not saved in this browser");
+    const rec = await io.vaultGet(id);
+    if (!rec) return null;
+    const anchor = anchorArg || (await loadAnchor());
+    const meta = verifyVaultEnvelope(rec, id, anchor);
+    let bytes;
+    try {
+      bytes = await io.unwrap(rec, meta.aad);
+    } catch (e) {
+      if (meta.version === VAULT_ENVELOPE_VERSION) {
+        throw new Error("VAULT_ROLLBACK_OR_SWAP_DETECTED: vault envelope authentication failed; recover from your recovery phrase");
+      }
+      throw e;
+    }
+    return { bytes, meta };
+  }
+
+  /** Unlocks one saved wallet. `open(bytes)` opens the sealed vault (the
+   *  password check) and returns `{ address, kind }`; it may throw.
+   *
+   *  In the writer tab, a legacy unversioned v1 record is re-wrapped as a v2
+   *  record (`vaultAad(1, commitment)`) and written together with the
+   *  anchor entry that pins it, in one IndexedDB transaction: the anchor
+   *  never pins a wallet whose stored record is still v1 (that would refuse
+   *  the record at the next unlock). A reader tab writes nothing, so its v1
+   *  record stays unpinned. Storage failures here never fail the unlock.
+   *  Returns `{ entry, index, anchor, upgraded, persisted }`. */
+  async function unlock(walletId, open) {
+    let anchor = await loadAnchor();
+    const index = await loadIndex(anchor);
+    const entry = io.pickWallet(index, walletId);
+    const loaded = await loadVault(entry.id, anchor);
+    if (!loaded) throw new Error("NO_VAULT: no wallet is saved in this browser");
+    const { address, kind } = open(loaded.bytes);
+    const commitment = verifyUnlockedAddress(address, loaded.meta, entry, entry.id, anchor, io.sha256Hex);
+    // A legacy record learns its address and kind at its first unlock.
+    const changed = entry.address !== address || entry.kind !== kind || index.last_used !== entry.id;
+    entry.address = address;
+    entry.kind = kind;
+    index.last_used = entry.id;
+    let upgraded = false;
+    let persisted = false;
+    if (io.writer()) {
+      const next = clone(anchor);
+      const entries = [];
+      const legacy = loaded.meta.version !== VAULT_ENVELOPE_VERSION;
+      if (legacy) {
+        const seq = nextVaultSeq(next, entry.id);
+        const wrapped = await io.wrap(loaded.bytes, vaultAad(seq, commitment));
+        entries.push([entry.id, { v: VAULT_ENVELOPE_VERSION, vault_seq: seq, address_commitment: commitment, ...wrapped }]);
+        next.wallets[entry.id] = { vault_seq: seq, address_commitment: commitment };
+      } else if (!next.wallets[entry.id]) {
+        next.wallets[entry.id] = { vault_seq: loaded.meta.vault_seq, address_commitment: commitment };
+      }
+      if (changed) {
+        const seq = nextIndexSeq(next);
+        entries.push(["index", await indexRecord(index, seq)]);
+        next.index_seq = seq;
+      }
+      if (entries.length || !anchor.wallets[entry.id]) {
+        try {
+          anchor = await commit(entries, next);
+          upgraded = legacy;
+          persisted = true;
+        } catch (_) {
+          /* the index and the upgrade are conveniences: the unlock stands,
+             and a failed transaction left the v1 record unpinned */
+        }
+      }
+    }
+    return { entry, index, anchor, upgraded, persisted };
+  }
+
+  return { loadAnchor, loadIndex, saveIndex, saveNewWallet, loadVault, unlock, commit };
 }

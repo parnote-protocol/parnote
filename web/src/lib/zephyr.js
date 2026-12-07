@@ -15,7 +15,13 @@
 //   intent durably, relay, log the outcome. Nothing is relayed unless its
 //   intent record was synced first, and an `unknown` relay outcome is
 //   reported as in doubt, never rebuilt (a second build could double-spend
-//   the lock amount into two transactions).
+//   the lock amount into two transactions). The library rejects
+//   `relayPrepared` when nothing was accepted; that rejection is logged as
+//   "rejected" only when it proves nothing was sent, otherwise "in-doubt";
+// - `createZephyrSession`: the open / lock-transfer / sweep lifecycle of the
+//   library wallets under the Worker's lock epoch: a lock aborts a running
+//   restore, terminates every library worker and ends every wallet the
+//   session started, and every step re-checks the epoch after each await.
 
 /** The V2 Zephyr assets a swap may lock or sweep. */
 export const ZEPHYR_ASSETS = Object.freeze(["ZPH", "ZSD", "ZRS", "ZYS"]);
@@ -155,6 +161,31 @@ export function walRecord(event, fields, now = () => Date.now()) {
   return new TextEncoder().encode(`${messageText(rec)}\n`);
 }
 
+/** The relay errors that prove nothing reached the network: the daemon
+ *  refused the transaction (`TX_REJECTED`), did not process it
+ *  (`DAEMON_ERROR`) or it could not be relayed (`TX_NOT_POSSIBLE`). */
+const RELAY_REJECTED_CODES = new Set(["TX_REJECTED", "DAEMON_ERROR", "TX_NOT_POSSIBLE"]);
+
+/** Maps a rejected `relayPrepared` (myzephyr-ts `ZephyrWalletError`:
+ *  `{ code, diagnostic }`) to a relay status. Only the codes that prove the
+ *  transaction was not sent are "rejected"; `RELAY_UNKNOWN`, `WALLET_CLOSED`
+ *  (the wallet's worker ended mid-relay), `NATIVE_ERROR/WORKER_FAILED` and
+ *  every other or unshaped error are "in-doubt": a transaction is never
+ *  assumed not relayed. */
+export function relayErrorStatus(e) {
+  const code = e && typeof e.code === "string" ? e.code : null;
+  return code !== null && RELAY_REJECTED_CODES.has(code) ? "rejected" : "in-doubt";
+}
+
+/** The library's fixed code and diagnostic identifiers of `x`, if they have
+ *  the identifier shape (nothing else is ever logged). */
+function fixedCode(x) {
+  const out = {};
+  if (x && typeof x.code === "string" && /^[A-Z_]{1,40}$/.test(x.code)) out.code = x.code;
+  if (x && typeof x.diagnostic === "string" && /^[A-Z_]{1,40}$/.test(x.diagnostic)) out.diagnostic = x.diagnostic;
+  return out;
+}
+
 const STAGES = Object.freeze(["build", "log", "relay", "logged", "done"]);
 export { STAGES as RELAY_STAGES };
 
@@ -207,9 +238,30 @@ export async function runRelayFlow({ wallet, kind, asset, address, amount = null
     alive();
     onStage("relay", { txs });
     relayed = true;
-    const r = await wallet.relayPrepared(token);
-    const outcomes = r.txs.map((t) => ({ hash: t.hash, outcome: t.outcome, not_relayed: !!t.notRelayed, ...(t.code ? { code: t.code } : {}), ...(t.diagnostic ? { diagnostic: t.diagnostic } : {}) }));
-    const status = r.complete ? "complete" : outcomes.some((o) => o.outcome === "unknown") ? "in-doubt" : "rejected";
+    let status;
+    let outcomes;
+    try {
+      const r = await wallet.relayPrepared(token);
+      outcomes = r.txs.map((t) => ({ hash: t.hash, outcome: t.outcome, not_relayed: !!t.notRelayed, ...fixedCode(t) }));
+      status = r.complete ? "complete" : outcomes.some((o) => o.outcome === "unknown") ? "in-doubt" : "rejected";
+    } catch (e) {
+      // The library rejects when no transaction was accepted in this call.
+      status = relayErrorStatus(e);
+      const code = fixedCode(e);
+      outcomes = txs.map((t, i) => ({
+        hash: t.hash,
+        outcome: status === "in-doubt" ? "unknown" : i === 0 ? "rejected" : "notSent",
+        not_relayed: false,
+        ...(i === 0 ? code : {}),
+      }));
+      if (status === "rejected") {
+        try {
+          await wallet.discardPrepared(token);
+        } catch (_) {
+          /* a rejected token is void or unused; nothing was sent */
+        }
+      }
+    }
     wal.append(walRecord(`${kind}-relayed`, { asset, status, outcomes }));
     wal.sync();
     onStage("logged", { status, outcomes });
@@ -235,4 +287,231 @@ export function balanceView(total, unlocked) {
     out[a] = { total: (t === undefined ? 0n : t).toString(), unlocked: (u === undefined ? 0n : u).toString() };
   }
   return out;
+}
+
+/** The page's closed view of the browser Zephyr wallet. */
+export function zephyrIdle() {
+  return { state: "closed", wallet: null, address: null, server: null, balances: null, height: null, daemonHeight: null, syncing: false, syncError: null, syncedAt: null, progress: null, error: null };
+}
+
+const LOCKED_TEXT = "LOCKED: the wallet was locked";
+
+/** The lifecycle of the library wallets under the Worker's lock epoch.
+ *
+ *  `state` is the Worker state (`lockEpoch`, `wallet`, `zephyr`); the
+ *  session reads the epoch and writes `state.zephyr`. Injected:
+ *
+ *    lib            the lazy library loader (`createLazy`: load(), loaded, value);
+ *    guard          the secret guard (`createSecretGuard`);
+ *    restore(lib, privateSpendKey, restoreHeight, signal)
+ *                   a library wallet in its own worker (the signal aborts a
+ *                   running construction and terminates its worker);
+ *    attach(w)      attaches the daemon before a scan;
+ *    openWal(id)    a `{ append, sync }` write-ahead log for one swap id;
+ *    mapError(e)    a library error as a coded Worker error;
+ *    onChange()     the page view changed;
+ *    onReady(epoch) the wallet is open (start the first sync);
+ *    onStep(info)   swap-leg progress (`zephyr-step`).
+ *
+ *  A lock (or a re-open) calls `drop()`: it aborts every running restore,
+ *  ends the open wallet and every joint wallet the session started,
+ *  terminates every library worker (`terminateWorker`) and resets the view.
+ *  Every operation captures the epoch when it starts and re-checks it after
+ *  each await; a wallet that arrives after a lock is ended at once and never
+ *  installed. */
+export function createZephyrSession({ state, lib, guard, restore, attach = async () => {}, openWal, mapError = (e) => e, errorText = (e) => String((e && e.message) || e), onChange = () => {}, onReady = () => {}, onStep = () => {}, restoreHeight = DEVNET_RESTORE_HEIGHT }) {
+  let abort = new AbortController();
+  const joints = new Set();
+  let relays = 0;
+
+  const isCurrent = (epoch) => state.lockEpoch === epoch && !!state.wallet;
+
+  /** Ends a library wallet at once: its worker is terminated without
+   *  waiting for a running scan (nothing is persisted; the wallet is
+   *  re-derived). */
+  function end(w) {
+    if (!w) return;
+    const close = () => {
+      try {
+        Promise.resolve(w.close()).catch(() => {});
+      } catch (_) {
+        /* already closed */
+      }
+    };
+    try {
+      if (typeof w.terminate === "function") Promise.resolve(w.terminate()).catch(close);
+      else close();
+    } catch (_) {
+      close();
+    }
+  }
+
+  /** Throws LOCKED (ending `w`) once the session that started at `epoch`
+   *  was locked or dropped. */
+  function check(epoch, signal, w = null) {
+    if (!isCurrent(epoch) || signal.aborted) {
+      end(w);
+      throw new Error(LOCKED_TEXT);
+    }
+  }
+
+  /** Awaits one library call of the session that started at `epoch`; a
+   *  failure after a lock (for example WALLET_CLOSED from a terminated
+   *  worker) is reported as LOCKED, and a result that arrives after a lock
+   *  ends `w` (or, with `owns`, the wallet the call returned). */
+  async function stepOf(epoch, signal, w, fn, { owns = false } = {}) {
+    let v;
+    try {
+      v = await fn();
+    } catch (e) {
+      check(epoch, signal, w);
+      throw e;
+    }
+    check(epoch, signal, owns ? v : w);
+    return v;
+  }
+
+  function drop() {
+    abort.abort();
+    abort = new AbortController();
+    const w = state.zephyr.wallet;
+    state.zephyr = zephyrIdle();
+    guard.clear();
+    end(w);
+    for (const jw of joints) end(jw);
+    joints.clear();
+    if (lib.loaded && lib.value && typeof lib.value.terminateWorker === "function") {
+      try {
+        Promise.resolve(lib.value.terminateWorker()).catch(() => {});
+      } catch (_) {
+        /* nothing left to terminate */
+      }
+    }
+  }
+
+  /** Opens the deterministic browser Zephyr wallet: `exportKey()` returns
+   *  the Zephyr private spend key (after password re-authentication). */
+  async function open({ server, exportKey }) {
+    if (!state.wallet) throw new Error("LOCKED: unlock the wallet first");
+    if (state.zephyr.state === "loading") throw new Error("BUSY: the browser Zephyr wallet is already opening");
+    if (relays > 0 || joints.size > 0) throw new Error("BUSY: a Zephyr lock or sweep is running");
+    if (state.zephyr.wallet) drop();
+    const epoch = state.lockEpoch;
+    const signal = abort.signal;
+    state.zephyr = { ...zephyrIdle(), state: "loading" };
+    onChange();
+    let w = null;
+    try {
+      const l = await stepOf(epoch, signal, null, () => lib.load());
+      const key = await stepOf(epoch, signal, null, exportKey);
+      // The key exists as a JavaScript string from here on: guard it.
+      guard.add(key);
+      try {
+        w = await stepOf(epoch, signal, null, () => restore(l, key, restoreHeight, signal), { owns: true });
+      } catch (e) {
+        throw mapError(e);
+      }
+      const address = await stepOf(epoch, signal, w, () => w.getPrimaryAddress());
+      state.zephyr = { ...zephyrIdle(), state: "ready", wallet: w, address, server };
+      onChange();
+      onReady(epoch);
+      return state.zephyr;
+    } catch (e) {
+      if (w && state.zephyr.wallet !== w) end(w);
+      if (isCurrent(epoch) && !signal.aborted && state.zephyr.state === "loading") {
+        guard.clear();
+        state.zephyr = { ...zephyrIdle(), state: "error", error: errorText(e) };
+        onChange();
+      }
+      throw e;
+    }
+  }
+
+  /** One lock transfer or sweep through `runRelayFlow`, logged to the
+   *  swap's write-ahead log. `epoch` is the caller's entry epoch (a sweep
+   *  passes its own). */
+  async function relay({ kind, swapId, asset, address, amount = null, wallet = null, epoch = state.lockEpoch, signal = abort.signal }) {
+    const w = wallet || state.zephyr.wallet;
+    if (!w) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first");
+    check(epoch, signal);
+    relays++;
+    try {
+      const wal = await stepOf(epoch, signal, null, () => openWal(swapId));
+      return await runRelayFlow({
+        wallet: w,
+        kind,
+        asset,
+        address,
+        amount,
+        wal,
+        alive: () => check(epoch, signal),
+        onStage: (stage, info) => onStep({ swapId, kind, stage, info }),
+      });
+    } catch (e) {
+      throw mapError(e);
+    } finally {
+      relays--;
+    }
+  }
+
+  /** The `SOL -> Zephyr` sweep after a claim: restores the swap's joint
+   *  wallet from its spend key (guarded), syncs it and sweeps the asset to
+   *  the open wallet's own address. `openJoint` replaces `restore` in the
+   *  test harness. The joint wallet is registered at once, so a lock ends
+   *  it even mid-scan. */
+  async function sweepJoint({ swapId, asset, jointSpendKey, restoreHeight: height, openJoint = null }) {
+    const epoch = state.lockEpoch;
+    const signal = abort.signal;
+    const z = state.zephyr;
+    if (z.state !== "ready" || !z.address) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first (it receives the sweep)");
+    check(epoch, signal);
+    guard.add(jointSpendKey);
+    let jw = null;
+    try {
+      if (openJoint) {
+        jw = await openJoint();
+      } else {
+        const l = await stepOf(epoch, signal, null, () => lib.load());
+        jw = await restore(l, jointSpendKey, Math.max(0, Number(height) || 0), signal);
+      }
+      joints.add(jw);
+      check(epoch, signal, jw);
+      onStep({ swapId, kind: "sweep", stage: "sync" });
+      if (!openJoint) await stepOf(epoch, signal, jw, () => attach(jw));
+      await stepOf(epoch, signal, jw, () => jw.sync());
+      return await relay({ kind: "sweep", swapId, asset, address: z.address, wallet: jw, epoch, signal });
+    } catch (e) {
+      throw mapError(e);
+    } finally {
+      if (jw) {
+        joints.delete(jw);
+        if (openJoint) {
+          try {
+            await jw.close();
+          } catch (_) {
+            /* the double is gone */
+          }
+        } else end(jw);
+      }
+      guard.delete(jointSpendKey);
+    }
+  }
+
+  return {
+    isCurrent,
+    end,
+    drop,
+    open,
+    relay,
+    sweepJoint,
+    get signal() {
+      return abort.signal;
+    },
+    get joints() {
+      return joints.size;
+    },
+    get relays() {
+      return relays;
+    },
+  };
 }
