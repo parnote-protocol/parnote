@@ -23,6 +23,7 @@ import { SlotFile, pickSlots, readAll, walAppendVerified } from "./lib/storage.j
 import { MAX_WALLETS, cleanName, defaultName, findByAddress, isWalletKey, newWalletId, pickWallet, publicIndex, reconcileIndex } from "./lib/wallets.js";
 import { assetEvent, readWithProgress } from "./lib/progress.js";
 import { verifyBuildFeatures } from "./lib/build.js";
+import { DEVNET_RESTORE_HEIGHT, balanceView, createLazy, createSecretGuard, runRelayFlow, tickerOf, verifyDigest } from "./lib/zephyr.js";
 import {
   VAULT_ANCHOR_META_KEY,
   VAULT_ANCHOR_SLOT,
@@ -47,6 +48,17 @@ const BUILD = {
   wasmUrl: "__PARNOTE_WASM_URL__",
   wasmSri: "__PARNOTE_WASM_SRI__",
   features: "__PARNOTE_FEATURES__",
+  // The pinned browser Zephyr wallet library (scripts/zephyr-ts.mjs), loaded
+  // lazily: never at boot or unlock, only when the Swap flow asks for it.
+  zephyrTsPath: "__PARNOTE_ZEPHYR_TS_PATH__",
+  zephyrTsSri: "__PARNOTE_ZEPHYR_TS_SRI__",
+  zephyrTsSha256: "__PARNOTE_ZEPHYR_TS_SHA256__",
+  zephyrWorkerPath: "__PARNOTE_ZEPHYR_WORKER_PATH__",
+  zephyrWorkerSri: "__PARNOTE_ZEPHYR_WORKER_SRI__",
+  zephyrWorkerSha256: "__PARNOTE_ZEPHYR_WORKER_SHA256__",
+  zephyrWasmPath: "__PARNOTE_ZEPHYR_WASM_PATH__",
+  zephyrWasmSha256: "__PARNOTE_ZEPHYR_WASM_SHA256__",
+  zephyrTsVersion: "__PARNOTE_ZEPHYR_TS_VERSION__",
 };
 
 const DB_NAME = "parnote-wallet";
@@ -69,6 +81,14 @@ const ASSET_STATUSES = new Set(["OK", "RESERVE_RATIO_WIDENED", "UNAVAILABLE"]);
 // (`asset` messages). The key is the indicator name the page uses.
 const TRACKED_ASSETS = { "prover/transact_pk.ark": "prover" };
 const ARTIFACT_CACHE = "parnote-artifacts-v1";
+// The library fetches its WebAssembly module from this URL; the Worker
+// answers it from the bytes it verified itself (`zephyrFetch`), so the module
+// is downloaded once, with progress, and checked before it is compiled. The
+// `.invalid` host never resolves: without the staged bytes the fetch fails.
+const ZEPHYR_WASM_SHIM_URL = "https://zephyr-wasm.parnote.invalid/zephyr.wasm";
+// Operations whose reply carries a secret on the user's explicit request
+// (after password re-authentication); every other message passes the guard.
+const SECRET_EXPORT_OPS = new Set(["export-phrase", "export-zephyr"]);
 
 const state = {
   ready: false,
@@ -116,12 +136,40 @@ const state = {
   artifactInflight: new Map(),
   // Inline step of the running shielded spend: "download", "prove", "submit".
   spendStage: null,
+  // The browser Zephyr wallet (W-1): public view only; the wallet object
+  // and its keys never leave this Worker.
+  zephyr: zephyrIdle(),
+  // Verified bytes of the pinned zephyr.wasm, served to the library through
+  // ZEPHYR_WASM_SHIM_URL (public code, not a secret).
+  zephyrWasm: null,
 };
+state.assets.zephyr = assetEvent("idle");
+
+function zephyrIdle() {
+  return { state: "closed", wallet: null, address: null, server: null, balances: null, height: null, daemonHeight: null, syncing: false, syncError: null, syncedAt: null, progress: null, error: null };
+}
+
+/** Secrets currently held in this Worker's JavaScript heap (the Zephyr
+ *  private spend key while the browser Zephyr wallet is open). No message
+ *  the Worker posts may contain one (`post`). */
+const secretGuard = createSecretGuard();
 
 // ------------------------------------------------------------- messaging --
 
-function post(type, payload) {
-  self.postMessage({ type, ...payload });
+function post(type, payload, { allowSecret = false } = {}) {
+  const msg = { type, ...payload };
+  if (!allowSecret) {
+    try {
+      secretGuard.check(msg);
+    } catch (e) {
+      // Fail closed: the message is replaced, never posted.
+      const safe = { type: type === "reply" ? "reply" : "error", code: "SECRET_LEAK", message: errText(e) };
+      if (type === "reply") Object.assign(safe, { id: payload.id, ok: false });
+      self.postMessage(safe);
+      return;
+    }
+  }
+  self.postMessage(msg);
 }
 
 let autoLock = null;
@@ -161,7 +209,7 @@ self.onmessage = (ev) => {
   // queued job, right after the job in progress.
   if (op === "lock") abortNetwork();
   const handler = Object.prototype.hasOwnProperty.call(HANDLERS, op) ? HANDLERS[op] : null;
-  const reply = (ok, data) => post("reply", { id, ok, ...data });
+  const reply = (ok, data) => post("reply", { id, ok, ...data }, { allowSecret: ok && SECRET_EXPORT_OPS.has(op) });
   if (!handler) {
     reply(false, { code: "UNKNOWN_OP", message: `UNKNOWN_OP: unknown operation ${op}` });
     return;
@@ -1105,6 +1153,7 @@ function lockWallet(reason) {
   // secrets): drop it; the next spend instantiates a fresh one.
   state.witness = null;
   wipeWitnessBuffers();
+  zephyrDrop();
   post("locked", { reason });
 }
 
@@ -1268,7 +1317,8 @@ function swapBlockers() {
   if (state.idbStrict !== true) {
     b.push("this browser's IndexedDB does not grant strict durability (durability: \"strict\"); the vault and device key could be lost on a crash");
   }
-  b.push("this build cannot lock or sweep ZPH, ZSD, ZRS or ZYS in the browser yet (no pinned Zephyr WASM wallet layer)");
+  if (state.zephyr.state !== "ready") b.push("the browser Zephyr wallet is not open: open it below to lock or sweep ZPH, ZSD, ZRS or ZYS");
+  b.push("this build has no browser swap session yet: the browser SDK cannot open, claim or refund an escrow");
   return b;
 }
 
@@ -1292,6 +1342,369 @@ function amountArg(v) {
   if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return String(v);
   if (typeof v === "string" && /^(0|[1-9]\d{0,19})$/.test(v)) return v;
   throw new Error("AMOUNT: an amount is a non-negative integer (a decimal string above 2^53)");
+}
+
+// ----------------------------------------------------------- zephyr (W-1) --
+//
+// The pinned myzephyr-ts library is imported into this Worker, which
+// verifies and compiles its WebAssembly module; each Zephyr wallet then runs
+// in the library's own worker (`zephyr/zephyr.worker.js`), a dedicated child
+// of this Worker that receives the compiled module and the wallet's key by
+// `postMessage` inside the Worker tree, never through the page. (The
+// library's direct mode, `proxyToWorker: false`, cannot attach a daemon in
+// any browser context in this release: NATIVE_ERROR/UNCLASSIFIED_ERROR
+// before any request.) A lock terminates the child at once. The library is
+// loaded lazily (`zephyr-prefetch` when the Swap tab first opens,
+// `zephyr-open` when the user opens the wallet), never at boot or unlock.
+
+/** True while the session that started a Zephyr operation is still
+ *  unlocked (a non-throwing check: `sameEpoch` drops the Solana client). */
+function zephyrEpoch(epoch) {
+  return state.lockEpoch === epoch && !!state.wallet;
+}
+
+/** The page's view of the browser Zephyr wallet (public data only). */
+function zephyrView() {
+  const z = state.zephyr;
+  return {
+    state: z.state,
+    address: z.address,
+    balances: z.balances,
+    height: z.height,
+    daemon_height: z.daemonHeight,
+    restore_height: DEVNET_RESTORE_HEIGHT,
+    syncing: z.syncing,
+    sync_error: z.syncError,
+    synced_at: z.syncedAt,
+    progress: z.progress,
+    error: z.error,
+    library: `myzephyr-ts ${BUILD.zephyrTsVersion}`,
+    loaded: zephyrLib.loaded,
+  };
+}
+
+function postZephyr() {
+  post("zephyr", zephyrView());
+}
+
+/** A library error as a coded Worker error: `ZEPHYR: <code>/<diagnostic>`
+ *  (fixed library codes; the library never puts daemon text or secrets
+ *  into an error). */
+function zephyrErr(e) {
+  if (e && typeof e.code === "string" && /^[A-Z_]+$/.test(e.code) && !/^[A-Z_]{3,}: /.test(errText(e))) {
+    return new Error(`ZEPHYR: ${e.code}${typeof e.diagnostic === "string" ? `/${e.diagnostic}` : ""}`);
+  }
+  return e instanceof Error ? e : new Error(errText(e));
+}
+
+let nativeFetch = null;
+let zephyrWorkerUrl = null;
+
+/** Trusted Types: the library starts its worker with a string URL, a
+ *  TrustedScriptURL sink under this Worker's `require-trusted-types-for`.
+ *  The default policy admits exactly the verified, versioned worker URL and
+ *  refuses every other string (null is a violation, never a pass). */
+function installZephyrWorkerPolicy(url) {
+  zephyrWorkerUrl = url;
+  if (!self.trustedTypes || typeof self.trustedTypes.createPolicy !== "function" || self.trustedTypes.defaultPolicy) return;
+  self.trustedTypes.createPolicy("default", {
+    createScriptURL: (u) => (zephyrWorkerUrl !== null && u === zephyrWorkerUrl ? u : null),
+  });
+}
+
+/** Serves the verified zephyr.wasm bytes at ZEPHYR_WASM_SHIM_URL (exact
+ *  match only); every other request goes to the real `fetch`. */
+function installWasmShim() {
+  if (nativeFetch) return;
+  nativeFetch = self.fetch.bind(self);
+  self.fetch = (input, init) => {
+    if (input === ZEPHYR_WASM_SHIM_URL) {
+      if (!state.zephyrWasm) return Promise.reject(new TypeError("the Zephyr WebAssembly module is not staged"));
+      return Promise.resolve(new Response(state.zephyrWasm.slice(), { status: 200, headers: { "content-type": "application/wasm" } }));
+    }
+    return nativeFetch(input, init);
+  };
+}
+
+/** Downloads one pinned library file with progress and verifies it twice:
+ *  against the build pin (SHA-256) and against the signed manifest. */
+async function zephyrFetch(path, sha256, integrity, offset, total, cacheIt) {
+  const entry = state.manifest.files[path];
+  if (!entry || entry.sha256 !== sha256) throw new Error(`MANIFEST: ${path} is not pinned by the signed manifest`);
+  const url = `${path}?v=${sha256.slice(0, 16)}`;
+  let cache = null;
+  if (cacheIt) {
+    try {
+      cache = await caches.open(ARTIFACT_CACHE);
+      const hit = await cache.match(url);
+      if (hit) {
+        const bytes = new Uint8Array(await hit.arrayBuffer());
+        try {
+          await verifyDigest(bytes, sha256);
+          sdk.checkArtifact(state.manifestBytes, state.manifestSig, path, bytes);
+          return { bytes, cached: true };
+        } catch (e) {
+          post("integrity", { path, message: errText(e) });
+          await cache.delete(url);
+        }
+      }
+    } catch (_) {
+      cache = null;
+    }
+  }
+  // Revalidated, never taken blindly from the HTTP cache: a damaged or
+  // poisoned cached copy would otherwise fail every retry. The import and the
+  // child worker then start from this freshly stored response.
+  const r = await fetch(url, { credentials: "omit", cache: "no-cache", ...(integrity ? { integrity } : {}), signal: netSignal() });
+  if (!r.ok) throw new Error(`MANIFEST: ${path} answered ${r.status}`);
+  const bytes = await readWithProgress(r, {
+    totalBytes: entry.bytes,
+    maxBytes: entry.bytes,
+    onProgress: (loaded) => setAsset("zephyr", assetEvent("downloading", { loadedBytes: offset + loaded, totalBytes: total })),
+  });
+  await verifyDigest(bytes, sha256);
+  sdk.checkArtifact(state.manifestBytes, state.manifestSig, path, bytes);
+  if (cache) {
+    try {
+      await cache.put(url, new Response(bytes, { headers: { "content-type": "application/octet-stream" } }));
+    } catch (_) {
+      /* quota: keep going without caching */
+    }
+  }
+  return { bytes, cached: false };
+}
+
+/** Loads the library once: the browser module (1.8 MB) and zephyr.wasm
+ *  (5.7 MB), both verified before the module is imported or the WebAssembly
+ *  compiled. A failure is reported and retried on the next request. */
+const zephyrLib = createLazy(async () => {
+  if (!state.ready) throw new Error("NOT_READY: the wallet is still starting");
+  for (const v of [BUILD.zephyrTsPath, BUILD.zephyrTsSri, BUILD.zephyrTsSha256, BUILD.zephyrWorkerPath, BUILD.zephyrWorkerSri, BUILD.zephyrWorkerSha256, BUILD.zephyrWasmPath, BUILD.zephyrWasmSha256]) {
+    if (!v || v.startsWith("__")) throw new Error("ZEPHYR_INTEGRITY: the build carries no Zephyr library pin");
+  }
+  const jsEntry = state.manifest.files[BUILD.zephyrTsPath];
+  const workerEntry = state.manifest.files[BUILD.zephyrWorkerPath];
+  const wasmEntry = state.manifest.files[BUILD.zephyrWasmPath];
+  if (!jsEntry || !workerEntry || !wasmEntry) throw new Error("MANIFEST: the Zephyr library is not in the signed manifest");
+  const total = jsEntry.bytes + workerEntry.bytes + wasmEntry.bytes;
+  try {
+    setAsset("zephyr", assetEvent("downloading", { loadedBytes: 0, totalBytes: total }));
+    const js = await zephyrFetch(BUILD.zephyrTsPath, BUILD.zephyrTsSha256, BUILD.zephyrTsSri, 0, total, false);
+    // Pre-verified like the wallet Worker itself (SRI and signed manifest);
+    // the child starts from the same immutable URL.
+    const wk = await zephyrFetch(BUILD.zephyrWorkerPath, BUILD.zephyrWorkerSha256, BUILD.zephyrWorkerSri, js.bytes.length, total, false);
+    const wasm = await zephyrFetch(BUILD.zephyrWasmPath, BUILD.zephyrWasmSha256, null, js.bytes.length + wk.bytes.length, total, true);
+    state.zephyrWasm = wasm.bytes;
+    installWasmShim();
+    // The bytes just verified are served immutable under this exact URL; the
+    // import reads the same response (SRI-checked fetch above, signed manifest).
+    const lib = await import(new URL(`${BUILD.zephyrTsPath}?v=${BUILD.zephyrTsSha256.slice(0, 16)}`, self.location.href).href);
+    for (const f of ["restoreWalletFromKeys", "setWasmModuleUrl", "setWorkerDistPath", "ZephyrWalletError"]) {
+      if (typeof lib[f] !== "function") throw new Error(`ZEPHYR_INTEGRITY: the library has no ${f}`);
+    }
+    lib.setWasmModuleUrl(ZEPHYR_WASM_SHIM_URL);
+    const workerUrl = new URL(`${BUILD.zephyrWorkerPath}?v=${BUILD.zephyrWorkerSha256.slice(0, 16)}`, self.location.href).href;
+    installZephyrWorkerPolicy(workerUrl);
+    lib.setWorkerDistPath(workerUrl);
+    setAsset("zephyr", assetEvent("ready", { loadedBytes: total, totalBytes: total, cached: wasm.cached }));
+    return lib;
+  } catch (e) {
+    setAsset("zephyr", assetEvent("error", { totalBytes: total, message: errText(e) }));
+    throw e;
+  }
+});
+
+/** A full wallet from a private spend key (the view key follows from it)
+ *  in its own library worker, derived offline. The daemon is attached by
+ *  `zephyrAttach` before each scan, so an unreachable daemon is a failed
+ *  scan, never a wallet that cannot open. */
+async function zephyrRestore(lib, privateSpendKey, restoreHeight) {
+  return lib.restoreWalletFromKeys({ networkType: "mainnet", privateSpendKey, restoreHeight, proxyToWorker: true });
+}
+
+/** Ends a library wallet at once: its worker is terminated without waiting
+ *  for a running scan (nothing is persisted; the wallet is re-derived). */
+function zephyrEnd(w) {
+  if (!w) return;
+  try {
+    Promise.resolve(w.terminate()).catch(() => w.close().catch(() => {}));
+  } catch (_) {
+    w.close().catch(() => {});
+  }
+}
+
+/** Attaches the daemon once per wallet (retried on the next scan after a
+ *  failure). */
+async function zephyrAttach(w, server, attached) {
+  if (attached.has(w)) return;
+  await w.setDaemonConnection(server);
+  attached.add(w);
+}
+const zephyrAttached = new WeakSet();
+
+/** Ends the browser Zephyr wallet (lock, or a re-open): its library worker,
+ *  and with it the wallet's key and memory, is terminated at once, even in
+ *  the middle of a scan. The page view is reset at once. */
+function zephyrDrop() {
+  const w = state.zephyr.wallet;
+  state.zephyr = zephyrIdle();
+  secretGuard.clear();
+  zephyrEnd(w);
+}
+
+/** Opens the deterministic browser Zephyr wallet of the unlocked wallet:
+ *  the ADR-004 Zephyr spend key of the root (password re-authentication),
+ *  restored in the library from the Devnet restore height. */
+async function zephyrOpen(msg) {
+  requireWallet();
+  if (state.zephyr.state === "loading") throw new Error("BUSY: the browser Zephyr wallet is already opening");
+  if (state.zephyr.wallet) zephyrDrop();
+  const epoch = state.lockEpoch;
+  const alive = () => {
+    if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked");
+  };
+  const server = serviceBase("zephyr_rpc", msg.api);
+  state.zephyr = { ...zephyrIdle(), state: "loading" };
+  postZephyr();
+  try {
+    const lib = await zephyrLib.load();
+    alive();
+    // The key exists as a JavaScript string from here on: guard it.
+    const key = await step(() => withSecretHold(async () => requireWallet().exportZephyrSpendKey(String(msg.password || ""))), "high");
+    alive();
+    secretGuard.add(key);
+    let w;
+    try {
+      w = await zephyrRestore(lib, key, DEVNET_RESTORE_HEIGHT);
+    } catch (e) {
+      throw zephyrErr(e);
+    }
+    if (!zephyrEpoch(epoch)) {
+      zephyrEnd(w);
+      throw new Error("LOCKED: the wallet was locked");
+    }
+    const address = await w.getPrimaryAddress();
+    state.zephyr = { ...zephyrIdle(), state: "ready", wallet: w, address, server };
+    postZephyr();
+    zephyrSync(epoch).catch(() => {});
+    return zephyrView();
+  } catch (e) {
+    if (zephyrEpoch(epoch)) {
+      if (!state.zephyr.wallet) secretGuard.clear();
+      state.zephyr = { ...zephyrIdle(), state: "error", error: errText(e) };
+      postZephyr();
+    }
+    throw e;
+  }
+}
+
+/** One sync of the open wallet, outside the job queue (a sync is long and
+ *  the library cannot cancel it; the auto-lock must never wait for it), then
+ *  the balances of the four assets. A lock meanwhile discards the result. */
+async function zephyrSync(epoch = state.lockEpoch) {
+  const z = state.zephyr;
+  if (z.state !== "ready" || !z.wallet) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first");
+  if (z.syncing) return zephyrView();
+  const w = z.wallet;
+  const current = () => zephyrEpoch(epoch) && state.zephyr.wallet === w;
+  z.syncing = true;
+  z.syncError = null;
+  postZephyr();
+  let last = 0;
+  const listener = {
+    onSyncProgress: (height, startHeight, endHeight, percentDone) => {
+      if (!current() || Date.now() - last < 250) return;
+      last = Date.now();
+      state.zephyr.progress = { height, start_height: startHeight, end_height: endHeight, percent: Math.floor(Number(percentDone) * 100) };
+      postZephyr();
+    },
+  };
+  try {
+    try {
+      await zephyrAttach(w, z.server, zephyrAttached);
+    } catch (e) {
+      const c = zephyrErr(e);
+      throw /^ZEPHYR: DAEMON_ERROR/.test(errText(c)) ? c : new Error(`ZEPHYR: DAEMON_ERROR/DAEMON_ATTACH (${errText(c).replace(/^ZEPHYR: /, "")})`);
+    }
+    await w.sync(listener);
+    const [total, unlocked, height] = [await w.getBalance(), await w.getUnlockedBalance(), await w.getHeight()];
+    let daemonHeight = null;
+    try {
+      daemonHeight = await w.getDaemonHeight();
+    } catch (_) {
+      daemonHeight = null;
+    }
+    if (!current()) return zephyrView();
+    Object.assign(state.zephyr, { balances: balanceView(total, unlocked), height, daemonHeight, syncedAt: Math.floor(Date.now() / 1000), progress: null });
+  } catch (e) {
+    if (current()) state.zephyr.syncError = errText(zephyrErr(e));
+  } finally {
+    if (current()) {
+      state.zephyr.syncing = false;
+      postZephyr();
+    }
+  }
+  return zephyrView();
+}
+
+/** The Zephyr leg of a swap (internal: the swap session calls it; the page
+ *  never names a destination or a key). Logs to `zwal-<swapId>.log`, synced
+ *  before and after the relay, and posts `zephyr-step` progress. */
+async function zephyrRelay({ kind, swapId, asset, address, amount = null, wallet = null }) {
+  requireWriter();
+  if (!state.opfs) throw new Error(`STORAGE: ${state.ephemeralReason}; a Zephyr lock or sweep needs a durable write-ahead log`);
+  const id = String(swapId || "").toLowerCase();
+  if (!/^[0-9a-f]{16,64}$/.test(id)) throw new Error("SWAP: a swap id is 16 to 64 hexadecimal characters");
+  const w = wallet || state.zephyr.wallet;
+  if (!w) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first");
+  const epoch = state.lockEpoch;
+  const name = `zwal-${id}.log`;
+  await opfsOpen(name);
+  const host = makeHost(() => name);
+  const wal = { append: (b) => host.walAppend(id, b), sync: () => host.walSync(id) };
+  try {
+    return await runRelayFlow({
+      wallet: w,
+      kind,
+      asset: tickerOf(asset),
+      address,
+      amount,
+      wal,
+      alive: () => {
+        if (!zephyrEpoch(epoch)) throw new Error("LOCKED: the wallet was locked");
+      },
+      onStage: (stage, info) => post("zephyr-step", { swap_id: id, kind, stage, ...(info && info.status ? { status: info.status } : {}), ...(info && info.txs ? { txs: info.txs.map((t) => t.hash) } : {}) }),
+    });
+  } catch (e) {
+    throw zephyrErr(e);
+  }
+}
+
+/** The `SOL -> Zephyr` sweep after a claim: restores the swap's joint
+ *  wallet from its spend key (inside this Worker, guarded), syncs it from
+ *  the swap's height hint and sweeps the asset to the browser wallet's own
+ *  address. `open` replaces the library constructor in the test harness. */
+async function zephyrSweepJoint({ swapId, asset, jointSpendKey, restoreHeight, open = null }) {
+  const z = state.zephyr;
+  if (z.state !== "ready" || !z.address) throw new Error("ZEPHYR_CLOSED: open the browser Zephyr wallet first (it receives the sweep)");
+  secretGuard.add(jointSpendKey);
+  let jw = null;
+  try {
+    const height = Math.max(0, Number(restoreHeight) || 0);
+    jw = open ? await open() : await zephyrRestore(await zephyrLib.load(), jointSpendKey, height);
+    post("zephyr-step", { swap_id: String(swapId), kind: "sweep", stage: "sync" });
+    if (!open) await zephyrAttach(jw, z.server, zephyrAttached);
+    await jw.sync();
+    return await zephyrRelay({ kind: "sweep", swapId, asset, address: z.address, wallet: jw });
+  } catch (e) {
+    throw zephyrErr(e);
+  } finally {
+    if (jw) {
+      if (open) await jw.close();
+      else zephyrEnd(jw);
+    }
+    secretGuard.delete(jointSpendKey);
+  }
 }
 
 // ----------------------------------------------------------------- sync ----
@@ -1801,6 +2214,33 @@ const HANDLERS = {
     return { assets: swapAssets() };
   },
 
+  // Browser Zephyr wallet (W-1). Prefetch downloads and verifies the pinned
+  // library when the Swap tab first opens (no key involved); open derives
+  // the wallet after password re-authentication; sync refreshes balances.
+  // All three are detached: downloads and syncs never hold the job queue.
+  "zephyr-prefetch": Object.assign(
+    async () => {
+      requireWallet();
+      await zephyrLib.load();
+      return { asset: state.assets.zephyr, loaded: true };
+    },
+    { detached: true },
+  ),
+
+  "zephyr-open": Object.assign((msg) => zephyrOpen(msg), { detached: true }),
+
+  "zephyr-sync": Object.assign(
+    () => {
+      requireWallet();
+      return zephyrSync();
+    },
+    { detached: true },
+  ),
+
+  "zephyr-status"() {
+    return zephyrView();
+  },
+
   async "faucet-info"(msg) {
     const base = serviceBase("faucet", msg.api);
     const r = await fetch(`${base}/api/info`, { credentials: "omit", cache: "no-store", signal: netSignal() });
@@ -1988,6 +2428,78 @@ const E2E_HANDLERS = {
     return { secret_in_flight: state.secretInFlight };
   },
 
+  // Harness swap leg: runs the real WAL-logged lock or sweep flow
+  // (`zephyrRelay`, `zephyrSweepJoint`) against a scripted wallet double, so
+  // the page states, the WAL records and the message guard are exercised
+  // without a funded Zephyr chain.
+  async "zephyr-harness"(msg) {
+    requireWallet();
+    const asset = swapAsset(msg.asset);
+    const ticker = tickerOf(asset);
+    const outcome = ["accepted", "unknown", "rejected"].includes(msg.outcome) ? msg.outcome : "accepted";
+    const swapId = String(msg.swapId || "00000000000000000000000000000001");
+    const dest = String(msg.address || state.zephyr.address || `ZEPHYR${"1".repeat(92)}`);
+    const amount = msg.amount === undefined ? null : BigInt(amountArg(msg.amount));
+    const calls = [];
+    const tx = (a) => ({ hash: "ab".repeat(32), sourceAsset: ticker, destinationAsset: ticker, destinations: [{ address: dest, amount: a }], amount: a, fee: 300000000n });
+    const double = {
+      async prepareTransfer(cfg) {
+        calls.push("prepareTransfer");
+        const a = cfg.destinations[0].amount;
+        return { token: "f".repeat(32), build: { multipleTxs: !!msg.split, txs: msg.split ? [tx(a), tx(a)] : [tx(a)] } };
+      },
+      async prepareSweepUnlocked() {
+        calls.push("prepareSweepUnlocked");
+        return { token: "e".repeat(32), build: { multipleTxs: false, totalAmount: 5n * 10n ** 12n, totalFee: 300000000n, txs: [tx(5n * 10n ** 12n)] } };
+      },
+      async relayPrepared() {
+        calls.push("relayPrepared");
+        return { complete: outcome === "accepted", txs: [{ hash: "ab".repeat(32), outcome, notRelayed: false }] };
+      },
+      async discardPrepared() {
+        calls.push("discardPrepared");
+        return true;
+      },
+      async sync() {
+        calls.push("sync");
+        return { numBlocksFetched: 0, receivedMoney: false };
+      },
+      async close() {
+        calls.push("close");
+      },
+    };
+    let result;
+    let error = null;
+    try {
+      if (msg.kind === "sweep") {
+        result = await zephyrSweepJoint({ swapId, asset, jointSpendKey: String(msg.jointKey), restoreHeight: 481800, open: async () => double });
+      } else {
+        result = await zephyrRelay({ kind: "lock", swapId, asset, address: dest, amount, wallet: double });
+      }
+    } catch (e) {
+      error = errText(e);
+    }
+    const id = swapId.toLowerCase();
+    let wal = "";
+    try {
+      wal = new TextDecoder().decode(readAll(opfsHandle(`zwal-${id}.log`)));
+    } catch (_) {
+      wal = "";
+    }
+    return { result: result || null, error, calls, wal, guarded: secretGuard.size };
+  },
+
+  "zephyr-guard-probe"(msg) {
+    // Posts a message that carries a guarded secret: the guard must refuse it.
+    secretGuard.add(String(msg.secret));
+    try {
+      post("progress", { what: "probe", message: `leak ${String(msg.secret)}` });
+    } finally {
+      secretGuard.delete(String(msg.secret));
+    }
+    return { posted: true };
+  },
+
   "test-opfs-names": async () => {
     const dir = await navigator.storage.getDirectory();
     const names = [];
@@ -2062,5 +2574,6 @@ async function status() {
     secret_in_flight: state.secretInFlight,
     syncing: state.syncing,
     assets: state.assets,
+    zephyr: zephyrView(),
   };
 }

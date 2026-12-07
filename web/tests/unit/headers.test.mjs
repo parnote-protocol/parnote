@@ -88,7 +88,7 @@ function distFiles(dir) {
 
 test("deploy/headers.conf is exactly the generated file and parses strictly", () => {
   assert.equal(readFileSync(join(root, "deploy/headers.conf"), "utf8"), headersConf());
-  assert.deepEqual(locations.map((l) => l.args.join(" ")), ["= /worker.js", "~ ^/(index\\.html)?$", "~ ^/manifest\\.(json|sig)$", "/"]);
+  assert.deepEqual(locations.map((l) => l.args.join(" ")), ["= /worker.js", "= /zephyr/zephyr.worker.js", "~ ^/(index\\.html)?$", "~ ^/manifest\\.(json|sig)$", "/"]);
 });
 
 test("types {} maps every shipped file type exactly (no MIME wipeout)", () => {
@@ -127,6 +127,8 @@ test("every location sends CSP, HSTS, nosniff and the common headers with always
     assert.ok(h["Cache-Control"], `${l.args.join(" ")}: Cache-Control`);
   }
   assert.equal(headersOf(loc("= /worker.js"))["Content-Security-Policy"][0], workerCsp());
+  assert.equal(headersOf(loc("= /zephyr/zephyr.worker.js"))["Content-Security-Policy"][0], workerCsp());
+  assert.deepEqual(headersOf(loc("= /zephyr/zephyr.worker.js"))["Cache-Control"], ["$parnote_cache"]);
   assert.equal(headersOf(loc("~ ^/(index\\.html)?$"))["Content-Security-Policy"][0], PAGE_CSP);
   assert.equal(headersOf(loc("~ ^/manifest\\.(json|sig)$"))["Content-Security-Policy"][0], MANIFEST_CSP);
   assert.equal(MANIFEST_CSP, "default-src 'none'; frame-ancestors 'none'");
@@ -157,6 +159,9 @@ test("immutable only for versioned URLs; HTML and manifest always revalidate", (
   assert.equal(routeHeaders("/app.js", q("")).cache, REVALIDATE);
   assert.equal(routeHeaders("/app.js", q("v=1")).cache, REVALIDATE);
   assert.equal(routeHeaders("/worker.js", q("")).cache, REVALIDATE);
+  assert.equal(routeHeaders("/zephyr/zephyr.worker.js", q("v=0123456789abcdef")).csp, workerCsp());
+  assert.equal(routeHeaders("/zephyr/zephyr.worker.js", q("v=0123456789abcdef")).cache, IMMUTABLE);
+  assert.equal(routeHeaders("/zephyr/zephyr.wasm", q("")).csp, PAGE_CSP);
   assert.equal(routeHeaders("/manifest.sig", q("v=0123456789abcdef")).csp, MANIFEST_CSP);
   assert.equal(routeHeaders("/", q("v=0123456789abcdef")).cache, REVALIDATE);
 });

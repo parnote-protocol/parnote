@@ -805,3 +805,7 @@ details.advanced[open] > summary { margin-bottom: 0.5rem; }
 @media (max-width: 30rem) {
   .row-actions button { height: auto; min-height: 2.875rem; padding-block: 0.5rem; white-space: normal; line-height: 1.25; text-align: center; }
 }
+
+/* Browser Zephyr wallet (W-1) */
+.meta-row.is-selected .meta-key { font-weight: 700; color: var(--ink); }
+.note.is-err { color: var(--danger); }

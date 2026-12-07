@@ -171,9 +171,19 @@ function humanError(e) {
   while (prefix.test(msg)) msg = msg.replace(prefix, "");
   let text = FRIENDLY[code] || msg;
   if (code === "QUORUM_BLOCKED") text = `Shielded spends are blocked: ${msg}`;
+  if (code === "ZEPHYR") text = zephyrErrorText(msg);
   text = text.charAt(0).toUpperCase() + text.slice(1);
   if (!/[.!?)]$/.test(text)) text += ".";
   return { code: code || "ERROR", text };
+}
+
+/** Fixed myzephyr-ts codes (`CODE/DIAGNOSTIC`) in plain language. */
+function zephyrErrorText(msg) {
+  const [code, diag] = msg.split("/");
+  if (code === "DAEMON_ERROR") return `the Zephyr Devnet daemon is unreachable or refused the request (${diag || code})`;
+  if (code === "NATIVE_ERROR" && /^WASM_/.test(diag || "")) return `the Zephyr wallet module could not start (${diag})`;
+  if (code === "INSUFFICIENT_FUNDS" || /NOT_ENOUGH/.test(diag || "")) return "the Zephyr wallet has not enough unlocked funds of this asset";
+  return `the Zephyr wallet reported ${msg}`;
 }
 
 function setCode(node, code) {
@@ -305,7 +315,11 @@ const view = {
   synced: false,
   gateOk: false,
   spendBusy: null,
-  assets: { prover: { state: "idle", loadedBytes: 0, totalBytes: null, cached: false, message: "" } },
+  assets: {
+    prover: { state: "idle", loadedBytes: 0, totalBytes: null, cached: false, message: "" },
+    zephyr: { state: "idle", loadedBytes: 0, totalBytes: null, cached: false, message: "" },
+  },
+  zephyr: null,
   step: null,
   mode: "create",
 };
@@ -340,6 +354,10 @@ function onWorkerMessage(m) {
   } else if (m.type === "asset") {
     view.assets[m.name] = m;
     renderAssets(m.name);
+  } else if (m.type === "zephyr") {
+    renderZephyr(m);
+  } else if (m.type === "zephyr-step") {
+    formMsg("zw-msg", `Zephyr ${m.kind}: ${ZEPHYR_STAGE_TEXT[m.stage] || m.stage}${m.status ? ` (${m.status})` : ""}`, m.status && m.status !== "complete" ? "err" : "");
   } else if (m.type === "progress") {
     // Background progress goes to its own strip, never over the status line.
     if (m.what === "sync") setSyncing(true);
@@ -505,6 +523,9 @@ function showTab(name, focus = false) {
     view.swapLoaded = true;
     // Each part reports its own failure in its own row (never swallowed).
     Promise.all([fetchQuotes(), refreshOracle().catch(() => null)]).catch(() => null);
+    // The browser Zephyr wallet library downloads here, never at boot or
+    // unlock; its indicator shows the progress and any failure.
+    call("zephyr-prefetch").catch(() => null);
   }
 }
 
@@ -629,8 +650,8 @@ function resetConnected() {
   renderAvailable();
 }
 
-const SESSION_INPUTS = ["export-pass", "xfer-to", "unshield-to", "faucet-addr", "faucet-zaddr", "faucet-code", "ep-url", "ep-op", "bk-pass", "shield-amt", "xfer-amt", "unshield-amt", "unlock-pass", "new-pass", "new-pass2", "new-name", "restore-phrase", "import-pass", "import-name", "ext-pass", "ext-pass2", "wallet-name"];
-const FORM_MSGS = ["unlock-msg", "create-msg", "restore-msg", "import-msg", "ext-msg", "bk-msg", "fund-msg", "shield-msg", "xfer-msg", "unshield-msg", "rename-msg", "export-msg", "ep-msg", "faucet-out"];
+const SESSION_INPUTS = ["zw-pass", "export-pass", "xfer-to", "unshield-to", "faucet-addr", "faucet-zaddr", "faucet-code", "ep-url", "ep-op", "bk-pass", "shield-amt", "xfer-amt", "unshield-amt", "unlock-pass", "new-pass", "new-pass2", "new-name", "restore-phrase", "import-pass", "import-name", "ext-pass", "ext-pass2", "wallet-name"];
+const FORM_MSGS = ["zw-msg", "unlock-msg", "create-msg", "restore-msg", "import-msg", "ext-msg", "bk-msg", "fund-msg", "shield-msg", "xfer-msg", "unshield-msg", "rename-msg", "export-msg", "ep-msg", "faucet-out"];
 
 function renderLocked() {
   const wasOpen = view.stage === "open" || view.stage === "backup";
@@ -653,6 +674,7 @@ function renderLocked() {
   view.kind = null;
   view.wallet = null;
   view.swapLoaded = false;
+  renderZephyr(null);
   view.spendBusy = null;
   setStep(null);
   renderBlocked();
@@ -820,7 +842,8 @@ async function copyText(btn, value) {
 
 // -------------------------------------------------------------- assets ----
 
-const ASSET_LABELS = { prover: "Proving key" };
+const ASSET_LABELS = { prover: "Proving key", zephyr: "Zephyr wallet library" };
+const ASSET_IDLE_HINT = { prover: "fetched on the first private transaction", zephyr: "fetched when the Swap tab opens" };
 
 function mb(bytes) {
   return (Number(bytes) / 1e6).toFixed(1);
@@ -835,7 +858,7 @@ function assetText(name, a) {
   }
   if (a.state === "ready") return a.cached ? `${label} ready (cached locally)` : `${label} ready (this browser did not cache it)`;
   if (a.state === "error") return `${label} download failed: ${humanError(a).text}`;
-  return `${label} not downloaded yet${total ? ` (${total}; fetched on the first private transaction)` : ""}`;
+  return `${label} not downloaded yet${total ? ` (${total}; ${ASSET_IDLE_HINT[name] || "fetched on first use"})` : ""}`;
 }
 
 /** The reusable red / amber / green indicator with an inline progress bar
@@ -1472,7 +1495,10 @@ function wire() {
 
   // Swap.
   $("quotes-btn").addEventListener("click", () => act(fetchQuotes, { btn: $("quotes-btn") }));
-  $("swap-asset").addEventListener("change", () => act(fetchQuotes));
+  $("swap-asset").addEventListener("change", () => {
+    renderZephyrSelected();
+    act(fetchQuotes);
+  });
   $("memo-toggle").addEventListener("change", () => act(renderMemoOutcome));
   let planTimer = null;
   $("swap-amt").addEventListener("input", () => {
@@ -1482,6 +1508,9 @@ function wire() {
   });
   $("swap-amt").addEventListener("change", () => act(renderPlan));
   $("ics-btn").addEventListener("click", () => act(downloadIcs));
+  wireForm("zw-form", () => act(openZephyr, { btn: $("zw-open"), msg: "zw-msg" }));
+  $("zw-refresh").addEventListener("click", () => act(async () => renderZephyr(await call("zephyr-sync")), { btn: $("zw-refresh"), msg: "zw-msg" }));
+  $("zw-copy").addEventListener("click", () => act(() => copyText($("zw-copy"), $("zw-address").textContent)));
 
   // Security.
   $("oracle-btn").addEventListener("click", () => act(refreshOracle, { btn: $("oracle-btn") }));
@@ -1819,6 +1848,77 @@ async function renderPlan() {
   const blockers = plan.blockers.concat(plan.cap_ok ? [] : ["the amount exceeds the Devnet per-swap cap"]);
   $("ics-btn").disabled = blockers.length > 0;
   renderBlockers(blockers, true);
+}
+
+// --------------------------------------------------------- zephyr (W-1) ---
+
+const ZEPHYR_STAGE_TEXT = {
+  build: "building the transaction in the Worker",
+  log: "writing the swap log before relay",
+  relay: "relaying to the Zephyr daemon",
+  logged: "outcome written to the swap log",
+  done: "finished",
+  sync: "scanning the swap address",
+};
+
+async function openZephyr() {
+  const password = $("zw-pass").value;
+  if (!password) throw coded("PASSWORD", "enter this wallet's password to derive its Zephyr keys");
+  formMsg("zw-msg", "Opening the browser Zephyr wallet in the Worker...");
+  const z = await call("zephyr-open", { password, api: svc("/zephyr") });
+  $("zw-pass").value = "";
+  renderZephyr(z);
+  formMsg("zw-msg", "Zephyr wallet open. Scanning the Devnet chain for its balances.", "ok");
+}
+
+/** The public view of the browser Zephyr wallet (`null` after a lock). */
+function renderZephyr(z) {
+  view.zephyr = z;
+  const open = !!z && z.state === "ready";
+  $("zw-form").hidden = open;
+  $("zw-box").hidden = !open;
+  $("zw-frame").dataset.state = z ? z.state : "closed";
+  $("zw-address").textContent = open ? z.address : "";
+  for (const a of ["ZPH", "ZSD", "ZRS", "ZYS"]) {
+    const b = open && z.balances ? z.balances[a] : null;
+    $(`zw-b-${a}`).textContent = b ? zBalanceText(b, a) : open ? "not scanned yet" : "-";
+  }
+  let sync = "";
+  if (open) {
+    if (z.syncing) sync = z.progress ? `Scanning block ${z.progress.height} of ${z.progress.end_height} (${z.progress.percent}%).` : "Scanning the chain...";
+    else if (z.sync_error) sync = `Scan failed: ${humanError({ message: z.sync_error }).text}`;
+    else if (z.synced_at) sync = `Scanned to height ${z.height}${z.daemon_height ? ` of ${z.daemon_height}` : ""} at ${fmtUtc(z.synced_at)}.`;
+  }
+  $("zw-sync").textContent = sync;
+  $("zw-sync").className = `note${open && z.sync_error ? " is-err" : ""}`;
+  if (!open && z && z.state === "error" && z.error) formMsg("zw-msg", humanError({ message: z.error }).text, "err");
+  const zph = open && z.balances ? z.balances.ZPH : null;
+  $("b-zph").textContent = zph ? zBalanceText(zph, "ZPH") : open ? "scanning..." : "open the Zephyr wallet in the Swap tab";
+  renderZephyrSelected();
+}
+
+function zBalanceText(b, ticker) {
+  const total = fmtAtomic(b.total);
+  return b.unlocked === b.total ? `${total} ${ticker}` : `${total} ${ticker} (${fmtAtomic(b.unlocked)} unlocked)`;
+}
+
+/** Atomic units (decimal string, 12 decimals) as text. */
+function fmtAtomic(v) {
+  const s = String(v).padStart(13, "0");
+  const frac = s.slice(-12).replace(/0+$/, "");
+  return `${s.slice(0, -12).replace(/^0+(?=\d)/, "")}${frac ? `.${frac}` : ""}`;
+}
+
+/** The selected swap asset's balance in the browser Zephyr wallet. */
+function renderZephyrSelected() {
+  const out = $("q-zbal");
+  if (!out) return;
+  const z = view.zephyr;
+  const ticker = $("swap-asset").value.replace(/^zephyr:/, "");
+  for (const row of document.querySelectorAll("[data-zasset]")) row.classList.toggle("is-selected", row.dataset.zasset === ticker);
+  if (!z || z.state !== "ready") out.textContent = "open the Zephyr wallet below";
+  else if (!z.balances) out.textContent = z.sync_error ? "scan failed (see below)" : "scanning...";
+  else out.textContent = zBalanceText(z.balances[ticker], ticker);
 }
 
 function renderBlockers(blockers, quoted) {

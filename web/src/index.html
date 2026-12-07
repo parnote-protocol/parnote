@@ -217,7 +217,7 @@
             <p id="b-shielded-hint" class="note quiet" hidden>No shielded SOL yet.</p>
             <div class="balance-sub">
               <div><span class="meta-key">Public SOL</span> <span id="b-public" class="meta-val">-</span></div>
-              <div><span class="meta-key">ZPH</span> <span id="b-zph" class="meta-val quiet">browser Zephyr wallet not available yet</span></div>
+              <div><span class="meta-key">ZPH</span> <span id="b-zph" class="meta-val quiet">open the Zephyr wallet in the Swap tab</span></div>
             </div>
           </div>
           <div id="wallet-hint" class="hint-box" hidden>
@@ -343,6 +343,7 @@
             <div class="meta-grid single">
               <div class="meta-row"><span class="meta-key">Direction</span><span id="q-direction" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">Selected asset</span><span id="q-asset" class="meta-val">zephyr:ZPH</span></div>
+              <div class="meta-row"><span class="meta-key">Your balance (browser Zephyr wallet)</span><span id="q-zbal" class="meta-val">open the Zephyr wallet below</span></div>
               <div class="meta-row"><span class="meta-key">Indicative price</span><span id="q-best" class="meta-val">-</span></div>
               <div class="meta-row"><span class="meta-key">You would receive</span><span id="q-receive" class="meta-val">-</span></div>
               <div id="q-status-row" class="meta-row"><span class="meta-key">Maker status</span><span id="q-status" class="meta-val">-</span></div>
@@ -357,8 +358,36 @@
               <button id="ics-btn" class="ghost" type="button" disabled>Download calendar reminder (.ics)</button>
               <button id="swap-btn" type="button" disabled>Start swap</button>
             </div>
-            <p class="note">Swaps in the browser need a Zephyr wallet inside this page. Until it ships, Start swap stays disabled.</p>
+            <p class="note">Start swap stays disabled until this build carries the browser swap session. The Zephyr wallet below is the part of it that ships now.</p>
             <ul id="swap-blockers" class="blockers" aria-label="Why swaps are blocked"></ul>
+          </div>
+          <div id="zw-frame" class="frame">
+            <h3>Browser Zephyr wallet</h3>
+            <p class="note">Your Zephyr wallet for ZPH, ZSD, ZRS and ZYS swaps. It is derived from this wallet's recovery root inside the wallet Worker, and its keys never reach this page. The wallet library (myzephyr-ts, pinned by SHA-256 and by the signed build manifest) downloads only when this tab first opens.</p>
+            <div class="asset-status" data-asset="zephyr"></div>
+            <form id="zw-form" novalidate>
+              <label for="zw-pass">Wallet password (the Worker derives the Zephyr keys after checking it)</label>
+              <input id="zw-pass" type="password" autocomplete="current-password">
+              <p id="zw-msg" class="form-msg" role="status" aria-live="polite"></p>
+              <button id="zw-open" type="submit" data-busy="Opening...">Open Zephyr wallet</button>
+            </form>
+            <div id="zw-box" hidden>
+              <div class="addr-row">
+                <span class="meta-key">Zephyr address</span>
+                <span id="zw-address" class="addr"></span>
+                <button id="zw-copy" class="ghost small" type="button" aria-label="Copy Zephyr address">Copy</button>
+              </div>
+              <div class="meta-grid single" aria-label="Zephyr balances">
+                <div class="meta-row" data-zasset="ZPH"><span class="meta-key">ZPH</span><span id="zw-b-ZPH" class="meta-val">-</span></div>
+                <div class="meta-row" data-zasset="ZSD"><span class="meta-key">ZSD</span><span id="zw-b-ZSD" class="meta-val">-</span></div>
+                <div class="meta-row" data-zasset="ZRS"><span class="meta-key">ZRS</span><span id="zw-b-ZRS" class="meta-val">-</span></div>
+                <div class="meta-row" data-zasset="ZYS"><span class="meta-key">ZYS</span><span id="zw-b-ZYS" class="meta-val">-</span></div>
+              </div>
+              <p id="zw-sync" class="note" role="status" aria-live="polite"></p>
+              <div class="row-actions">
+                <button id="zw-refresh" class="ghost" type="button" data-busy="Syncing...">Refresh balances</button>
+              </div>
+            </div>
           </div>
           <div class="frame">
             <p class="warn">A closed tab cannot claim or refund. If you are the SOL sender, leaving the swap past <code>t2</code> lets the counterparty punish and take your SOL. Keep the tab open, or come back before the latest safe return time.</p>

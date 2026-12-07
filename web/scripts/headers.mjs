@@ -3,7 +3,7 @@
 // the deployed headers and the test server never drift apart.
 
 import { writeFileSync } from "node:fs";
-import { CHARSET_TYPES, COMMON_HEADERS, IMMUTABLE, MANIFEST_CSP, MIME_TYPES, PAGE_CSP, REVALIDATE, workerCsp } from "./csp.mjs";
+import { CHARSET_TYPES, COMMON_HEADERS, IMMUTABLE, MANIFEST_CSP, MIME_TYPES, PAGE_CSP, REVALIDATE, ZEPHYR_WORKER_PATH, workerCsp } from "./csp.mjs";
 
 export function headersConf() {
   const common = Object.entries(COMMON_HEADERS)
@@ -46,6 +46,12 @@ if ($arg_v ~ "^[0-9a-f]{16}$") {
 }
 
 location = /worker.js {
+    add_header Content-Security-Policy "${workerCsp()}" always;
+${common}
+    add_header Cache-Control $parnote_cache;
+}
+
+location = ${ZEPHYR_WORKER_PATH} {
     add_header Content-Security-Policy "${workerCsp()}" always;
 ${common}
     add_header Cache-Control $parnote_cache;

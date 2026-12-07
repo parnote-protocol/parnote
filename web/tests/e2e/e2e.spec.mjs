@@ -300,10 +300,10 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     await page.fill("#swap-amt", "2");
     await page.locator("#swap-amt").dispatchEvent("change");
     await expect(page.locator("#q-cap")).toContainText("above the 1 SOL Devnet cap");
-    // The reminder stays disabled while any blocker remains (here: no browser Zephyr wallet).
+    // The reminder stays disabled while any blocker remains (here: no browser swap session).
     await expect(page.locator("#ics-btn")).toBeDisabled();
     await expect(page.locator("#swap-btn")).toBeDisabled();
-    await expect(page.locator("#swap-blockers")).toContainText("Zephyr WASM wallet layer");
+    await expect(page.locator("#swap-blockers")).toContainText("no browser swap session");
     await expect(page.locator("#swap-blockers")).toContainText("Devnet per-swap cap");
   });
 

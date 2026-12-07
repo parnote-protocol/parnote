@@ -3,7 +3,8 @@
 // deployment snippet (deploy/headers.conf, generated) and the test server.
 //
 // The page itself never talks to the network beyond its own origin
-// (`connect-src 'self'`). The wallet Worker does: default HTTPS services and
+// (`connect-src 'self'`). The wallet Worker and the Zephyr library's worker
+// (its child) do: default HTTPS services and
 // user-added HTTPS/WSS RPC endpoints, so its own response carries
 // `connect-src 'self' https: wss:` (no `http:`: plain-HTTP daemons are
 // refused). Exfiltration is prevented by `script-src 'self'` with Trusted
@@ -36,6 +37,9 @@ export function workerCsp(extraConnect = []) {
 }
 
 /** The signed manifest and its signature are data, never a document. */
+/** The served path of the Zephyr library's worker script (scripts/zephyr-ts.mjs). */
+export const ZEPHYR_WORKER_PATH = "/zephyr/zephyr.worker.js";
+
 export const MANIFEST_CSP = "default-src 'none'; frame-ancestors 'none'";
 
 export const HSTS = "max-age=63072000; includeSubDomains";
@@ -87,6 +91,9 @@ export const VERSION_ARG = /^[0-9a-f]{16}$/;
 export function routeHeaders(pathname, searchParams, extraConnect = []) {
   const versioned = VERSION_ARG.test(searchParams.get("v") || "");
   if (pathname === "/worker.js") return { csp: workerCsp(extraConnect), cache: versioned ? IMMUTABLE : REVALIDATE };
+  // The pinned Zephyr library's own worker (a child of the wallet Worker):
+  // it talks to the Zephyr daemon, so it gets the Worker policy.
+  if (pathname === ZEPHYR_WORKER_PATH) return { csp: workerCsp(extraConnect), cache: versioned ? IMMUTABLE : REVALIDATE };
   if (/^\/(index\.html)?$/.test(pathname)) return { csp: PAGE_CSP, cache: REVALIDATE };
   if (/^\/manifest\.(json|sig)$/.test(pathname)) return { csp: MANIFEST_CSP, cache: REVALIDATE };
   return { csp: PAGE_CSP, cache: versioned ? IMMUTABLE : REVALIDATE };

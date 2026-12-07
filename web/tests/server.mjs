@@ -68,6 +68,8 @@ async function rpcProxy(port, req, res, log) {
 function staticServer(port, dir, extraConnect, otherDir) {
   const tamper = { target: null };
   const rpcLog = [];
+  // Requests per static path (W-1: proves the lazy Zephyr library load).
+  const hits = new Map();
   createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${port}`);
     if (url.pathname === "/__test/tamper" && req.method === "POST") {
@@ -80,6 +82,12 @@ function staticServer(port, dir, extraConnect, otherDir) {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(rpcLog));
       return;
     }
+    if (url.pathname === "/__test/hits") {
+      if (req.method === "DELETE") hits.clear();
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(Object.fromEntries(hits)));
+      return;
+    }
+    hits.set(url.pathname, (hits.get(url.pathname) || 0) + 1);
     if (url.pathname === "/rpc/a") {
       rpcProxy(port, req, res, rpcLog).catch(() => res.writeHead(500).end());
       return;
@@ -96,6 +104,7 @@ function staticServer(port, dir, extraConnect, otherDir) {
     if (tamper.target === "manifest" && path === "/manifest.json") body = Buffer.from(body.toString().replace('"devnet"', '"devnet" '));
     if (tamper.target === "app" && path === "/app.js") body = Buffer.concat([body, Buffer.from("\n// tampered\n")]);
     if (tamper.target === "circuit" && path === "/circuit/transact.wasm") body = Buffer.from(body).fill(0, 100, 200);
+    if (tamper.target === "zephyr-wasm" && path === "/zephyr/zephyr.wasm") body = Buffer.from(body).fill(0, 4096, 4160);
     // The same per-path decisions as deploy/headers.conf (scripts/csp.mjs).
     const route = routeHeaders(url.pathname, url.searchParams, extraConnect);
     const headers = { ...COMMON_HEADERS, "content-type": contentType(extname(file).slice(1)) };

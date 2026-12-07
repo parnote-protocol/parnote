@@ -704,7 +704,8 @@ test("swap UX: memo default on, all four Zephyr assets selectable, closed-tab wa
   await page.fill("#swap-amt", "0.5");
   await expect(page.locator("#swap-amt")).not.toHaveAttribute("aria-invalid", "true");
   const { blockers } = await call(page, "swap-blockers");
-  expect(blockers.join("\n")).toContain("Zephyr WASM wallet layer");
+  expect(blockers.join("\n")).toContain("no browser swap session");
+  expect(blockers.join("\n")).toContain("browser Zephyr wallet is not open");
   expect(blockers.join("\n")).toContain("persistent storage");
   if (!(await call(page, "status")).idb_strict) expect(blockers.join("\n")).toContain("strict durability");
   // The ADR-005 claim-memo omission rule.
@@ -1002,8 +1003,10 @@ test("app shell: compact tabs, quorum pill opens Settings, Faucet tab sends no r
   // Without a browser wallet the funding form is replaced by a quiet note.
   await expect(page.locator("#fund-none")).toHaveText("No Solana browser wallet detected.");
   await expect(page.locator("#fund-form")).toBeHidden();
-  // Copy buttons exist for the two addresses only (never a phrase, key or file).
-  await expect(page.locator("button", { hasText: /^Copy$/ })).toHaveCount(2);
+  // Copy buttons exist for the three public addresses only (SOL, shielded,
+  // browser Zephyr wallet; never a phrase, key or file).
+  await expect(page.locator("button", { hasText: /^Copy$/ })).toHaveCount(3);
+  expect(await page.locator("button", { hasText: /^Copy$/ }).evaluateAll((bs) => bs.map((b) => b.id).sort())).toEqual(["copy-public", "copy-shielded", "zw-copy"]);
   // Below the quorum the pill is red; it opens Settings, Network.
   await expect(page.locator("#pill-quorum")).toHaveClass(/pill-bad/);
   await page.click("#pill-quorum");

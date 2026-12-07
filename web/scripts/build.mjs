@@ -2,10 +2,13 @@
 // Deterministic static build of the Parnote web wallet.
 //
 //   node scripts/build.mjs --pkg build/pkg --pk <transact_pk.ark> --out dist \
-//        [--sign-key <ed25519 pkcs8 pem>]
+//        [--zephyr-ts <tgz>] [--sign-key <ed25519 pkcs8 pem>]
 //
 // - copies src/, the wasm-bindgen package, circuits/build/transact_js/
 //   transact.wasm and the proving key into dist/;
+// - stages the pinned browser Zephyr wallet library (scripts/zephyr-ts.mjs:
+//   tarball and every shipped file checked against their SHA-256 pins, fail
+//   closed) under zephyr/; the Worker loads it lazily, never at boot;
 // - gives every asset an immutable `?v=<sha256 prefix>` URL and SRI
 //   (`sha384`) on every script and stylesheet, including the Worker script
 //   and its imports (pre-verified by the page) and the `.wasm` (fetched with
@@ -24,6 +27,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeHeadersConf } from "./headers.mjs";
+import { ZEPHYR_TS, extractPinned, tarballPath } from "./zephyr-ts.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = Object.fromEntries(
@@ -59,6 +63,11 @@ if (sha256(pkBytes) !== PK_PIN) throw new Error("the proving key does not match 
 for (const f of ["parnote_sdk_wasm.js", "parnote_sdk_wasm_bg.wasm"]) {
   if (!existsSync(join(pkg, f))) throw new Error(`missing ${f} in ${pkg}: run scripts/build-wasm.sh`);
 }
+const zephyrTgz = tarballPath(args["zephyr-ts"]);
+if (!existsSync(zephyrTgz)) {
+  throw new Error(`the pinned ${ZEPHYR_TS.file} is required: run \`node scripts/zephyr-ts.mjs fetch\`, or pass --zephyr-ts <tgz> or PARNOTE_ZEPHYR_TS_TGZ`);
+}
+const zephyrFiles = extractPinned(readFileSync(zephyrTgz));
 const features = existsSync(join(pkg, "FEATURES")) ? readFileSync(join(pkg, "FEATURES"), "utf8").trim() : "";
 if (features !== "" && features !== "e2e-local") {
   throw new Error(`unsupported FEATURES value in ${pkg}: ${JSON.stringify(features)}`);
@@ -86,6 +95,14 @@ const LIBS = readdirSync(join(root, "src/lib")).filter((f) => f.endsWith(".js"))
 for (const f of LIBS) cpSync(join(root, "src/lib", f), join(out, "lib", f));
 cpSync(circuit, join(out, "circuit/transact.wasm"));
 writeFileSync(join(out, "prover/transact_pk.ark"), pkBytes);
+// Served as `.js` (text/javascript under nosniff; the module is imported by
+// the Worker, so the MIME map needs no `.mjs`).
+const ZEPHYR_JS = "zephyr/zephyr-ts.browser.js";
+mkdirSync(join(out, "zephyr"), { recursive: true });
+for (const [p, b] of zephyrFiles) writeFileSync(join(out, p === "zephyr/zephyr-ts.browser.mjs" ? ZEPHYR_JS : p), b);
+const zephyrJs = readFileSync(join(out, ZEPHYR_JS));
+const zephyrWasm = readFileSync(join(out, "zephyr/zephyr.wasm"));
+const zephyrWorker = readFileSync(join(out, "zephyr/zephyr.worker.js"));
 
 const glue = readFileSync(join(pkg, "parnote_sdk_wasm.js"));
 const wasm = readFileSync(join(pkg, "parnote_sdk_wasm_bg.wasm"));
@@ -120,6 +137,15 @@ worker = fill(worker, {
   __PARNOTE_WASM_URL__: `pkg/parnote_sdk_wasm_bg.wasm?v=${v(wasm)}`,
   __PARNOTE_WASM_SRI__: sri(wasm),
   __PARNOTE_FEATURES__: features || "none",
+  __PARNOTE_ZEPHYR_TS_PATH__: ZEPHYR_JS,
+  __PARNOTE_ZEPHYR_TS_SRI__: sri(zephyrJs),
+  __PARNOTE_ZEPHYR_TS_SHA256__: sha256(zephyrJs),
+  __PARNOTE_ZEPHYR_WORKER_PATH__: "zephyr/zephyr.worker.js",
+  __PARNOTE_ZEPHYR_WORKER_SRI__: sri(zephyrWorker),
+  __PARNOTE_ZEPHYR_WORKER_SHA256__: sha256(zephyrWorker),
+  __PARNOTE_ZEPHYR_WASM_PATH__: "zephyr/zephyr.wasm",
+  __PARNOTE_ZEPHYR_WASM_SHA256__: sha256(zephyrWasm),
+  __PARNOTE_ZEPHYR_TS_VERSION__: ZEPHYR_TS.version,
 });
 writeFileSync(join(out, "worker.js"), worker);
 const workerBytes = readFileSync(join(out, "worker.js"));
@@ -201,6 +227,7 @@ const summary = {
   files: Object.keys(files).length,
   sri: Object.fromEntries(Object.entries(files).filter(([, e]) => e.sri).map(([k, e]) => [k, e.sri])),
   wasm_sha256: files["pkg/parnote_sdk_wasm_bg.wasm"].sha256,
+  zephyr_ts: { version: ZEPHYR_TS.version, tarball_sha256: ZEPHYR_TS.sha256, js: files[ZEPHYR_JS], worker: files["zephyr/zephyr.worker.js"], wasm: files["zephyr/zephyr.wasm"] },
   total_bytes: Object.values(files).reduce((a, e) => a + e.bytes, 0),
 };
 console.log(JSON.stringify(summary, null, 2));
