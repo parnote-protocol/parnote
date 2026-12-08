@@ -23,7 +23,7 @@ use std::{
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use parnote_sdk_core::{
     adapters::escrow_ed25519::enabled_asset,
-    consts::{CT_LEN, FLAG_BIND_FEE_RECIPIENT, SDK_HINT_RESCAN_MARGIN},
+    consts::SDK_HINT_RESCAN_MARGIN,
     crypto::ed25519::{SwapRole, SwapScalars, split_sum, view_key},
     escrow::{
         ProfileCheck, Status, deployer_fee,
@@ -47,14 +47,10 @@ use parnote_sdk_core::{
     },
     pins::{Pins, VerifiedPins},
     pool::{
-        PayeeBalances, PoolAccounts, PoolState, TransactArgs, TransactKeys, check_plain_transact, pool_state_pda,
-        transact_ix,
+        PayeeBalances, PoolAccounts, TransactArgs, TransactKeys, check_plain_transact, pool_state_pda, transact_ix,
     },
     rpc::{Subscription, quorum::account_from_legs},
-    solana::{
-        build::{TxParams, unsigned},
-        pubkey::Pubkey,
-    },
+    solana::build::{TxParams, unsigned},
     swap::{
         engine::{SessionParams, SwapSession},
         negotiation,
@@ -72,7 +68,10 @@ use zeroize::{Zeroize, Zeroizing};
 use parnote_sdk_core::pins::ProgramPin;
 #[cfg(feature = "prover")]
 use parnote_sdk_core::{
+    consts::{CT_LEN, FLAG_BIND_FEE_RECIPIENT},
     crypto::bn254::{fr_from_wide, fr_to_be},
+    pool::PoolState,
+    solana::pubkey::Pubkey,
     mirror::roots::select_root,
     pool::{ExtInputs, ext_hash},
     prover::{

@@ -86,6 +86,9 @@ pub struct FirmQuote {
     pub deployer_fee_lamports: u64,
     pub claim_stipend_lamports: u64,
     pub target_min_conf: u64,
+    /// The whole strict-parsed answer (the executor needs its PoW challenge
+    /// and signed quote echo); `null` for quotes built in tests.
+    pub raw: Value,
 }
 
 /// Who the taker is in the escrow, and what crosses its SOL account.
@@ -263,7 +266,7 @@ pub fn parse_http_quote(raw: &[u8]) -> Result<FirmQuote, WireError> {
     }
     let text = core::str::from_utf8(body).map_err(|_| bad("body_not_utf8"))?;
     let v = crate::frame::parse_strict(text).map_err(|_| bad("body_not_strict_json"))?;
-    let w: WireQuote = serde_json::from_value(v).map_err(|_| bad("quote_schema"))?;
+    let w: WireQuote = serde_json::from_value(v.clone()).map_err(|_| bad("quote_schema"))?;
     let dec = |s: &str, f: &str| parse_dec_u64(s).ok_or_else(|| bad(&format!("quote_{f}_not_base10")));
     let direction = Direction::parse(&w.direction).ok_or_else(|| bad("quote_direction"))?;
     Ok(FirmQuote {
@@ -281,6 +284,7 @@ pub fn parse_http_quote(raw: &[u8]) -> Result<FirmQuote, WireError> {
         deployer_fee_lamports: dec(&w.deployer_fee_lamports, "deployer_fee_lamports")?,
         claim_stipend_lamports: dec(&w.claim_stipend_lamports, "claim_stipend_lamports")?,
         target_min_conf: w.target_min_conf,
+        raw: v,
     })
 }
 
@@ -410,6 +414,7 @@ pub(crate) fn sample_quote(now_ms: u64) -> FirmQuote {
         deployer_fee_lamports: 5_000_000,
         claim_stipend_lamports: 5_000_000,
         target_min_conf: 10,
+        raw: Value::Null,
     }
 }
 

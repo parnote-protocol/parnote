@@ -2,7 +2,7 @@
 
 `parnote-walletd` is the L3 wallet daemon behind Parnote Studio (`PARNOTE_STUDIO_M2_PLAN.md`). Parnote Studio (L4) builds requests and renders state. walletd holds the keys, owns all swap network traffic, and is the only process that can approve a spend, through its own out-of-band confirmer.
 
-Status: Milestone 2 Part 1 (WP1 skeleton, keystore, framed IPC and peer checks; WP2 out-of-band confirmer and intent lifecycle; WP3 strict fail-closed `arti` Tor transport) plus the Part 2 wiring: Devnet HTTPS over Tor, dual Zephyr daemons, the Linux dialog confirmer and the maker fee semantics in the spend summary. Signing and broadcasting a confirmed intent and the wallet backend remain open.
+Status: Milestone 2.5, Devnet preview (Linux first). Milestone 2 Part 1 (WP1 skeleton, keystore, framed IPC and peer checks; WP2 out-of-band confirmer and intent lifecycle; WP3 strict fail-closed `arti` Tor transport), the Part 2 wiring (Devnet HTTPS over Tor, dual Zephyr daemons, the Linux dialog confirmer, maker fee semantics in the spend summary), and Milestone 2.5: the swap executor over `parnote-ffi-common` (open, lock, ready, claim or refund, sweep, settle, with resume from the WAL), the `ZephyrWalletBackend` trait with a `zephyr-wallet-rpc` backend, real `status` balances, the signed `OriginReceipt` of every finished swap, `receipt.verify`, and the Tor-only `telemetry.nodes` and `maker.market` views that let Parnote Studio open no network connection of its own. Mainnet has no swap profile yet: walletd refuses to execute a swap there.
 
 License: `AGPL-3.0-or-later` (standalone application, like `maker/` and `client/`).
 
@@ -15,9 +15,12 @@ cargo test
 cargo test --no-default-features      # without the arti transport (always BLOCKED)
 cargo deny check
 cargo +nightly fuzz run frame         # framing fuzzer (fuzz/)
+cargo test --test live_tor -- --ignored --nocapture   # live arti smoke test (network)
 ```
 
-The `tor-arti` feature (default) embeds `arti-client` with rustls (no OpenSSL). Without it walletd has no transport and its Tor state stays `BLOCKED`.
+The `tor-arti` feature (default) embeds `arti-client` with rustls (no OpenSSL). Without it walletd has no transport and its Tor state stays `BLOCKED`. The `devnet` feature (default) enables the SDK's Devnet program-ID and ELF-hash override for the `v0.1.0-devnet-rc2` pins; without it every confirmed intent fails closed (`devnet_engine_not_built`).
+
+The live smoke test bootstraps `arti` from empty directories, waits for `READY`, and fetches `https://maker-api-dev.parnote.org/health` and `https://zph-dev.parnote.org/get_info` through walletd's HTTP client (TLS over a Tor stream, the name resolved by the exit). It also checks that both URLs route to the Tor gate and that a gate without a transport refuses them with `E_TOR_DOWN` (no local fallback exists).
 
 ## Command line
 
@@ -29,7 +32,9 @@ The `tor-arti` feature (default) embeds `arti-client` with rustls (no OpenSSL). 
 | `parnote-walletd verify-receipt FILE [--pubkey HEX]` | Offline `OriginReceipt` verification (exit `0` valid, `3` invalid) |
 | `parnote-walletd version` | Prints the version |
 
-`--network` overrides the policy's `network`. `--allow-devnet-https-over-tor` is a usage error (exit `2`) unless the resulting network is `devnet`. `--zephyr-node-a` and `--zephyr-node-b` override the policy's node URLs.
+`--network` overrides the policy's `network`. `--allow-devnet-https-over-tor` is a usage error unless the resulting network is `devnet`. `--zephyr-node-a` and `--zephyr-node-b` override the policy's node URLs. With `--network devnet --allow-devnet-https-over-tor`, walletd adds the default Devnet maker (`Fy3ebqc8XAYfUe1q5X9ah29aE5rst7KMCjQrYBX3cJBU` at `https://maker-api-dev.parnote.org`), the public Solana RPC leg `https://api.devnet.solana.com` and the mirror `https://mirror-dev.parnote.org`, unless `walletd.json` sets them (see Policy).
+
+Exit codes, for every subcommand: `0` success, `1` runtime failure, `2` usage error (unknown command or option, missing or malformed value), `3` receipt verification failure.
 
 The keystore is unlocked out of band at start (`--unlock-tty` or `--passphrase-file`); there is no unlock method on the socket. Logs are one JSON object per line on stderr.
 
@@ -41,6 +46,7 @@ Everything lives under the Tier-3 deny root `~/.local/share/parnote/`, which the
 | :--- | :--- | :--- |
 | `run/` | `0700` | `walletd.sock` (`0600`) |
 | `walletd/` | `0700` | `keystore.json` (`0600`), `walletd.json` (optional policy), `arti/state`, `arti/cache` |
+| `walletd/swaps/` | `0700` | Per swap: `<swap_id>.wal`, `<swap_id>.head` and the resume sidecar `<swap_id>.job.json` (all `0600`); `key_allocator.json`, `burned_keys.bin` |
 
 An existing directory with group or other permission bits, owned by another user, or replaced by a symlink is refused, never repaired. A live socket at the path makes a second instance refuse to start; a stale one is replaced.
 
@@ -81,20 +87,23 @@ There is deliberately no `swap.confirm`, and no method approves, signs or unlock
 | Method | Params | Result |
 | :--- | :--- | :--- |
 | `hello` | optional `client`, `client_version` (1 to 64 chars), `proto` (array, must contain `1`) | `walletd_version`, `proto`, `network`, `tor` (snapshot), `methods`, `events`, `max_frame`, `intent_ttl_ms`, `locked`, `device_pubkey`, `confirmer`, `net_policy` (`onion_only` or `devnet_https_over_tor`) |
-| `status` | none | `locked`, `network`, `tor`, `balances` (`null` until the Part 2 wallet backend reports; `null` means unknown, never zero), `active_swaps` |
+| `status` | none | `locked`, `network`, `tor`, `balances` (see Balances; `null` means unknown, never zero), `active_swaps` |
 | `subscribe` | none | `subscribed`, `events`, `net` (current snapshot); then `swap.state` and `net.state` pushes |
 | `swap.prepare` | `pair` (escrow `asset_chain_tag`, such as `zephyr:ZPH`), `direction` (`sol_to_zph` or `zph_to_sol`), `amount_in`, `min_out`, `max_slippage_bps`, `maker_id` (base58 maker key), `quote_id` (32 hex) | `intent_id`, `state` (`prepared`), `summary`, `summary_digest`, `confirm_code`, `expires_at_ms`, `confirm_via` |
 | `swap.cancel` | `intent_id` | `intent_id`, `state` (`cancelled`) |
-| `swap.status` | `intent_id` | `intent_id`, `state`, `reason`, `summary`, `summary_digest`, `confirm_code`, `created_at_ms`, `expires_at_ms`, `escrow` (`null` until Part 2) |
-| `maker.inventory` | none | `enabled` (`false` until the Part 2 maker backend), `reason`, `balances`, `open_escrows` |
-| `receipt.get` | `swap_id` | The signed `OriginReceipt` envelope |
+| `swap.status` | `intent_id` | `intent_id`, `state`, `reason`, `summary`, `summary_digest`, `confirm_code`, `created_at_ms`, `expires_at_ms`, `escrow` (`null` until the executor takes the intent; see Swap executor). A swap resumed after a restart answers with `state` `confirmed` and `reason` `resumed_from_wal` |
+| `maker.inventory` | none | `enabled` (`false` until the maker backend), `reason`, `balances`, `open_escrows` |
+| `receipt.get` | `swap_id` (the swap id or the intent id) | The signed `OriginReceipt` envelope |
+| `receipt.verify` | `receipt` (the envelope object), optional `pubkey` (64 lowercase hex pin) | `valid`, `pinned`, `device_key_match` (the envelope's key is this walletd's device key), `device_pubkey`, then `swap_id` and `summary_digest` when valid or `error` (`Parse`, `Format`, `Version`, `Pubkey`, `UnexpectedSigner`, `Signature`, `Canonical`) when not |
+| `telemetry.nodes` | none | Node A, Node B and mirror view (see Telemetry) |
+| `maker.market` | optional `maker_id` (base58), optional `asset` (default `zephyr:ZPH`) | `maker_id`, `asset`, `observed_at_ms`, `announcement` and `indicative` (strict JSON bodies or `null`) with `announcement_error` and `indicative_error` (`{code, reason, http_status}` or `null`) |
 
 ### Pushes
 
 | Event | Params |
 | :--- | :--- |
 | `net.state` | `tor` (`BOOTSTRAPPING`, `READY`, `BLOCKED`), `seq` (gap-free per daemon), `since_ms`, `reason`, `transport`, `mode` |
-| `swap.state` | `intent_id`, `state`, `reason`, `summary_digest`, `at_ms`, `seq` |
+| `swap.state` | `intent_id`, `state`, `reason`, `summary_digest`, `at_ms`, `seq`, and `escrow` (the escrow object) on executor progress, where `state` stays `confirmed` |
 
 A subscriber whose 64-frame queue is full is disconnected, so a client never misses an event without knowing it. A transition that races `subscribe` may arrive twice with the same `seq`, never zero times.
 
@@ -212,7 +221,9 @@ The typed code is compared locally, up to three tries; after the third mismatch 
 
 ## Strict fail-closed Tor
 
-- Every outbound connection goes through `NetMonitor::connect`, which refuses with `E_TOR_DOWN` unless the state is `READY`, before touching the transport, and accepts only v3 onion hosts. walletd contains no clear-net socket code (a source scan test enforces it, and `deny.toml` bans clear-net HTTP clients).
+- Every outbound connection to another host goes through `NetMonitor::connect`, which refuses with `E_TOR_DOWN` unless the state is `READY`, before touching the transport, and accepts only v3 onion hosts. walletd contains no clear-net socket code (a source scan test enforces it, and `deny.toml` bans clear-net HTTP clients).
+- The one non-Tor socket is `src/loopback.rs`: a TCP connection to the constant `127.0.0.1` or `::1`, for the operator's own `zephyr-wallet-rpc` processes, and only to ports registered from the policy (`zephyr_wallet_rpc`, `zephyr_ephemeral_wallet_rpc`). Its functions take a port and nothing else, so no byte can leave the machine; the source scan allows the socket type in that file only.
+- The swap engine's HTTP (Solana RPC legs, maker API) and the `wallet2` backend's daemon calls use the same client (`src/http.rs`): `http://<onion>` and Devnet `https://<dns name>` through the gate, registered loopback ports through `src/loopback.rs`, everything else refused before a socket exists. `parnote-ffi-common` is built without its `native` stack, so the SDK has no network path of its own.
 - State machine: `BOOTSTRAPPING -> READY`; loss of readiness while `READY` is `BLOCKED`; recovery from `BLOCKED` always passes through `BOOTSTRAPPING`. Every transition is a `net.state` push.
 - When Tor drops mid-lifecycle, new prepares fail with `E_TOR_DOWN`, quote fetches are never attempted, and a pending intent cannot be confirmed (cancelled with `tor_down`).
 
@@ -236,9 +247,77 @@ walletd decides on the Zephyr leg only when its two independent daemons agree. I
 
 Tor not `READY` is `E_TOR_DOWN`; a node unreachable or answering badly while Tor is `READY` is `E_NODE_UNREACHABLE`; only a genuine disagreement (`same_height_different_top`, or heights more than `max_node_height_skew` apart) is `E_NODES_DIVERGED`.
 
+## Telemetry (`telemetry.nodes`)
+
+walletd reads Node A and Node B `GET /get_info` and the mirror's `GET /health` through the Tor gate, so Parnote Studio's Telemetry pane and `ZPH:` pill never contact a node themselves. Tor not `READY` is `E_TOR_DOWN` with no connection attempted; no node pair configured is `E_NODES_DIVERGED` (`unconfigured`). A fresh observation is taken at most once per `2000` ms; inside that window the same observation comes back with `cached: true` and its original `observed_at_ms`.
+
+```json
+{"tor":"READY","observed_at_ms":1796350000000,"cached":false,"min_interval_ms":2000,"max_height_skew":2,
+ "agreement":"agree","agreement_reason":null,
+ "node_a":{"url":"https://zph-dev.parnote.org","ok":true,"height":639126,"top_hash":"<64 hex>","error":null},
+ "node_b":{"url":"https://zph-dev-b.parnote.org","ok":false,"height":null,"top_hash":null,"error":{"code":"E_NODE_UNREACHABLE","reason":"connect_failed","http_status":null}},
+ "mirror":{"url":"https://mirror-dev.parnote.org","ok":true,"slot":250000,"next_leaf_index":1248,"error":null}}
+```
+
+`agreement` is `agree`, `diverged` (with `agreement_reason` `same_height_different_top` or `height_skew`) or `unknown` (`node_unavailable`). `mirror` is `null` when no mirror is configured.
+
+## Balances
+
+`status.balances` is `null` (unknown) or the last observation, refreshed in the background at most every 15 s while the wallet is unlocked and Tor is `READY` (the request never blocks on the network):
+
+```json
+{"observed_at_ms":1796350000000,"stale":false,
+ "sol":{"address":"<base58>","lamports":"2500000000"},
+ "zephyr":{"backend":"zephyr-wallet-rpc","ZPH":"7000000000000","ZSD":"0","ZRS":"0","ZYS":"0"},
+ "errors":{"sol":null,"zephyr":null}}
+```
+
+`sol` comes from the swap engine's RPC quorum (the wallet's public Solana address), `zephyr` from the `ZephyrWalletBackend` (atomic units, 12 decimals). Either is `null` with a reason token in `errors` when unavailable. A snapshot older than 60 s is `stale: true`; when both sources fail the last snapshot is kept and turns stale.
+
+## Swap executor
+
+Only the out-of-band confirmer can move an intent to `confirmed`; that transition, and nothing else, queues the job (no IPC method reaches the executor). The executor hands the job to the engine and turns its progress into the escrow object and `swap.state` pushes.
+
+The engine (`src/engine.rs`) is `parnote-ffi-common`'s `CommonClient` and `CommonSwapSession`, the driver of the mobile and browser wallets, wired to walletd's transport, clock, WAL and Zephyr backend:
+
+1. Verify the maker's signed `MakerAnnouncementV1` (escrow program and fee tier pinned) and re-check the firm quote fetched at `swap.prepare` against the confirmed summary: amounts, stipend, fee, depth, claim window, maker key and quote id must be exactly those the user approved (`src/negotiate.rs`).
+2. Reserve a swap key index, build the offer, solve the maker's proof of work, `POST /swap/init`, check the returned terms against the quote and the offer, prove the swap keys, run `check_agreed_terms` on the RPC quorum clocks, `POST /swap/confirm`.
+3. Open the durable session (WAL under `walletd/swaps/`, written and read back before every action) and write the resume sidecar.
+4. Step the session to a terminal outcome: `open_swap_public`, the Zephyr lock, `set_ready`, `claim` or `refund`, the joint-output sweep and `settle_public`. Every escrow transaction is signed with a fresh `recent_blockhash` from the RPC quorum, never a durable nonce. Waits pause `swap_step_interval_s`; transient RPC or wallet errors back off and retry; anything else stops the job with a typed error.
+5. Sign the `OriginReceipt` and store it under the swap id and the intent id.
+
+Jobs run one at a time, in confirmation order. At start, walletd resumes every swap whose sidecar is not marked done, from its WAL. The Devnet profile is `v0.1.0-devnet-rc2`: pool `3gwugYbaw7CtD1kHn4vTSo67ePhR28rvEr6JW2SEY1qG`, escrow (50 bps) `BmxMUPLYJKSsPwQtArLHwU29SdELKnvWrcLWAGR7G8mH`, frozen ALT `5uSAK9Kvsmq2G1JAdMHx4EAMotpEuKWVdj7FgDq8E7g1`; the SDK verifies both program ELFs against the chain before the first swap. The engine needs Solana RPC legs from at least two distinct operators (`solana_rpc_needs_two_operators` otherwise) and a configured Zephyr backend (`zephyr_backend_unconfigured`).
+
+### Escrow object
+
+`null` until the executor takes the intent, then a flat object:
+
+| Key | Meaning |
+| :--- | :--- |
+| `phase` | `negotiating`, `opening`, `locking`, `waiting`, `claiming`, `sweeping`, `refunding`, `settling`, `done`, `failed` |
+| `state` | `null`, `Open`, `Ready`, `Claimed`, `Refunded`, `Punished`, `Cancelled`, `Settled` |
+| `reason`, `at_ms` | The last step's reason token and time |
+| `swap_id`, `escrow_pda` | The terms hash and the escrow state PDA |
+| `sig_open`, `sig_set_ready`, `sig_claim`, `sig_refund`, `settle_ix`, `sig_settle` | walletd's own escrow transaction signatures (base58) and the settle instruction |
+| `zephyr_lock_txid`, `zephyr_sweep_txid`, `zephyr_confirmations` | The taker's Zephyr lock or sweep and the lock depth |
+| `t_ready_deadline`, `t_claim_deadline`, `t2` | Unix seconds; `t_claim_deadline` is `set_ready` time plus `claim_window` on walletd's clock |
+| `receipt` | Whether the `OriginReceipt` was signed |
+| `error_code`, `error_reason` | Set when `phase` is `failed` |
+
+`state` is derived from walletd's own signed instructions, the engine's decisions (a sweep after the maker's `claim`, a lock after the maker's `open`) and the final outcome. It is display only; the engine decides from its quorum observation of the chain. `Claimed`, `Refunded`, `Punished` and `Cancelled` absorb everything but `Settled`.
+
+## `ZephyrWalletBackend`
+
+The Zephyr side of a swap is one trait (`src/zephyr.rs`) in `parnote-sdk-core`'s protocol types, so a pure-Rust wallet crate can implement it and drop in without touching the executor: `balances`, `lock_output`, `sweep_output`, `tx_confirmations`, plus `chain_tip`, `chain_paused`, `receive_address`, `estimate_fee`, `check_lock` and the optional two-phase lock (`build_lock`, `relay_lock`, `own_outgoing`, `sweep_confirmed`).
+
+| Backend | Use |
+| :--- | :--- |
+| `zephyr-wallet-rpc` | `parnote-sdk-core`'s hardened `Wallet2` per asset over the operator's `zephyr-wallet-rpc` (`zephyr_wallet_rpc`, loopback or onion) and a second loopback `zephyr-wallet-rpc` for ephemeral split wallets (`zephyr_ephemeral_wallet_rpc`); chain facts from Node A with Node B as the independent second daemon. Optional HTTP Digest login (`zephyr_wallet_rpc_login`, `--rpc-login`) |
+| `mock` | Deterministic in-memory chain for tests |
+
 ## `OriginReceipt`
 
-A JSON record of one swap's provenance signed with the Ed25519 device key: `quote_id`, maker key, announcement hash and signature, `terms_hash`, escrow PDA, the `open`, `set_ready`, `claim`, `refund` and `settle_*` signatures, the Zephyr transaction id and depth, Node A and Node B heights and top hashes at decision time, and the confirmed `summary_digest`.
+A JSON record of one swap's provenance signed with the Ed25519 device key when the swap reaches a terminal outcome: `quote_id`, maker key, announcement hash (SHA-256 of the signed `MakerAnnouncementV1` bytes) and signature, `terms_hash` (the swap id), escrow PDA, the `open`, `set_ready`, `claim`, `refund` and `settle_*` signatures, the Zephyr transaction id (the sweep, else the lock) and depth, Node A and Node B heights and top hashes at decision time, and the confirmed `summary_digest`. `receipt.verify` checks an envelope against this walletd's key; `parnote-walletd verify-receipt` checks a file offline.
 
 ```text
 signed message = "parnote-walletd-origin-receipt-v1" || 0x00 || JCS(receipt)
@@ -266,3 +345,11 @@ Every bound lives in the local policy file, never in a request. Unknown keys are
 | `makers` | empty (map of base58 maker key to `{"host":"<56 base32>.onion","port":N}`; `host` may be a DNS name only with `--allow-devnet-https-over-tor`; `port` `0` or absent means `80` for onion, `443` for `https`) |
 | `zephyr_node_a` | `null` (Node A URL, see Zephyr nodes) |
 | `zephyr_node_b` | `null` (Node B URL, different from Node A) |
+| `devnet_default_maker` | `true` (on Devnet with the HTTPS flag, add the default Devnet maker unless `makers` names its key; an explicit entry wins) |
+| `default_maker` | `null` (the maker `maker.market` uses when Studio names none; must be in `makers`; the Devnet maker when it was added) |
+| `solana_rpc` | empty (list of `{"url", "operator_id", "rps_cap", "bearer_token"}`; `url` is `http://<onion>` or, on Devnet with the HTTPS flag, `https://<dns name>`; Devnet with the flag adds `https://api.devnet.solana.com` as `solana-public` when empty; executing needs two distinct operators) |
+| `mirror_url` | `null` (Devnet with the HTTPS flag: `https://mirror-dev.parnote.org`) |
+| `zephyr_wallet_rpc` | `null` (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, `http://localhost:<port>` or `http://<onion>[:port]`) |
+| `zephyr_ephemeral_wallet_rpc` | `null` (loopback only; required with `zephyr_wallet_rpc`, a different process) |
+| `zephyr_wallet_rpc_login` | `null` (`user:password` for `--rpc-login` on both wallet RPCs) |
+| `swap_step_interval_s` | `10` (`2` to `120`) |

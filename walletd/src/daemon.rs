@@ -22,7 +22,7 @@
 //! 10. capacity (`E_CAPACITY`), then the intent is recorded and its prompt
 //!     queued for the out-of-band confirmer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -37,14 +37,18 @@ use crate::clock::Clock;
 use crate::config::{INTENT_TTL_MS, Policy};
 use crate::confirmer::{ConfirmPrompt, ConfirmQueue, OobGesture};
 use crate::error::{ErrorCode, WireError};
+use crate::executor::{EngineCtx, EngineEvent, EscrowView, ExecFailure, Outcome, SwapEngine, SwapJob};
 use crate::frame::{self, FrameError, MAX_FRAME};
 use crate::intent::{ConfirmInput, Intent, IntentStore, Summary, new_intent_id};
 use crate::keystore::UnlockedKeys;
 use crate::nodes::{NodePair, check_agreement};
 use crate::proto::{self, EVENT_NET_STATE, EVENT_SWAP_STATE, METHODS, PROTO_VERSION, Params, Parsed, Request};
 use crate::quote::{Direction, QuoteRequest, QuoteSource, check_quote, is_hex32};
-use crate::receipt::{OriginReceipt, SignedReceipt, sign};
+use crate::receipt::{EscrowSignatures, NodeView, OriginReceipt, SignedReceipt, ZephyrLeg, sign};
+use crate::telemetry::Telemetry;
 use crate::tor::NetMonitor;
+use crate::zephyr::{ZEPHYR_ASSETS, ZephyrWalletBackend};
+use zeroize::Zeroizing;
 
 pub const WALLETD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Depth of each connection's outbound queue (responses and pushes).
@@ -137,6 +141,14 @@ pub struct Deps {
     /// Readable while locked (from the keystore header).
     pub device_pubkey: Option<VerifyingKey>,
     pub confirmer: &'static str,
+    /// `telemetry.nodes` and `maker.market` (`None`: both answer
+    /// `E_NODES_DIVERGED` / `E_BOUNDS` as unconfigured).
+    pub telemetry: Option<Arc<Telemetry>>,
+    /// The swap engine (`None`: confirmed intents fail closed with
+    /// `E_STATE` `engine_unconfigured`).
+    pub engine: Option<Arc<dyn SwapEngine>>,
+    /// The Zephyr wallet behind `status.balances.zephyr`.
+    pub zephyr: Option<Arc<dyn ZephyrWalletBackend>>,
 }
 
 impl core::fmt::Debug for Deps {
@@ -160,7 +172,34 @@ pub struct Daemon {
     sweep_wake: (Mutex<bool>, Condvar),
     stopping: AtomicBool,
     confirmer: &'static str,
+    telemetry: Option<Arc<Telemetry>>,
+    engine: Option<Arc<dyn SwapEngine>>,
+    zephyr: Option<Arc<dyn ZephyrWalletBackend>>,
+    /// Raw firm quotes of prepared intents (the executor needs the PoW
+    /// challenge and the signed quote echo).
+    quote_raw: Mutex<BTreeMap<String, Value>>,
+    /// Escrow views by intent id.
+    escrows: Mutex<BTreeMap<String, EscrowView>>,
+    /// Summaries of resumed jobs whose intent predates this process.
+    resumed: Mutex<BTreeMap<String, (Value, String)>>,
+    jobs: Mutex<VecDeque<SwapJob>>,
+    exec_wake: (Mutex<bool>, Condvar),
+    balances: Mutex<BalanceCache>,
+    me: std::sync::Weak<Daemon>,
 }
+
+/// The last balance observation and whether a refresh runs.
+#[derive(Debug, Default)]
+struct BalanceCache {
+    value: Option<Value>,
+    at_ms: u64,
+    refreshing: bool,
+}
+
+/// Balances are refreshed in the background at most this often.
+pub const BALANCE_REFRESH_MS: u64 = 15_000;
+/// A snapshot older than this is reported `stale: true`.
+pub const BALANCE_STALE_MS: u64 = 60_000;
 
 impl core::fmt::Debug for Daemon {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -179,7 +218,8 @@ impl Daemon {
         d.net.on_change(move |s| {
             h2.broadcast(EVENT_NET_STATE, s.to_json());
         });
-        Arc::new(Daemon {
+        Arc::new_cyclic(|me| Daemon {
+            me: me.clone(),
             intents: Mutex::new(IntentStore::new(d.policy.max_prepared_intents)),
             policy: d.policy,
             clock: d.clock,
@@ -194,6 +234,15 @@ impl Daemon {
             sweep_wake: (Mutex::new(false), Condvar::new()),
             stopping: AtomicBool::new(false),
             confirmer: d.confirmer,
+            telemetry: d.telemetry,
+            engine: d.engine,
+            zephyr: d.zephyr,
+            quote_raw: Mutex::new(BTreeMap::new()),
+            escrows: Mutex::new(BTreeMap::new()),
+            resumed: Mutex::new(BTreeMap::new()),
+            jobs: Mutex::new(VecDeque::new()),
+            exec_wake: (Mutex::new(false), Condvar::new()),
+            balances: Mutex::new(BalanceCache::default()),
         })
     }
 
@@ -218,6 +267,10 @@ impl Daemon {
 
     pub fn hub(&self) -> &Hub {
         &self.hub
+    }
+
+    fn self_arc(&self) -> Option<Arc<Daemon>> {
+        self.me.upgrade()
     }
 
     pub fn net(&self) -> &Arc<NetMonitor> {
@@ -258,6 +311,9 @@ impl Daemon {
             "swap.status" => self.swap_status(req),
             "maker.inventory" => self.maker_inventory(req),
             "receipt.get" => self.receipt_get(req),
+            "receipt.verify" => self.receipt_verify(req),
+            "telemetry.nodes" => self.telemetry_nodes(req),
+            "maker.market" => self.maker_market(req),
             // Unreachable: `parse_request` only admits `METHODS`.
             other => Err(WireError::new(ErrorCode::Method).with("method", other)),
         };
@@ -297,6 +353,9 @@ impl Daemon {
             "device_pubkey": k.pubkey.map(|p| hex::encode(p.as_bytes())),
             "confirmer": self.confirmer,
             "net_policy": self.net.policy().as_str(),
+            "engine": self.engine.as_ref().map(|e| e.name()),
+            "zephyr_backend": self.zephyr.as_ref().map(|z| z.name()),
+            "profile": crate::profile::to_json(),
         }))
     }
 
@@ -313,9 +372,8 @@ impl Daemon {
             "locked": self.is_locked(),
             "network": self.policy.network.as_str(),
             "tor": self.net.snapshot().state.as_str(),
-            // Filled by the Part 2 wallet backend; `null` means "not known",
-            // never "zero".
-            "balances": Value::Null,
+            // `null` means "not known", never "zero".
+            "balances": self.balances_snapshot(),
             "active_swaps": swaps,
         }))
     }
@@ -435,6 +493,19 @@ impl Daemon {
         }));
         let it =
             lock(&self.intents).insert_prepared(idem, intent_id, summary, q.expires_at.saturating_mul(1000), now)?;
+        // Keep raw quotes of prepared intents only (cancelled and expired
+        // intents never reach the executor).
+        let prepared: Vec<String> = lock(&self.intents)
+            .states()
+            .into_iter()
+            .filter(|(_, st)| *st == crate::intent::IntentState::Prepared)
+            .map(|(i, _)| i)
+            .collect();
+        {
+            let mut g = lock(&self.quote_raw);
+            g.retain(|k, _| prepared.contains(k));
+            g.insert(it.id.clone(), q.raw.clone());
+        }
         self.push_intents(std::slice::from_ref(&it));
         self.queue.push(ConfirmPrompt::from_intent(&it));
         self.wake_sweeper();
@@ -481,14 +552,32 @@ impl Daemon {
         let id = Self::intent_id_param(&mut p)?;
         p.finish()?;
         let got = lock(&self.intents).get(&id, self.clock.now_ms());
+        let escrow = lock(&self.escrows).get(&id).map(EscrowView::to_json).unwrap_or(Value::Null);
         match got {
             Some((it, changed)) => {
                 if changed {
                     self.push_intents(std::slice::from_ref(&it));
                 }
-                Ok(it.to_json())
+                let mut v = it.to_json();
+                v["escrow"] = escrow;
+                Ok(v)
             }
-            None => Err(WireError::new(ErrorCode::NotFound).with("intent_id", id)),
+            None => match lock(&self.resumed).get(&id) {
+                // A swap resumed from its WAL after a restart: its intent is
+                // gone, its confirmed summary is in the sidecar.
+                Some((summary, digest)) => Ok(json!({
+                    "intent_id": id,
+                    "state": "confirmed",
+                    "reason": "resumed_from_wal",
+                    "summary": summary,
+                    "summary_digest": digest,
+                    "confirm_code": Value::Null,
+                    "created_at_ms": summary.get("created_at_ms").cloned().unwrap_or(Value::Null),
+                    "expires_at_ms": summary.get("expires_at_ms").cloned().unwrap_or(Value::Null),
+                    "escrow": escrow,
+                })),
+                None => Err(WireError::new(ErrorCode::NotFound).with("intent_id", id)),
+            },
         }
     }
 
@@ -514,15 +603,167 @@ impl Daemon {
         }
     }
 
-    /// Signs and stores a receipt (called by the swap executor).
-    pub fn record_receipt(&self, r: OriginReceipt) -> Result<SignedReceipt, WireError> {
+    /// Signs and stores a receipt (called by the swap executor), findable
+    /// by its `swap_id` and, when given, by the intent id.
+    pub fn record_receipt(&self, r: OriginReceipt, intent_id: Option<&str>) -> Result<SignedReceipt, WireError> {
         let k = lock(&self.keys);
         let keys = k.unlocked.as_ref().ok_or_else(|| WireError::new(ErrorCode::Locked))?;
         let s =
             sign(r, keys.device()).map_err(|_| WireError::new(ErrorCode::Internal).with("reason", "receipt_sign"))?;
         drop(k);
-        lock(&self.receipts).insert(s.receipt.swap_id.clone(), s.clone());
+        let mut g = lock(&self.receipts);
+        g.insert(s.receipt.swap_id.clone(), s.clone());
+        if let Some(i) = intent_id {
+            g.insert(i.to_owned(), s.clone());
+        }
         Ok(s)
+    }
+
+    fn receipt_verify(&self, req: Request) -> Result<Value, WireError> {
+        let mut p = Params::new(req.params);
+        let receipt = p.opt("receipt").ok_or_else(|| WireError::params("receipt", "required"))?;
+        if !receipt.is_object() {
+            return Err(WireError::params("receipt", "not_object"));
+        }
+        let pin = match p.opt_str("pubkey")? {
+            Some(h) => {
+                let b: [u8; 32] = hex::decode_n(&h).map_err(|_| WireError::params("pubkey", "not_64_lowercase_hex"))?;
+                if h != h.to_ascii_lowercase() {
+                    return Err(WireError::params("pubkey", "not_64_lowercase_hex"));
+                }
+                Some(VerifyingKey::from_bytes(&b).map_err(|_| WireError::params("pubkey", "not_ed25519"))?)
+            }
+            None => None,
+        };
+        p.finish()?;
+        let env_key = receipt.get("device_pubkey").and_then(Value::as_str).map(str::to_owned);
+        let own = self.device_pubkey().map(|k| hex::encode(k.as_bytes()));
+        let device_key_match = env_key.is_some() && env_key == own;
+        let text = serde_json::to_string(&receipt).map_err(|_| WireError::new(ErrorCode::Internal))?;
+        Ok(match crate::receipt::verify(&text, pin.as_ref()) {
+            Ok(r) => json!({
+                "valid": true,
+                "pinned": pin.is_some(),
+                "device_key_match": device_key_match,
+                "device_pubkey": env_key,
+                "swap_id": r.swap_id,
+                "summary_digest": r.summary_digest,
+            }),
+            Err(e) => json!({
+                "valid": false,
+                "pinned": pin.is_some(),
+                "device_key_match": device_key_match,
+                "device_pubkey": env_key,
+                "error": format!("{e:?}"),
+            }),
+        })
+    }
+
+    fn telemetry_nodes(&self, req: Request) -> Result<Value, WireError> {
+        Params::new(req.params).finish()?;
+        match &self.telemetry {
+            Some(t) => t.nodes(),
+            None => {
+                self.net.require_ready()?;
+                Err(WireError::new(ErrorCode::NodesDiverged).with("reason", "unconfigured"))
+            }
+        }
+    }
+
+    fn maker_market(&self, req: Request) -> Result<Value, WireError> {
+        let mut p = Params::new(req.params);
+        let maker = p.opt_str("maker_id")?;
+        let asset = p.opt_str("asset")?;
+        p.finish()?;
+        if let Some(m) = &maker
+            && Pubkey::from_base58(m).is_err()
+        {
+            return Err(WireError::params("maker_id", "not_base58_32_bytes"));
+        }
+        if let Some(a) = &asset
+            && (a.is_empty() || a.len() > 32)
+        {
+            return Err(WireError::params("asset", "length_1_to_32"));
+        }
+        match &self.telemetry {
+            Some(t) => t.market(maker, asset),
+            None => Err(WireError::bounds("maker_id", "no_default_maker", Value::Null)),
+        }
+    }
+
+    /// The `status.balances` snapshot; starts a background refresh when it
+    /// is older than [`BALANCE_REFRESH_MS`] (never blocks the caller).
+    fn balances_snapshot(self: &Daemon) -> Value {
+        let now = self.clock.now_ms();
+        let mut g = lock(&self.balances);
+        let want = !g.refreshing
+            && (g.value.is_none() || now.saturating_sub(g.at_ms) >= BALANCE_REFRESH_MS)
+            && !self.is_locked()
+            && self.net.is_ready()
+            && (self.engine.is_some() || self.zephyr.is_some());
+        if want && let Some(me) = self.self_arc() {
+            g.refreshing = true;
+            let seed = lock(&self.keys).unlocked.as_ref().map(|k| Zeroizing::new(*k.seed()));
+            let spawned = std::thread::Builder::new().name("walletd-balances".into()).spawn(move || {
+                me.refresh_balances(seed);
+            });
+            if spawned.is_err() {
+                g.refreshing = false;
+            }
+        }
+        match &g.value {
+            Some(v) => {
+                let mut v = v.clone();
+                v["stale"] = json!(now.saturating_sub(g.at_ms) >= BALANCE_STALE_MS);
+                v
+            }
+            None => Value::Null,
+        }
+    }
+
+    /// One balance observation (SOL through the engine, Zephyr through the
+    /// backend).
+    pub fn refresh_balances(&self, seed: Option<Zeroizing<[u8; 64]>>) {
+        let (sol, sol_err) = match (&self.engine, &seed) {
+            (Some(e), Some(s)) => match e.sol_balance(s) {
+                Ok((addr, lamports)) => (json!({"address": addr, "lamports": lamports.to_string()}), Value::Null),
+                Err(r) => (Value::Null, json!(r)),
+            },
+            (None, _) => (Value::Null, json!("engine_unconfigured")),
+            (_, None) => (Value::Null, json!("locked")),
+        };
+        let (zephyr, z_err) = match &self.zephyr {
+            Some(z) => match z.balances() {
+                Ok(b) => {
+                    let mut o = serde_json::Map::new();
+                    o.insert("backend".into(), json!(z.name()));
+                    for a in ZEPHYR_ASSETS {
+                        o.insert(a.into(), json!(b.get(a).copied().unwrap_or(0).to_string()));
+                    }
+                    (Value::Object(o), Value::Null)
+                }
+                Err(e) => (Value::Null, json!(e.0)),
+            },
+            None => (Value::Null, json!("zephyr_backend_unconfigured")),
+        };
+        let now = self.clock.now_ms();
+        let mut g = lock(&self.balances);
+        g.refreshing = false;
+        if sol.is_null() && zephyr.is_null() && g.value.is_some() {
+            // Keep the last good snapshot (it turns stale), record the errors.
+            if let Some(v) = g.value.as_mut() {
+                v["errors"] = json!({"sol": sol_err, "zephyr": z_err});
+            }
+            return;
+        }
+        g.value = Some(json!({
+            "observed_at_ms": now,
+            "stale": false,
+            "sol": sol,
+            "zephyr": zephyr,
+            "errors": {"sol": sol_err, "zephyr": z_err},
+        }));
+        g.at_ms = now;
     }
 
     fn push_intents(&self, its: &[Intent]) {
@@ -560,6 +801,7 @@ impl Daemon {
         match r {
             Ok(it) => {
                 self.push_intents(std::slice::from_ref(&it));
+                self.enqueue_confirmed(&it);
                 Ok(it)
             }
             Err(f) => {
@@ -629,11 +871,228 @@ impl Daemon {
         self.stopping.store(true, Ordering::SeqCst);
         self.queue.shutdown();
         self.wake_sweeper();
+        self.wake_executor();
+    }
+
+    // ------------------------------------------------------------ executor
+
+    /// Queues a confirmed intent for the engine. Reached only from
+    /// [`Daemon::confirm_with_gesture`] (an out-of-band approval).
+    fn enqueue_confirmed(&self, it: &Intent) {
+        let quote = lock(&self.quote_raw).remove(&it.id).unwrap_or(Value::Null);
+        let job = SwapJob {
+            intent_id: it.id.clone(),
+            summary: it.summary.json().clone(),
+            summary_digest: hex::encode(&it.digest),
+            quote,
+            resume_swap_id: None,
+        };
+        let now = self.clock.now_ms();
+        let mut v = EscrowView { reason: "queued".into(), at_ms: now, ..Default::default() };
+        if self.engine.is_none() {
+            v.fail(&ExecFailure::new(ErrorCode::State, "engine_unconfigured"), now);
+            lock(&self.escrows).insert(it.id.clone(), v.clone());
+            self.push_escrow(&it.id, &job.summary_digest, &v);
+            return;
+        }
+        lock(&self.escrows).insert(it.id.clone(), v.clone());
+        self.push_escrow(&it.id, &job.summary_digest, &v);
+        lock(&self.jobs).push_back(job);
+        self.wake_executor();
+    }
+
+    fn wake_executor(&self) {
+        let (m, cv) = &self.exec_wake;
+        *lock(m) = true;
+        cv.notify_all();
+    }
+
+    fn push_escrow(&self, intent_id: &str, digest: &str, v: &EscrowView) {
+        self.hub.broadcast(
+            EVENT_SWAP_STATE,
+            json!({
+                "intent_id": intent_id,
+                "state": "confirmed",
+                "reason": v.reason,
+                "summary_digest": digest,
+                "at_ms": v.at_ms,
+                "seq": self.swap_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                "escrow": v.to_json(),
+            }),
+        );
+    }
+
+    /// The escrow view of an intent (tests and audits).
+    pub fn escrow_view(&self, intent_id: &str) -> Option<EscrowView> {
+        lock(&self.escrows).get(intent_id).cloned()
+    }
+
+    /// Starts the executor thread. Unfinished swaps found on disk are queued
+    /// first, so a restart resumes them from their WAL.
+    pub fn spawn_executor(self: &Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
+        self.queue_resumed_jobs();
+        let me = self.clone();
+        std::thread::Builder::new().name("walletd-executor".into()).spawn(move || {
+            while !me.stopping.load(Ordering::SeqCst) {
+                let job = lock(&me.jobs).pop_front();
+                match job {
+                    Some(j) => me.run_job(j),
+                    None => {
+                        let (m, cv) = &me.exec_wake;
+                        let mut woke = lock(m);
+                        if !*woke {
+                            woke = cv.wait(woke).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *woke = false;
+                    }
+                }
+            }
+        })
+    }
+
+    /// Queues the engine's unfinished swaps (WAL and sidecar on disk).
+    pub fn queue_resumed_jobs(&self) -> usize {
+        let Some(e) = &self.engine else { return 0 };
+        let jobs = e.pending_jobs();
+        let n = jobs.len();
+        for job in jobs {
+            let now = self.clock.now_ms();
+            lock(&self.resumed).insert(job.intent_id.clone(), (job.summary.clone(), job.summary_digest.clone()));
+            lock(&self.escrows).insert(
+                job.intent_id.clone(),
+                EscrowView { reason: "resuming".into(), at_ms: now, ..Default::default() },
+            );
+            lock(&self.jobs).push_back(job);
+        }
+        n
+    }
+
+    /// Runs every queued job on the calling thread (tests and audits; the
+    /// daemon uses [`Daemon::spawn_executor`]).
+    pub fn run_queued_jobs(&self) -> usize {
+        let mut n = 0;
+        while let Some(j) = lock(&self.jobs).pop_front() {
+            self.run_job(j);
+            n += 1;
+        }
+        n
+    }
+
+    /// How many jobs wait for the executor.
+    pub fn queued_jobs(&self) -> usize {
+        lock(&self.jobs).len()
+    }
+
+    /// Runs one job to its end.
+    pub fn run_job(&self, job: SwapJob) {
+        let Some(engine) = self.engine.clone() else { return };
+        let seed = lock(&self.keys).unlocked.as_ref().map(|k| Zeroizing::new(*k.seed()));
+        let now = self.clock.now_ms();
+        let Some(seed) = seed else {
+            self.finish_job(&job, Err(ExecFailure::new(ErrorCode::Locked, "wallet_locked")), now);
+            return;
+        };
+        let mut ctx = JobCtx { d: self, intent_id: job.intent_id.clone(), digest: job.summary_digest.clone() };
+        let r = engine.execute(&job, &seed, &mut ctx);
+        self.finish_job(&job, r, self.clock.now_ms());
+    }
+
+    fn finish_job(&self, job: &SwapJob, r: Result<Outcome, ExecFailure>, now: u64) {
+        let mut v = lock(&self.escrows).get(&job.intent_id).cloned().unwrap_or_default();
+        match r {
+            Ok(o) => {
+                v.apply(&EngineEvent::Finished(o), now);
+                if v.swap_id.is_some() {
+                    match self.record_receipt(self.receipt_for(job, &v, now), Some(&job.intent_id)) {
+                        Ok(_) => v.receipt = true,
+                        Err(e) => {
+                            v.error_code = Some(e.code.as_str());
+                            v.error_reason = Some("receipt_not_signed".into());
+                        }
+                    }
+                }
+                v.at_ms = now;
+            }
+            Err(f) => v.fail(&f, now),
+        }
+        lock(&self.escrows).insert(job.intent_id.clone(), v.clone());
+        self.push_escrow(&job.intent_id, &job.summary_digest, &v);
+    }
+
+    fn receipt_for(&self, job: &SwapJob, v: &EscrowView, now: u64) -> OriginReceipt {
+        let node = |n: Option<crate::nodes::NodeObs>| match n {
+            Some(n) => NodeView { height: n.height, top_hash: hex::encode(&n.top_hash) },
+            None => NodeView { height: 0, top_hash: "00".repeat(32) },
+        };
+        let (a, b) = job.nodes();
+        let swap_id = v.swap_id.clone().unwrap_or_default();
+        OriginReceipt {
+            swap_id: swap_id.clone(),
+            network: self.policy.network.as_str().into(),
+            created_at_ms: now,
+            quote_id: job.str("firm_quote_id").into(),
+            maker_key: job.str("maker_id").into(),
+            maker_announcement_hash: v.announcement_hash.clone(),
+            maker_announcement_sig: v.announcement_sig.clone(),
+            // The swap id is the terms hash (`SwapTermsV3`, the escrow seed).
+            terms_hash: swap_id,
+            escrow_pda: v.escrow_pda.clone(),
+            solana: EscrowSignatures {
+                open: v.sig_open.clone(),
+                set_ready: v.sig_set_ready.clone(),
+                claim: v.sig_claim.clone(),
+                refund: v.sig_refund.clone(),
+                settle_ix: v.settle_ix.clone(),
+                settle: v.sig_settle.clone(),
+            },
+            zephyr: ZephyrLeg {
+                txid: v.zephyr_sweep_txid.clone().or_else(|| v.zephyr_lock_txid.clone()),
+                confirmations: v.zephyr_confirmations,
+            },
+            node_a: node(a),
+            node_b: node(b),
+            summary_digest: job.summary_digest.clone(),
+        }
     }
 
     /// Every intent's state (tests and audits).
     pub fn intent_states(&self) -> Vec<(String, crate::intent::IntentState)> {
         lock(&self.intents).states()
+    }
+}
+
+/// The executor's view of one running job.
+struct JobCtx<'a> {
+    d: &'a Daemon,
+    intent_id: String,
+    digest: String,
+}
+
+impl EngineCtx for JobCtx<'_> {
+    fn event(&mut self, e: EngineEvent) {
+        let now = self.d.clock.now_ms();
+        let v = {
+            let mut g = lock(&self.d.escrows);
+            let v = g.entry(self.intent_id.clone()).or_default();
+            if !v.apply(&e, now) {
+                return;
+            }
+            v.clone()
+        };
+        self.d.push_escrow(&self.intent_id, &self.digest, &v);
+    }
+
+    fn sleep(&mut self, dur: Duration) -> bool {
+        let (m, cv) = &self.d.exec_wake;
+        let g = lock(m);
+        if !self.d.stopping.load(Ordering::SeqCst) {
+            let _ = cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner());
+        }
+        !self.d.stopping.load(Ordering::SeqCst)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.d.clock.now_ms()
     }
 }
 

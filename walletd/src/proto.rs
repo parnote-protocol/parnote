@@ -20,8 +20,19 @@ pub const PROTO_VERSION: u64 = 1;
 
 /// The complete method table. Nothing outside this list is dispatched, and
 /// no entry can move an intent to `confirmed`.
-pub const METHODS: [&str; 8] =
-    ["hello", "status", "subscribe", "swap.prepare", "swap.cancel", "swap.status", "maker.inventory", "receipt.get"];
+pub const METHODS: [&str; 11] = [
+    "hello",
+    "status",
+    "subscribe",
+    "swap.prepare",
+    "swap.cancel",
+    "swap.status",
+    "maker.inventory",
+    "receipt.get",
+    "receipt.verify",
+    "telemetry.nodes",
+    "maker.market",
+];
 
 /// Push event names.
 pub const EVENT_SWAP_STATE: &str = "swap.state";

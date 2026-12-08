@@ -108,18 +108,23 @@ pub fn parse_get_info(raw: &[u8]) -> Result<NodeObs, (&'static str, Option<u16>)
     if code != 200 {
         return Err(("http_status", Some(code)));
     }
-    let text = core::str::from_utf8(body).map_err(|_| ("body_not_utf8", None))?;
-    let v = crate::frame::parse_strict(text).map_err(|_| ("body_not_strict_json", None))?;
+    parse_get_info_body(body).map_err(|r| (r, None))
+}
+
+/// Parses a `get_info` body (HTTP `200` already checked).
+pub fn parse_get_info_body(body: &[u8]) -> Result<NodeObs, &'static str> {
+    let text = core::str::from_utf8(body).map_err(|_| "body_not_utf8")?;
+    let v = crate::frame::parse_strict(text).map_err(|_| "body_not_strict_json")?;
     let obj = match v.get("result") {
         Some(r) if r.is_object() => r,
         _ => &v,
     };
-    let height = obj.get("height").and_then(crate::frame::as_u64).ok_or(("bad_height", None))?;
-    let hash = obj.get("top_block_hash").and_then(Value::as_str).ok_or(("bad_top_block_hash", None))?;
+    let height = obj.get("height").and_then(crate::frame::as_u64).ok_or("bad_height")?;
+    let hash = obj.get("top_block_hash").and_then(Value::as_str).ok_or("bad_top_block_hash")?;
     if hash.len() != 64 {
-        return Err(("bad_top_block_hash", None));
+        return Err("bad_top_block_hash");
     }
-    let top_hash: [u8; 32] = hex::decode_n(&hash.to_ascii_lowercase()).map_err(|_| ("bad_top_block_hash", None))?;
+    let top_hash: [u8; 32] = hex::decode_n(&hash.to_ascii_lowercase()).map_err(|_| "bad_top_block_hash")?;
     Ok(NodeObs { height, top_hash })
 }
 

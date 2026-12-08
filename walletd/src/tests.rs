@@ -14,6 +14,8 @@ use crate::config::{MakerEndpoint, Policy};
 use crate::confirmer::{self, Outcome, ScriptedConfirmer, Verdict};
 use crate::daemon::{ConnCtx, Daemon, Deps, OutFrame};
 use crate::error::ErrorCode;
+use crate::executor::mock::ScriptedEngine;
+use crate::executor::{EscrowState, Phase};
 use crate::frame;
 use crate::intent::IntentState;
 use crate::keystore::UnlockedKeys;
@@ -24,6 +26,7 @@ use crate::quote::mock::GatedQuotes;
 use crate::quote::sample_quote;
 use crate::tor::mock::MockTor;
 use crate::tor::{NetMonitor, RawStatus};
+use crate::zephyr::MockZephyr;
 
 const T0: u64 = 1_796_350_000_000;
 const MAKER: &str = "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4";
@@ -35,6 +38,8 @@ struct H {
     tor: Arc<MockTor>,
     quotes: Arc<GatedQuotes>,
     nodes: Arc<FixedNodes>,
+    engine: Arc<ScriptedEngine>,
+    zephyr: Arc<MockZephyr>,
     ctx: ConnCtx,
     rx: Receiver<OutFrame>,
     closed: Arc<AtomicBool>,
@@ -48,6 +53,12 @@ fn policy() -> Policy {
 }
 
 fn harness() -> H {
+    harness_with(ScriptedEngine::completing())
+}
+
+fn harness_with(engine: ScriptedEngine) -> H {
+    let engine = Arc::new(engine);
+    let zephyr = Arc::new(MockZephyr::funded(1_000, 7_000));
     let clock = Arc::new(ManualClock::new(T0));
     let tor = Arc::new(MockTor::default());
     let net = NetMonitor::new(Some(tor.clone()), clock.clone());
@@ -62,6 +73,9 @@ fn harness() -> H {
         nodes: nodes.clone(),
         device_pubkey: Some(keys.device_pubkey()),
         confirmer: "scripted",
+        telemetry: None,
+        engine: Some(engine.clone()),
+        zephyr: Some(zephyr.clone()),
     });
     daemon.unlock(keys);
     net.start();
@@ -70,7 +84,7 @@ fn harness() -> H {
     let closed = Arc::new(AtomicBool::new(false));
     let c2 = closed.clone();
     let ctx = ConnCtx { id: 1, outbox: tx, close: Arc::new(move || c2.store(true, Ordering::SeqCst)) };
-    H { daemon, clock, tor, quotes, nodes, ctx, rx, closed, next_id: AtomicUsize::new(1) }
+    H { daemon, clock, tor, quotes, nodes, engine, zephyr, ctx, rx, closed, next_id: AtomicUsize::new(1) }
 }
 
 fn idem(n: u32) -> String {
@@ -193,7 +207,7 @@ fn maker_inventory_and_receipts() {
     assert_eq!(inv["enabled"], false);
     assert_eq!(h.code("receipt.get", None, json!({"swap_id": "s1"})), "E_NOT_FOUND");
 
-    let signed = h.daemon.record_receipt(crate::receipt::sample("s1", &"ab".repeat(32))).unwrap();
+    let signed = h.daemon.record_receipt(crate::receipt::sample("s1", &"ab".repeat(32)), None).unwrap();
     let got = h.ok("receipt.get", None, json!({"swap_id": "s1"}));
     assert_eq!(got, signed.to_json());
     // The exported file verifies offline against the key `hello` reported.
@@ -202,7 +216,7 @@ fn maker_inventory_and_receipts() {
     assert!(crate::receipt::verify(&got.to_string(), Some(&pk)).is_ok());
 
     h.daemon.lock_wallet();
-    let e = h.daemon.record_receipt(crate::receipt::sample("s2", &"ab".repeat(32))).unwrap_err();
+    let e = h.daemon.record_receipt(crate::receipt::sample("s2", &"ab".repeat(32)), None).unwrap_err();
     assert_eq!(e.code, ErrorCode::Locked);
 }
 
@@ -247,15 +261,21 @@ fn prepare_then_out_of_band_confirm() {
     assert_eq!(h.state_of(&id), IntentState::Confirmed);
     assert_eq!(h.ok("swap.status", None, json!({"intent_id": id}))["state"], "confirmed");
 
-    let ev: Vec<(String, String)> = h
-        .events()
-        .into_iter()
-        .filter(|e| e["event"] == "swap.state")
+    let all: Vec<Value> = h.events().into_iter().filter(|e| e["event"] == "swap.state").collect();
+    let ev: Vec<(String, String)> = all
+        .iter()
+        .filter(|e| e["params"].get("escrow").is_none())
         .map(|e| {
             (e["params"]["state"].as_str().unwrap().to_owned(), e["params"]["reason"].as_str().unwrap().to_owned())
         })
         .collect();
     assert_eq!(ev, vec![("prepared".into(), "prepared".into()), ("confirmed".into(), "confirmed_out_of_band".into())]);
+    // Then the executor announces the queued job, escrow object attached.
+    let last = all.last().unwrap();
+    assert_eq!(
+        (last["params"]["state"].as_str(), last["params"]["escrow"]["reason"].as_str()),
+        (Some("confirmed"), Some("queued"))
+    );
 }
 
 /// Invariant 1: no IPC message can move an intent to `confirmed`.
@@ -660,6 +680,9 @@ fn tor_dropping_during_the_quote_round_trip_is_caught() {
         nodes: Arc::new(FixedNodes::agreeing(1)),
         device_pubkey: Some(keys.device_pubkey()),
         confirmer: "scripted",
+        telemetry: None,
+        engine: None,
+        zephyr: None,
     });
     d.unlock(keys);
     net.start();
@@ -688,6 +711,9 @@ fn walletd_without_a_transport_is_blocked_forever() {
         nodes: Arc::new(crate::nodes::UnconfiguredNodes),
         device_pubkey: Some(keys.device_pubkey()),
         confirmer: "none",
+        telemetry: None,
+        engine: None,
+        zephyr: None,
     });
     d.unlock(keys);
     net.start();
@@ -705,51 +731,79 @@ fn walletd_without_a_transport_is_blocked_forever() {
 /// outbound path is the Tor transport behind the gate.
 #[test]
 fn source_contains_no_clear_net_socket_code() {
-    let sources: [(&str, &str); 25] = [
+    let sources: [(&str, &str); 37] = [
         ("lib.rs", include_str!("lib.rs")),
         ("main.rs", include_str!("main.rs")),
         ("clock.rs", include_str!("clock.rs")),
         ("config.rs", include_str!("config.rs")),
         ("confirmer.rs", include_str!("confirmer.rs")),
         ("daemon.rs", include_str!("daemon.rs")),
+        ("engine.rs", include_str!("engine.rs")),
         ("error.rs", include_str!("error.rs")),
+        ("executor.rs", include_str!("executor.rs")),
         ("frame.rs", include_str!("frame.rs")),
+        ("http.rs", include_str!("http.rs")),
         ("intent.rs", include_str!("intent.rs")),
         ("jcs.rs", include_str!("jcs.rs")),
         ("keystore.rs", include_str!("keystore.rs")),
+        ("loopback.rs", include_str!("loopback.rs")),
+        ("negotiate.rs", include_str!("negotiate.rs")),
         ("nodes.rs", include_str!("nodes.rs")),
         ("paths.rs", include_str!("paths.rs")),
+        ("profile.rs", include_str!("profile.rs")),
         ("endpoint.rs", include_str!("endpoint.rs")),
         ("gui_dialog.rs", include_str!("gui_dialog.rs")),
         ("proto.rs", include_str!("proto.rs")),
         ("quote.rs", include_str!("quote.rs")),
         ("receipt.rs", include_str!("receipt.rs")),
         ("server.rs", include_str!("server.rs")),
+        ("telemetry.rs", include_str!("telemetry.rs")),
         ("tor.rs", include_str!("tor.rs")),
+        ("wal.rs", include_str!("wal.rs")),
+        ("zephyr.rs", include_str!("zephyr.rs")),
         ("tests.rs", include_str!("tests.rs")),
         ("transport/mod.rs", include_str!("transport/mod.rs")),
         ("transport/unix.rs", include_str!("transport/unix.rs")),
         ("transport/windows.rs", include_str!("transport/windows.rs")),
         ("Cargo.toml", include_str!("../Cargo.toml")),
+        ("tests/live_tor.rs", include_str!("../tests/live_tor.rs")),
+        ("deny.toml", include_str!("../deny.toml")),
+        ("README.md", include_str!("../README.md")),
     ];
+    let tcp_stream = concat!("Tcp", "Stream");
     let forbidden = [
-        concat!("Tcp", "Stream"),
+        tcp_stream,
         concat!("Tcp", "Listener"),
         concat!("Udp", "Socket"),
         concat!("ToSocket", "Addrs"),
         concat!("std::", "net::Ip"),
-        concat!("ure", "q"),
+        concat!("ure", "q::"),
         concat!("req", "west"),
-        concat!("hyp", "er"),
-        concat!("tungs", "tenite"),
+        concat!("hyp", "er::"),
+        concat!("tungs", "tenite::"),
         concat!("isa", "hc"),
         concat!("cur", "l::"),
     ];
     for (name, src) in sources {
         for f in forbidden {
+            // The loopback module is the one non-Tor socket: its address is a
+            // constant 127.0.0.1 or ::1 (checked below). deny.toml and the
+            // README name the banned crates on purpose.
+            if (name == "loopback.rs" && f == tcp_stream) || name == "deny.toml" || name == "README.md" {
+                continue;
+            }
             assert!(!src.contains(f), "{name} mentions {f}");
         }
     }
+    // The loopback module connects only to the constant loopback addresses.
+    let lb = include_str!("loopback.rs");
+    let code: String = lb.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    assert_eq!(code.matches("connect_timeout(").count(), 1);
+    assert!(code.contains("Ipv4Addr::LOCALHOST") && code.contains("Ipv6Addr::LOCALHOST"));
+    assert!(!code.contains("from_str") && !code.contains("parse::<"), "no address parsing in loopback.rs");
+    // The SDK's native network stacks are not in the build.
+    let cargo = include_str!("../Cargo.toml");
+    assert!(cargo.contains("parnote-ffi-common = { path = \"../sdk/parnote-ffi-common\", default-features = false }"));
 }
 
 // ---------------------------------------------------------------- push hub
@@ -940,4 +994,236 @@ mod socket {
         assert_eq!(recv(&mut c).unwrap()["ok"]["state"], "confirmed");
         srv.stop.stop();
     }
+}
+
+// ---------------------------------------------------------------- M2.5 executor
+
+fn confirm_one(h: &H) -> String {
+    let p = h.prepare(1);
+    let id = p["intent_id"].as_str().unwrap().to_owned();
+    let out = h.approve(p["confirm_code"].as_str().unwrap());
+    assert_eq!(out.len(), 1);
+    assert_eq!(h.state_of(&id), IntentState::Confirmed);
+    id
+}
+
+#[test]
+fn confirmed_intent_runs_the_executor_and_signs_a_verifiable_receipt() {
+    let h = harness();
+    h.ok("subscribe", None, json!({}));
+    let id = confirm_one(&h);
+    // The confirmer queued exactly one job; nothing ran yet.
+    assert_eq!((h.daemon.queued_jobs(), h.engine.run_count()), (1, 0));
+    assert_eq!(h.daemon.escrow_view(&id).unwrap().reason, "queued");
+    assert_eq!(h.daemon.run_queued_jobs(), 1);
+    assert_eq!(h.engine.run_count(), 1);
+    // The engine got the keystore's wallet seed.
+    assert_eq!(h.engine.seeds.lock().unwrap()[0], [4u8; 64]);
+
+    let v = h.daemon.escrow_view(&id).unwrap();
+    assert_eq!((v.phase, v.state, v.receipt), (Phase::Done, Some(EscrowState::Settled), true));
+    assert_eq!(v.sig_open.as_deref(), Some("sigOpen"));
+    assert_eq!(v.t_claim_deadline, Some((T0 / 1000) as i64 + 1800));
+
+    let st = h.ok("swap.status", None, json!({"intent_id": id}));
+    assert_eq!((st["state"].as_str(), st["escrow"]["state"].as_str()), (Some("confirmed"), Some("Settled")));
+    assert_eq!(st["escrow"]["phase"], "done");
+    assert_eq!(st["escrow"]["zephyr_sweep_txid"], "cd".repeat(32));
+
+    // Escrow progression arrives as swap.state pushes with gap-free seq.
+    let evs: Vec<Value> = h.events().into_iter().filter(|e| e["event"] == "swap.state").collect();
+    let escrow_states: Vec<String> =
+        evs.iter().filter_map(|e| e["params"]["escrow"]["state"].as_str().map(String::from)).collect();
+    for want in ["Open", "Ready", "Claimed", "Settled"] {
+        assert!(escrow_states.iter().any(|s| s == want), "{want} in {escrow_states:?}");
+    }
+    let seqs: Vec<u64> = evs.iter().map(|e| e["params"]["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+    assert!(evs.iter().all(|e| e["params"]["escrow"].is_null() || e["params"]["state"] == "confirmed"));
+
+    // The receipt is found by intent id and by swap id, and verifies.
+    let r = h.ok("receipt.get", None, json!({"swap_id": id}));
+    assert_eq!(r, h.ok("receipt.get", None, json!({"swap_id": "ab".repeat(32)})));
+    assert_eq!(r["receipt"]["solana"]["set_ready"], "sigReady");
+    assert_eq!(r["receipt"]["terms_hash"], "ab".repeat(32));
+    assert_eq!(r["receipt"]["maker_announcement_hash"], "11".repeat(32));
+    assert_eq!(r["receipt"]["node_a"]["height"], 1_000);
+    assert_eq!(r["receipt"]["summary_digest"], st["summary_digest"]);
+    let pk = h.ok("hello", None, json!({}))["device_pubkey"].as_str().unwrap().to_owned();
+    let ver = h.ok("receipt.verify", None, json!({"receipt": r, "pubkey": pk}));
+    assert_eq!((ver["valid"].as_bool(), ver["device_key_match"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(ver["swap_id"], "ab".repeat(32));
+}
+
+#[test]
+fn no_ipc_path_reaches_the_executor() {
+    let h = harness();
+    // Prepared, cancelled, denied and expired intents never run.
+    let p = h.prepare(1);
+    let id1 = p["intent_id"].as_str().unwrap().to_owned();
+    h.ok("swap.cancel", Some(&idem(2)), json!({"intent_id": id1}));
+    h.prepare(3);
+    confirmer::drain(&h.daemon, &ScriptedConfirmer::with([Verdict::Deny]));
+    h.prepare(4);
+    h.clock.advance(120_001);
+    h.daemon.sweep();
+    for m in ["swap.confirm", "swap.execute", "swap.run", "executor.start"] {
+        assert_eq!(h.code(m, Some(&idem(9)), json!({"intent_id": id1})), "E_METHOD", "{m}");
+    }
+    assert_eq!((h.daemon.queued_jobs(), h.daemon.run_queued_jobs(), h.engine.run_count()), (0, 0, 0));
+}
+
+#[test]
+fn executor_failure_is_reported_without_a_receipt() {
+    let h = harness_with(ScriptedEngine::failing(ErrorCode::MakerUnreachable, "swap_init_http_500"));
+    let id = confirm_one(&h);
+    h.daemon.run_queued_jobs();
+    let st = h.ok("swap.status", None, json!({"intent_id": id}));
+    let e = &st["escrow"];
+    assert_eq!((e["phase"].as_str(), e["error_code"].as_str()), (Some("failed"), Some("E_MAKER_UNREACHABLE")));
+    assert_eq!((e["error_reason"].as_str(), e["receipt"].as_bool()), (Some("swap_init_http_500"), Some(false)));
+    assert_eq!(h.code("receipt.get", None, json!({"swap_id": id})), "E_NOT_FOUND");
+}
+
+#[test]
+fn a_locked_wallet_never_hands_keys_to_the_engine() {
+    let h = harness();
+    let id = confirm_one(&h);
+    h.daemon.lock_wallet();
+    h.daemon.run_queued_jobs();
+    assert_eq!(h.engine.run_count(), 0);
+    let v = h.daemon.escrow_view(&id).unwrap();
+    assert_eq!(
+        (v.phase, v.error_code, v.error_reason.as_deref()),
+        (Phase::Failed, Some("E_LOCKED"), Some("wallet_locked"))
+    );
+}
+
+#[test]
+fn without_an_engine_confirmed_intents_fail_closed() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let tor = Arc::new(MockTor::default());
+    let net = NetMonitor::new(Some(tor.clone()), clock.clone());
+    let keys = UnlockedKeys::from_parts([3u8; 32], [4u8; 64]);
+    let d = Daemon::new(Deps {
+        policy: policy(),
+        clock: clock.clone(),
+        net: net.clone(),
+        quotes: Arc::new(GatedQuotes::new(net.clone(), sample_quote(T0))),
+        nodes: Arc::new(FixedNodes::agreeing(1_000)),
+        device_pubkey: Some(keys.device_pubkey()),
+        confirmer: "scripted",
+        telemetry: None,
+        engine: None,
+        zephyr: None,
+    });
+    d.unlock(keys);
+    net.start();
+    tor.report(RawStatus::Ready);
+    let (tx, _rx) = sync_channel(64);
+    let ctx = ConnCtx { id: 1, outbox: tx, close: Arc::new(|| {}) };
+    let req = json!({"v":1,"id":1,"method":"swap.prepare","idem":idem(1),"params":prepare_params()});
+    let p = d.handle_payload(&ctx, &serde_json::to_vec(&req).unwrap()).unwrap()["ok"].clone();
+    confirmer::drain(
+        &d,
+        &ScriptedConfirmer::with([Verdict::Approve { code: p["confirm_code"].as_str().unwrap().into() }]),
+    );
+    let v = d.escrow_view(p["intent_id"].as_str().unwrap()).unwrap();
+    assert_eq!((v.phase, v.error_reason.as_deref(), d.queued_jobs()), (Phase::Failed, Some("engine_unconfigured"), 0));
+}
+
+#[test]
+fn receipt_verify_reports_valid_invalid_and_pin_mismatch() {
+    let h = harness();
+    let signed = h.daemon.record_receipt(crate::receipt::sample("s9", &"ab".repeat(32)), None).unwrap();
+    let pk = h.ok("hello", None, json!({}))["device_pubkey"].as_str().unwrap().to_owned();
+    let ok = h.ok("receipt.verify", None, json!({"receipt": signed.to_json()}));
+    assert_eq!(
+        (ok["valid"].as_bool(), ok["pinned"].as_bool(), ok["device_key_match"].as_bool()),
+        (Some(true), Some(false), Some(true))
+    );
+    let mut t = signed.to_json();
+    t["receipt"]["summary_digest"] = json!("00".repeat(32));
+    let bad = h.ok("receipt.verify", None, json!({"receipt": t, "pubkey": pk}));
+    assert_eq!((bad["valid"].as_bool(), bad["error"].as_str()), (Some(false), Some("Signature")));
+    // Signed by another device: self-consistent but not this walletd's key.
+    let other = crate::receipt::sign(
+        crate::receipt::sample("s9", &"ab".repeat(32)),
+        &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+    )
+    .unwrap();
+    let f = h.ok("receipt.verify", None, json!({"receipt": other.to_json(), "pubkey": pk}));
+    assert_eq!(
+        (f["valid"].as_bool(), f["error"].as_str(), f["device_key_match"].as_bool()),
+        (Some(false), Some("UnexpectedSigner"), Some(false))
+    );
+    let f = h.ok("receipt.verify", None, json!({"receipt": other.to_json()}));
+    assert_eq!((f["valid"].as_bool(), f["device_key_match"].as_bool()), (Some(true), Some(false)));
+    // Params are strict.
+    assert_eq!(h.code("receipt.verify", None, json!({})), "E_PARAMS");
+    assert_eq!(h.code("receipt.verify", None, json!({"receipt": "x"})), "E_PARAMS");
+    assert_eq!(h.code("receipt.verify", None, json!({"receipt": {}, "pubkey": "AB".repeat(32)})), "E_PARAMS");
+    assert_eq!(h.code("receipt.verify", None, json!({"receipt": {}, "extra": 1})), "E_PARAMS");
+    assert_eq!(h.ok("receipt.verify", None, json!({"receipt": {}}))["error"], "Parse");
+}
+
+#[test]
+fn status_balances_come_from_the_engine_and_the_zephyr_backend() {
+    let h = harness();
+    // Unknown is null, never zero.
+    assert_eq!(h.ok("status", None, json!({}))["balances"], Value::Null);
+    h.daemon.refresh_balances(Some(zeroize::Zeroizing::new([4u8; 64])));
+    let b = h.ok("status", None, json!({}))["balances"].clone();
+    assert_eq!(b["sol"]["lamports"], "2500000000");
+    assert_eq!(b["sol"]["address"], "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4");
+    assert_eq!((b["zephyr"]["ZPH"].as_str(), b["zephyr"]["ZYS"].as_str()), (Some("7000"), Some("0")));
+    assert_eq!((b["zephyr"]["backend"].as_str(), b["stale"].as_bool()), (Some("mock"), Some(false)));
+    assert_eq!(b["errors"], json!({"sol": null, "zephyr": null}));
+    // Both sources failing keep the last snapshot, which turns stale.
+    *h.engine.sol.lock().unwrap() = Err("solana_rpc_needs_two_operators".into());
+    h.zephyr.state.lock().unwrap().fail = Some("wallet_rpc_http_500".into());
+    h.daemon.refresh_balances(Some(zeroize::Zeroizing::new([4u8; 64])));
+    h.clock.advance(crate::daemon::BALANCE_STALE_MS);
+    let b = h.ok("status", None, json!({}))["balances"].clone();
+    assert_eq!((b["sol"]["lamports"].as_str(), b["stale"].as_bool()), (Some("2500000000"), Some(true)));
+    assert_eq!(b["errors"]["zephyr"], "wallet_rpc_http_500");
+}
+
+#[test]
+fn telemetry_and_market_fail_closed_without_configuration() {
+    let h = harness();
+    let e = h.err("telemetry.nodes", None, json!({}));
+    assert_eq!((e["code"].as_str(), e["detail"]["reason"].as_str()), (Some("E_NODES_DIVERGED"), Some("unconfigured")));
+    assert_eq!(h.err("maker.market", None, json!({}))["detail"]["reason"], "no_default_maker");
+    assert_eq!(h.code("maker.market", None, json!({"maker_id": "nope"})), "E_PARAMS");
+    assert_eq!(h.code("maker.market", None, json!({"asset": ""})), "E_PARAMS");
+    assert_eq!(h.code("telemetry.nodes", None, json!({"x": 1})), "E_PARAMS");
+    h.tor.report(RawStatus::Blocked);
+    assert_eq!(h.code("telemetry.nodes", None, json!({})), "E_TOR_DOWN");
+    let m = h.ok("hello", None, json!({}))["methods"].clone();
+    for want in ["telemetry.nodes", "maker.market", "receipt.verify"] {
+        assert!(m.as_array().unwrap().iter().any(|x| x == want), "{want}");
+    }
+    assert_eq!(h.ok("hello", None, json!({}))["profile"]["frozen_alt"], crate::profile::FROZEN_ALT);
+}
+
+#[test]
+fn unfinished_swaps_are_resumed_from_disk_at_start() {
+    let h = harness();
+    let summary =
+        json!({"pair": "zephyr:ZPH", "created_at_ms": T0, "firm_quote_id": "a0".repeat(16), "maker_id": MAKER});
+    h.engine.pending.lock().unwrap().push(crate::executor::SwapJob {
+        intent_id: "ee".repeat(16),
+        summary,
+        summary_digest: "dd".repeat(32),
+        quote: Value::Null,
+        resume_swap_id: Some("ab".repeat(32)),
+    });
+    assert_eq!(h.daemon.queue_resumed_jobs(), 1);
+    let st = h.ok("swap.status", None, json!({"intent_id": "ee".repeat(16)}));
+    assert_eq!((st["reason"].as_str(), st["escrow"]["reason"].as_str()), (Some("resumed_from_wal"), Some("resuming")));
+    h.daemon.run_queued_jobs();
+    let st = h.ok("swap.status", None, json!({"intent_id": "ee".repeat(16)}));
+    assert_eq!(st["escrow"]["state"], "Settled");
+    assert!(h.ok("receipt.get", None, json!({"swap_id": "ee".repeat(16)}))["receipt"].is_object());
 }

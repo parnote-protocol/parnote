@@ -13,7 +13,8 @@
 //! parnote-walletd version
 //! ```
 //!
-//! Exit codes: `0` success, `1` runtime failure, `2` usage error, `3`
+//! Exit codes: `0` success, `1` runtime failure, `2` usage error (every
+//! subcommand: unknown command or option, missing or malformed value), `3`
 //! receipt verification failure.
 
 #![forbid(unsafe_code)]
@@ -24,15 +25,22 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use parnote_walletd::clock::{Clock, SystemClock};
+use parnote_walletd::config::wallet_rpc_target;
 use parnote_walletd::config::{Network, Policy};
 use parnote_walletd::confirmer::{self, Confirmer, HookConfirmer, NoConfirmer, TtyConfirmer};
 use parnote_walletd::daemon::{Daemon, Deps};
+use parnote_walletd::engine::{EngineConfig, FfiSwapEngine};
+use parnote_walletd::executor::SwapEngine;
+use parnote_walletd::http::{Credentials, HttpClient};
 use parnote_walletd::keystore::{KdfParams, KeystoreFile, UnlockedKeys};
 use parnote_walletd::nodes::{HttpNodePair, NodePair, UnconfiguredNodes};
 use parnote_walletd::paths::{Layout, ensure_private_dir};
 use parnote_walletd::quote::MakerHttpQuoteSource;
 use parnote_walletd::receipt;
+use parnote_walletd::telemetry::Telemetry;
 use parnote_walletd::tor::{NetMonitor, NetPolicy, RustlsWrap, TorTransport};
+use parnote_walletd::wal::FileWalStore;
+use parnote_walletd::zephyr::{ZephyrRpcBackend, ZephyrRpcConfig, ZephyrWalletBackend};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -73,21 +81,21 @@ impl Args {
         }
     }
 
-    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
+    fn value(&mut self, name: &str) -> Result<Option<String>, Failure> {
         match self.rest.iter().position(|a| a == name) {
             Some(i) if i + 1 < self.rest.len() => {
                 let v = self.rest.remove(i + 1);
                 self.rest.remove(i);
                 Ok(Some(v))
             }
-            Some(_) => Err(format!("{name} needs a value")),
+            Some(_) => Err(Failure::Usage(format!("{name} needs a value"))),
             None => Ok(None),
         }
     }
 
-    fn done(&self) -> Result<(), String> {
+    fn done(&self) -> Result<(), Failure> {
         match self.rest.first() {
-            Some(a) => Err(format!("unexpected argument {a}")),
+            Some(a) => Err(Failure::Usage(format!("unexpected argument {a}"))),
             None => Ok(()),
         }
     }
@@ -99,10 +107,10 @@ fn log(v: Value) {
     eprintln!("{v}");
 }
 
-fn layout(a: &mut Args) -> Result<Layout, String> {
+fn layout(a: &mut Args) -> Result<Layout, Failure> {
     match a.value("--data-dir")? {
         Some(d) => Ok(Layout::new(PathBuf::from(d))),
-        None => Layout::default_root().map(Layout::new).map_err(|e| e.to_string()),
+        None => Layout::default_root().map(Layout::new).map_err(|e| Failure::Runtime(e.to_string())),
     }
 }
 
@@ -159,7 +167,7 @@ fn read_passphrase_tty(_prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     Err("terminal passphrase entry is not available on this platform; use --passphrase-file".into())
 }
 
-fn cmd_init(mut a: Args) -> Result<(), String> {
+fn cmd_init(mut a: Args) -> Result<(), Failure> {
     let l = layout(&mut a)?;
     let pf = a.value("--passphrase-file")?;
     a.done()?;
@@ -169,7 +177,7 @@ fn cmd_init(mut a: Args) -> Result<(), String> {
             let p1 = read_passphrase_tty("New walletd passphrase: ")?;
             let p2 = read_passphrase_tty("Repeat passphrase: ")?;
             if *p1 != *p2 {
-                return Err("passphrases differ".into());
+                return Err(String::from("passphrases differ").into());
             }
             p1
         }
@@ -229,6 +237,7 @@ fn apply_net_args(
         policy.zephyr_node_b = node_b;
     }
     let net = if allow_https { NetPolicy::DevnetHttpsOverTor } else { NetPolicy::OnionOnly };
+    policy.apply_devnet_defaults(net);
     policy.validate_with(net).map_err(Failure::Runtime)?;
     Ok(net)
 }
@@ -286,16 +295,83 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     let net = NetMonitor::with_policy(tor_transport(&l, no_tor)?, clock.clone(), net_policy, Arc::new(RustlsWrap));
     net.on_change(|s| log(json!({"event": "net.state", "net": s.to_json()})));
     let makers = policy.maker_endpoints(net_policy)?;
+    let maker_bases = makers.iter().map(|(k, e)| (k.clone(), e.url())).collect();
     let quotes = Arc::new(MakerHttpQuoteSource::new(net.clone(), makers));
-    let (nodes, node_urls): (Arc<dyn NodePair>, Value) = match policy.node_endpoints(net_policy)? {
+    let node_eps = policy.node_endpoints(net_policy)?;
+    let (nodes, node_urls): (Arc<dyn NodePair>, Value) = match &node_eps {
         Some((na, nb)) => {
             let urls = json!({"a": na.url(), "b": nb.url()});
-            (Arc::new(HttpNodePair::new(net.clone(), na, nb)), urls)
+            (Arc::new(HttpNodePair::new(net.clone(), na.clone(), nb.clone())), urls)
         }
         None => (Arc::new(UnconfiguredNodes), Value::Null),
     };
+
+    // The executor's transport: Tor, plus the operator's loopback wallet RPCs.
+    let http = HttpClient::new(net.clone());
+    let creds = match &policy.zephyr_wallet_rpc_login {
+        Some(c) => Some(Credentials::parse(c).map_err(Failure::Runtime)?),
+        None => None,
+    };
+    let zephyr: Option<Arc<dyn ZephyrWalletBackend>> =
+        match (&policy.zephyr_wallet_rpc, &policy.zephyr_ephemeral_wallet_rpc, &node_eps) {
+            (Some(w), Some(e), Some((na, nb))) => {
+                for (u, lo) in [(w, false), (e, true)] {
+                    if let Some(port) = wallet_rpc_target(u, lo).map_err(Failure::Runtime)? {
+                        http.allow_loopback(port, creds.clone());
+                    }
+                }
+                let cfg = ZephyrRpcConfig {
+                    daemon_url: na.url(),
+                    second_daemon_url: nb.url(),
+                    wallet_rpc_url: w.trim_end_matches('/').to_owned(),
+                    ephemeral_wallet_rpc_url: e.trim_end_matches('/').to_owned(),
+                };
+                Some(Arc::new(ZephyrRpcBackend::new(http.clone(), cfg).map_err(Failure::Runtime)?))
+            }
+            (Some(_), _, None) => {
+                return Err(Failure::Runtime("zephyr_wallet_rpc needs Zephyr Node A and Node B".into()));
+            }
+            _ => None,
+        };
+    let swaps = l.swaps();
+    ensure_private_dir(&l.walletd_dir()).map_err(|e| format!("{}: {e}", l.walletd_dir().display()))?;
+    ensure_private_dir(&swaps).map_err(|e| format!("{}: {e}", swaps.display()))?;
+    let engine: Arc<dyn SwapEngine> = Arc::new(FfiSwapEngine::new(
+        http.clone(),
+        zephyr.clone(),
+        EngineConfig {
+            network: policy.network,
+            solana_rpc: policy.solana_rpc.clone(),
+            makers: maker_bases,
+            swaps_dir: swaps.clone(),
+            step_interval: std::time::Duration::from_secs(policy.swap_step_interval_s),
+        },
+        Arc::new(FileWalStore::new(swaps)),
+    ));
+    let telemetry = Arc::new(Telemetry::new(
+        http,
+        clock.clone(),
+        node_eps.clone(),
+        policy.mirror_url.clone(),
+        policy.maker_endpoints(net_policy)?.into_iter().map(|(k, e)| (k, e.url())).collect(),
+        policy.default_maker.clone(),
+        policy.served_assets.clone(),
+        policy.max_node_height_skew,
+    ));
     let device_pubkey = ks.as_ref().and_then(|k| k.device_pubkey().ok());
     let network = policy.network.as_str();
+    let operators = {
+        let mut o: Vec<&str> = policy.solana_rpc.iter().map(|e| e.operator_id.as_str()).collect();
+        o.sort_unstable();
+        o.dedup();
+        o.len()
+    };
+    let startup = json!({
+        "default_maker": policy.default_maker,
+        "solana_rpc_operators": operators,
+        "zephyr_backend": zephyr.as_ref().map(|z| z.name()),
+        "mirror": policy.mirror_url,
+    });
     let daemon = Daemon::new(Deps {
         policy,
         clock,
@@ -304,6 +380,9 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
         nodes,
         device_pubkey,
         confirmer: confirmer.name(),
+        telemetry: Some(telemetry),
+        engine: Some(engine),
+        zephyr,
     });
     if let Some(k) = keys {
         daemon.unlock(k);
@@ -312,6 +391,7 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
         parnote_walletd::transport::unix::bind(&l.socket()).map_err(|e| format!("{}: {e}", l.socket().display()))?;
     net.start();
     daemon.spawn_sweeper().map_err(|e| e.to_string())?;
+    daemon.spawn_executor().map_err(|e| e.to_string())?;
     confirmer::spawn_worker(daemon.clone(), confirmer).map_err(|e| e.to_string())?;
     log(json!({
         "event": "serving",
@@ -319,6 +399,7 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
         "network": network,
         "net_policy": net_policy.as_str(),
         "zephyr_nodes": node_urls,
+        "executor": startup,
         "locked": daemon.is_locked(),
         "tor": net.snapshot().to_json(),
     }));
@@ -337,17 +418,21 @@ fn cmd_serve(_a: Args) -> Result<(), Failure> {
     parnote_walletd::transport::windows::bind("").map_err(|e| Failure::Runtime(e.to_string()))
 }
 
-fn cmd_verify(mut a: Args) -> Result<bool, String> {
+fn cmd_verify(mut a: Args) -> Result<bool, Failure> {
     let pubkey = a.value("--pubkey")?;
-    if a.rest.is_empty() {
-        return Err("verify-receipt needs FILE".into());
+    if a.rest.is_empty() || a.rest[0].starts_with("--") {
+        return Err(Failure::Usage("verify-receipt needs FILE".into()));
     }
     let file = a.rest.remove(0);
     a.done()?;
     let pinned = match pubkey {
         Some(h) => {
-            let b: [u8; 32] = parnote_sdk_core::hex::decode_n(&h).map_err(|_| "--pubkey must be 64 hex characters")?;
-            Some(ed25519_dalek::VerifyingKey::from_bytes(&b).map_err(|_| "--pubkey is not an Ed25519 key")?)
+            let b: [u8; 32] = parnote_sdk_core::hex::decode_n(&h)
+                .map_err(|_| Failure::Usage("--pubkey must be 64 hex characters".into()))?;
+            Some(
+                ed25519_dalek::VerifyingKey::from_bytes(&b)
+                    .map_err(|_| Failure::Usage("--pubkey is not an Ed25519 key".into()))?,
+            )
         }
         None => None,
     };
@@ -375,31 +460,34 @@ fn main() -> ExitCode {
     }
     let cmd = argv.remove(0);
     let args = Args { rest: argv };
-    let r = match cmd.as_str() {
+    let r: Result<u8, Failure> = match cmd.as_str() {
         "init" => cmd_init(args).map(|_| 0u8),
-        "serve" => match cmd_serve(args) {
-            Ok(()) => Ok(0),
-            Err(Failure::Runtime(e)) => Err(e),
-            Err(Failure::Usage(e)) => {
-                log(json!({"event": "usage", "error": e}));
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
-        },
+        "serve" => cmd_serve(args).map(|_| 0u8),
         "confirm" => return ExitCode::from(confirmer::hook_main(SystemClock.now_ms()).clamp(0, 255) as u8),
         "verify-receipt" => cmd_verify(args).map(|ok| if ok { 0 } else { 3 }),
-        "version" | "--version" => {
-            println!("parnote-walletd {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        "version" | "--version" => match args.done() {
+            Ok(()) => {
+                println!("parnote-walletd {}", env!("CARGO_PKG_VERSION"));
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        },
+        other => Err(Failure::Usage(format!("unknown command {other}"))),
     };
+    exit_code(r)
+}
+
+/// Maps a command result to the process exit code (`2` for every usage
+/// error, `1` for runtime failures).
+fn exit_code(r: Result<u8, Failure>) -> ExitCode {
     match r {
         Ok(code) => ExitCode::from(code),
-        Err(e) => {
+        Err(Failure::Usage(e)) => {
+            log(json!({"event": "usage", "error": e}));
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Runtime(e)) => {
             log(json!({"event": "fatal", "error": e}));
             ExitCode::from(1)
         }
@@ -448,5 +536,29 @@ mod tests {
                 .ok()
                 .unwrap();
         assert_eq!(p.node_endpoints(n).unwrap().unwrap().0.port, 1);
+    }
+
+    fn args(v: &[&str]) -> Args {
+        Args { rest: v.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn every_usage_error_is_exit_code_2() {
+        assert!(matches!(cmd_verify(args(&[])), Err(Failure::Usage(_))));
+        assert!(matches!(cmd_verify(args(&["--pubkey"])), Err(Failure::Usage(_))));
+        assert!(matches!(cmd_verify(args(&["f.json", "--pubkey", "zz"])), Err(Failure::Usage(_))));
+        assert!(matches!(cmd_verify(args(&["f.json", "extra"])), Err(Failure::Usage(_))));
+        assert!(matches!(cmd_init(args(&["--data-dir"])), Err(Failure::Usage(_))));
+        assert!(matches!(cmd_init(args(&["--data-dir", "/nonexistent", "--bogus"])), Err(Failure::Usage(_))));
+        #[cfg(unix)]
+        {
+            assert!(matches!(cmd_serve(args(&["--data-dir", "/nonexistent", "--bogus"])), Err(Failure::Usage(_))));
+            assert!(matches!(cmd_serve(args(&["--network"])), Err(Failure::Usage(_))));
+        }
+        // A missing file is a runtime failure, not a usage error.
+        assert!(matches!(cmd_verify(args(&["/nonexistent/receipt.json"])), Err(Failure::Runtime(_))));
+        assert_eq!(exit_code(Err(Failure::Usage("x".into()))), ExitCode::from(2));
+        assert_eq!(exit_code(Err(Failure::Runtime("x".into()))), ExitCode::from(1));
+        assert_eq!(exit_code(Ok(3)), ExitCode::from(3));
     }
 }

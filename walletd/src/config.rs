@@ -9,6 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Endpoint;
+use crate::engine::SolanaRpc;
+use crate::profile;
 use crate::tor::NetPolicy;
 
 /// Fixed intent lifetime: an unconfirmed intent expires after `120 s`.
@@ -91,6 +93,30 @@ pub struct Policy {
     pub zephyr_node_a: Option<String>,
     /// Zephyr Node B URL, same forms; must differ from Node A.
     pub zephyr_node_b: Option<String>,
+    /// On Devnet with `--allow-devnet-https-over-tor`, add the default Devnet
+    /// maker (`profile::DEVNET_MAKER_KEY` at `https://maker-api-dev.parnote.org`)
+    /// unless `makers` already names that key (an explicit entry wins).
+    pub devnet_default_maker: bool,
+    /// The maker `maker.market` uses when Studio names none (must be in
+    /// `makers`); defaults to the Devnet maker when that one is added.
+    pub default_maker: Option<String>,
+    /// Solana RPC legs of the swap engine (at least two distinct
+    /// `operator_id`s to execute). Devnet with the HTTPS flag adds
+    /// `https://api.devnet.solana.com` when empty.
+    pub solana_rpc: Vec<SolanaRpc>,
+    /// Pool mirror for Telemetry (`GET /health`); Devnet with the HTTPS flag
+    /// defaults to `https://mirror-dev.parnote.org`.
+    pub mirror_url: Option<String>,
+    /// The operator's `zephyr-wallet-rpc`: `http://127.0.0.1:<port>` (or
+    /// `[::1]`, `localhost`) or `http://<onion>[:port]`.
+    pub zephyr_wallet_rpc: Option<String>,
+    /// A second, loopback-only `zephyr-wallet-rpc` for ephemeral split
+    /// wallets (required with `zephyr_wallet_rpc`).
+    pub zephyr_ephemeral_wallet_rpc: Option<String>,
+    /// `user:password` for `--rpc-login` on both loopback wallet RPCs.
+    pub zephyr_wallet_rpc_login: Option<String>,
+    /// Pause between engine steps while a swap waits, seconds (`2..=120`).
+    pub swap_step_interval_s: u64,
 }
 
 impl Default for Policy {
@@ -111,7 +137,45 @@ impl Default for Policy {
             makers: BTreeMap::new(),
             zephyr_node_a: None,
             zephyr_node_b: None,
+            devnet_default_maker: true,
+            default_maker: None,
+            solana_rpc: Vec::new(),
+            mirror_url: None,
+            zephyr_wallet_rpc: None,
+            zephyr_ephemeral_wallet_rpc: None,
+            zephyr_wallet_rpc_login: None,
+            swap_step_interval_s: 10,
         }
+    }
+}
+
+/// A wallet RPC URL: loopback (`Some(port)`) or onion (`None`).
+pub fn wallet_rpc_target(url: &str, loopback_only: bool) -> Result<Option<u16>, String> {
+    let u = url::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
+    if u.scheme() != "http" || !u.username().is_empty() || u.password().is_some() || u.query().is_some() {
+        return Err(format!("{url}: must be http://127.0.0.1:<port> or http://<onion>[:port], without credentials"));
+    }
+    if !matches!(u.path(), "" | "/") {
+        return Err(format!("{url}: no path (walletd appends /json_rpc)"));
+    }
+    let port = u.port();
+    match u.host() {
+        Some(url::Host::Ipv4(a)) if a.octets() == [127, 0, 0, 1] => {}
+        Some(url::Host::Ipv6(a)) if a.is_loopback() => {}
+        Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => {}
+        Some(url::Host::Domain(d)) if !loopback_only && crate::tor::is_v3_onion(&d.to_ascii_lowercase()) => {
+            return Ok(None);
+        }
+        _ => {
+            return Err(format!(
+                "{url}: wallet RPC must be loopback{}",
+                if loopback_only { "" } else { " or a v3 onion service" }
+            ));
+        }
+    }
+    match port {
+        Some(p) if p != 0 => Ok(Some(p)),
+        _ => Err(format!("{url}: an explicit non-zero port is required")),
     }
 }
 
@@ -138,9 +202,78 @@ impl Policy {
         if net.allows_https() && self.network != Network::Devnet {
             return Err("--allow-devnet-https-over-tor is valid only with --network devnet".into());
         }
-        self.maker_endpoints(net)?;
+        let makers = self.maker_endpoints(net)?;
         self.node_endpoints(net)?;
+        if let Some(d) = &self.default_maker
+            && !makers.contains_key(d)
+        {
+            return Err(format!("default_maker {d} is not in makers"));
+        }
+        for e in &self.solana_rpc {
+            if e.operator_id.is_empty() || e.operator_id.len() > 64 || e.rps_cap == 0 {
+                return Err("solana_rpc: operator_id must be 1 to 64 characters and rps_cap > 0".into());
+            }
+            let url = url::Url::parse(&e.url).map_err(|x| format!("solana_rpc {}: {x}", e.url))?;
+            let ok = match (url.scheme(), url.host()) {
+                ("https", Some(url::Host::Domain(d))) => net.allows_https() && Endpoint::https(d, 443, true).is_ok(),
+                ("http", Some(url::Host::Domain(d))) => crate::tor::is_v3_onion(&d.to_ascii_lowercase()),
+                _ => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "solana_rpc {}: must be http://<onion> or, on Devnet with --allow-devnet-https-over-tor, https://<dns name>",
+                    e.url
+                ));
+            }
+        }
+        if let Some(m) = &self.mirror_url {
+            Endpoint::parse_url(m, net.allows_https()).map_err(|e| format!("mirror_url: {e}"))?;
+        }
+        match (&self.zephyr_wallet_rpc, &self.zephyr_ephemeral_wallet_rpc) {
+            (None, None) => {}
+            (Some(w), Some(e)) => {
+                wallet_rpc_target(w, false).map_err(|x| format!("zephyr_wallet_rpc: {x}"))?;
+                wallet_rpc_target(e, true).map_err(|x| format!("zephyr_ephemeral_wallet_rpc: {x}"))?;
+                if w.trim_end_matches('/') == e.trim_end_matches('/') {
+                    return Err("zephyr_wallet_rpc and zephyr_ephemeral_wallet_rpc must be two processes".into());
+                }
+            }
+            _ => return Err("zephyr_wallet_rpc and zephyr_ephemeral_wallet_rpc must be configured together".into()),
+        }
+        if let Some(l) = &self.zephyr_wallet_rpc_login {
+            crate::http::Credentials::parse(l).map_err(|e| format!("zephyr_wallet_rpc_login: {e}"))?;
+        }
+        if !(2..=120).contains(&self.swap_step_interval_s) {
+            return Err("swap_step_interval_s must be in 2..=120".into());
+        }
         Ok(())
+    }
+
+    /// Fills the Devnet defaults that need HTTPS over Tor: the default maker,
+    /// the public Solana RPC leg and the mirror. Explicit values win.
+    pub fn apply_devnet_defaults(&mut self, net: NetPolicy) {
+        if !(net.allows_https() && self.network == Network::Devnet) {
+            return;
+        }
+        if self.devnet_default_maker {
+            self.makers
+                .entry(profile::DEVNET_MAKER_KEY.to_owned())
+                .or_insert_with(|| MakerEndpoint { host: profile::DEVNET_MAKER_HOST.to_owned(), port: 0 });
+            if self.default_maker.is_none() {
+                self.default_maker = Some(profile::DEVNET_MAKER_KEY.to_owned());
+            }
+        }
+        if self.solana_rpc.is_empty() {
+            self.solana_rpc.push(SolanaRpc {
+                url: profile::DEVNET_SOLANA_PUBLIC.into(),
+                operator_id: "solana-public".into(),
+                rps_cap: 8,
+                bearer_token: None,
+            });
+        }
+        if self.mirror_url.is_none() {
+            self.mirror_url = Some(profile::DEVNET_MIRROR.into());
+        }
     }
 
     /// Every maker's endpoint, validated against `net`.
@@ -193,6 +326,80 @@ impl Policy {
             return Err("max_prepared_intents must be in 1..=64".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod m25_tests {
+    use super::*;
+
+    #[test]
+    fn devnet_defaults_add_the_maker_rpc_and_mirror_and_keep_overrides() {
+        let mut p = Policy::default();
+        p.apply_devnet_defaults(NetPolicy::OnionOnly);
+        assert!(p.makers.is_empty() && p.default_maker.is_none() && p.solana_rpc.is_empty());
+        p.apply_devnet_defaults(NetPolicy::DevnetHttpsOverTor);
+        assert_eq!(p.makers[profile::DEVNET_MAKER_KEY].host, "maker-api-dev.parnote.org");
+        assert_eq!(p.default_maker.as_deref(), Some(profile::DEVNET_MAKER_KEY));
+        assert_eq!(p.solana_rpc[0].url, "https://api.devnet.solana.com");
+        assert_eq!(p.mirror_url.as_deref(), Some("https://mirror-dev.parnote.org"));
+        p.validate_with(NetPolicy::DevnetHttpsOverTor).unwrap();
+        // An explicit walletd.json entry for the same key wins.
+        let mut p = Policy::default();
+        p.makers.insert(
+            profile::DEVNET_MAKER_KEY.into(),
+            MakerEndpoint { host: "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(), port: 8080 },
+        );
+        p.apply_devnet_defaults(NetPolicy::DevnetHttpsOverTor);
+        assert_eq!(p.makers[profile::DEVNET_MAKER_KEY].port, 8080);
+        // Opt-out, and Mainnet never gets defaults.
+        let mut p = Policy { devnet_default_maker: false, ..Policy::default() };
+        p.apply_devnet_defaults(NetPolicy::DevnetHttpsOverTor);
+        assert!(p.makers.is_empty());
+        let mut p = Policy { network: Network::Mainnet, ..Policy::default() };
+        p.apply_devnet_defaults(NetPolicy::DevnetHttpsOverTor);
+        assert!(p.makers.is_empty() && p.mirror_url.is_none());
+    }
+
+    #[test]
+    fn wallet_rpc_urls_are_loopback_or_onion() {
+        assert_eq!(wallet_rpc_target("http://127.0.0.1:18083", false), Ok(Some(18083)));
+        assert_eq!(wallet_rpc_target("http://[::1]:18084/", true), Ok(Some(18084)));
+        let onion = "http://pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:18083";
+        assert_eq!(wallet_rpc_target(onion, false), Ok(None));
+        for bad in [
+            "http://10.0.0.2:18083",
+            "https://127.0.0.1:18083",
+            "http://127.0.0.1",
+            "http://127.0.0.1:18083/json_rpc",
+            "http://u:p@127.0.0.1:18083",
+            "http://wallet.example.org:18083",
+        ] {
+            assert!(wallet_rpc_target(bad, false).is_err(), "{bad}");
+        }
+        assert!(wallet_rpc_target(onion, true).is_err(), "ephemeral RPC must be loopback");
+        let mut p = Policy { zephyr_wallet_rpc: Some("http://127.0.0.1:18083".into()), ..Policy::default() };
+        assert!(p.validate().unwrap_err().contains("together"));
+        p.zephyr_ephemeral_wallet_rpc = Some("http://127.0.0.1:18083/".into());
+        assert!(p.validate().unwrap_err().contains("two processes"));
+        p.zephyr_ephemeral_wallet_rpc = Some("http://127.0.0.1:18084".into());
+        p.validate().unwrap();
+        p.default_maker = Some("x".into());
+        assert!(p.validate().unwrap_err().contains("default_maker"));
+    }
+
+    #[test]
+    fn solana_rpc_legs_must_route_through_tor() {
+        let leg = |u: &str| SolanaRpc { url: u.into(), operator_id: "op".into(), rps_cap: 8, bearer_token: None };
+        let mut p = Policy { solana_rpc: vec![leg("https://api.devnet.solana.com")], ..Policy::default() };
+        assert!(p.validate().is_err(), "https needs the Devnet flag");
+        p.validate_with(NetPolicy::DevnetHttpsOverTor).unwrap();
+        for bad in ["http://api.devnet.solana.com", "https://127.0.0.1:8899", "http://localhost:8899"] {
+            p.solana_rpc = vec![leg(bad)];
+            assert!(p.validate_with(NetPolicy::DevnetHttpsOverTor).is_err(), "{bad}");
+        }
+        let j = r#"{"solana_rpc":[{"url":"https://api.devnet.solana.com","operator_id":"a","surprise":1}]}"#;
+        assert!(serde_json::from_str::<Policy>(j).is_err());
     }
 }
 

@@ -21,14 +21,22 @@ name = "parnote-walletd"
 path = "src/main.rs"
 
 [features]
-default = ["tor-arti"]
+default = ["tor-arti", "devnet"]
 # The in-process `arti` Tor client. Without it walletd has no transport at
 # all and its Tor state machine stays `BLOCKED`: every network call fails
 # closed with `E_TOR_DOWN`.
 tor-arti = ["dep:arti-client", "dep:tor-rtcompat", "dep:tokio", "dep:futures"]
+# The Devnet program-ID and ELF-hash override of the swap engine (the
+# `v0.1.0-devnet-rc2` pins). Without it the executor has no Devnet profile and
+# every confirmed intent fails closed before any network call.
+devnet = ["parnote-sdk-core/devnet", "parnote-ffi-common/devnet"]
 
 [dependencies]
 parnote-sdk-core = { path = "../sdk/parnote-sdk-core", default-features = false }
+# The swap engine (`CommonSwapSession`) without its `native` stack: every HTTP
+# request goes through walletd's own Tor gate (`HostHttpTransportCallback`),
+# so the SDK's native HTTP and WebSocket stacks never enter the graph.
+parnote-ffi-common = { path = "../sdk/parnote-ffi-common", default-features = false }
 bs58 = "0.5"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "2.2", features = ["zeroize"] }
@@ -44,6 +52,12 @@ zeroize = { version = "1.8", features = ["derive"] }
 # opens a socket. Both crates are already in the graph through arti.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+# URL parsing for the executor's HTTP client (already in the graph through
+# parnote-ffi-common) and MD5 for the HTTP Digest login of a loopback
+# `zephyr-wallet-rpc --rpc-login`.
+url = "2.5"
+md-5 = "0.10"
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
 
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"], optional = true }
 tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"], optional = true }

@@ -55,6 +55,11 @@ impl Layout {
     pub fn arti_cache(&self) -> PathBuf {
         self.walletd_dir().join("arti").join("cache")
     }
+
+    /// Swap WALs, heads, resume sidecars, key allocator and burned keys.
+    pub fn swaps(&self) -> PathBuf {
+        self.walletd_dir().join("swaps")
+    }
 }
 
 /// Creates `dir` with mode `0700` if missing (parents with the default
