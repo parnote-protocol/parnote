@@ -13,8 +13,11 @@
 //! 4. static policy bounds (`E_BOUNDS`)
 //! 5. Tor `READY` (`E_TOR_DOWN`)
 //! 6. firm quote re-fetch over Tor (`E_TOR_DOWN`, `E_MAKER_UNREACHABLE`, `E_QUOTE_STALE`)
-//! 7. quote terms and expiry (`E_QUOTE_STALE`), output floor (`E_BOUNDS`), windows (`E_DEADLINE`)
-//! 8. Node A / Node B agreement (`E_NODES_DIVERGED`)
+//! 7. quote terms, amount and id, fee math (`fee_mismatch`, `fee_overflow`)
+//!    and expiry (`E_QUOTE_STALE`), output floor (`E_BOUNDS`), windows
+//!    (`E_DEADLINE`)
+//! 8. Node A / Node B tips over Tor (`E_TOR_DOWN`, `E_NODE_UNREACHABLE`) and
+//!    their agreement (`E_NODES_DIVERGED`)
 //! 9. Tor still `READY` after the network round trips (`E_TOR_DOWN`)
 //! 10. capacity (`E_CAPACITY`), then the intent is recorded and its prompt
 //!     queued for the out-of-band confirmer.
@@ -293,6 +296,7 @@ impl Daemon {
             "locked": k.unlocked.is_none(),
             "device_pubkey": k.pubkey.map(|p| hex::encode(p.as_bytes())),
             "confirmer": self.confirmer,
+            "net_policy": self.net.policy().as_str(),
         }))
     }
 
@@ -388,6 +392,8 @@ impl Daemon {
         let q = self.quotes.firm_quote(&qreq)?;
         // 7. quote checks
         check_quote(&qreq, min_out, &q, self.clock.now_ms(), pol)?;
+        let fees =
+            q.fee_summary().ok_or_else(|| WireError::new(ErrorCode::QuoteStale).with("reason", "fee_overflow"))?;
         // 8. nodes
         let (a, b) = self.nodes.observe()?;
         check_agreement(&a, &b, pol.max_node_height_skew)?;
@@ -409,8 +415,15 @@ impl Daemon {
             "quote_id": quote_id,
             "firm_quote_id": q.quote_id,
             "quote_expires_at": q.expires_at,
+            "deployer_fee_bps": q.deployer_fee_bps,
             "deployer_fee_lamports": q.deployer_fee_lamports.to_string(),
             "claim_stipend_lamports": q.claim_stipend_lamports.to_string(),
+            "payout_lamports": q.payout_amount.to_string(),
+            "target_amount": q.target_amount.to_string(),
+            "vault_required_lamports": fees.vault_required.to_string(),
+            "taker_role": fees.taker_role,
+            "taker_sol_debit_lamports": fees.taker_sol_debit.to_string(),
+            "taker_sol_credit_lamports": fees.taker_sol_credit.to_string(),
             "t0_offset_s": q.t0_offset_s,
             "claim_window_s": q.claim_window_s,
             "t2_offset_s": q.t2_offset_s,

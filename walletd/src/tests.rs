@@ -158,6 +158,7 @@ fn hello_and_status_shape() {
     assert_eq!(v["intent_ttl_ms"], 120_000);
     assert_eq!(v["locked"], false);
     assert_eq!(v["methods"].as_array().unwrap().len(), METHODS.len());
+    assert_eq!(v["net_policy"], "onion_only");
     assert_eq!(h.code("hello", None, json!({"proto": [2]})), "E_VERSION");
     assert_eq!(h.code("hello", None, json!({"bogus": 1})), "E_PARAMS");
 
@@ -218,6 +219,17 @@ fn prepare_then_out_of_band_confirm() {
     assert_eq!(code.len(), 6);
     assert_eq!(p["expires_at_ms"], T0 + 120_000);
     assert_eq!(p["summary"]["quoted_out"], "49786400422025");
+    // Fee semantics: Alice locks payout + deployer fee + claim stipend.
+    let sm = &p["summary"];
+    assert_eq!(sm["deployer_fee_bps"], 50);
+    assert_eq!(sm["deployer_fee_lamports"], "5000000");
+    assert_eq!(sm["claim_stipend_lamports"], "5000000");
+    assert_eq!(sm["payout_lamports"], "1000000000");
+    assert_eq!(sm["target_amount"], "49786400422025");
+    assert_eq!(sm["vault_required_lamports"], "1010000000");
+    assert_eq!(sm["taker_role"], "alice");
+    assert_eq!(sm["taker_sol_debit_lamports"], "1010000000");
+    assert_eq!(sm["taker_sol_credit_lamports"], "0");
     // The digest the GUI shows is recomputable from the summary.
     let d = crate::intent::Summary::new(p["summary"].clone()).digest().unwrap();
     assert_eq!(p["summary_digest"], parnote_sdk_core::hex::encode(&d));
@@ -471,6 +483,16 @@ fn every_specified_error_code_is_deterministic() {
             h.quotes.edit(|q| q.t2_offset_s = q.t0_offset_s);
             prepare_params()
         }),
+        ("E_QUOTE_STALE", |h| {
+            h.quotes.edit(|q| q.deployer_fee_lamports = 1);
+            prepare_params()
+        }),
+        ("E_NODE_UNREACHABLE", |h| {
+            *h.nodes.0.lock().unwrap() = Err(crate::error::WireError::new(ErrorCode::NodeUnreachable)
+                .with("node", "b")
+                .with("reason", "ConnectionRefused"));
+            prepare_params()
+        }),
     ];
     for (want, setup) in cases {
         let h = harness();
@@ -497,6 +519,23 @@ fn every_specified_error_code_is_deterministic() {
     let a = h.err("swap.cancel", Some(&idem(2)), json!({"intent_id": p["intent_id"]}));
     let b = h.err("swap.cancel", Some(&idem(2)), json!({"intent_id": p["intent_id"]}));
     assert_eq!((a["code"].as_str(), &a), (Some("E_INTENT_EXPIRED"), &b));
+}
+
+#[test]
+fn bob_side_summary_credits_payout_and_stipend() {
+    let h = harness();
+    h.quotes.edit(|q| q.direction = crate::quote::Direction::ZphToSol);
+    let mut params = prepare_params();
+    params["direction"] = json!("zph_to_sol");
+    params["amount_in"] = json!("49786400422025");
+    params["min_out"] = json!("1");
+    let p = h.ok("swap.prepare", Some(&idem(1)), params);
+    let sm = &p["summary"];
+    assert_eq!(
+        (sm["taker_role"].as_str(), sm["taker_sol_debit_lamports"].as_str(), sm["taker_sol_credit_lamports"].as_str()),
+        (Some("bob"), Some("0"), Some("1005000000"))
+    );
+    assert_eq!(sm["quoted_out"], "1000000000");
 }
 
 #[test]
@@ -642,7 +681,10 @@ fn walletd_without_a_transport_is_blocked_forever() {
         policy: policy(),
         clock: clock.clone(),
         net: net.clone(),
-        quotes: Arc::new(crate::quote::MakerHttpQuoteSource::new(net.clone(), policy().makers)),
+        quotes: Arc::new(crate::quote::MakerHttpQuoteSource::new(
+            net.clone(),
+            policy().maker_endpoints(crate::tor::NetPolicy::OnionOnly).unwrap(),
+        )),
         nodes: Arc::new(crate::nodes::UnconfiguredNodes),
         device_pubkey: Some(keys.device_pubkey()),
         confirmer: "none",
@@ -663,7 +705,7 @@ fn walletd_without_a_transport_is_blocked_forever() {
 /// outbound path is the Tor transport behind the gate.
 #[test]
 fn source_contains_no_clear_net_socket_code() {
-    let sources: [(&str, &str); 23] = [
+    let sources: [(&str, &str); 25] = [
         ("lib.rs", include_str!("lib.rs")),
         ("main.rs", include_str!("main.rs")),
         ("clock.rs", include_str!("clock.rs")),
@@ -677,6 +719,8 @@ fn source_contains_no_clear_net_socket_code() {
         ("keystore.rs", include_str!("keystore.rs")),
         ("nodes.rs", include_str!("nodes.rs")),
         ("paths.rs", include_str!("paths.rs")),
+        ("endpoint.rs", include_str!("endpoint.rs")),
+        ("gui_dialog.rs", include_str!("gui_dialog.rs")),
         ("proto.rs", include_str!("proto.rs")),
         ("quote.rs", include_str!("quote.rs")),
         ("receipt.rs", include_str!("receipt.rs")),

@@ -2,8 +2,17 @@
 //! Firm quote re-fetch over Tor (`MAKER_API.md` Section 3, `GET /quote`).
 //!
 //! `swap.prepare` never trusts the quote the GUI saw: walletd fetches the
-//! maker's quote itself, through [`NetMonitor::connect`] (Tor only, onion
-//! only), and checks it against the request and the policy.
+//! maker's quote itself, through [`NetMonitor::connect_endpoint`] (Tor only;
+//! onion, or HTTPS over Tor on Devnet), and checks it against the request
+//! and the policy.
+//!
+//! Fee semantics (`ESCROW_ED25519.md` Sections 2 and 7.2, `ORACLE_AND_MEMO.md`
+//! Section 4, `maker/src/pricing.rs`): `deployer_fee =
+//! floor(payout_amount * deployer_fee_bps / 10_000)`, paid by Alice (the SOL
+//! locker) and only on `Claimed` (refunded to Alice otherwise, to Bob on
+//! `Punished`); `claim_stipend` is funded by Alice and disbursed to Bob's
+//! claim key inside `set_ready` for his claim fees. Alice's vault therefore
+//! holds `payout_amount + deployer_fee + claim_stipend`.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -12,10 +21,14 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{MakerEndpoint, Policy};
+use parnote_sdk_core::consts::MAX_DEPLOYER_FEE_BPS;
+use parnote_sdk_core::escrow::deployer_fee;
+
+use crate::config::Policy;
+use crate::endpoint::{self, Endpoint};
 use crate::error::{ErrorCode, WireError};
 use crate::proto::parse_dec_u64;
-use crate::tor::NetMonitor;
+use crate::tor::{NetError, NetMonitor};
 
 /// Swap direction (`MAKER_API.md` names; `zph` denotes the target asset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,12 +80,47 @@ pub struct FirmQuote {
     pub t0_offset_s: u64,
     pub claim_window_s: u64,
     pub t2_offset_s: u64,
+    /// The adapter's compile-time fee tier (`0..=200`); checked by
+    /// [`check_quote`].
+    pub deployer_fee_bps: u64,
     pub deployer_fee_lamports: u64,
     pub claim_stipend_lamports: u64,
     pub target_min_conf: u64,
 }
 
+/// Who the taker is in the escrow, and what crosses its SOL account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeeSummary {
+    /// `payout_amount + deployer_fee + claim_stipend`: what Alice's vault holds.
+    pub vault_required: u64,
+    /// `"alice"` (`sol_to_zph`, the taker locks SOL) or `"bob"` (`zph_to_sol`).
+    pub taker_role: &'static str,
+    /// SOL leaving the taker: Alice locks the whole vault.
+    pub taker_sol_debit: u64,
+    /// SOL reaching the taker: Bob gets `payout_amount` on `Claimed` and the
+    /// `claim_stipend` at `set_ready`.
+    pub taker_sol_credit: u64,
+}
+
 impl FirmQuote {
+    /// The fee breakdown, or `None` if `vault_required` overflows `u64`.
+    pub fn fee_summary(&self) -> Option<FeeSummary> {
+        let vault_required =
+            self.payout_amount.checked_add(self.deployer_fee_lamports)?.checked_add(self.claim_stipend_lamports)?;
+        Some(match self.direction {
+            Direction::SolToZph => {
+                FeeSummary { vault_required, taker_role: "alice", taker_sol_debit: vault_required, taker_sol_credit: 0 }
+            }
+            Direction::ZphToSol => FeeSummary {
+                vault_required,
+                taker_role: "bob",
+                taker_sol_debit: 0,
+                // <= vault_required, so it cannot overflow.
+                taker_sol_credit: self.payout_amount + self.claim_stipend_lamports,
+            },
+        })
+    }
+
     pub fn amount_in(&self) -> u64 {
         match self.direction {
             Direction::SolToZph => self.payout_amount,
@@ -99,6 +147,7 @@ impl FirmQuote {
             "t0_offset_s": self.t0_offset_s,
             "claim_window_s": self.claim_window_s,
             "t2_offset_s": self.t2_offset_s,
+            "deployer_fee_bps": self.deployer_fee_bps,
             "deployer_fee_lamports": self.deployer_fee_lamports.to_string(),
             "claim_stipend_lamports": self.claim_stipend_lamports.to_string(),
             "target_min_conf": self.target_min_conf,
@@ -111,37 +160,36 @@ pub trait QuoteSource: Send + Sync + core::fmt::Debug {
     fn firm_quote(&self, req: &QuoteRequest) -> Result<FirmQuote, WireError>;
 }
 
-/// `GET /quote` against the maker's onion service, through the Tor gate.
+/// `GET /quote` against the maker's endpoint, through the Tor gate.
 #[derive(Debug)]
 pub struct MakerHttpQuoteSource {
     net: Arc<NetMonitor>,
-    makers: BTreeMap<String, MakerEndpoint>,
+    makers: BTreeMap<String, Endpoint>,
 }
 
 /// Largest maker response read (headers plus body).
 pub const MAX_RESPONSE: usize = 80 * 1024;
 
 impl MakerHttpQuoteSource {
-    pub fn new(net: Arc<NetMonitor>, makers: BTreeMap<String, MakerEndpoint>) -> Self {
+    /// `makers` comes from [`Policy::maker_endpoints`], already validated
+    /// against the network flags.
+    pub fn new(net: Arc<NetMonitor>, makers: BTreeMap<String, Endpoint>) -> Self {
         MakerHttpQuoteSource { net, makers }
     }
 
-    /// The request bytes (pure, for tests).
-    pub fn request_bytes(host: &str, req: &QuoteRequest) -> Vec<u8> {
+    /// The path and query of the request (pure, for tests).
+    pub fn path_and_query(req: &QuoteRequest) -> String {
         let amount_key = match req.direction {
             Direction::SolToZph => "payout_amount",
             Direction::ZphToSol => "target_amount",
         };
         let asset = req.asset.replace(':', "%3A");
-        format!(
-            "GET /quote?direction={}&asset={}&{}={} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: parnote-walletd\r\nConnection: close\r\n\r\n",
-            req.direction.as_str(),
-            asset,
-            amount_key,
-            req.amount_in,
-            host
-        )
-        .into_bytes()
+        format!("/quote?direction={}&asset={}&{}={}", req.direction.as_str(), asset, amount_key, req.amount_in)
+    }
+
+    /// The request bytes (pure, for tests).
+    pub fn request_bytes(ep: &Endpoint, req: &QuoteRequest) -> Vec<u8> {
+        endpoint::get_request(ep, &Self::path_and_query(req))
     }
 }
 
@@ -151,9 +199,12 @@ impl QuoteSource for MakerHttpQuoteSource {
             .makers
             .get(&req.maker_key)
             .ok_or_else(|| WireError::bounds("maker_id", "unknown_maker", Value::Null))?;
-        let mut s = self.net.connect(&ep.host, ep.port)?;
+        let mut s = self.net.connect_endpoint(ep).map_err(|e| match e {
+            NetError::Refused(w) => w,
+            NetError::Unreachable(r) => WireError::new(ErrorCode::MakerUnreachable).with("reason", r),
+        })?;
         let unreachable = |r: &str| WireError::new(ErrorCode::MakerUnreachable).with("reason", r);
-        s.write_all(&Self::request_bytes(&ep.host, req)).map_err(|_| self.io_failure("write"))?;
+        s.write_all(&Self::request_bytes(ep, req)).map_err(|_| self.io_failure("write"))?;
         s.flush().map_err(|_| self.io_failure("write"))?;
         let mut buf = Vec::new();
         s.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut buf).map_err(|_| self.io_failure("read"))?;
@@ -187,6 +238,7 @@ struct WireQuote {
     t0_offset_s: u64,
     claim_window_s: u64,
     t2_offset_s: u64,
+    deployer_fee_bps: u64,
     deployer_fee_lamports: String,
     claim_stipend_lamports: String,
     target_min_conf: u64,
@@ -195,37 +247,7 @@ struct WireQuote {
 /// Parses a raw HTTP/1.1 response holding a `GET /quote` answer.
 pub fn parse_http_quote(raw: &[u8]) -> Result<FirmQuote, WireError> {
     let bad = |r: &str| WireError::new(ErrorCode::MakerUnreachable).with("reason", r);
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| bad("no_header_end"))?;
-    let head = core::str::from_utf8(&raw[..split]).map_err(|_| bad("bad_header"))?;
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap_or("");
-    let mut parts = status.splitn(3, ' ');
-    let (ver, code) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
-        return Err(bad("bad_status_line"));
-    }
-    let code: u16 = code.parse().map_err(|_| bad("bad_status_line"))?;
-    let mut content_length: Option<usize> = None;
-    for l in lines {
-        let (k, v) = l.split_once(':').ok_or_else(|| bad("bad_header"))?;
-        let k = k.trim().to_ascii_lowercase();
-        let v = v.trim();
-        if k == "transfer-encoding" {
-            return Err(bad("unsupported_transfer_encoding"));
-        }
-        if k == "content-length" {
-            if content_length.is_some() {
-                return Err(bad("duplicate_content_length"));
-            }
-            content_length = Some(v.parse().map_err(|_| bad("bad_content_length"))?);
-        }
-    }
-    let body = match content_length {
-        Some(n) if n <= body.len() => &body[..n],
-        Some(_) => return Err(bad("truncated_body")),
-        None => body,
-    };
+    let (code, body) = endpoint::split_response(raw).map_err(bad)?;
     if code != 200 {
         // 503 (PRICE_STALE, PAUSED) means "no valid quote right now".
         let maker_code = crate::frame::parse_strict(core::str::from_utf8(body).unwrap_or(""))
@@ -255,6 +277,7 @@ pub fn parse_http_quote(raw: &[u8]) -> Result<FirmQuote, WireError> {
         t0_offset_s: w.t0_offset_s,
         claim_window_s: w.claim_window_s,
         t2_offset_s: w.t2_offset_s,
+        deployer_fee_bps: w.deployer_fee_bps,
         deployer_fee_lamports: dec(&w.deployer_fee_lamports, "deployer_fee_lamports")?,
         claim_stipend_lamports: dec(&w.claim_stipend_lamports, "claim_stipend_lamports")?,
         target_min_conf: w.target_min_conf,
@@ -262,8 +285,9 @@ pub fn parse_http_quote(raw: &[u8]) -> Result<FirmQuote, WireError> {
 }
 
 /// Checks a firm quote against the request and the policy, in a fixed order:
-/// terms (`E_QUOTE_STALE`), remaining validity (`E_QUOTE_STALE`), output floor
-/// (`E_BOUNDS`), timelock windows (`E_DEADLINE`).
+/// terms, amount and quote id (`E_QUOTE_STALE`), fee math (`E_QUOTE_STALE`
+/// `fee_mismatch` then `fee_overflow`), remaining validity (`E_QUOTE_STALE`),
+/// output floor (`E_BOUNDS`), timelock windows (`E_DEADLINE`).
 pub fn check_quote(
     req: &QuoteRequest,
     min_out: u64,
@@ -280,6 +304,20 @@ pub fn check_quote(
     }
     if !is_hex32(&q.quote_id) {
         return Err(stale("bad_quote_id"));
+    }
+    let expected_fee = u16::try_from(q.deployer_fee_bps)
+        .ok()
+        .filter(|b| *b <= MAX_DEPLOYER_FEE_BPS)
+        .and_then(|b| deployer_fee(q.payout_amount, b).ok());
+    if expected_fee != Some(q.deployer_fee_lamports) {
+        return Err(stale("fee_mismatch")
+            .with("deployer_fee_bps", q.deployer_fee_bps)
+            .with("deployer_fee_lamports", q.deployer_fee_lamports.to_string())
+            .with("expected_lamports", expected_fee.map(|f| Value::String(f.to_string())).unwrap_or(Value::Null))
+            .with("max_bps", MAX_DEPLOYER_FEE_BPS));
+    }
+    if q.fee_summary().is_none() {
+        return Err(stale("fee_overflow"));
     }
     let expires_ms = q.expires_at.saturating_mul(1000);
     if expires_ms < now_ms.saturating_add(policy.quote_min_remaining_ms) {
@@ -368,6 +406,7 @@ pub(crate) fn sample_quote(now_ms: u64) -> FirmQuote {
         t0_offset_s: 3_600,
         claim_window_s: 1_800,
         t2_offset_s: 14_400,
+        deployer_fee_bps: 50,
         deployer_fee_lamports: 5_000_000,
         claim_stipend_lamports: 5_000_000,
         target_min_conf: 10,
@@ -470,7 +509,7 @@ mod tests {
         let net = NetMonitor::new(Some(t.clone()), Arc::new(ManualClock::new(NOW)));
         net.start();
         let mut makers = BTreeMap::new();
-        makers.insert(req().maker_key, MakerEndpoint { host: ONION.into(), port: 80 });
+        makers.insert(req().maker_key, Endpoint::onion(ONION, 80).unwrap());
         let src = MakerHttpQuoteSource::new(net.clone(), makers);
 
         // Not READY: E_TOR_DOWN and zero connection attempts.
@@ -502,6 +541,86 @@ mod tests {
     }
 
     #[test]
+    fn fee_math_matches_the_maker_and_the_escrow() {
+        let p = Policy::default();
+        let r = req();
+        // MAKER_API.md Section 3 example: payout 1e9 lamports, 50 bps, fee 5e6.
+        let good = sample_quote(NOW);
+        assert_eq!(deployer_fee(1_000_000_000, 50).unwrap(), 5_000_000);
+        check_quote(&r, 1, &good, NOW, &p).unwrap();
+        let f = good.fee_summary().unwrap();
+        assert_eq!(
+            f,
+            FeeSummary {
+                vault_required: 1_010_000_000,
+                taker_role: "alice",
+                taker_sol_debit: 1_010_000_000,
+                taker_sol_credit: 0
+            }
+        );
+
+        // Bob side: the taker receives payout plus the stipend.
+        let mut z = good.clone();
+        z.direction = Direction::ZphToSol;
+        let f = z.fee_summary().unwrap();
+        assert_eq!((f.taker_role, f.taker_sol_debit, f.taker_sol_credit), ("bob", 0, 1_005_000_000));
+        assert_eq!(f.vault_required, 1_010_000_000);
+
+        // A fee that disagrees with floor(payout * bps / 10000) is stale.
+        let mut q = good.clone();
+        q.deployer_fee_lamports += 1;
+        let e = check_quote(&r, 1, &q, NOW, &p).unwrap_err();
+        assert_eq!((e.code, e.detail["reason"].as_str()), (ErrorCode::QuoteStale, Some("fee_mismatch")));
+        assert_eq!(e.detail["expected_lamports"], "5000000");
+        // So is a tier above the protocol cap, even with matching math.
+        let mut q = good.clone();
+        q.deployer_fee_bps = 201;
+        q.deployer_fee_lamports = deployer_fee(q.payout_amount, 200).unwrap() * 201 / 200;
+        assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "fee_mismatch");
+        // Zero fee tier is valid.
+        let mut q = good.clone();
+        q.deployer_fee_bps = 0;
+        q.deployer_fee_lamports = 0;
+        check_quote(&r, 1, &q, NOW, &p).unwrap();
+        // Floor rounding: 999 lamports at 50 bps is a 4 lamport fee.
+        assert_eq!(deployer_fee(999, 50).unwrap(), 4);
+
+        // vault_required overflow.
+        let mut q = good.clone();
+        q.payout_amount = u64::MAX - 1;
+        q.deployer_fee_bps = 0;
+        q.deployer_fee_lamports = 0;
+        q.claim_stipend_lamports = 2;
+        let r2 = QuoteRequest { amount_in: q.payout_amount, ..req() };
+        assert_eq!(check_quote(&r2, 1, &q, NOW, &p).unwrap_err().detail["reason"], "fee_overflow");
+        assert!(q.fee_summary().is_none());
+    }
+
+    #[test]
+    fn https_maker_is_reached_over_tor_with_tls() {
+        use crate::tor::{NetPolicy, mock::RecordingTls};
+        let t = Arc::new(MockTor::default());
+        *t.response.lock().unwrap() = http(200, &quote_body(NOW / 1000 + 60));
+        let tls = Arc::new(RecordingTls::default());
+        let net = NetMonitor::with_policy(
+            Some(t.clone()),
+            Arc::new(ManualClock::new(NOW)),
+            NetPolicy::DevnetHttpsOverTor,
+            tls.clone(),
+        );
+        net.start();
+        t.report(RawStatus::Ready);
+        let mut makers = BTreeMap::new();
+        makers.insert(req().maker_key, Endpoint::parse_url("https://maker-api-dev.parnote.org", true).unwrap());
+        let q = MakerHttpQuoteSource::new(net, makers).firm_quote(&req()).unwrap();
+        assert_eq!(q.deployer_fee_bps, 50);
+        assert_eq!(t.targets.lock().unwrap()[0], ("maker-api-dev.parnote.org".to_owned(), 443));
+        assert_eq!(tls.names.lock().unwrap()[0], "maker-api-dev.parnote.org");
+        let sent = String::from_utf8(t.written.lock().unwrap()[0].clone()).unwrap();
+        assert!(sent.contains("Host: maker-api-dev.parnote.org\r\n"));
+    }
+
+    #[test]
     fn oversized_maker_response_is_refused() {
         let t = Arc::new(MockTor::default());
         *t.response.lock().unwrap() = vec![b'a'; MAX_RESPONSE + 10];
@@ -509,7 +628,7 @@ mod tests {
         net.start();
         t.report(RawStatus::Ready);
         let mut makers = BTreeMap::new();
-        makers.insert(req().maker_key, MakerEndpoint { host: ONION.into(), port: 80 });
+        makers.insert(req().maker_key, Endpoint::onion(ONION, 80).unwrap());
         let e = MakerHttpQuoteSource::new(net, makers).firm_quote(&req()).unwrap_err();
         assert_eq!(e.detail["reason"], "response_too_large");
     }

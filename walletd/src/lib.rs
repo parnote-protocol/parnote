@@ -13,15 +13,18 @@
 //! | [`keystore`], [`receipt`], [`jcs`] | WP1: encrypted keystore, Ed25519-signed `OriginReceipt` |
 //! | [`intent`], [`confirmer`], [`daemon`] | WP2: intent lifecycle, out-of-band confirmation, dispatch |
 //! | [`tor`], [`quote`], [`nodes`] | WP3: strict fail-closed Tor gate, firm quote re-fetch, node agreement |
+//! | [`endpoint`], [`nodes::HttpNodePair`], [`gui_dialog`] | Part 2: onion and Devnet HTTPS-over-Tor endpoints, dual Zephyr daemons, Linux dialog confirmer |
 //!
 //! Invariants enforced by types and tests:
 //!
 //! - There is no `swap.confirm` (or any approval) method on the socket; only
 //!   [`confirmer`] can create the [`confirmer::OobGesture`] that
 //!   [`intent::IntentStore::confirm`] requires.
-//! - Every outbound connection goes through [`tor::NetMonitor::connect`],
+//! - Every outbound connection goes through the [`tor::NetMonitor`] gate,
 //!   which refuses with `E_TOR_DOWN` unless Tor is `READY` and accepts only
-//!   onion hosts. The crate contains no clear-net socket code.
+//!   onion hosts, plus `https` DNS names through a Tor exit on Devnet with
+//!   `--allow-devnet-https-over-tor`. The crate contains no clear-net socket
+//!   code.
 
 #![forbid(unsafe_code)]
 
@@ -29,8 +32,10 @@ pub mod clock;
 pub mod config;
 pub mod confirmer;
 pub mod daemon;
+pub mod endpoint;
 pub mod error;
 pub mod frame;
+pub mod gui_dialog;
 pub mod intent;
 pub mod jcs;
 pub mod keystore;

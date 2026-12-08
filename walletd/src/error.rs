@@ -46,13 +46,15 @@ pub enum ErrorCode {
     Capacity,
     /// Tor is `READY` but the maker could not be reached or answered badly.
     MakerUnreachable,
+    /// Tor is `READY` but a Zephyr node could not be reached or answered badly.
+    NodeUnreachable,
     /// Unexpected internal failure (never a silent fallback).
     Internal,
 }
 
 impl ErrorCode {
     /// Every code, in a fixed order (documentation and tests).
-    pub const ALL: [ErrorCode; 19] = [
+    pub const ALL: [ErrorCode; 20] = [
         ErrorCode::Frame,
         ErrorCode::Version,
         ErrorCode::Method,
@@ -71,6 +73,7 @@ impl ErrorCode {
         ErrorCode::State,
         ErrorCode::Capacity,
         ErrorCode::MakerUnreachable,
+        ErrorCode::NodeUnreachable,
         ErrorCode::Internal,
     ];
 
@@ -94,6 +97,7 @@ impl ErrorCode {
             ErrorCode::State => "E_STATE",
             ErrorCode::Capacity => "E_CAPACITY",
             ErrorCode::MakerUnreachable => "E_MAKER_UNREACHABLE",
+            ErrorCode::NodeUnreachable => "E_NODE_UNREACHABLE",
             ErrorCode::Internal => "E_INTERNAL",
         }
     }

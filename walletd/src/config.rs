@@ -8,6 +8,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::endpoint::Endpoint;
+use crate::tor::NetPolicy;
+
 /// Fixed intent lifetime: an unconfirmed intent expires after `120 s`.
 pub const INTENT_TTL_MS: u64 = 120_000;
 
@@ -27,13 +30,28 @@ impl Network {
     }
 }
 
-/// A maker's onion service endpoint.
+/// Devnet default Node A, used only under `--allow-devnet-https-over-tor`.
+pub const DEVNET_NODE_A: &str = "https://zph-dev.parnote.org";
+/// Devnet default Node B, used only under `--allow-devnet-https-over-tor`.
+pub const DEVNET_NODE_B: &str = "https://zph-dev-b.parnote.org";
+
+/// A maker's endpoint: a v3 onion service (plaintext HTTP inside the onion
+/// circuit), or, only on Devnet with `--allow-devnet-https-over-tor`, a DNS
+/// name reached with TLS through a Tor exit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakerEndpoint {
-    /// `<56 base32>.onion`.
+    /// `<56 base32>.onion`, or a DNS name (Devnet HTTPS over Tor only).
     pub host: String,
+    /// `0` or absent: `80` for onion hosts, `443` for DNS names.
+    #[serde(default)]
     pub port: u16,
+}
+
+impl MakerEndpoint {
+    pub fn endpoint(&self, net: NetPolicy) -> Result<Endpoint, String> {
+        Endpoint::from_host(&self.host, self.port, net.allows_https())
+    }
 }
 
 /// Inclusive amount range in the input asset's base units.
@@ -66,8 +84,13 @@ pub struct Policy {
     pub max_node_height_skew: u64,
     /// Most intents in `prepared` at once.
     pub max_prepared_intents: usize,
-    /// Known makers: `maker_key` (base58) to onion endpoint.
+    /// Known makers: `maker_key` (base58) to endpoint.
     pub makers: BTreeMap<String, MakerEndpoint>,
+    /// Zephyr Node A URL (`http://<onion>[:port]`, or `https://<dns>[:port]`
+    /// on Devnet with `--allow-devnet-https-over-tor`).
+    pub zephyr_node_a: Option<String>,
+    /// Zephyr Node B URL, same forms; must differ from Node A.
+    pub zephyr_node_b: Option<String>,
 }
 
 impl Default for Policy {
@@ -86,20 +109,77 @@ impl Default for Policy {
             max_node_height_skew: 2,
             max_prepared_intents: 8,
             makers: BTreeMap::new(),
+            zephyr_node_a: None,
+            zephyr_node_b: None,
         }
     }
 }
 
 impl Policy {
-    /// Loads `walletd.json`; unknown keys are an error.
+    /// Loads `walletd.json`; unknown keys are an error. Endpoints depend on
+    /// the command line (`--network`, `--allow-devnet-https-over-tor`), so the
+    /// caller finishes with [`Policy::validate_with`].
     pub fn load(path: &Path) -> Result<Self, String> {
         let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let p: Policy = serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
-        p.validate()?;
+        p.validate_bounds()?;
         Ok(p)
     }
 
+    /// The onion-only validation (every check, endpoints included).
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with(NetPolicy::OnionOnly)
+    }
+
+    /// Every check, with endpoints validated against `net`. HTTPS over Tor is
+    /// refused unless the network is Devnet.
+    pub fn validate_with(&self, net: NetPolicy) -> Result<(), String> {
+        self.validate_bounds()?;
+        if net.allows_https() && self.network != Network::Devnet {
+            return Err("--allow-devnet-https-over-tor is valid only with --network devnet".into());
+        }
+        self.maker_endpoints(net)?;
+        self.node_endpoints(net)?;
+        Ok(())
+    }
+
+    /// Every maker's endpoint, validated against `net`.
+    pub fn maker_endpoints(&self, net: NetPolicy) -> Result<BTreeMap<String, Endpoint>, String> {
+        let mut out = BTreeMap::new();
+        for (k, ep) in &self.makers {
+            if bs58::decode(k).into_vec().map(|v| v.len()) != Ok(32) {
+                return Err(format!("maker key {k} is not base58 of 32 bytes"));
+            }
+            let e = ep.endpoint(net).map_err(|e| format!("maker {k}: {e}"))?;
+            out.insert(k.clone(), e);
+        }
+        Ok(out)
+    }
+
+    /// Node A and Node B, or `None` when unconfigured (walletd then fails
+    /// closed with `E_NODES_DIVERGED` `unconfigured`). The Devnet defaults
+    /// fill in only under HTTPS over Tor on Devnet. Exactly one configured
+    /// node, or the same endpoint twice, is a configuration error.
+    pub fn node_endpoints(&self, net: NetPolicy) -> Result<Option<(Endpoint, Endpoint)>, String> {
+        let defaults = net.allows_https() && self.network == Network::Devnet;
+        let pick = |v: &Option<String>, d: &str| v.clone().or_else(|| defaults.then(|| d.to_owned()));
+        let (a, b) = (pick(&self.zephyr_node_a, DEVNET_NODE_A), pick(&self.zephyr_node_b, DEVNET_NODE_B));
+        match (a, b) {
+            (None, None) => Ok(None),
+            (Some(a), Some(b)) => {
+                let ea = Endpoint::parse_url(&a, net.allows_https()).map_err(|e| format!("zephyr_node_a: {e}"))?;
+                let eb = Endpoint::parse_url(&b, net.allows_https()).map_err(|e| format!("zephyr_node_b: {e}"))?;
+                if ea == eb {
+                    return Err("zephyr_node_a and zephyr_node_b must be two different nodes".into());
+                }
+                Ok(Some((ea, eb)))
+            }
+            _ => Err("zephyr_node_a and zephyr_node_b must be configured together".into()),
+        }
+    }
+
+    /// The checks that do not depend on the network flags.
+    pub fn validate_bounds(&self) -> Result<(), String> {
         if self.sol_in.min == 0 || self.sol_in.min > self.sol_in.max {
             return Err("sol_in must satisfy 0 < min <= max".into());
         }
@@ -111,14 +191,6 @@ impl Policy {
         }
         if self.max_prepared_intents == 0 || self.max_prepared_intents > 64 {
             return Err("max_prepared_intents must be in 1..=64".into());
-        }
-        for (k, ep) in &self.makers {
-            if bs58::decode(k).into_vec().map(|v| v.len()) != Ok(32) {
-                return Err(format!("maker key {k} is not base58 of 32 bytes"));
-            }
-            if !crate::tor::is_v3_onion(&ep.host) || ep.port == 0 {
-                return Err(format!("maker {k} endpoint must be a v3 onion host with a non-zero port"));
-            }
         }
         Ok(())
     }
@@ -142,5 +214,52 @@ mod tests {
         );
         assert!(p.validate().is_err());
         assert!(serde_json::from_str::<Policy>(r#"{"surprise":1}"#).is_err());
+    }
+
+    const KEY: &str = "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4";
+    const ONION: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+
+    #[test]
+    fn https_makers_need_devnet_and_the_flag() {
+        let mut p = Policy::default();
+        p.makers.insert(KEY.into(), MakerEndpoint { host: "maker-api-dev.parnote.org".into(), port: 0 });
+        assert!(p.validate().is_err());
+        p.validate_with(NetPolicy::DevnetHttpsOverTor).unwrap();
+        let eps = p.maker_endpoints(NetPolicy::DevnetHttpsOverTor).unwrap();
+        assert_eq!(eps[KEY].url(), "https://maker-api-dev.parnote.org");
+        // Mainnet never accepts the flag, even with onion-only makers.
+        p.network = Network::Mainnet;
+        assert!(p.validate_with(NetPolicy::DevnetHttpsOverTor).unwrap_err().contains("devnet"));
+        p.makers.insert(KEY.into(), MakerEndpoint { host: ONION.into(), port: 0 });
+        p.validate().unwrap();
+        assert_eq!(p.maker_endpoints(NetPolicy::OnionOnly).unwrap()[KEY].port, 80);
+        // The port may be omitted in the file.
+        let m: MakerEndpoint = serde_json::from_str(&format!(r#"{{"host":"{ONION}"}}"#)).unwrap();
+        assert_eq!(m.port, 0);
+    }
+
+    #[test]
+    fn node_endpoints_defaults_and_pairing() {
+        let mut p = Policy::default();
+        // Devnet without the flag: no defaults, unconfigured.
+        assert_eq!(p.node_endpoints(NetPolicy::OnionOnly).unwrap(), None);
+        // Devnet with the flag: the two Devnet daemons.
+        let (a, b) = p.node_endpoints(NetPolicy::DevnetHttpsOverTor).unwrap().unwrap();
+        assert_eq!((a.url(), b.url()), (DEVNET_NODE_A.to_owned(), DEVNET_NODE_B.to_owned()));
+        // Explicit onion nodes work everywhere.
+        p.zephyr_node_a = Some(format!("http://{ONION}:18081"));
+        assert!(p.node_endpoints(NetPolicy::OnionOnly).unwrap_err().contains("together"));
+        p.zephyr_node_b = Some(format!("http://{ONION}:18082"));
+        p.network = Network::Mainnet;
+        let (a, b) = p.node_endpoints(NetPolicy::OnionOnly).unwrap().unwrap();
+        assert_eq!((a.port, b.port), (18081, 18082));
+        // Mainnet has no defaults and refuses https.
+        p.zephyr_node_b = Some(DEVNET_NODE_B.into());
+        assert!(p.node_endpoints(NetPolicy::OnionOnly).is_err());
+        p.zephyr_node_b = None;
+        assert!(p.node_endpoints(NetPolicy::OnionOnly).is_err());
+        // The same node twice is not two nodes.
+        p.zephyr_node_b = p.zephyr_node_a.clone();
+        assert!(p.node_endpoints(NetPolicy::OnionOnly).unwrap_err().contains("different"));
     }
 }

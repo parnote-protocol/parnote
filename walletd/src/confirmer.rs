@@ -152,15 +152,52 @@ impl Confirmer for NoConfirmer {
     }
 }
 
-/// Renders the prompt and reads up to three typed lines. An empty line,
-/// `n`, `no` or `deny` denies; the exact code approves. After three
-/// mismatches the last typed code is submitted, so the intent store (the
-/// authority) rejects it with `E_CONFIRM_MISMATCH`.
-pub fn dialog(p: &ConfirmPrompt, lines: &Receiver<String>, out: &mut dyn Write, within: Duration) -> Verdict {
-    let deadline = Instant::now() + within;
-    // Lines typed before this prompt belong to nobody.
-    while lines.try_recv().is_ok() {}
-    let _ = writeln!(out, "\nparnote-walletd: confirm a spend prepared by Parnote Studio");
+fn field<'a>(m: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> {
+    m.get(k).and_then(Value::as_str)
+}
+
+/// The plain-language fee lines for a summary that carries the fee keys
+/// (`ESCROW_ED25519.md` Sections 2 and 7.2): who locks what, who gets what.
+pub fn fee_lines(summary: &Value) -> Vec<String> {
+    let Value::Object(m) = summary else {
+        return vec![];
+    };
+    let (Some(role), Some(payout), Some(fee), Some(stipend), Some(vault), Some(credit), Some(bps)) = (
+        field(m, "taker_role"),
+        field(m, "payout_lamports"),
+        field(m, "deployer_fee_lamports"),
+        field(m, "claim_stipend_lamports"),
+        field(m, "vault_required_lamports"),
+        field(m, "taker_sol_credit_lamports"),
+        m.get("deployer_fee_bps").and_then(Value::as_u64),
+    ) else {
+        return vec![];
+    };
+    let parts = format!("payout {payout} + deployer fee {fee} ({bps} bps) + claim stipend {stipend}");
+    match role {
+        "alice" => vec![
+            "Fees (you are Alice: you lock SOL and receive the asset)".into(),
+            format!("  You lock {vault} lamports: {parts}."),
+            "  The deployer fee is paid only if the swap is claimed; a refund or cancel returns it to you.".into(),
+            "  The claim stipend goes to the maker's claim key at set_ready, for its claim fees.".into(),
+        ],
+        "bob" => vec![
+            "Fees (you are Bob: you send the asset and receive SOL)".into(),
+            format!("  The maker locks {vault} lamports: {parts}."),
+            format!(
+                "  You receive {credit} lamports: payout {payout} on claim + claim stipend {stipend} at set_ready."
+            ),
+            "  The claim stipend pays your claim fees; the maker pays the deployer fee, only on claim.".into(),
+        ],
+        _ => vec![],
+    }
+}
+
+/// The text every confirmer shows: each summary key and value, sorted, then
+/// the fee lines, the `summary_digest` and the `confirm_code`.
+pub fn summary_text(p: &ConfirmPrompt) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::from("parnote-walletd: confirm a spend prepared by Parnote Studio\n");
     if let Value::Object(m) = &p.summary {
         let mut keys: Vec<&String> = m.keys().collect();
         keys.sort();
@@ -169,11 +206,26 @@ pub fn dialog(p: &ConfirmPrompt, lines: &Receiver<String>, out: &mut dyn Write, 
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            let _ = writeln!(out, "  {k:<24} {v}");
+            let _ = writeln!(out, "  {k:<26} {v}");
         }
     }
-    let _ = writeln!(out, "  {:<24} {}", "summary_digest", p.summary_digest);
-    let _ = writeln!(out, "  {:<24} {}", "confirm_code", p.confirm_code);
+    for l in fee_lines(&p.summary) {
+        let _ = writeln!(out, "{l}");
+    }
+    let _ = writeln!(out, "  {:<26} {}", "summary_digest", p.summary_digest);
+    let _ = writeln!(out, "  {:<26} {}", "confirm_code", p.confirm_code);
+    out
+}
+
+/// Renders the prompt and reads up to three typed lines. An empty line,
+/// `n`, `no` or `deny` denies; the exact code approves. After three
+/// mismatches the last typed code is submitted, so the intent store (the
+/// authority) rejects it with `E_CONFIRM_MISMATCH`.
+pub fn dialog(p: &ConfirmPrompt, lines: &Receiver<String>, out: &mut dyn Write, within: Duration) -> Verdict {
+    let deadline = Instant::now() + within;
+    // Lines typed before this prompt belong to nobody.
+    while lines.try_recv().is_ok() {}
+    let _ = write!(out, "\n{}", summary_text(p));
     let mut last = String::new();
     for attempt in 0..3 {
         let _ = write!(out, "Type the confirm code shown in Parnote Studio to approve (Enter denies): ");
@@ -323,7 +375,9 @@ impl Confirmer for HookConfirmer {
 }
 
 /// The `parnote-walletd confirm` dialog program: one prompt line on stdin,
-/// the user's answer on the controlling terminal, one verdict line on stdout.
+/// the user's answer in a desktop dialog (Linux `zenity` or `kdialog`, see
+/// [`crate::gui_dialog`]) or else on the controlling terminal, one verdict
+/// line on stdout.
 pub fn hook_main(now_ms: u64) -> i32 {
     let mut line = String::new();
     let mut stdin = io::stdin().lock().take(crate::frame::MAX_FRAME as u64 * 2);
@@ -334,10 +388,19 @@ pub fn hook_main(now_ms: u64) -> i32 {
     else {
         return 2;
     };
-    let within = Duration::from_millis(prompt.expires_at_ms.saturating_sub(now_ms));
-    let verdict = match TtyConfirmer::open() {
-        Ok(t) => t.confirm(&prompt, within),
-        Err(_) => Verdict::Unavailable("no_tty".into()),
+    let deadline = Instant::now() + Duration::from_millis(prompt.expires_at_ms.saturating_sub(now_ms));
+    let gui = crate::gui_dialog::pick_from_env().and_then(|d| {
+        match crate::gui_dialog::run_dialog(&d, &prompt, deadline.saturating_duration_since(Instant::now())) {
+            crate::gui_dialog::GuiResult::Verdict(v) => Some(v),
+            crate::gui_dialog::GuiResult::Fallback(_) => None,
+        }
+    });
+    let verdict = match gui {
+        Some(v) => v,
+        None => match TtyConfirmer::open() {
+            Ok(t) => t.confirm(&prompt, deadline.saturating_duration_since(Instant::now())),
+            Err(_) => Verdict::Unavailable("no_tty".into()),
+        },
     };
     println!("{}", verdict.to_json());
     0
@@ -501,6 +564,29 @@ mod tests {
         let (v, out) = run(&["042917"]);
         assert_eq!(v, Verdict::Approve { code: "042917".into() });
         assert!(out.contains("zephyr:ZPH") && out.contains(&"cd".repeat(32)) && out.contains("042917"));
+    }
+
+    #[test]
+    fn fee_lines_for_both_roles() {
+        let mut s = json!({
+            "taker_role": "alice", "payout_lamports": "1000000000", "deployer_fee_bps": 50,
+            "deployer_fee_lamports": "5000000", "claim_stipend_lamports": "5000000",
+            "vault_required_lamports": "1010000000", "taker_sol_credit_lamports": "0",
+        });
+        let a = fee_lines(&s).join("\n");
+        assert!(a.contains(
+            "You lock 1010000000 lamports: payout 1000000000 + deployer fee 5000000 (50 bps) + claim stipend 5000000."
+        ));
+        s["taker_role"] = json!("bob");
+        s["taker_sol_credit_lamports"] = json!("1005000000");
+        let b = fee_lines(&s).join("\n");
+        assert!(b.contains(
+            "You receive 1005000000 lamports: payout 1000000000 on claim + claim stipend 5000000 at set_ready."
+        ));
+        assert!(fee_lines(&json!({"pair": "zephyr:ZPH"})).is_empty());
+        let mut p = prompt();
+        p.summary = s;
+        assert!(summary_text(&p).contains("The maker locks 1010000000 lamports"));
     }
 
     #[test]

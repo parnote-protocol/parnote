@@ -6,6 +6,8 @@
 //! parnote-walletd serve           [--data-dir DIR] [--config FILE]
 //!                                 [--confirmer tty|hook|none] [--confirm-hook PATH]
 //!                                 [--unlock-tty | --passphrase-file FILE] [--no-tor]
+//!                                 [--network devnet|mainnet] [--allow-devnet-https-over-tor]
+//!                                 [--zephyr-node-a URL] [--zephyr-node-b URL]
 //! parnote-walletd confirm         (dialog program for the hook confirmer)
 //! parnote-walletd verify-receipt FILE [--pubkey HEX]
 //! parnote-walletd version
@@ -22,15 +24,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use parnote_walletd::clock::{Clock, SystemClock};
-use parnote_walletd::config::Policy;
+use parnote_walletd::config::{Network, Policy};
 use parnote_walletd::confirmer::{self, Confirmer, HookConfirmer, NoConfirmer, TtyConfirmer};
 use parnote_walletd::daemon::{Daemon, Deps};
 use parnote_walletd::keystore::{KdfParams, KeystoreFile, UnlockedKeys};
-use parnote_walletd::nodes::UnconfiguredNodes;
+use parnote_walletd::nodes::{HttpNodePair, NodePair, UnconfiguredNodes};
 use parnote_walletd::paths::{Layout, ensure_private_dir};
 use parnote_walletd::quote::MakerHttpQuoteSource;
 use parnote_walletd::receipt;
-use parnote_walletd::tor::{NetMonitor, TorTransport};
+use parnote_walletd::tor::{NetMonitor, NetPolicy, RustlsWrap, TorTransport};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -38,12 +40,26 @@ const USAGE: &str = "usage: parnote-walletd <init|serve|confirm|verify-receipt|v
   init            [--data-dir DIR] [--passphrase-file FILE]\n\
   serve           [--data-dir DIR] [--config FILE] [--confirmer tty|hook|none] [--confirm-hook PATH]\n\
                   [--unlock-tty | --passphrase-file FILE] [--no-tor]\n\
+                  [--network devnet|mainnet] [--allow-devnet-https-over-tor]\n\
+                  [--zephyr-node-a URL] [--zephyr-node-b URL]\n\
   confirm         read one prompt on stdin, ask on the terminal, print one verdict\n\
   verify-receipt  FILE [--pubkey HEX]\n\
   version";
 
 struct Args {
     rest: Vec<String>,
+}
+
+/// A command failure: a usage error (exit `2`) or a runtime failure (exit `1`).
+enum Failure {
+    Usage(String),
+    Runtime(String),
+}
+
+impl From<String> for Failure {
+    fn from(s: String) -> Self {
+        Failure::Runtime(s)
+    }
 }
 
 impl Args {
@@ -185,8 +201,40 @@ fn tor_transport(l: &Layout, no_tor: bool) -> Result<Option<Arc<dyn TorTransport
     }
 }
 
+/// The network-facing part of `serve`'s command line, applied to the policy:
+/// `--network` overrides the policy's network; `--allow-devnet-https-over-tor`
+/// is a usage error unless the result is Devnet; node URLs override the
+/// policy's. Returns the gate policy after full validation.
+fn apply_net_args(
+    policy: &mut Policy,
+    network: Option<String>,
+    allow_https: bool,
+    node_a: Option<String>,
+    node_b: Option<String>,
+) -> Result<NetPolicy, Failure> {
+    if let Some(n) = network {
+        policy.network = match n.as_str() {
+            "devnet" => Network::Devnet,
+            "mainnet" => Network::Mainnet,
+            other => return Err(Failure::Usage(format!("--network must be devnet or mainnet, not {other}"))),
+        };
+    }
+    if allow_https && policy.network != Network::Devnet {
+        return Err(Failure::Usage("--allow-devnet-https-over-tor is valid only with --network devnet".into()));
+    }
+    if node_a.is_some() {
+        policy.zephyr_node_a = node_a;
+    }
+    if node_b.is_some() {
+        policy.zephyr_node_b = node_b;
+    }
+    let net = if allow_https { NetPolicy::DevnetHttpsOverTor } else { NetPolicy::OnionOnly };
+    policy.validate_with(net).map_err(Failure::Runtime)?;
+    Ok(net)
+}
+
 #[cfg(unix)]
-fn cmd_serve(mut a: Args) -> Result<(), String> {
+fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     let l = layout(&mut a)?;
     let config = a.value("--config")?;
     let confirmer_kind = a.value("--confirmer")?.unwrap_or_else(|| "tty".into());
@@ -194,27 +242,32 @@ fn cmd_serve(mut a: Args) -> Result<(), String> {
     let unlock_tty = a.flag("--unlock-tty");
     let pf = a.value("--passphrase-file")?;
     let no_tor = a.flag("--no-tor");
+    let network = a.value("--network")?;
+    let allow_https = a.flag("--allow-devnet-https-over-tor");
+    let node_a = a.value("--zephyr-node-a")?;
+    let node_b = a.value("--zephyr-node-b")?;
     a.done()?;
     if unlock_tty && pf.is_some() {
-        return Err("--unlock-tty and --passphrase-file are exclusive".into());
+        return Err(Failure::Usage("--unlock-tty and --passphrase-file are exclusive".into()));
     }
 
     let default_cfg = l.walletd_dir().join("walletd.json");
-    let policy = match config.map(PathBuf::from).or_else(|| default_cfg.exists().then_some(default_cfg)) {
+    let mut policy = match config.map(PathBuf::from).or_else(|| default_cfg.exists().then_some(default_cfg)) {
         Some(p) => Policy::load(&p)?,
         None => Policy::default(),
     };
+    let net_policy = apply_net_args(&mut policy, network, allow_https, node_a, node_b)?;
 
     let ks = match KeystoreFile::load(&l.keystore()) {
         Ok(k) => Some(k),
         Err(_) if !l.keystore().exists() => None,
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(e.to_string().into()),
     };
     let keys = match (&ks, unlock_tty, &pf) {
         (Some(k), true, _) => Some(k.unlock(&read_passphrase_tty("walletd passphrase: ")?).map_err(|e| e.to_string())?),
         (Some(k), false, Some(p)) => Some(k.unlock(&read_passphrase_file(Path::new(p))?).map_err(|e| e.to_string())?),
         (None, true, _) | (None, false, Some(_)) => {
-            return Err("no keystore: run `parnote-walletd init` first".into());
+            return Err(String::from("no keystore: run `parnote-walletd init` first").into());
         }
         _ => None,
     };
@@ -226,13 +279,21 @@ fn cmd_serve(mut a: Args) -> Result<(), String> {
             None => HookConfirmer::self_dialog().map_err(|e| e.to_string())?,
         }),
         "none" => Arc::new(NoConfirmer),
-        other => return Err(format!("unknown confirmer {other}")),
+        other => return Err(Failure::Usage(format!("unknown confirmer {other}"))),
     };
 
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let net = NetMonitor::new(tor_transport(&l, no_tor)?, clock.clone());
+    let net = NetMonitor::with_policy(tor_transport(&l, no_tor)?, clock.clone(), net_policy, Arc::new(RustlsWrap));
     net.on_change(|s| log(json!({"event": "net.state", "net": s.to_json()})));
-    let quotes = Arc::new(MakerHttpQuoteSource::new(net.clone(), policy.makers.clone()));
+    let makers = policy.maker_endpoints(net_policy)?;
+    let quotes = Arc::new(MakerHttpQuoteSource::new(net.clone(), makers));
+    let (nodes, node_urls): (Arc<dyn NodePair>, Value) = match policy.node_endpoints(net_policy)? {
+        Some((na, nb)) => {
+            let urls = json!({"a": na.url(), "b": nb.url()});
+            (Arc::new(HttpNodePair::new(net.clone(), na, nb)), urls)
+        }
+        None => (Arc::new(UnconfiguredNodes), Value::Null),
+    };
     let device_pubkey = ks.as_ref().and_then(|k| k.device_pubkey().ok());
     let network = policy.network.as_str();
     let daemon = Daemon::new(Deps {
@@ -240,7 +301,7 @@ fn cmd_serve(mut a: Args) -> Result<(), String> {
         clock,
         net: net.clone(),
         quotes,
-        nodes: Arc::new(UnconfiguredNodes),
+        nodes,
         device_pubkey,
         confirmer: confirmer.name(),
     });
@@ -256,6 +317,8 @@ fn cmd_serve(mut a: Args) -> Result<(), String> {
         "event": "serving",
         "socket": l.socket().display().to_string(),
         "network": network,
+        "net_policy": net_policy.as_str(),
+        "zephyr_nodes": node_urls,
         "locked": daemon.is_locked(),
         "tor": net.snapshot().to_json(),
     }));
@@ -266,12 +329,12 @@ fn cmd_serve(mut a: Args) -> Result<(), String> {
         parnote_walletd::transport::unix::expected_user(),
         Arc::new(log),
     );
-    server.serve().map_err(|e| e.to_string())
+    server.serve().map_err(|e| Failure::Runtime(e.to_string()))
 }
 
 #[cfg(not(unix))]
-fn cmd_serve(_a: Args) -> Result<(), String> {
-    parnote_walletd::transport::windows::bind("").map_err(|e| e.to_string())
+fn cmd_serve(_a: Args) -> Result<(), Failure> {
+    parnote_walletd::transport::windows::bind("").map_err(|e| Failure::Runtime(e.to_string()))
 }
 
 fn cmd_verify(mut a: Args) -> Result<bool, String> {
@@ -314,7 +377,15 @@ fn main() -> ExitCode {
     let args = Args { rest: argv };
     let r = match cmd.as_str() {
         "init" => cmd_init(args).map(|_| 0u8),
-        "serve" => cmd_serve(args).map(|_| 0),
+        "serve" => match cmd_serve(args) {
+            Ok(()) => Ok(0),
+            Err(Failure::Runtime(e)) => Err(e),
+            Err(Failure::Usage(e)) => {
+                log(json!({"event": "usage", "error": e}));
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        },
         "confirm" => return ExitCode::from(confirmer::hook_main(SystemClock.now_ms()).clamp(0, 255) as u8),
         "verify-receipt" => cmd_verify(args).map(|ok| if ok { 0 } else { 3 }),
         "version" | "--version" => {
@@ -332,5 +403,50 @@ fn main() -> ExitCode {
             log(json!({"event": "fatal", "error": e}));
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devnet_https_flag_is_a_usage_error_off_devnet() {
+        let mut p = Policy::default();
+        assert!(matches!(apply_net_args(&mut p, Some("mainnet".into()), true, None, None), Err(Failure::Usage(_))));
+        let mut p = Policy { network: Network::Mainnet, ..Policy::default() };
+        assert!(matches!(apply_net_args(&mut p, None, true, None, None), Err(Failure::Usage(_))));
+        let mut p = Policy::default();
+        assert!(matches!(apply_net_args(&mut p, Some("testnet".into()), false, None, None), Err(Failure::Usage(_))));
+    }
+
+    #[test]
+    fn devnet_https_flag_brings_the_default_nodes() {
+        let mut p = Policy { network: Network::Mainnet, ..Policy::default() };
+        let n = apply_net_args(&mut p, Some("devnet".into()), true, None, None).ok().unwrap();
+        assert_eq!(n, NetPolicy::DevnetHttpsOverTor);
+        let (a, b) = p.node_endpoints(n).unwrap().unwrap();
+        assert_eq!(
+            (a.url().as_str(), b.url().as_str()),
+            ("https://zph-dev.parnote.org", "https://zph-dev-b.parnote.org")
+        );
+        // Without the flag an https node is refused at startup (runtime error).
+        let mut p = Policy::default();
+        let r = apply_net_args(
+            &mut p,
+            None,
+            false,
+            Some("https://zph-dev.parnote.org".into()),
+            Some("https://zph-dev-b.parnote.org".into()),
+        );
+        assert!(matches!(r, Err(Failure::Runtime(_))));
+        // CLI node URLs override the policy file.
+        let mut p = Policy { zephyr_node_a: Some("http://x.onion".into()), ..Policy::default() };
+        let onion = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+        let n =
+            apply_net_args(&mut p, None, false, Some(format!("http://{onion}:1")), Some(format!("http://{onion}:2")))
+                .ok()
+                .unwrap();
+        assert_eq!(p.node_endpoints(n).unwrap().unwrap().0.port, 1);
     }
 }

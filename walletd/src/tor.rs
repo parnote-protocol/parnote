@@ -11,6 +11,12 @@
 //!   transport at all and stays `BLOCKED`.
 //! - It accepts only v3 onion service hosts (`<56 base32>.onion`): maker
 //!   endpoints are onion services, so traffic never even reaches an exit.
+//! - [`NetMonitor::connect_endpoint`] adds one Devnet-only exception: with
+//!   `--allow-devnet-https-over-tor` (refused unless the network is Devnet),
+//!   an `https://<dns name>` endpoint is reached through a Tor exit and
+//!   wrapped in TLS (rustls, web PKI roots). The stream still comes only from
+//!   the Tor transport, the name is resolved by the exit, and plaintext to a
+//!   clear-net name is never possible.
 //!
 //! State machine (`TorStateMachine`): `BOOTSTRAPPING -> READY` when the
 //! transport is ready for traffic; any loss of readiness while `READY` is
@@ -24,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::clock::Clock;
+use crate::endpoint::{Endpoint, Scheme, is_dns_hostname};
 use crate::error::{ErrorCode, WireError};
 
 /// The state shown by the Tor pill.
@@ -146,6 +153,73 @@ impl NetSnapshot {
 
 type Listener = Box<dyn Fn(&NetSnapshot) + Send + Sync>;
 
+/// Which endpoints the gate may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetPolicy {
+    /// v3 onion services only (always the case on Mainnet).
+    #[default]
+    OnionOnly,
+    /// Onion services, plus `https://<dns name>` through a Tor exit (Devnet,
+    /// `--allow-devnet-https-over-tor`).
+    DevnetHttpsOverTor,
+}
+
+impl NetPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NetPolicy::OnionOnly => "onion_only",
+            NetPolicy::DevnetHttpsOverTor => "devnet_https_over_tor",
+        }
+    }
+
+    pub const fn allows_https(self) -> bool {
+        matches!(self, NetPolicy::DevnetHttpsOverTor)
+    }
+}
+
+/// Wraps a Tor stream in TLS for `server_name`. Injectable so tests can
+/// check routing and SNI without a handshake.
+pub trait TlsWrap: Send + Sync + core::fmt::Debug {
+    fn wrap(&self, server_name: &str, stream: Box<dyn ByteStream>) -> io::Result<Box<dyn ByteStream>>;
+}
+
+/// rustls with the `ring` provider and the Mozilla web PKI roots.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RustlsWrap;
+
+impl TlsWrap for RustlsWrap {
+    fn wrap(&self, server_name: &str, stream: Box<dyn ByteStream>) -> io::Result<Box<dyn ByteStream>> {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        // rustls 0.23.48 deprecates the ring provider only for lacking
+        // post-quantum key exchange. ring is already the crypto backend of
+        // the graph (arti, rustls-webpki); aws-lc-rs would add a C build.
+        // This path serves Devnet only (`--allow-devnet-https-over-tor`).
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(io::Error::other)?;
+        Ok(Box::new(rustls::StreamOwned::new(conn, stream)))
+    }
+}
+
+/// Why [`NetMonitor::connect_endpoint`] did not return a stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NetError {
+    /// Refused by the gate before or instead of any traffic (`E_TOR_DOWN`,
+    /// `E_BOUNDS`); pass it through unchanged.
+    Refused(WireError),
+    /// Tor is `READY` but the transport failed to reach the target; the
+    /// caller maps this to its own code (`E_MAKER_UNREACHABLE`,
+    /// `E_NODE_UNREACHABLE`). The value is a stable reason token.
+    Unreachable(String),
+}
+
 struct NetInner {
     sm: TorStateMachine,
     snap: NetSnapshot,
@@ -157,6 +231,8 @@ pub struct NetMonitor {
     transport: Option<Arc<dyn TorTransport>>,
     listeners: Mutex<Vec<Listener>>,
     clock: Arc<dyn Clock>,
+    policy: NetPolicy,
+    tls: Arc<dyn TlsWrap>,
 }
 
 impl core::fmt::Debug for NetMonitor {
@@ -166,7 +242,20 @@ impl core::fmt::Debug for NetMonitor {
 }
 
 impl NetMonitor {
+    /// An onion-only gate.
     pub fn new(transport: Option<Arc<dyn TorTransport>>, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::with_policy(transport, clock, NetPolicy::OnionOnly, Arc::new(RustlsWrap))
+    }
+
+    /// A gate with an explicit endpoint policy and TLS wrapper. The caller
+    /// guarantees [`NetPolicy::DevnetHttpsOverTor`] is only used on Devnet
+    /// (`main.rs` refuses it otherwise).
+    pub fn with_policy(
+        transport: Option<Arc<dyn TorTransport>>,
+        clock: Arc<dyn Clock>,
+        policy: NetPolicy,
+        tls: Arc<dyn TlsWrap>,
+    ) -> Arc<Self> {
         let (sm, reason, name) = match &transport {
             Some(t) => (TorStateMachine::with_transport(), "starting", t.name()),
             None => (TorStateMachine::without_transport(), "no_transport", "none"),
@@ -177,7 +266,13 @@ impl NetMonitor {
             transport,
             listeners: Mutex::new(vec![]),
             clock,
+            policy,
+            tls,
         })
+    }
+
+    pub fn policy(&self) -> NetPolicy {
+        self.policy
     }
 
     /// Starts the transport, wiring its reports into the state machine.
@@ -238,7 +333,7 @@ impl NetMonitor {
         if s.state == TorState::Ready { Ok(()) } else { Err(tor_down(&s)) }
     }
 
-    /// The only outbound path of walletd.
+    /// The onion-only outbound path: plaintext inside an onion circuit.
     pub fn connect(&self, host: &str, port: u16) -> Result<Box<dyn ByteStream>, WireError> {
         self.require_ready()?;
         if !is_v3_onion(host) {
@@ -247,18 +342,61 @@ impl NetMonitor {
         if port == 0 {
             return Err(WireError::bounds("port", "zero", 1u64));
         }
+        self.open(host, port).map_err(|e| match e {
+            NetError::Refused(w) => w,
+            NetError::Unreachable(r) => WireError::new(ErrorCode::MakerUnreachable).with("reason", r),
+        })
+    }
+
+    /// Opens a stream to a validated [`Endpoint`]: onion endpoints as
+    /// [`NetMonitor::connect`] does, `https` endpoints only under
+    /// [`NetPolicy::DevnetHttpsOverTor`], through the Tor transport, then TLS.
+    /// Static checks come first, then Tor `READY`, then the transport.
+    pub fn connect_endpoint(&self, ep: &Endpoint) -> Result<Box<dyn ByteStream>, NetError> {
+        if ep.port == 0 {
+            return Err(NetError::Refused(WireError::bounds("port", "zero", 1u64)));
+        }
+        match ep.scheme {
+            Scheme::OnionHttp => {
+                if !is_v3_onion(&ep.host) {
+                    return Err(NetError::Refused(WireError::bounds("host", "not_v3_onion", "<56 base32>.onion")));
+                }
+                self.require_ready().map_err(NetError::Refused)?;
+                self.open(&ep.host, ep.port)
+            }
+            Scheme::Https => {
+                if !self.policy.allows_https() {
+                    return Err(NetError::Refused(WireError::bounds(
+                        "host",
+                        "clearnet_https_not_allowed",
+                        "<56 base32>.onion",
+                    )));
+                }
+                if !is_dns_hostname(&ep.host) {
+                    return Err(NetError::Refused(WireError::bounds("host", "not_dns_hostname", "public DNS name")));
+                }
+                self.require_ready().map_err(NetError::Refused)?;
+                let s = self.open(&ep.host, ep.port)?;
+                self.tls.wrap(&ep.host, s).map_err(|e| NetError::Unreachable(format!("tls_{:?}", e.kind())))
+            }
+        }
+    }
+
+    /// The one place a stream is obtained from the transport.
+    fn open(&self, host: &str, port: u16) -> Result<Box<dyn ByteStream>, NetError> {
+        self.require_ready().map_err(NetError::Refused)?;
         let t = match &self.transport {
             Some(t) => t,
-            None => return Err(tor_down(&self.snapshot())),
+            None => return Err(NetError::Refused(tor_down(&self.snapshot()))),
         };
         match t.connect(host, port) {
             Ok(s) => Ok(s),
             Err(e) => {
                 let s = self.snapshot();
                 if s.state != TorState::Ready {
-                    Err(tor_down(&s))
+                    Err(NetError::Refused(tor_down(&s)))
                 } else {
-                    Err(WireError::new(ErrorCode::MakerUnreachable).with("reason", format!("{:?}", e.kind())))
+                    Err(NetError::Unreachable(format!("{:?}", e.kind())))
                 }
             }
         }
@@ -460,6 +598,12 @@ pub mod mock {
         /// Everything written by callers, per stream.
         pub written: Arc<Mutex<Vec<Vec<u8>>>>,
         pub fail_connect: std::sync::atomic::AtomicBool,
+        /// Per-host answers, preferred over `response`.
+        pub by_host: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        /// Hosts whose connect fails.
+        pub fail_hosts: Mutex<std::collections::HashSet<String>>,
+        /// Every `host:port` the gate let through, in order.
+        pub targets: Mutex<Vec<(String, u16)>>,
     }
 
     impl core::fmt::Debug for MockTor {
@@ -510,22 +654,36 @@ pub mod mock {
             *self.sink.lock().unwrap() = Some(sink);
         }
 
-        fn connect(&self, _host: &str, _port: u16) -> io::Result<Box<dyn ByteStream>> {
+        fn connect(&self, host: &str, port: u16) -> io::Result<Box<dyn ByteStream>> {
             self.connects.fetch_add(1, Ordering::SeqCst);
-            if self.fail_connect.load(Ordering::SeqCst) {
+            self.targets.lock().unwrap().push((host.to_owned(), port));
+            if self.fail_connect.load(Ordering::SeqCst) || self.fail_hosts.lock().unwrap().contains(host) {
                 return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "mock refused"));
             }
+            let answer = match self.by_host.lock().unwrap().get(host) {
+                Some(b) => b.clone(),
+                None => self.response.lock().unwrap().clone(),
+            };
             let mut w = self.written.lock().unwrap();
             w.push(Vec::new());
-            Ok(Box::new(MockStream {
-                rd: io::Cursor::new(self.response.lock().unwrap().clone()),
-                idx: w.len() - 1,
-                written: self.written.clone(),
-            }))
+            Ok(Box::new(MockStream { rd: io::Cursor::new(answer), idx: w.len() - 1, written: self.written.clone() }))
         }
 
         fn name(&self) -> &'static str {
             "mock"
+        }
+    }
+
+    /// Records the SNI of every wrap and passes the stream through.
+    #[derive(Debug, Default)]
+    pub struct RecordingTls {
+        pub names: Mutex<Vec<String>>,
+    }
+
+    impl TlsWrap for RecordingTls {
+        fn wrap(&self, server_name: &str, stream: Box<dyn ByteStream>) -> io::Result<Box<dyn ByteStream>> {
+            self.names.lock().unwrap().push(server_name.to_owned());
+            Ok(stream)
         }
     }
 }
@@ -656,6 +814,68 @@ mod tests {
         );
         assert_eq!(m.snapshot().since_ms, 15);
         assert_eq!(m.snapshot().to_json()["mode"], "strict_fail_closed");
+    }
+
+    fn https_gate(policy: NetPolicy) -> (Arc<MockTor>, Arc<super::mock::RecordingTls>, Arc<NetMonitor>) {
+        let t = Arc::new(MockTor::default());
+        let tls = Arc::new(super::mock::RecordingTls::default());
+        let m = NetMonitor::with_policy(Some(t.clone()), Arc::new(ManualClock::new(1)), policy, tls.clone());
+        m.start();
+        (t, tls, m)
+    }
+
+    #[test]
+    fn https_endpoints_need_the_devnet_policy_and_never_skip_the_gate() {
+        let ep = Endpoint::parse_url("https://maker-api-dev.parnote.org", true).unwrap();
+        // Onion-only gate: refused before touching the transport, even when READY.
+        let (t, tls, m) = https_gate(NetPolicy::OnionOnly);
+        t.report(RawStatus::Ready);
+        match m.connect_endpoint(&ep).err().unwrap() {
+            NetError::Refused(e) => {
+                assert_eq!(
+                    (e.code, e.detail["reason"].as_str()),
+                    (ErrorCode::Bounds, Some("clearnet_https_not_allowed"))
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((t.connect_count(), tls.names.lock().unwrap().len()), (0, 0));
+        assert_eq!(m.policy().as_str(), "onion_only");
+
+        // Devnet gate, Tor not READY: E_TOR_DOWN and zero connects.
+        let (t, tls, m) = https_gate(NetPolicy::DevnetHttpsOverTor);
+        match m.connect_endpoint(&ep).err().unwrap() {
+            NetError::Refused(e) => assert_eq!(e.code, ErrorCode::TorDown),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(t.connect_count(), 0);
+
+        // READY: one Tor stream to host:443, wrapped in TLS with SNI = host.
+        t.report(RawStatus::Ready);
+        assert!(m.connect_endpoint(&ep).is_ok());
+        assert_eq!(t.targets.lock().unwrap().clone(), vec![("maker-api-dev.parnote.org".to_owned(), 443)]);
+        assert_eq!(tls.names.lock().unwrap().clone(), vec!["maker-api-dev.parnote.org".to_owned()]);
+        assert_eq!(m.policy().as_str(), "devnet_https_over_tor");
+
+        // A hand-built endpoint with an IP literal is still refused.
+        let bad = Endpoint { scheme: Scheme::Https, host: "127.0.0.1".into(), port: 443 };
+        assert!(matches!(m.connect_endpoint(&bad), Err(NetError::Refused(e)) if e.code == ErrorCode::Bounds));
+        // Plain connect stays onion only under every policy.
+        assert_eq!(m.connect("maker-api-dev.parnote.org", 443).err().unwrap().code, ErrorCode::Bounds);
+        assert_eq!(t.connect_count(), 1);
+
+        // Transport failure while READY is Unreachable, for the caller to map.
+        t.fail_connect.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(m.connect_endpoint(&ep), Err(NetError::Unreachable(_))));
+    }
+
+    #[test]
+    fn rustls_wrapper_builds_with_web_pki_roots() {
+        // No handshake happens until the first read or write.
+        let s: Box<dyn ByteStream> = Box::new(io::Cursor::new(Vec::new()));
+        assert!(RustlsWrap.wrap("zph-dev.parnote.org", s).is_ok());
+        let s: Box<dyn ByteStream> = Box::new(io::Cursor::new(Vec::new()));
+        assert!(RustlsWrap.wrap("not a name", s).is_err());
     }
 
     #[test]
