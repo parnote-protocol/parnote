@@ -6,7 +6,7 @@ Parnote uses an explicit three-tier open-source license split so specifications 
 | :--- | :--- | :--- |
 | `spec/` | **CC0-1.0** | Public-domain protocol, CPI, escrow, mirror, oracle, maker API, and registry specifications |
 | `circuits/`, `chains/*`, `sdk/*`, `tests/`, `oracle/parnote-oracle-verify/` | **MIT OR Apache-2.0** | Permissive dual license compatible with Solana ecosystem tooling, MIT/Apache wallets, WASM verifiers, and iOS/Android static linking |
-| `maker/`, `client/`, `oracle/services/`, `oracle/ui/`, `directory/`, `web/` | **AGPL-3.0-or-later** | Strong copyleft for standalone CLI, maker daemon, oracle publisher/UI services, directory, offline client bundles, and the static browser wallet |
+| `maker/`, `client/`, `walletd/`, `oracle/services/`, `oracle/ui/`, `directory/`, `web/` | **AGPL-3.0-or-later** | Strong copyleft for standalone CLI, maker daemon, wallet daemon (`parnote-walletd`), oracle publisher/UI services, directory, offline client bundles, and the static browser wallet |
 
 ### Notice for the Static Browser Wallet (`web/`)
 

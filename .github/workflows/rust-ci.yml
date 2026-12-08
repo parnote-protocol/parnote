@@ -35,6 +35,11 @@ jobs:
             check_fmt: true
             install_vector_deps: false
             test_args: ""
+          - name: walletd
+            dir: walletd
+            check_fmt: true
+            install_vector_deps: false
+            test_args: ""
           - name: oracle-verify
             dir: oracle/parnote-oracle-verify
             check_fmt: true
