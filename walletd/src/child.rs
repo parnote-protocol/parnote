@@ -14,9 +14,13 @@
 //!   desktop dialog starts) cannot hold the verdict back by keeping the
 //!   pipe open;
 //! - at the deadline, or when the caller's abort flag is raised
-//!   (`swap.cancel`), the child's stdin is closed first (a dialog program
-//!   can tidy up its own dialogs), then after a short grace the process
-//!   group is killed with `SIGKILL` and the child reaped.
+//!   (`swap.cancel`), a child with a held stdin ([`Input::BytesHeld`], the
+//!   hook dialog program) gets its stdin closed first and a short grace to
+//!   tidy up its own dialogs; every other child (a desktop dialog itself)
+//!   is killed at once, with no grace. Then the process group is killed
+//!   with `SIGKILL` and the child reaped. The inner kill is therefore
+//!   always done well inside the outer grace: a hook killed by walletd
+//!   never leaves its dialog on screen.
 //!
 //! After a normal exit the group is killed as well, so nothing the child
 //! left running survives it.
@@ -34,9 +38,9 @@ const POLL: Duration = Duration::from_millis(10);
 /// After the child exited without a line yet, how long its line may still
 /// arrive (it may have been written just before the exit).
 const EXIT_GRACE: Duration = Duration::from_millis(250);
-/// After its stdin closed, how long a child gets to exit by itself before
-/// its group is killed.
-const CLOSE_GRACE: Duration = Duration::from_millis(500);
+/// After its held stdin closed, how long a child gets to exit by itself
+/// before its group is killed (children without a held stdin get none).
+pub const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 /// How a bounded child ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,10 +138,12 @@ pub fn run(mut cmd: Command, input: Input<'_>, deadline: Instant, abort: &Atomic
     });
 
     let mut line: Option<String> = None;
+    let grace = if matches!(input, Input::BytesHeld(_)) { CLOSE_GRACE } else { Duration::ZERO };
     let stop = |child: &mut Child, close_tx: mpsc::Sender<()>| {
-        // Close stdin first: a dialog program closes its own dialogs.
+        // A held stdin is closed first, so a dialog program closes its own
+        // dialogs within the grace; anything else is killed at once.
         drop(close_tx);
-        let until = Instant::now() + CLOSE_GRACE;
+        let until = Instant::now() + grace;
         while Instant::now() < until {
             if let Ok(Some(_)) = child.try_wait() {
                 break;
@@ -248,6 +254,24 @@ mod tests {
         raiser.join().unwrap();
         assert_eq!(r, ChildEnd::Aborted);
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn children_without_a_held_stdin_are_killed_with_no_grace() {
+        // A desktop dialog ignores the end of its input: it must die at
+        // once, well inside the outer hook's CLOSE_GRACE.
+        let yes = AtomicBool::new(true);
+        for input in [Input::Null, Input::Bytes(b"summary\n")] {
+            let t = Instant::now();
+            let r = run(sh("trap '' TERM; sleep 30"), input, within(20), &yes);
+            assert_eq!(r, ChildEnd::Aborted);
+            assert!(t.elapsed() < CLOSE_GRACE / 2, "{:?}", t.elapsed());
+        }
+        let no = AtomicBool::new(false);
+        let t = Instant::now();
+        let r = run(sh("sleep 30"), Input::Bytes(b"x"), Instant::now() + Duration::from_millis(50), &no);
+        assert_eq!(r, ChildEnd::TimedOut);
+        assert!(t.elapsed() < Duration::from_millis(50) + CLOSE_GRACE / 2, "{:?}", t.elapsed());
     }
 
     #[test]

@@ -1516,3 +1516,58 @@ fn receipts_survive_a_restart_with_their_outcome() {
             .clone();
     assert_eq!((v["valid"].as_bool(), v["outcome"].as_str()), (Some(true), Some("completed")));
 }
+
+// ---------------------------------------------------------------- WP8 re-audit
+
+#[test]
+fn an_in_session_swap_meeting_tor_down_after_its_wal_resumes_not_fails() {
+    let h = harness();
+    h.daemon.set_resume_backoff(std::time::Duration::from_millis(10), std::time::Duration::from_millis(40));
+    let id = confirm_one(&h);
+    // Tor drops right after negotiation: the WAL and sidecar exist.
+    h.engine.tor_failures_after_negotiate.store(1, Ordering::SeqCst);
+    h.tor.report(RawStatus::Blocked);
+    let tor = h.tor.clone();
+    let recover = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        tor.report(RawStatus::Bootstrapping);
+        tor.report(RawStatus::Ready);
+    });
+    assert_eq!(h.daemon.run_queued_jobs(), 1);
+    recover.join().unwrap();
+    let v = h.daemon.escrow_view(&id).unwrap();
+    assert_eq!((v.phase, v.state, v.error_code), (Phase::Done, Some(EscrowState::Settled), None));
+    // The retry resumed the negotiated swap from its WAL, never renegotiated.
+    assert_eq!(h.engine.resume_ids.lock().unwrap().clone(), vec![None, Some("ab".repeat(32))]);
+    assert!(h.ok("receipt.get", None, json!({"swap_id": id}))["receipt"].is_object());
+}
+
+#[test]
+fn many_workers_take_every_job_and_shut_down_cleanly() {
+    let h = harness();
+    let workers = h.daemon.spawn_workers(crate::daemon::EXECUTOR_WORKERS).unwrap();
+    // Jobs arrive in bursts and one at a time, while workers wake and sleep.
+    let ids: Vec<String> = (0..24u32).map(|i| format!("{i:032x}")).collect();
+    for (n, chunk) in ids.chunks(5).enumerate() {
+        h.engine.pending.lock().unwrap().extend(chunk.iter().map(|i| resumed_job(i, &"ab".repeat(32))));
+        h.daemon.queue_resumed_jobs();
+        if n % 2 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    wait_until("every job", || h.engine.finished.lock().unwrap().len() == ids.len());
+    let mut done = h.engine.finished.lock().unwrap().clone();
+    done.sort();
+    assert_eq!(done, ids);
+    assert_eq!((h.daemon.queued_jobs(), h.daemon.running_jobs()), (0, 0));
+    // Shutdown reaches every idle worker: all of them exit.
+    h.daemon.shutdown();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for w in workers {
+            let _ = w.join();
+        }
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "a worker did not exit at shutdown");
+}

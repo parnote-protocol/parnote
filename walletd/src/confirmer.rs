@@ -486,7 +486,9 @@ impl ConfirmQueue {
         Some((p, flag))
     }
 
-    fn pop(&self) -> Option<(ConfirmPrompt, Arc<AtomicBool>)> {
+    /// Takes the next prompt and marks it the one being asked, with its
+    /// cancel flag (the deterministic driver and tests; no IPC path).
+    pub fn pop(&self) -> Option<(ConfirmPrompt, Arc<AtomicBool>)> {
         Self::take(&mut self.state())
     }
 
@@ -503,7 +505,8 @@ impl ConfirmQueue {
         }
     }
 
-    fn done(&self) {
+    /// The prompt being asked about was answered.
+    pub fn done(&self) {
         self.state().active = None;
     }
 

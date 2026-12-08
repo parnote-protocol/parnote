@@ -4,6 +4,9 @@
 //! walletd decides on the Zephyr leg only when its two independent nodes
 //! agree. Rule, applied in this order ([`verify_agreement`]):
 //!
+//! 0. A node at height `0` or with an all-zero top hash has no chain to
+//!    agree on: diverged (`zero_height`, `zero_top_hash`), even when both
+//!    report the same.
 //! 1. Both observed at the same height with different top hashes: diverged
 //!    (`same_height_different_top`).
 //! 2. Heights further apart than `max_node_height_skew`: diverged
@@ -250,6 +253,12 @@ fn diverged(a: &NodeObs, b: &NodeObs, max_skew: u64, reason: &str) -> WireError 
 /// different heights pass here but are not yet known to agree: use
 /// [`verify_agreement`] before deciding.
 pub fn check_agreement(a: &NodeObs, b: &NodeObs, max_skew: u64) -> Result<(), WireError> {
+    if a.height == 0 || b.height == 0 {
+        return Err(diverged(a, b, max_skew, "zero_height"));
+    }
+    if a.top_hash == [0u8; 32] || b.top_hash == [0u8; 32] {
+        return Err(diverged(a, b, max_skew, "zero_top_hash"));
+    }
     if a.height == b.height && a.top_hash != b.top_hash {
         return Err(diverged(a, b, max_skew, "same_height_different_top"));
     }
@@ -376,13 +385,14 @@ mod tests {
         // An empty (all-zero) hash fails closed, even when both agree on it.
         q.set_hash(NodeId::A, 99, [0; 32]);
         q.set_hash(NodeId::B, 99, [0; 32]);
-        assert_eq!(verify_agreement(&q, &n(100, 0), &b, 2).unwrap_err().detail["reason"], "common_hash_empty");
+        assert_eq!(verify_agreement(&q, &n(100, 0x11), &b, 2).unwrap_err().detail["reason"], "common_hash_empty");
         // The lower node reorganized between its tip and its header.
         q.set_hash(NodeId::A, 99, [0x55; 32]);
         q.set_hash(NodeId::B, 99, [0x55; 32]);
         assert_eq!(verify_agreement(&q, &a, &b, 2).unwrap_err().detail["reason"], "lower_tip_reorganized");
         // No common block below height 1.
-        assert_eq!(verify_agreement(&q, &n(0, 1), &n(1, 1), 2).unwrap_err().detail["reason"], "no_common_height");
+        // A node at height 0 is refused before any common-height lookup.
+        assert_eq!(verify_agreement(&q, &n(0, 1), &n(1, 1), 2).unwrap_err().detail["reason"], "zero_height");
         // The default NodePair cannot ask: fails closed.
         assert_eq!(
             verify_agreement(&UnconfiguredNodes, &a, &b, 2).unwrap_err().detail["reason"],
@@ -409,6 +419,21 @@ mod tests {
     }
 
     #[test]
+    fn zero_heights_and_zero_hashes_never_agree() {
+        // Equal but empty observations are not agreement.
+        for (x, y, why) in [
+            (n(0, 7), n(0, 7), "zero_height"),
+            (n(0, 7), n(1, 7), "zero_height"),
+            (n(100, 0), n(100, 0), "zero_top_hash"),
+            (n(100, 7), n(101, 0), "zero_top_hash"),
+        ] {
+            let e = check_agreement(&x, &y, 2).unwrap_err();
+            assert_eq!((e.code, e.detail["reason"].as_str()), (ErrorCode::NodesDiverged, Some(why)));
+            assert_eq!(verify_agreement(&UnconfiguredNodes, &x, &y, 2).unwrap_err().detail["reason"], why);
+        }
+    }
+
+    #[test]
     fn agreement_rule() {
         assert!(check_agreement(&n(100, 1), &n(100, 1), 2).is_ok());
         assert!(check_agreement(&n(100, 1), &n(102, 9), 2).is_ok());
@@ -419,7 +444,7 @@ mod tests {
         );
         let e = check_agreement(&n(100, 1), &n(103, 1), 2).unwrap_err();
         assert_eq!(e.detail["reason"], "height_skew");
-        let e = check_agreement(&n(u64::MAX, 1), &n(0, 1), 2).unwrap_err();
+        let e = check_agreement(&n(u64::MAX, 1), &n(1, 1), 2).unwrap_err();
         assert_eq!(e.detail["reason"], "height_skew");
     }
 

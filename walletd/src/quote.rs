@@ -15,7 +15,7 @@
 //! holds `payout_amount + deployer_fee + claim_stipend`.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -209,11 +209,13 @@ impl QuoteSource for MakerHttpQuoteSource {
         let unreachable = |r: &str| WireError::new(ErrorCode::MakerUnreachable).with("reason", r);
         s.write_all(&Self::request_bytes(ep, req)).map_err(|_| self.io_failure("write"))?;
         s.flush().map_err(|_| self.io_failure("write"))?;
-        let mut buf = Vec::new();
-        s.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut buf).map_err(|_| self.io_failure("read"))?;
-        if buf.len() > MAX_RESPONSE {
-            return Err(unreachable("response_too_large"));
-        }
+        // Bounded in size and in total wall-clock time, not only per read.
+        let deadline = std::time::Instant::now() + crate::http::TOR_REQUEST_DEADLINE;
+        let buf = crate::http::read_bounded(&mut s, MAX_RESPONSE, deadline).map_err(|e| match e {
+            crate::http::ReadLimit::TooLarge => unreachable("response_too_large"),
+            crate::http::ReadLimit::Deadline => unreachable("deadline_exceeded"),
+            crate::http::ReadLimit::Io => self.io_failure("read"),
+        })?;
         parse_http_quote(&buf)
     }
 }

@@ -26,10 +26,13 @@
 //! The executor runs confirmed swaps on a bounded pool of
 //! [`EXECUTOR_WORKERS`] threads with a per-swap lock (one swap never runs
 //! twice at once), so a stalled swap holds one worker and never starves the
-//! others. A swap resumed from its WAL after a restart waits for Tor
-//! `READY` before it starts, and an `E_TOR_DOWN` while it resumes is
-//! retried with bounded backoff instead of failing it: a live WAL swap is
-//! never abandoned because `arti` was still bootstrapping. Resumed swaps
+//! others. The workers wait on one condition variable paired with the
+//! queue's own lock (no shared wake flag a peer could clear), so no wakeup
+//! is lost and shutdown always reaches every worker. Any swap with a WAL
+//! (resumed after a restart, or negotiated in this run) waits for Tor
+//! `READY` before it steps, and an `E_TOR_DOWN` is retried with bounded
+//! backoff by resuming from the WAL instead of failing it: a live WAL swap
+//! is never abandoned because Tor was bootstrapping or dropped. Resumed swaps
 //! stay visible in `swap.status` and `status.active_swaps`, with the
 //! `confirm_code` recomputed from their confirmed digest (display only).
 
@@ -208,16 +211,32 @@ pub struct Daemon {
     escrows: Mutex<BTreeMap<String, EscrowView>>,
     /// Summaries of resumed jobs whose intent predates this process.
     resumed: Mutex<BTreeMap<String, (Value, String)>>,
-    jobs: Mutex<VecDeque<SwapJob>>,
-    /// Intent ids a worker is running (the per-swap lock).
-    running: Mutex<BTreeSet<String>>,
-    exec_wake: (Mutex<bool>, Condvar),
+    /// Queued jobs and the per-swap lock, under one lock with `exec_cv`.
+    exec: Mutex<ExecQueue>,
+    exec_cv: Condvar,
     /// Wakes sleeping jobs only at shutdown.
     stop_wake: (Mutex<()>, Condvar),
     resume_backoff: Mutex<(Duration, Duration)>,
     receipt_store: Option<ReceiptStore>,
     balances: Mutex<BalanceCache>,
     me: std::sync::Weak<Daemon>,
+}
+
+/// The executor's queue and the swaps workers run (the per-swap lock).
+#[derive(Debug, Default)]
+struct ExecQueue {
+    jobs: VecDeque<SwapJob>,
+    running: BTreeSet<String>,
+}
+
+impl ExecQueue {
+    /// The oldest queued job whose swap no worker runs, marked running.
+    fn take(&mut self) -> Option<SwapJob> {
+        let i = self.jobs.iter().position(|j| !self.running.contains(&j.intent_id))?;
+        let j = self.jobs.remove(i)?;
+        self.running.insert(j.intent_id.clone());
+        Some(j)
+    }
 }
 
 /// The last balance observation and whether a refresh runs.
@@ -278,9 +297,8 @@ impl Daemon {
             quote_raw: Mutex::new(BTreeMap::new()),
             escrows: Mutex::new(BTreeMap::new()),
             resumed: Mutex::new(BTreeMap::new()),
-            jobs: Mutex::new(VecDeque::new()),
-            running: Mutex::new(BTreeSet::new()),
-            exec_wake: (Mutex::new(false), Condvar::new()),
+            exec: Mutex::new(ExecQueue::default()),
+            exec_cv: Condvar::new(),
             stop_wake: (Mutex::new(()), Condvar::new()),
             resume_backoff: Mutex::new(RESUME_BACKOFF),
             receipt_store,
@@ -1014,14 +1032,16 @@ impl Daemon {
         }
         lock(&self.escrows).insert(it.id.clone(), v.clone());
         self.push_escrow(&it.id, &job.summary_digest, &v);
-        lock(&self.jobs).push_back(job);
+        lock(&self.exec).jobs.push_back(job);
         self.wake_executor();
     }
 
+    /// Wakes every worker. The queue's lock is taken first, so a worker that
+    /// just found nothing to run is either already waiting (and woken) or
+    /// will see the change before it waits.
     fn wake_executor(&self) {
-        let (m, cv) = &self.exec_wake;
-        *lock(m) = true;
-        cv.notify_all();
+        let _g = lock(&self.exec);
+        self.exec_cv.notify_all();
     }
 
     fn push_escrow(&self, intent_id: &str, digest: &str, v: &EscrowView) {
@@ -1058,43 +1078,35 @@ impl Daemon {
         for i in 0..n.max(1) {
             let me = self.clone();
             out.push(std::thread::Builder::new().name(format!("walletd-executor-{i}")).spawn(move || {
-                while !me.stopping.load(Ordering::SeqCst) {
-                    match me.take_job() {
-                        Some(j) => {
-                            let id = j.intent_id.clone();
-                            me.run_job(j);
-                            lock(&me.running).remove(&id);
-                            // A job held back by the per-swap lock may run now.
-                            me.wake_executor();
-                        }
-                        None => {
-                            let (m, cv) = &me.exec_wake;
-                            let mut woke = lock(m);
-                            if !*woke {
-                                woke = cv.wait(woke).unwrap_or_else(|e| e.into_inner());
+                loop {
+                    // Check and wait under the queue's own lock: a job or a
+                    // shutdown can never slip in between.
+                    let job = {
+                        let mut g = lock(&me.exec);
+                        loop {
+                            if me.stopping.load(Ordering::SeqCst) {
+                                return;
                             }
-                            *woke = false;
+                            if let Some(j) = g.take() {
+                                break j;
+                            }
+                            g = me.exec_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                    }
+                    };
+                    let id = job.intent_id.clone();
+                    me.run_job(job);
+                    lock(&me.exec).running.remove(&id);
+                    // A job held back by the per-swap lock may run now.
+                    me.wake_executor();
                 }
             })?);
         }
         Ok(out)
     }
 
-    /// The oldest queued job whose swap no worker runs, marked running.
-    fn take_job(&self) -> Option<SwapJob> {
-        let mut jobs = lock(&self.jobs);
-        let mut running = lock(&self.running);
-        let i = jobs.iter().position(|j| !running.contains(&j.intent_id))?;
-        let j = jobs.remove(i)?;
-        running.insert(j.intent_id.clone());
-        Some(j)
-    }
-
     /// How many swaps workers run now (tests and audits).
     pub fn running_jobs(&self) -> usize {
-        lock(&self.running).len()
+        lock(&self.exec).running.len()
     }
 
     /// Queues the engine's unfinished swaps (WAL and sidecar on disk).
@@ -1109,8 +1121,9 @@ impl Daemon {
                 job.intent_id.clone(),
                 EscrowView { reason: "resuming".into(), at_ms: now, ..Default::default() },
             );
-            lock(&self.jobs).push_back(job);
+            lock(&self.exec).jobs.push_back(job);
         }
+        self.wake_executor();
         n
     }
 
@@ -1118,7 +1131,8 @@ impl Daemon {
     /// daemon uses [`Daemon::spawn_executor`]).
     pub fn run_queued_jobs(&self) -> usize {
         let mut n = 0;
-        while let Some(j) = lock(&self.jobs).pop_front() {
+        loop {
+            let Some(j) = lock(&self.exec).jobs.pop_front() else { break };
             self.run_job(j);
             n += 1;
         }
@@ -1127,7 +1141,7 @@ impl Daemon {
 
     /// How many jobs wait for the executor.
     pub fn queued_jobs(&self) -> usize {
-        lock(&self.jobs).len()
+        lock(&self.exec).jobs.len()
     }
 
     /// Shows a resumed swap waiting (for Tor) without failing it.
@@ -1147,16 +1161,18 @@ impl Daemon {
         self.push_escrow(&job.intent_id, &job.summary_digest, &v);
     }
 
-    /// Runs one job to its end. A job resumed from its WAL first waits for
-    /// Tor `READY`, and an `E_TOR_DOWN` while it resumes is retried with
-    /// bounded backoff (never turned into a failure): its funds are on
-    /// chain. Returns early only at shutdown (the WAL resumes it next start).
-    pub fn run_job(&self, job: SwapJob) {
+    /// Runs one job to its end. A job with a WAL on disk (resumed after a
+    /// restart, or negotiated earlier in this run) first waits for Tor
+    /// `READY`, and an `E_TOR_DOWN` is retried with bounded backoff by
+    /// resuming from the WAL (never turned into a failure, never
+    /// renegotiated): its funds may be on chain. A job that negotiates in
+    /// this run takes its swap id as `resume_swap_id` at once. Returns early
+    /// only at shutdown (the WAL resumes it next start).
+    pub fn run_job(&self, mut job: SwapJob) {
         let Some(engine) = self.engine.clone() else { return };
-        let resumed = job.resume_swap_id.is_some();
         let mut backoff = lock(&self.resume_backoff).0;
         loop {
-            if resumed {
+            if job.resume_swap_id.is_some() {
                 while !self.net.is_ready() {
                     self.note_waiting(&job, "waiting_for_tor");
                     if !self.sleep_unless_stopping(lock(&self.resume_backoff).0) {
@@ -1169,18 +1185,31 @@ impl Daemon {
                 self.finish_job(&job, Err(ExecFailure::new(ErrorCode::Locked, "wallet_locked")), self.clock.now_ms());
                 return;
             };
-            let mut ctx = JobCtx { d: self, intent_id: job.intent_id.clone(), digest: job.summary_digest.clone() };
+            let mut ctx = JobCtx {
+                d: self,
+                intent_id: job.intent_id.clone(),
+                digest: job.summary_digest.clone(),
+                negotiated: None,
+            };
             let r = engine.execute(&job, &seed, &mut ctx);
             drop(seed);
+            // Negotiated in this run: the WAL and the sidecar are on disk, so
+            // any retry resumes the session rather than negotiating again.
+            if job.resume_swap_id.is_none()
+                && let Some(id) = ctx.negotiated.take()
+            {
+                job.resume_swap_id = Some(id);
+            }
+            let wal = job.resume_swap_id.is_some();
             match r {
-                Err(f) if resumed && f.code == ErrorCode::TorDown => {
+                Err(f) if wal && f.code == ErrorCode::TorDown => {
                     self.note_waiting(&job, "tor_down_retrying");
                     if !self.sleep_unless_stopping(backoff) {
                         return;
                     }
                     backoff = (backoff * 2).min(lock(&self.resume_backoff).1);
                 }
-                Err(f) if resumed && f.reason == "shutdown_resume_on_restart" => return,
+                Err(f) if wal && f.reason == "shutdown_resume_on_restart" => return,
                 r => {
                     self.finish_job(&job, r, self.clock.now_ms());
                     return;
@@ -1259,10 +1288,15 @@ struct JobCtx<'a> {
     d: &'a Daemon,
     intent_id: String,
     digest: String,
+    /// The swap id once the engine reported its terms (WAL on disk).
+    negotiated: Option<String>,
 }
 
 impl EngineCtx for JobCtx<'_> {
     fn event(&mut self, e: EngineEvent) {
+        if let EngineEvent::Negotiated { swap_id, .. } = &e {
+            self.negotiated = Some(swap_id.clone());
+        }
         let now = self.d.clock.now_ms();
         let v = {
             let mut g = lock(&self.d.escrows);

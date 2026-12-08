@@ -136,12 +136,29 @@ pub fn pick_dialog_from(
 /// [`pick_dialog_from`] over [`SYSTEM_DIALOGS`] and this process's display
 /// variables.
 pub fn pick_from_env() -> Option<DialogProgram> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = test_dialog() {
+        return Some(d);
+    }
     pick_dialog_from(
         std::env::var_os("DISPLAY").as_deref(),
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
         &SYSTEM_DIALOGS,
         trusted_system_binary,
     )
+}
+
+/// Debug builds only (compiled out of release builds): a fake `zenity`
+/// script, run through `/bin/sh`, named by `PARNOTE_WALLETD_TEST_DIALOG`,
+/// so integration tests can drive `hook_main` end to end.
+#[cfg(debug_assertions)]
+fn test_dialog() -> Option<DialogProgram> {
+    let s = std::env::var_os("PARNOTE_WALLETD_TEST_DIALOG")?;
+    Some(DialogProgram {
+        kind: DialogKind::Zenity,
+        program: PathBuf::from("/bin/sh"),
+        prefix: vec![s.to_string_lossy().into_owned()],
+    })
 }
 
 /// Escapes text for a Pango markup label.

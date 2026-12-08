@@ -426,6 +426,11 @@ pub mod mock {
         pub release: (Mutex<bool>, std::sync::Condvar),
         /// Intent ids, in the order executions finished.
         pub finished: Mutex<Vec<String>>,
+        /// The next this many executions fail with `E_TOR_DOWN` right
+        /// after reporting `Negotiated` (the WAL exists, funds may be locked).
+        pub tor_failures_after_negotiate: AtomicUsize,
+        /// Each execution's `resume_swap_id`, in order.
+        pub resume_ids: Mutex<Vec<Option<String>>>,
     }
 
     impl ScriptedEngine {
@@ -465,7 +470,21 @@ pub mod mock {
                 stall: Mutex::new(None),
                 release: (Mutex::new(false), std::sync::Condvar::new()),
                 finished: Mutex::new(vec![]),
+                tor_failures_after_negotiate: AtomicUsize::new(0),
+                resume_ids: Mutex::new(vec![]),
             }
+        }
+
+        /// Takes one from `n` if it is above zero.
+        fn take_one(n: &AtomicUsize) -> bool {
+            let mut v = n.load(Ordering::SeqCst);
+            while v > 0 {
+                match n.compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => return true,
+                    Err(x) => v = x,
+                }
+            }
+            false
         }
 
         pub fn release_stall(&self) {
@@ -491,23 +510,15 @@ pub mod mock {
         }
 
         fn execute(&self, job: &SwapJob, seed: &[u8; 64], ctx: &mut dyn EngineCtx) -> Result<Outcome, ExecFailure> {
-            let take_failure = || {
-                let mut n = self.tor_failures.load(Ordering::SeqCst);
-                while n > 0 {
-                    match self.tor_failures.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
-                        Ok(_) => return true,
-                        Err(x) => n = x,
-                    }
-                }
-                false
-            };
-            let tor_down = self.net.lock().unwrap().as_ref().is_some_and(|n| !n.is_ready()) || take_failure();
+            let tor_down =
+                self.net.lock().unwrap().as_ref().is_some_and(|n| !n.is_ready()) || Self::take_one(&self.tor_failures);
             if tor_down {
                 self.tor_refusals.fetch_add(1, Ordering::SeqCst);
                 return Err(ExecFailure::new(ErrorCode::TorDown, "tor_not_ready"));
             }
             self.runs.fetch_add(1, Ordering::SeqCst);
             self.seeds.lock().unwrap().push(*seed);
+            self.resume_ids.lock().unwrap().push(job.resume_swap_id.clone());
             if self.stall.lock().unwrap().as_deref() == Some(job.intent_id.as_str()) {
                 let mut g = self.release.0.lock().unwrap();
                 while !*g {
@@ -516,7 +527,11 @@ pub mod mock {
             }
             let script = self.script.lock().unwrap().clone();
             for e in script {
+                let negotiated = matches!(e, EngineEvent::Negotiated { .. });
                 ctx.event(e);
+                if negotiated && Self::take_one(&self.tor_failures_after_negotiate) {
+                    return Err(ExecFailure::new(ErrorCode::TorDown, "tor_not_ready"));
+                }
             }
             self.finished.lock().unwrap().push(job.intent_id.clone());
             self.result.lock().unwrap().clone()
