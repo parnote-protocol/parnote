@@ -32,16 +32,36 @@ use pinocchio::Address;
 use crate::{constants::MAX_DEPLOYER_FEE_BPS, curve::eq32};
 
 /// The compile-time deployer fee in basis points (`0..=200`).
+const DEFAULT_DEVNET_RC2_FEE_BPS: u16 = if cfg!(feature = "devnet-rc2-fee50") {
+    50
+} else if cfg!(feature = "devnet-rc2-fee100") {
+    100
+} else if cfg!(feature = "devnet-rc2-fee10") {
+    10
+} else {
+    0
+};
+
 pub const DEPLOYER_FEE_BPS: u16 = match option_env!("PARNOTE_DEPLOYER_FEE_BPS") {
     Some(s) => parse_bps(s),
-    None => 0,
+    None => DEFAULT_DEVNET_RC2_FEE_BPS,
 };
 
 /// The compile-time `DEPLOYER_FEE_RECIPIENT`.
+const DEFAULT_DEVNET_RC2_RECIPIENT: [u8; 32] = if cfg!(any(
+    feature = "devnet-rc2-fee50",
+    feature = "devnet-rc2-fee100",
+    feature = "devnet-rc2-fee10"
+)) {
+    parse_key("AEUEzpf4jVWny16Jhxn8KJKqAtcAWDAoHxkyeJyjJBVc")
+} else {
+    [0u8; 32]
+};
+
 pub const DEPLOYER_FEE_RECIPIENT: Address =
     Address::new_from_array(match option_env!("PARNOTE_DEPLOYER_FEE_RECIPIENT") {
         Some(s) => parse_key(s),
-        None => [0u8; 32],
+        None => DEFAULT_DEVNET_RC2_RECIPIENT,
     });
 
 // Trivially true for the reference build (`0`); it exists for every other value.
