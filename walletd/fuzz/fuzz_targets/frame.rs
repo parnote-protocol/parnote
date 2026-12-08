@@ -2,7 +2,7 @@
 //! Fuzzes the IPC framing and envelope parsing: the incremental decoder fed
 //! in input-chosen chunk sizes, the blocking reader, the strict JSON parser
 //! and the request envelope validator. Nothing may panic, and the decoder
-//! must never buffer more than one maximum frame plus one push.
+//! must never buffer more than one maximum frame.
 
 #![no_main]
 
@@ -26,7 +26,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = proto::parse_request(obj);
             }
         }
-        assert!(d.buffered() <= HEADER_LEN + MAX_FRAME + step);
+        assert!(d.buffered() <= HEADER_LEN + MAX_FRAME);
     }
     let _ = d.finish();
     let mut cur = std::io::Cursor::new(body);

@@ -23,7 +23,7 @@
 //! outcome (open, lock, ready, claim or refund, sweep, settle). A sidecar
 //! file per swap lets a restarted walletd resume the session from its WAL.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -61,9 +61,10 @@ pub struct SolanaRpc {
     pub operator_id: String,
     #[serde(default = "default_rps")]
     pub rps_cap: u32,
-    /// Optional bearer token (kept in the `0600` policy file only).
+    /// Optional bearer token (kept in the `0600` policy file only; wiped on
+    /// drop, never printed).
     #[serde(default)]
-    pub bearer_token: Option<String>,
+    pub bearer_token: Option<crate::config::Secret>,
 }
 
 fn default_rps() -> u32 {
@@ -262,30 +263,6 @@ fn profile_name(p: CommonT0Profile) -> &'static str {
     }
 }
 
-#[cfg(unix)]
-fn write_private_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = p.with_extension("tmp");
-    {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, p)?;
-    if let Some(d) = p.parent() {
-        std::fs::File::open(d)?.sync_all()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, p)
-}
-
 impl FfiSwapEngine {
     pub fn new(
         http: Arc<HttpClient>,
@@ -302,7 +279,7 @@ impl FfiSwapEngine {
 
     fn save_sidecar(&self, s: &Sidecar) -> Result<(), ExecFailure> {
         let bytes = serde_json::to_vec_pretty(s).map_err(|_| fail(ErrorCode::Internal, "sidecar_encode"))?;
-        write_private_atomic(&self.sidecar_path(&s.swap_id), &bytes)
+        crate::paths::write_private_atomic(&self.sidecar_path(&s.swap_id), &bytes)
             .map_err(|_| fail(ErrorCode::Internal, "sidecar_write"))
     }
 
@@ -336,7 +313,7 @@ impl FfiSwapEngine {
                     rps_cap: e.rps_cap,
                     daily_budget: None,
                     monthly_budget: None,
-                    bearer_token: e.bearer_token.clone(),
+                    bearer_token: e.bearer_token.as_ref().map(|t| t.expose().to_owned()),
                 })
                 .collect(),
             registry_url: None,
@@ -351,6 +328,13 @@ impl FfiSwapEngine {
         };
         let clock = self.clock.get_or_init(|| Arc::new(SysClock { origin: Instant::now() })).clone();
         let http: Arc<dyn HostHttpTransportCallback> = self.http.clone();
+        if !cfg!(feature = "devnet") {
+            // Refused before the seed is copied anywhere (the SDK's
+            // non-Devnet stub would drop the copy without wiping it).
+            return Err(fail(ErrorCode::State, "devnet_engine_not_built"));
+        }
+        // The one copy of the seed handed over: `parnote-ffi-common` takes the
+        // Vec by value and zeroizes it (`wallet_root_from_mnemonic_or_bytes`).
         let c = CommonClient::new_devnet(
             None,
             String::new(),
@@ -470,7 +454,19 @@ impl FfiSwapEngine {
             body["pow"]["solution_hex"] = json!(sol);
             ctx.event(EngineEvent::Phase(Phase::Negotiating, "maker_swap_init".into()));
             let init = self.maker_json("swap_init", &format!("{base}/swap/init"), Some(&body))?;
-            let agreed = negotiate::check_init(&init, &q, &o).map_err(|r| fail(ErrorCode::QuoteStale, r))?;
+            let now_utc = i64::try_from(ctx.now_ms() / 1000).unwrap_or(i64::MAX);
+            let agreed = negotiate::check_init(&init, &q, &o, now_utc).map_err(|r| {
+                // Timelocks outside the confirmed offsets are E_DEADLINE,
+                // a price outside max_slippage_bps or min_out E_BOUNDS.
+                let code = if r.starts_with("terms_t") || r == "terms_windows_not_disjoint" {
+                    ErrorCode::Deadline
+                } else if r.starts_with("terms_slippage") || r == "terms_output_below_min_out" {
+                    ErrorCode::Bounds
+                } else {
+                    ErrorCode::QuoteStale
+                };
+                fail(code, r)
+            })?;
             let poks = client
                 .prove_swap_keys(role, agreed.terms.clone())
                 .map_err(|e| fail(ErrorCode::Internal, sdk_reason("prove_keys", &e)))?;
@@ -777,7 +773,7 @@ mod tests {
             url: "https://api.devnet.solana.com".into(),
             operator_id: op.into(),
             rps_cap: 8,
-            bearer_token: Some("t".into()),
+            bearer_token: Some(crate::config::Secret::new("t")),
         };
         assert_eq!(
             mk(Network::Mainnet, vec![leg("a"), leg("b")]).sol_balance(&[1; 64]).unwrap_err(),

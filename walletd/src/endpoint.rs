@@ -178,6 +178,18 @@ pub fn get_request(ep: &Endpoint, path_and_query: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// `POST path` with a JSON body.
+pub fn post_json_request(ep: &Endpoint, path: &str, body: &[u8]) -> Vec<u8> {
+    let mut r = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nContent-Type: application/json\r\nUser-Agent: parnote-walletd\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        ep.host_header(),
+        body.len()
+    )
+    .into_bytes();
+    r.extend_from_slice(body);
+    r
+}
+
 /// Splits a raw HTTP/1.1 response into its status code and body. The error
 /// is a stable reason token. Chunked transfer encoding and duplicate
 /// `Content-Length` headers are refused.

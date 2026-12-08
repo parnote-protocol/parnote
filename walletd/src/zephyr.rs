@@ -161,8 +161,10 @@ fn werr(e: BackendError) -> CommonError {
 }
 
 fn scalar(hex_s: &str, what: &str) -> CommonResult<Scalar> {
-    let b: [u8; 32] = hex::decode_n(hex_s).map_err(|_| CommonError::Encoding { message: format!("{what} hex") })?;
-    Option::<Scalar>::from(Scalar::from_canonical_bytes(b))
+    // The bytes of a spend or view scalar are wiped on every path.
+    let b: Zeroizing<[u8; 32]> =
+        Zeroizing::new(hex::decode_n(hex_s).map_err(|_| CommonError::Encoding { message: format!("{what} hex") })?);
+    Option::<Scalar>::from(Scalar::from_canonical_bytes(*b))
         .ok_or_else(|| CommonError::Encoding { message: format!("{what} is not a canonical scalar") })
 }
 

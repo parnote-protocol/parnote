@@ -8,12 +8,19 @@
 //! - [`TtyConfirmer`]: the controlling terminal (`/dev/tty`, never stdin), for
 //!   headless and CLI use. The user types the 6-digit code.
 //! - [`HookConfirmer`]: runs a dialog program, by default
-//!   `parnote-walletd confirm`, writing the prompt as one JSON line to its
-//!   stdin and reading one JSON verdict line from its stdout. A native dialog
-//!   (Linux window, macOS `NSAlert`, Windows `TaskDialogIndirect`) plugs in
-//!   here.
+//!   `parnote-walletd confirm`, in a process group of its own, writing the
+//!   prompt as one JSON line to its stdin (held open: its end of file tells
+//!   the program to give up) and reading one JSON verdict line from its
+//!   stdout, bounded by the intent's lifetime ([`crate::child`]). A native
+//!   dialog (Linux window, macOS `NSAlert`, Windows `TaskDialogIndirect`)
+//!   plugs in here.
 //! - [`NoConfirmer`]: nothing can be approved; every intent is cancelled
 //!   (`confirmer_unavailable`).
+//!
+//! No confirmer ever displays the `confirm_code`: the user types the code
+//! Parnote Studio shows, and only an exact match is an approval.
+//! `swap.cancel` removes a queued prompt and aborts the one being asked
+//! ([`ConfirmQueue::cancel`]), killing a hook's process group.
 //!
 //! Only this module can create an [`OobGesture`], the token that
 //! [`crate::intent::IntentStore::confirm`] demands. The IPC dispatcher can
@@ -24,7 +31,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,7 +56,8 @@ impl OobGesture {
     }
 }
 
-/// What the confirmer shows: the same summary, digest and code the GUI got.
+/// What the confirmer gets: the same summary, digest and code the GUI got.
+/// The code is for the comparison only; it is never displayed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfirmPrompt {
     pub intent_id: String,
@@ -104,6 +112,8 @@ pub enum Verdict {
         code: String,
     },
     Deny,
+    /// The user typed a code that does not match, three times.
+    Mismatch,
     Timeout,
     Unavailable(String),
 }
@@ -113,6 +123,7 @@ impl Verdict {
         match self {
             Verdict::Approve { code } => json!({"verdict": "approve", "code": code}),
             Verdict::Deny => json!({"verdict": "deny"}),
+            Verdict::Mismatch => json!({"verdict": "mismatch"}),
             Verdict::Timeout => json!({"verdict": "timeout"}),
             Verdict::Unavailable(r) => json!({"verdict": "unavailable", "reason": r}),
         }
@@ -125,6 +136,7 @@ impl Verdict {
                 Some(Verdict::Approve { code: code.to_owned() })
             }
             "deny" => Some(Verdict::Deny),
+            "mismatch" => Some(Verdict::Mismatch),
             "timeout" => Some(Verdict::Timeout),
             "unavailable" => Some(Verdict::Unavailable(v.get("reason").and_then(Value::as_str).unwrap_or("").into())),
             _ => None,
@@ -132,9 +144,11 @@ impl Verdict {
     }
 }
 
-/// A source of human verdicts outside the IPC socket.
+/// A source of human verdicts outside the IPC socket. `cancel` is raised
+/// when the intent is cancelled meanwhile (`swap.cancel`): the confirmer
+/// stops asking at once (its verdict is then ignored).
 pub trait Confirmer: Send + Sync + core::fmt::Debug {
-    fn confirm(&self, prompt: &ConfirmPrompt, within: Duration) -> Verdict;
+    fn confirm(&self, prompt: &ConfirmPrompt, within: Duration, cancel: &AtomicBool) -> Verdict;
     fn name(&self) -> &'static str;
 }
 
@@ -143,7 +157,7 @@ pub trait Confirmer: Send + Sync + core::fmt::Debug {
 pub struct NoConfirmer;
 
 impl Confirmer for NoConfirmer {
-    fn confirm(&self, _p: &ConfirmPrompt, _within: Duration) -> Verdict {
+    fn confirm(&self, _p: &ConfirmPrompt, _within: Duration, _cancel: &AtomicBool) -> Verdict {
         Verdict::Unavailable("no_confirmer".into())
     }
 
@@ -194,7 +208,8 @@ pub fn fee_lines(summary: &Value) -> Vec<String> {
 }
 
 /// The text every confirmer shows: each summary key and value, sorted, then
-/// the fee lines, the `summary_digest` and the `confirm_code`.
+/// the fee lines and the `summary_digest`. Never the `confirm_code`: the
+/// user must read it in Parnote Studio and type it here.
 pub fn summary_text(p: &ConfirmPrompt) -> String {
     use core::fmt::Write as _;
     let mut out = String::from("parnote-walletd: confirm a spend prepared by Parnote Studio\n");
@@ -213,31 +228,45 @@ pub fn summary_text(p: &ConfirmPrompt) -> String {
         let _ = writeln!(out, "{l}");
     }
     let _ = writeln!(out, "  {:<26} {}", "summary_digest", p.summary_digest);
-    let _ = writeln!(out, "  {:<26} {}", "confirm_code", p.confirm_code);
     out
 }
 
+/// How often a waiting terminal dialog looks at its cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
 /// Renders the prompt and reads up to three typed lines. An empty line,
-/// `n`, `no` or `deny` denies; the exact code approves. After three
-/// mismatches the last typed code is submitted, so the intent store (the
-/// authority) rejects it with `E_CONFIRM_MISMATCH`.
-pub fn dialog(p: &ConfirmPrompt, lines: &Receiver<String>, out: &mut dyn Write, within: Duration) -> Verdict {
+/// `n`, `no` or `deny` denies; only the exact code approves. Three
+/// mismatches are [`Verdict::Mismatch`] (the intent is cancelled with
+/// `E_CONFIRM_MISMATCH`). A raised `cancel` ends the dialog at once.
+pub fn dialog(
+    p: &ConfirmPrompt,
+    lines: &Receiver<String>,
+    out: &mut dyn Write,
+    within: Duration,
+    cancel: &AtomicBool,
+) -> Verdict {
     let deadline = Instant::now() + within;
     // Lines typed before this prompt belong to nobody.
     while lines.try_recv().is_ok() {}
     let _ = write!(out, "\n{}", summary_text(p));
-    let mut last = String::new();
-    for attempt in 0..3 {
+    for _ in 0..3 {
         let _ = write!(out, "Type the confirm code shown in Parnote Studio to approve (Enter denies): ");
         let _ = out.flush();
-        let left = deadline.saturating_duration_since(Instant::now());
-        let line = match lines.recv_timeout(left) {
-            Ok(l) => l,
-            Err(RecvTimeoutError::Timeout) => {
+        let line = loop {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = writeln!(out, "\ncancelled");
+                return Verdict::Unavailable("cancelled".into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 let _ = writeln!(out, "\ntimed out");
                 return Verdict::Timeout;
             }
-            Err(RecvTimeoutError::Disconnected) => return Verdict::Unavailable("tty_closed".into()),
+            match lines.recv_timeout(left.min(CANCEL_POLL)) {
+                Ok(l) => break l,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Verdict::Unavailable("tty_closed".into()),
+            }
         };
         let t = line.trim();
         if t.is_empty() || matches!(t, "n" | "no" | "deny") {
@@ -248,12 +277,9 @@ pub fn dialog(p: &ConfirmPrompt, lines: &Receiver<String>, out: &mut dyn Write, 
             let _ = writeln!(out, "approved");
             return Verdict::Approve { code: t.to_owned() };
         }
-        last = t.to_owned();
-        if attempt < 2 {
-            let _ = writeln!(out, "code does not match");
-        }
+        let _ = writeln!(out, "code does not match");
     }
-    Verdict::Approve { code: last }
+    Verdict::Mismatch
 }
 
 /// Confirms on the controlling terminal. One reader thread owns the
@@ -292,10 +318,10 @@ impl TtyConfirmer {
 }
 
 impl Confirmer for TtyConfirmer {
-    fn confirm(&self, p: &ConfirmPrompt, within: Duration) -> Verdict {
+    fn confirm(&self, p: &ConfirmPrompt, within: Duration, cancel: &AtomicBool) -> Verdict {
         let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        dialog(p, &lines, &mut *out, within)
+        dialog(p, &lines, &mut *out, within, cancel)
     }
 
     fn name(&self) -> &'static str {
@@ -310,9 +336,6 @@ pub struct HookConfirmer {
     pub args: Vec<String>,
 }
 
-/// Largest verdict a hook may print.
-const HOOK_MAX_OUTPUT: u64 = 4096;
-
 impl HookConfirmer {
     /// `parnote-walletd confirm`, from the running executable.
     pub fn self_dialog() -> io::Result<Self> {
@@ -321,51 +344,22 @@ impl HookConfirmer {
 }
 
 impl Confirmer for HookConfirmer {
-    fn confirm(&self, p: &ConfirmPrompt, within: Duration) -> Verdict {
-        let mut child = match Command::new(&self.program)
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return Verdict::Unavailable("hook_spawn_failed".into()),
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let line = format!("{}\n", p.to_json());
-            if stdin.write_all(line.as_bytes()).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Verdict::Unavailable("hook_stdin_failed".into());
+    fn confirm(&self, p: &ConfirmPrompt, within: Duration, cancel: &AtomicBool) -> Verdict {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        let line = format!("{}\n", p.to_json());
+        let deadline = Instant::now() + within;
+        match crate::child::run(cmd, crate::child::Input::BytesHeld(line.as_bytes()), deadline, cancel) {
+            crate::child::ChildEnd::SpawnFailed => Verdict::Unavailable("hook_spawn_failed".into()),
+            crate::child::ChildEnd::TimedOut => Verdict::Timeout,
+            crate::child::ChildEnd::Aborted => Verdict::Unavailable("cancelled".into()),
+            crate::child::ChildEnd::Exited { code: Some(0), line } => {
+                match crate::frame::parse_strict(&line).ok().and_then(|v| Verdict::from_json(&v)) {
+                    Some(v) => v,
+                    None => Verdict::Unavailable("hook_bad_output".into()),
+                }
             }
-        }
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Verdict::Unavailable("hook_stdout_missing".into());
-        };
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stdout.take(HOOK_MAX_OUTPUT).read_to_string(&mut buf);
-            let _ = tx.send(buf);
-        });
-        let out = match rx.recv_timeout(within) {
-            Ok(o) => o,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Verdict::Timeout;
-            }
-        };
-        let status = child.wait();
-        let verdict =
-            out.lines().next().and_then(|l| crate::frame::parse_strict(l).ok()).and_then(|v| Verdict::from_json(&v));
-        match (status, verdict) {
-            (Ok(s), Some(v)) if s.success() => v,
-            (Ok(s), _) if !s.success() => Verdict::Unavailable("hook_exit_status".into()),
-            _ => Verdict::Unavailable("hook_bad_output".into()),
+            crate::child::ChildEnd::Exited { .. } => Verdict::Unavailable("hook_exit_status".into()),
         }
     }
 
@@ -374,31 +368,55 @@ impl Confirmer for HookConfirmer {
     }
 }
 
+/// Raised in the hook dialog program once walletd closes its stdin
+/// (`swap.cancel`, a timeout, or walletd gone): open dialogs are killed.
+static HOOK_ABORT: AtomicBool = AtomicBool::new(false);
+
 /// The `parnote-walletd confirm` dialog program: one prompt line on stdin,
-/// the user's answer in a desktop dialog (Linux `zenity` or `kdialog`, see
-/// [`crate::gui_dialog`]) or else on the controlling terminal, one verdict
-/// line on stdout.
+/// the user's answer in a desktop dialog (Linux `zenity` or `kdialog` at
+/// their fixed system paths, see [`crate::gui_dialog`]) or else on the
+/// controlling terminal, one verdict line on stdout. The end of stdin
+/// (walletd gave up) aborts the dialog.
 pub fn hook_main(now_ms: u64) -> i32 {
     let mut line = String::new();
-    let mut stdin = io::stdin().lock().take(crate::frame::MAX_FRAME as u64 * 2);
-    if stdin.read_line(&mut line).is_err() {
-        return 2;
+    {
+        let mut stdin = io::stdin().lock().take(crate::frame::MAX_FRAME as u64 * 2);
+        if stdin.read_line(&mut line).is_err() {
+            return 2;
+        }
     }
     let Some(prompt) = crate::frame::parse_strict(line.trim_end()).ok().and_then(|v| ConfirmPrompt::from_json(&v))
     else {
         return 2;
     };
+    // Watch for walletd closing stdin: nothing else is ever written there.
+    let _ = std::thread::Builder::new().name("confirm-stdin".into()).spawn(|| {
+        let mut sink = [0u8; 64];
+        loop {
+            match io::stdin().lock().read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        HOOK_ABORT.store(true, Ordering::SeqCst);
+    });
     let deadline = Instant::now() + Duration::from_millis(prompt.expires_at_ms.saturating_sub(now_ms));
     let gui = crate::gui_dialog::pick_from_env().and_then(|d| {
-        match crate::gui_dialog::run_dialog(&d, &prompt, deadline.saturating_duration_since(Instant::now())) {
+        match crate::gui_dialog::run_dialog(
+            &d,
+            &prompt,
+            deadline.saturating_duration_since(Instant::now()),
+            &HOOK_ABORT,
+        ) {
             crate::gui_dialog::GuiResult::Verdict(v) => Some(v),
             crate::gui_dialog::GuiResult::Fallback(_) => None,
         }
     });
     let verdict = match gui {
         Some(v) => v,
+        None if HOOK_ABORT.load(Ordering::SeqCst) => Verdict::Timeout,
         None => match TtyConfirmer::open() {
-            Ok(t) => t.confirm(&prompt, deadline.saturating_duration_since(Instant::now())),
+            Ok(t) => t.confirm(&prompt, deadline.saturating_duration_since(Instant::now()), &HOOK_ABORT),
             Err(_) => Verdict::Unavailable("no_tty".into()),
         },
     };
@@ -406,43 +424,87 @@ pub fn hook_main(now_ms: u64) -> i32 {
     0
 }
 
+/// The queue and the prompt being asked, under one lock so a cancel can
+/// never fall between the two.
+#[derive(Debug, Default)]
+struct QueueState {
+    q: VecDeque<ConfirmPrompt>,
+    /// The prompt the confirmer is asking about, and its cancel flag.
+    active: Option<(String, Arc<AtomicBool>)>,
+}
+
 /// Prompts waiting for the confirmer, oldest first.
 #[derive(Debug, Default)]
 pub struct ConfirmQueue {
-    q: Mutex<VecDeque<ConfirmPrompt>>,
+    st: Mutex<QueueState>,
     cv: Condvar,
     stop: AtomicBool,
 }
 
 impl ConfirmQueue {
+    fn state(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn push(&self, p: ConfirmPrompt) {
-        self.q.lock().unwrap_or_else(|e| e.into_inner()).push_back(p);
+        self.state().q.push_back(p);
         self.cv.notify_one();
     }
 
     pub fn len(&self) -> usize {
-        self.q.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state().q.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn pop(&self) -> Option<ConfirmPrompt> {
-        self.q.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    /// `swap.cancel`: drops the intent's queued prompts and raises the cancel
+    /// flag of the one being asked, if it is this intent's. Returns whether
+    /// an active confirmer was told to stop.
+    pub fn cancel(&self, intent_id: &str) -> bool {
+        let mut g = self.state();
+        g.q.retain(|p| p.intent_id != intent_id);
+        match &g.active {
+            Some((id, flag)) if id == intent_id => {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
     }
 
-    fn wait_pop(&self) -> Option<ConfirmPrompt> {
-        let mut g = self.q.lock().unwrap_or_else(|e| e.into_inner());
+    /// The intent being asked about (tests and audits).
+    pub fn active(&self) -> Option<String> {
+        self.state().active.as_ref().map(|(id, _)| id.clone())
+    }
+
+    fn take(g: &mut QueueState) -> Option<(ConfirmPrompt, Arc<AtomicBool>)> {
+        let p = g.q.pop_front()?;
+        let flag = Arc::new(AtomicBool::new(false));
+        g.active = Some((p.intent_id.clone(), flag.clone()));
+        Some((p, flag))
+    }
+
+    fn pop(&self) -> Option<(ConfirmPrompt, Arc<AtomicBool>)> {
+        Self::take(&mut self.state())
+    }
+
+    fn wait_pop(&self) -> Option<(ConfirmPrompt, Arc<AtomicBool>)> {
+        let mut g = self.state();
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return None;
             }
-            if let Some(p) = g.pop_front() {
-                return Some(p);
+            if let Some(x) = Self::take(&mut g) {
+                return Some(x);
             }
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    fn done(&self) {
+        self.state().active = None;
     }
 
     pub fn shutdown(&self) {
@@ -460,12 +522,17 @@ pub enum Outcome {
     Skipped,
 }
 
-/// Asks `confirmer` about one prompt and applies the verdict.
-fn handle(daemon: &Daemon, confirmer: &dyn Confirmer, p: ConfirmPrompt) -> Outcome {
+/// Asks `confirmer` about one prompt and applies the verdict. A prompt
+/// cancelled meanwhile is skipped whatever the confirmer answered.
+fn handle(daemon: &Daemon, confirmer: &dyn Confirmer, p: ConfirmPrompt, cancel: &AtomicBool) -> Outcome {
     let Some(within) = daemon.time_left(&p.intent_id) else {
         return Outcome::Skipped;
     };
-    match confirmer.confirm(&p, within) {
+    let verdict = confirmer.confirm(&p, within, cancel);
+    if cancel.load(Ordering::SeqCst) {
+        return Outcome::Skipped;
+    }
+    match verdict {
         Verdict::Approve { code } => {
             let gesture = OobGesture::new();
             match daemon.confirm_with_gesture(&gesture, &p.intent_id, &code) {
@@ -474,6 +541,7 @@ fn handle(daemon: &Daemon, confirmer: &dyn Confirmer, p: ConfirmPrompt) -> Outco
             }
         }
         Verdict::Deny => Outcome::Rejected(daemon.cancel_from_confirmer(&p.intent_id, "confirm_denied")),
+        Verdict::Mismatch => Outcome::Rejected(daemon.cancel_from_confirmer(&p.intent_id, "confirm_mismatch")),
         Verdict::Timeout => Outcome::Rejected(daemon.cancel_from_confirmer(&p.intent_id, "confirmer_timeout")),
         Verdict::Unavailable(_) => {
             Outcome::Rejected(daemon.cancel_from_confirmer(&p.intent_id, "confirmer_unavailable"))
@@ -484,8 +552,9 @@ fn handle(daemon: &Daemon, confirmer: &dyn Confirmer, p: ConfirmPrompt) -> Outco
 /// Processes every queued prompt synchronously (the deterministic driver).
 pub fn drain(daemon: &Daemon, confirmer: &dyn Confirmer) -> Vec<Outcome> {
     let mut out = Vec::new();
-    while let Some(p) = daemon.confirm_queue().pop() {
-        out.push(handle(daemon, confirmer, p));
+    while let Some((p, flag)) = daemon.confirm_queue().pop() {
+        out.push(handle(daemon, confirmer, p, &flag));
+        daemon.confirm_queue().done();
     }
     out
 }
@@ -493,8 +562,9 @@ pub fn drain(daemon: &Daemon, confirmer: &dyn Confirmer) -> Vec<Outcome> {
 /// The production worker: one prompt at a time until shutdown.
 pub fn spawn_worker(daemon: Arc<Daemon>, confirmer: Arc<dyn Confirmer>) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("walletd-confirmer".into()).spawn(move || {
-        while let Some(p) = daemon.confirm_queue().wait_pop() {
-            let _ = handle(&daemon, confirmer.as_ref(), p);
+        while let Some((p, flag)) = daemon.confirm_queue().wait_pop() {
+            let _ = handle(&daemon, confirmer.as_ref(), p, &flag);
+            daemon.confirm_queue().done();
         }
     })
 }
@@ -516,7 +586,7 @@ impl ScriptedConfirmer {
 
 #[cfg(test)]
 impl Confirmer for ScriptedConfirmer {
-    fn confirm(&self, p: &ConfirmPrompt, _within: Duration) -> Verdict {
+    fn confirm(&self, p: &ConfirmPrompt, _within: Duration, _cancel: &AtomicBool) -> Verdict {
         self.seen.lock().unwrap().push(p.clone());
         self.verdicts.lock().unwrap().pop_front().unwrap_or(Verdict::Timeout)
     }
@@ -554,16 +624,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(400));
         });
         let mut out = Vec::new();
-        let v = dialog(&prompt(), &rx, &mut out, Duration::from_millis(300));
+        let v = dialog(&prompt(), &rx, &mut out, Duration::from_millis(300), &AtomicBool::new(false));
         h.join().unwrap();
         (v, String::from_utf8(out).unwrap())
     }
 
     #[test]
-    fn tty_dialog_shows_summary_digest_and_code() {
+    fn tty_dialog_shows_summary_and_digest_but_never_the_code() {
         let (v, out) = run(&["042917"]);
         assert_eq!(v, Verdict::Approve { code: "042917".into() });
-        assert!(out.contains("zephyr:ZPH") && out.contains(&"cd".repeat(32)) && out.contains("042917"));
+        assert!(out.contains("zephyr:ZPH") && out.contains(&"cd".repeat(32)));
+        assert!(!out.contains("042917"), "the prompt never displays the confirm code: {out}");
+        assert!(!summary_text(&prompt()).contains("042917"));
     }
 
     #[test]
@@ -594,7 +666,8 @@ mod tests {
         assert_eq!(run(&[""]).0, Verdict::Deny);
         assert_eq!(run(&["no"]).0, Verdict::Deny);
         assert_eq!(run(&["1", "042917"]).0, Verdict::Approve { code: "042917".into() });
-        assert_eq!(run(&["1", "2", "3"]).0, Verdict::Approve { code: "3".into() });
+        // Three wrong codes are a mismatch, never an approval.
+        assert_eq!(run(&["1", "2", "3"]).0, Verdict::Mismatch);
         assert_eq!(run(&[]).0, Verdict::Timeout);
     }
 
@@ -603,8 +676,19 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send("042917".to_owned()).unwrap();
         let mut out = Vec::new();
-        let v = dialog(&prompt(), &rx, &mut out, Duration::from_millis(50));
+        let v = dialog(&prompt(), &rx, &mut out, Duration::from_millis(50), &AtomicBool::new(false));
         assert_eq!(v, Verdict::Timeout);
+    }
+
+    #[test]
+    fn tty_dialog_stops_when_cancelled() {
+        let (_tx, rx) = mpsc::channel::<String>();
+        let mut out = Vec::new();
+        let flag = AtomicBool::new(true);
+        let t = Instant::now();
+        let v = dialog(&prompt(), &rx, &mut out, Duration::from_secs(30), &flag);
+        assert_eq!(v, Verdict::Unavailable("cancelled".into()));
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -614,6 +698,7 @@ mod tests {
         for v in [
             Verdict::Approve { code: "000001".into() },
             Verdict::Deny,
+            Verdict::Mismatch,
             Verdict::Timeout,
             Verdict::Unavailable("x".into()),
         ] {
@@ -644,11 +729,54 @@ mod tests {
         let slow = script("slow", "read line; sleep 5; echo '{\"verdict\":\"deny\"}'");
         let h = |p: PathBuf| HookConfirmer { program: p, args: vec![] };
         let w = Duration::from_secs(5);
-        assert_eq!(h(ok).confirm(&prompt(), w), Verdict::Approve { code: "042917".into() });
-        assert_eq!(h(deny).confirm(&prompt(), w), Verdict::Deny);
-        assert_eq!(h(bad).confirm(&prompt(), w), Verdict::Unavailable("hook_bad_output".into()));
-        assert_eq!(h(fail).confirm(&prompt(), w), Verdict::Unavailable("hook_exit_status".into()));
-        assert_eq!(h(slow).confirm(&prompt(), Duration::from_millis(200)), Verdict::Timeout);
-        assert_eq!(h(t.path().join("missing")).confirm(&prompt(), w), Verdict::Unavailable("hook_spawn_failed".into()));
+        let no = AtomicBool::new(false);
+        assert_eq!(h(ok).confirm(&prompt(), w, &no), Verdict::Approve { code: "042917".into() });
+        assert_eq!(h(deny).confirm(&prompt(), w, &no), Verdict::Deny);
+        assert_eq!(h(bad).confirm(&prompt(), w, &no), Verdict::Unavailable("hook_bad_output".into()));
+        assert_eq!(h(fail).confirm(&prompt(), w, &no), Verdict::Unavailable("hook_exit_status".into()));
+        assert_eq!(h(slow).confirm(&prompt(), Duration::from_millis(200), &no), Verdict::Timeout);
+        assert_eq!(
+            h(t.path().join("missing")).confirm(&prompt(), w, &no),
+            Verdict::Unavailable("hook_spawn_failed".into())
+        );
+        // A hook whose dialog leaves a background child holding stdout
+        // (a D-Bus or accessibility daemon) answers without a hang.
+        let inherit = script("inherit", r#"read line; sleep 30 & echo '{"verdict":"deny"}'; exit 0"#);
+        let t0 = Instant::now();
+        assert_eq!(h(inherit).confirm(&prompt(), Duration::from_secs(20), &no), Verdict::Deny);
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_terminates_an_in_flight_hook_promptly() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("hang");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&p, "#!/bin/sh\nread line; sleep 60\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let q = Arc::new(ConfirmQueue::default());
+        q.push(prompt());
+        let (pr, flag) = q.pop().unwrap();
+        assert_eq!(q.active().as_deref(), Some(pr.intent_id.as_str()));
+        let q2 = q.clone();
+        let id = pr.intent_id.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(q2.cancel(&id), "the active prompt was told to stop");
+        });
+        let t0 = Instant::now();
+        let v = HookConfirmer { program: p, args: vec![] }.confirm(&pr, Duration::from_secs(30), &flag);
+        canceller.join().unwrap();
+        assert_eq!(v, Verdict::Unavailable("cancelled".into()));
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        q.done();
+        assert_eq!(q.active(), None);
+        // A queued (not yet asked) prompt is dropped by the cancel.
+        q.push(prompt());
+        assert!(!q.cancel(&prompt().intent_id));
+        assert!(q.is_empty());
     }
 }

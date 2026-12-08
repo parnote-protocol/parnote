@@ -70,14 +70,14 @@ use parnote_sdk_core::pins::ProgramPin;
 use parnote_sdk_core::{
     consts::{CT_LEN, FLAG_BIND_FEE_RECIPIENT},
     crypto::bn254::{fr_from_wide, fr_to_be},
-    pool::PoolState,
-    solana::pubkey::Pubkey,
     mirror::roots::select_root,
+    pool::PoolState,
     pool::{ExtInputs, ext_hash},
     prover::{
         TransactWitness,
         witness::{InputSlot, OutputSlot},
     },
+    solana::pubkey::Pubkey,
 };
 
 use crate::{

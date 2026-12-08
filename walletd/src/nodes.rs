@@ -2,12 +2,20 @@
 //! Node A / Node B agreement check (`E_NODES_DIVERGED`).
 //!
 //! walletd decides on the Zephyr leg only when its two independent nodes
-//! agree. Rule, applied in this order:
+//! agree. Rule, applied in this order ([`verify_agreement`]):
 //!
 //! 1. Both observed at the same height with different top hashes: diverged
 //!    (`same_height_different_top`).
 //! 2. Heights further apart than `max_node_height_skew`: diverged
 //!    (`height_skew`).
+//! 3. Heights that differ within the skew: both nodes are asked for the
+//!    block hash at the common height (`min(hA, hB) - 1`, the lower node's
+//!    top block). The two hashes must be present, non-zero and equal, and
+//!    equal to the lower node's top hash; otherwise diverged
+//!    (`common_hash_unavailable`, `common_hash_empty`,
+//!    `common_hash_mismatch`, `lower_tip_reorganized`, `no_common_height`).
+//!    Two nodes one block apart on different forks are therefore refused,
+//!    never taken as agreeing.
 //!
 //! No node pair configured is also `E_NODES_DIVERGED` (`unconfigured`): with
 //! nothing to compare, walletd fails closed.
@@ -18,7 +26,7 @@
 //! `READY` is `E_NODE_UNREACHABLE` (`node` `a` or `b`). Only a genuine
 //! disagreement is `E_NODES_DIVERGED`.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use parnote_sdk_core::hex;
@@ -40,9 +48,32 @@ impl NodeObs {
     }
 }
 
-/// Source of the two nodes' tips.
+/// Node A or Node B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NodeId {
+    A,
+    B,
+}
+
+impl NodeId {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            NodeId::A => "a",
+            NodeId::B => "b",
+        }
+    }
+}
+
+/// Source of the two nodes' tips and their block hashes.
 pub trait NodePair: Send + Sync + core::fmt::Debug {
     fn observe(&self) -> Result<(NodeObs, NodeObs), WireError>;
+
+    /// The hash of the block at index `height` on `node`. The default has
+    /// no way to ask and fails closed.
+    fn block_hash(&self, node: NodeId, height: u64) -> Result<[u8; 32], WireError> {
+        let _ = height;
+        Err(WireError::new(ErrorCode::NodesDiverged).with("reason", "common_hash_unavailable").with("node", node.tag()))
+    }
 }
 
 /// The default until the Part 2 node backend is wired: always fails closed.
@@ -54,6 +85,9 @@ impl NodePair for UnconfiguredNodes {
         Err(WireError::new(ErrorCode::NodesDiverged).with("reason", "unconfigured"))
     }
 }
+
+/// Wall-clock budget of one node request (connect, write and read).
+pub const NODE_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Largest `get_info` response read (headers plus body).
 pub const MAX_NODE_RESPONSE: usize = 64 * 1024;
@@ -72,7 +106,10 @@ impl HttpNodePair {
         HttpNodePair { net, a, b }
     }
 
-    fn fetch(&self, ep: &Endpoint, tag: &'static str) -> Result<NodeObs, WireError> {
+    /// One request to `ep`, the raw response bounded in size and in
+    /// wall-clock time ([`NODE_REQUEST_DEADLINE`]).
+    fn exchange(&self, ep: &Endpoint, tag: &'static str, request: &[u8]) -> Result<Vec<u8>, WireError> {
+        let deadline = std::time::Instant::now() + NODE_REQUEST_DEADLINE;
         let unreachable = |r: &str| WireError::new(ErrorCode::NodeUnreachable).with("node", tag).with("reason", r);
         let io_failure = |stage: &str| match self.net.require_ready() {
             Err(e) => e,
@@ -82,21 +119,62 @@ impl HttpNodePair {
             NetError::Refused(w) => w,
             NetError::Unreachable(r) => unreachable(&r),
         })?;
-        s.write_all(&endpoint::get_request(ep, "/get_info")).map_err(|_| io_failure("write"))?;
+        s.write_all(request).map_err(|_| io_failure("write"))?;
         s.flush().map_err(|_| io_failure("write"))?;
-        let mut buf = Vec::new();
-        s.take(MAX_NODE_RESPONSE as u64 + 1).read_to_end(&mut buf).map_err(|_| io_failure("read"))?;
-        if buf.len() > MAX_NODE_RESPONSE {
-            return Err(unreachable("response_too_large"));
-        }
-        parse_get_info(&buf).map_err(|(reason, status)| {
-            let e = unreachable(reason);
-            match status {
-                Some(c) => e.with("http_status", c as u64),
-                None => e,
-            }
-        })
+        let buf = crate::http::read_bounded(&mut s, MAX_NODE_RESPONSE, deadline).map_err(|e| match e {
+            crate::http::ReadLimit::TooLarge => unreachable("response_too_large"),
+            crate::http::ReadLimit::Deadline => unreachable("deadline_exceeded"),
+            crate::http::ReadLimit::Io => io_failure("read"),
+        })?;
+        Ok(buf)
     }
+
+    fn fetch(&self, ep: &Endpoint, tag: &'static str) -> Result<NodeObs, WireError> {
+        let buf = self.exchange(ep, tag, &endpoint::get_request(ep, "/get_info"))?;
+        parse_get_info(&buf).map_err(|(reason, status)| status_err(tag, reason, status))
+    }
+
+    fn endpoint_of(&self, node: NodeId) -> &Endpoint {
+        match node {
+            NodeId::A => &self.a,
+            NodeId::B => &self.b,
+        }
+    }
+}
+
+fn status_err(tag: &'static str, reason: &str, status: Option<u16>) -> WireError {
+    let e = WireError::new(ErrorCode::NodeUnreachable).with("node", tag).with("reason", reason);
+    match status {
+        Some(c) => e.with("http_status", c as u64),
+        None => e,
+    }
+}
+
+/// The `get_block_header_by_height` JSON-RPC body.
+pub fn block_header_request(height: u64) -> Vec<u8> {
+    json!({"jsonrpc": "2.0", "id": "0", "method": "get_block_header_by_height", "params": {"height": height}})
+        .to_string()
+        .into_bytes()
+}
+
+/// Parses a raw `get_block_header_by_height` answer: `result.block_header`
+/// with `height` equal to the one asked and a 64 hex character `hash`.
+pub fn parse_block_header(raw: &[u8], height: u64) -> Result<[u8; 32], (&'static str, Option<u16>)> {
+    let (code, body) = endpoint::split_response(raw).map_err(|r| (r, None))?;
+    if code != 200 {
+        return Err(("http_status", Some(code)));
+    }
+    let text = core::str::from_utf8(body).map_err(|_| ("body_not_utf8", None))?;
+    let v = crate::frame::parse_strict(text).map_err(|_| ("body_not_strict_json", None))?;
+    let h = v.get("result").and_then(|r| r.get("block_header")).ok_or(("no_block_header", None))?;
+    if h.get("height").and_then(crate::frame::as_u64) != Some(height) {
+        return Err(("block_header_height_mismatch", None));
+    }
+    let hash = h.get("hash").and_then(Value::as_str).ok_or(("bad_block_hash", None))?;
+    if hash.len() != 64 {
+        return Err(("bad_block_hash", None));
+    }
+    hex::decode_n(&hash.to_ascii_lowercase()).map_err(|_| ("bad_block_hash", None))
 }
 
 /// Parses a raw `get_info` HTTP response: `height` (`u64`) and
@@ -129,6 +207,16 @@ pub fn parse_get_info_body(body: &[u8]) -> Result<NodeObs, &'static str> {
 }
 
 impl NodePair for HttpNodePair {
+    fn block_hash(&self, node: NodeId, height: u64) -> Result<[u8; 32], WireError> {
+        let ep = self.endpoint_of(node);
+        let buf = self.exchange(
+            ep,
+            node.tag(),
+            &endpoint::post_json_request(ep, "/json_rpc", &block_header_request(height)),
+        )?;
+        parse_block_header(&buf, height).map_err(|(reason, status)| status_err(node.tag(), reason, status))
+    }
+
     fn observe(&self) -> Result<(NodeObs, NodeObs), WireError> {
         let (ra, rb) = std::thread::scope(|sc| {
             let ha = sc.spawn(|| self.fetch(&self.a, "a"));
@@ -150,20 +238,60 @@ impl NodePair for HttpNodePair {
     }
 }
 
-/// Applies the agreement rule.
+fn diverged(a: &NodeObs, b: &NodeObs, max_skew: u64, reason: &str) -> WireError {
+    WireError::new(ErrorCode::NodesDiverged)
+        .with("reason", reason)
+        .with("node_a", a.to_json())
+        .with("node_b", b.to_json())
+        .with("max_height_skew", max_skew)
+}
+
+/// Rules 1 and 2 of the module docs, on the two tips alone. Two tips at
+/// different heights pass here but are not yet known to agree: use
+/// [`verify_agreement`] before deciding.
 pub fn check_agreement(a: &NodeObs, b: &NodeObs, max_skew: u64) -> Result<(), WireError> {
-    let diverged = |reason: &str| {
-        WireError::new(ErrorCode::NodesDiverged)
-            .with("reason", reason)
-            .with("node_a", a.to_json())
-            .with("node_b", b.to_json())
-            .with("max_height_skew", max_skew)
-    };
     if a.height == b.height && a.top_hash != b.top_hash {
-        return Err(diverged("same_height_different_top"));
+        return Err(diverged(a, b, max_skew, "same_height_different_top"));
     }
     if a.height.abs_diff(b.height) > max_skew {
-        return Err(diverged("height_skew"));
+        return Err(diverged(a, b, max_skew, "height_skew"));
+    }
+    Ok(())
+}
+
+/// The full agreement rule (module docs, rules 1 to 3). A pair at different
+/// heights is asked for both block hashes at the common height; anything
+/// short of two equal, non-zero hashes matching the lower node's top fails
+/// closed. `E_TOR_DOWN` and `E_NODE_UNREACHABLE` pass through.
+pub fn verify_agreement(pair: &dyn NodePair, a: &NodeObs, b: &NodeObs, max_skew: u64) -> Result<(), WireError> {
+    check_agreement(a, b, max_skew)?;
+    if a.height == b.height {
+        return Ok(());
+    }
+    let (lower_id, lower) = if a.height < b.height { (NodeId::A, a) } else { (NodeId::B, b) };
+    let Some(index) = lower.height.checked_sub(1) else {
+        return Err(diverged(a, b, max_skew, "no_common_height"));
+    };
+    let fetch = |n: NodeId| -> Result<[u8; 32], WireError> {
+        pair.block_hash(n, index).map_err(|e| match e.code {
+            ErrorCode::TorDown | ErrorCode::NodeUnreachable => e,
+            _ => diverged(a, b, max_skew, "common_hash_unavailable").with("node", n.tag()),
+        })
+    };
+    let ha = fetch(NodeId::A)?;
+    let hb = fetch(NodeId::B)?;
+    let with_hashes = |e: WireError| {
+        e.with("common_height", index).with("common_hash_a", hex::encode(&ha)).with("common_hash_b", hex::encode(&hb))
+    };
+    if ha == [0u8; 32] || hb == [0u8; 32] {
+        return Err(with_hashes(diverged(a, b, max_skew, "common_hash_empty")));
+    }
+    if ha != hb {
+        return Err(with_hashes(diverged(a, b, max_skew, "common_hash_mismatch")));
+    }
+    let lower_hash = if lower_id == NodeId::A { ha } else { hb };
+    if lower_hash != lower.top_hash {
+        return Err(with_hashes(diverged(a, b, max_skew, "lower_tip_reorganized")));
     }
     Ok(())
 }
@@ -174,22 +302,36 @@ pub mod mock {
     use std::sync::Mutex;
 
     #[derive(Debug)]
-    pub struct FixedNodes(pub Mutex<Result<(NodeObs, NodeObs), WireError>>);
+    pub struct FixedNodes(
+        pub Mutex<Result<(NodeObs, NodeObs), WireError>>,
+        /// Block hashes by node and index; a missing entry is unavailable.
+        pub Mutex<std::collections::BTreeMap<(NodeId, u64), [u8; 32]>>,
+    );
 
     impl FixedNodes {
         pub fn agreeing(h: u64) -> Self {
             let n = NodeObs { height: h, top_hash: [7; 32] };
-            FixedNodes(Mutex::new(Ok((n, n))))
+            FixedNodes(Mutex::new(Ok((n, n))), Mutex::new(Default::default()))
         }
 
         pub fn set(&self, a: NodeObs, b: NodeObs) {
             *self.0.lock().unwrap() = Ok((a, b));
+        }
+
+        pub fn set_hash(&self, n: NodeId, height: u64, h: [u8; 32]) {
+            self.1.lock().unwrap().insert((n, height), h);
         }
     }
 
     impl NodePair for FixedNodes {
         fn observe(&self) -> Result<(NodeObs, NodeObs), WireError> {
             self.0.lock().unwrap().clone()
+        }
+
+        fn block_hash(&self, node: NodeId, height: u64) -> Result<[u8; 32], WireError> {
+            self.1.lock().unwrap().get(&(node, height)).copied().ok_or_else(|| {
+                WireError::new(ErrorCode::NodesDiverged).with("reason", "mock_no_hash").with("node", node.tag())
+            })
         }
     }
 }
@@ -200,6 +342,70 @@ mod tests {
 
     fn n(h: u64, t: u8) -> NodeObs {
         NodeObs { height: h, top_hash: [t; 32] }
+    }
+
+    #[test]
+    fn one_block_apart_on_different_forks_is_diverged() {
+        use mock::FixedNodes;
+        // Node A at N = 100 (top block index 99, hash 0x11), Node B at N+1 =
+        // 101 on another fork: its block 99 is 0x22, its top is 0x33.
+        let p = FixedNodes::agreeing(0);
+        let a = n(100, 0x11);
+        let b = n(101, 0x33);
+        p.set_hash(NodeId::A, 99, [0x11; 32]);
+        p.set_hash(NodeId::B, 99, [0x22; 32]);
+        // The tip-only rule cannot see the fork; the full rule refuses it.
+        assert!(check_agreement(&a, &b, 2).is_ok());
+        let e = verify_agreement(&p, &a, &b, 2).unwrap_err();
+        assert_eq!((e.code, e.detail["reason"].as_str()), (ErrorCode::NodesDiverged, Some("common_hash_mismatch")));
+        assert_eq!(e.detail["common_height"], 99);
+        // Same chain: B's block 99 is A's top: agreement.
+        p.set_hash(NodeId::B, 99, [0x11; 32]);
+        verify_agreement(&p, &a, &b, 2).unwrap();
+        // Symmetric when B is the lower node.
+        p.set_hash(NodeId::A, 99, [0x11; 32]);
+        verify_agreement(&p, &n(101, 0x44), &n(100, 0x11), 2).unwrap();
+        // A hash that cannot be obtained fails closed.
+        let q = FixedNodes::agreeing(0);
+        q.set_hash(NodeId::A, 99, [0x11; 32]);
+        let e = verify_agreement(&q, &a, &b, 2).unwrap_err();
+        assert_eq!(
+            (e.detail["reason"].as_str(), e.detail["node"].as_str()),
+            (Some("common_hash_unavailable"), Some("b"))
+        );
+        // An empty (all-zero) hash fails closed, even when both agree on it.
+        q.set_hash(NodeId::A, 99, [0; 32]);
+        q.set_hash(NodeId::B, 99, [0; 32]);
+        assert_eq!(verify_agreement(&q, &n(100, 0), &b, 2).unwrap_err().detail["reason"], "common_hash_empty");
+        // The lower node reorganized between its tip and its header.
+        q.set_hash(NodeId::A, 99, [0x55; 32]);
+        q.set_hash(NodeId::B, 99, [0x55; 32]);
+        assert_eq!(verify_agreement(&q, &a, &b, 2).unwrap_err().detail["reason"], "lower_tip_reorganized");
+        // No common block below height 1.
+        assert_eq!(verify_agreement(&q, &n(0, 1), &n(1, 1), 2).unwrap_err().detail["reason"], "no_common_height");
+        // The default NodePair cannot ask: fails closed.
+        assert_eq!(
+            verify_agreement(&UnconfiguredNodes, &a, &b, 2).unwrap_err().detail["reason"],
+            "common_hash_unavailable"
+        );
+        // Equal heights need no extra request.
+        verify_agreement(&UnconfiguredNodes, &n(100, 9), &n(100, 9), 2).unwrap();
+    }
+
+    #[test]
+    fn block_header_parsing_is_strict() {
+        let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        let good = format!(
+            r#"{{"jsonrpc":"2.0","id":"0","result":{{"block_header":{{"height":99,"hash":"{}"}}}}}}"#,
+            "Ab".repeat(32)
+        );
+        assert_eq!(parse_block_header(&ok(&good), 99).unwrap(), [0xab; 32]);
+        assert_eq!(parse_block_header(&ok(&good), 98).unwrap_err().0, "block_header_height_mismatch");
+        assert_eq!(parse_block_header(&ok(r#"{"result":{}}"#), 99).unwrap_err().0, "no_block_header");
+        let short = r#"{"result":{"block_header":{"height":99,"hash":"ab"}}}"#;
+        assert_eq!(parse_block_header(&ok(short), 99).unwrap_err().0, "bad_block_hash");
+        let req = String::from_utf8(block_header_request(99)).unwrap();
+        assert!(req.contains("get_block_header_by_height") && req.contains("\"height\":99"));
     }
 
     #[test]

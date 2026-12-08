@@ -76,6 +76,7 @@ fn harness_with(engine: ScriptedEngine) -> H {
         telemetry: None,
         engine: Some(engine.clone()),
         zephyr: Some(zephyr.clone()),
+        receipts_dir: None,
     });
     daemon.unlock(keys);
     net.start();
@@ -83,7 +84,7 @@ fn harness_with(engine: ScriptedEngine) -> H {
     let (tx, rx) = sync_channel(64);
     let closed = Arc::new(AtomicBool::new(false));
     let c2 = closed.clone();
-    let ctx = ConnCtx { id: 1, outbox: tx, close: Arc::new(move || c2.store(true, Ordering::SeqCst)) };
+    let ctx = ConnCtx { id: 1, peer_pid: None, outbox: tx, close: Arc::new(move || c2.store(true, Ordering::SeqCst)) };
     H { daemon, clock, tor, quotes, nodes, engine, zephyr, ctx, rx, closed, next_id: AtomicUsize::new(1) }
 }
 
@@ -439,8 +440,30 @@ fn cancel_lifecycle() {
     assert_eq!(h.code("swap.cancel", Some(&idem(3)), json!({"intent_id": id})), "E_STATE");
     assert_eq!(h.code("swap.cancel", Some(&idem(4)), json!({"intent_id": "00".repeat(16)})), "E_NOT_FOUND");
     assert_eq!(h.code("swap.cancel", Some(&idem(5)), json!({"intent_id": "zz"})), "E_PARAMS");
-    // The queued prompt for a cancelled intent is skipped.
-    assert!(matches!(&h.approve(p["confirm_code"].as_str().unwrap())[..], [Outcome::Skipped]));
+    // The cancel dropped the intent's queued prompt: nothing is asked.
+    assert!(h.approve(p["confirm_code"].as_str().unwrap()).is_empty());
+}
+
+#[test]
+fn only_the_preparing_client_can_cancel_over_ipc() {
+    let h = harness();
+    let p = h.prepare(1);
+    let id = p["intent_id"].as_str().unwrap().to_owned();
+    // Another same-user client (another connection, another process).
+    let (tx, _rx) = sync_channel(64);
+    let stranger = ConnCtx { id: 99, peer_pid: Some(4242), outbox: tx, close: Arc::new(|| {}) };
+    let req = json!({"v":1,"id":7,"method":"swap.cancel","idem":idem(2),"params":{"intent_id": id}});
+    let r = h.daemon.handle_payload(&stranger, &serde_json::to_vec(&req).unwrap()).unwrap();
+    assert_eq!(
+        (r["err"]["code"].as_str(), r["err"]["detail"]["reason"].as_str()),
+        (Some("E_STATE"), Some("not_intent_owner"))
+    );
+    assert_eq!(h.state_of(&id), IntentState::Prepared);
+    // The prompt is still queued, and the owner's own cancel works (the
+    // stranger's idem was not consumed).
+    assert_eq!(h.daemon.confirm_queue().len(), 1);
+    assert_eq!(h.ok("swap.cancel", Some(&idem(2)), json!({"intent_id": id}))["state"], "cancelled");
+    assert_eq!(h.daemon.confirm_queue().len(), 0);
 }
 
 #[test]
@@ -683,12 +706,13 @@ fn tor_dropping_during_the_quote_round_trip_is_caught() {
         telemetry: None,
         engine: None,
         zephyr: None,
+        receipts_dir: None,
     });
     d.unlock(keys);
     net.start();
     tor.report(RawStatus::Ready);
     let (tx, _rx) = sync_channel(8);
-    let ctx = ConnCtx { id: 1, outbox: tx, close: Arc::new(|| {}) };
+    let ctx = ConnCtx { id: 1, peer_pid: None, outbox: tx, close: Arc::new(|| {}) };
     let req = json!({"v":1,"id":1,"method":"swap.prepare","idem":idem(1),"params":prepare_params()});
     let r = d.handle_payload(&ctx, &serde_json::to_vec(&req).unwrap()).unwrap();
     assert_eq!(r["err"]["code"], "E_TOR_DOWN");
@@ -714,11 +738,12 @@ fn walletd_without_a_transport_is_blocked_forever() {
         telemetry: None,
         engine: None,
         zephyr: None,
+        receipts_dir: None,
     });
     d.unlock(keys);
     net.start();
     let (tx, _rx) = sync_channel(8);
-    let ctx = ConnCtx { id: 1, outbox: tx, close: Arc::new(|| {}) };
+    let ctx = ConnCtx { id: 1, peer_pid: None, outbox: tx, close: Arc::new(|| {}) };
     let req = json!({"v":1,"id":1,"method":"swap.prepare","idem":idem(1),"params":prepare_params()});
     let r = d.handle_payload(&ctx, &serde_json::to_vec(&req).unwrap()).unwrap();
     assert_eq!(
@@ -851,6 +876,10 @@ mod socket {
     }
 
     fn serve(max_conns: usize) -> S {
+        serve_with(max_conns, crate::server::PAYLOAD_TIMEOUT)
+    }
+
+    fn serve_with(max_conns: usize, frame_deadline: Duration) -> S {
         let h = harness();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run").join("walletd.sock");
@@ -864,7 +893,8 @@ mod socket {
             crate::transport::unix::expected_user(),
             Arc::new(move |v| l2.lock().unwrap().push(v)),
         )
-        .with_max_conns(max_conns);
+        .with_max_conns(max_conns)
+        .with_frame_deadline(frame_deadline);
         let stop = srv.stop_handle();
         std::thread::spawn(move || srv.serve());
         S { h, path, stop, _dir: dir, log }
@@ -963,14 +993,58 @@ mod socket {
     }
 
     #[test]
-    fn connection_limit_answers_e_capacity() {
+    fn idle_connection_is_evicted_at_capacity_but_a_subscriber_is_not() {
         let srv = serve(1);
+        // An idle, unsubscribed connection holds the only slot.
         let mut a = client(&srv.path);
         send(&mut a, &json!({"v":1,"id":1,"method":"hello"}));
         assert!(recv(&mut a).is_some());
+        // A new client (Studio) gets in: the idle one is closed for it.
         let mut b = client(&srv.path);
-        let r = recv(&mut b).unwrap();
+        send(&mut b, &json!({"v":1,"id":1,"method":"hello"}));
+        assert_eq!(recv(&mut b).unwrap()["id"], 1);
+        assert_eq!(recv(&mut a), None, "the idle connection was closed");
+        assert!(srv.log.lock().unwrap().iter().any(|e| e["event"] == "conn_evicted"));
+        // A subscriber is never evicted: the next client gets E_CAPACITY.
+        send(&mut b, &json!({"v":1,"id":2,"method":"subscribe"}));
+        assert_eq!(recv(&mut b).unwrap()["ok"]["subscribed"], true);
+        let mut c = client(&srv.path);
+        let r = recv(&mut c).unwrap();
         assert_eq!((r["id"].as_u64(), r["err"]["code"].as_str()), (Some(0), Some("E_CAPACITY")));
+        send(&mut b, &json!({"v":1,"id":3,"method":"status"}));
+        assert_eq!(recv(&mut b).unwrap()["id"], 3, "the subscriber still works");
+        srv.stop.stop();
+    }
+
+    #[test]
+    fn slowloris_frame_is_cut_at_the_wall_clock_deadline() {
+        let srv = serve_with(16, Duration::from_millis(300));
+        let mut c = client(&srv.path);
+        // A 100-byte frame whose payload drips one byte every 100 ms: every
+        // single read is fast, the frame as a whole is not.
+        c.write_all(&100u32.to_be_bytes()).unwrap();
+        let mut w = c.try_clone().unwrap();
+        let dripper = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if w.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t = std::time::Instant::now();
+        let mut rest = Vec::new();
+        let _ = c.read_to_end(&mut rest);
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(2), "closed after {took:?}");
+        dripper.join().unwrap();
+        assert!(srv.log.lock().unwrap().iter().any(|e| e["reason"] == "frame_deadline"));
+        // A slow header (first byte, then nothing) is cut the same way.
+        let mut c = client(&srv.path);
+        c.write_all(&[0u8]).unwrap();
+        let t = std::time::Instant::now();
+        let _ = c.read_to_end(&mut rest);
+        assert!(t.elapsed() < Duration::from_secs(2));
         srv.stop.stop();
     }
 
@@ -1116,12 +1190,13 @@ fn without_an_engine_confirmed_intents_fail_closed() {
         telemetry: None,
         engine: None,
         zephyr: None,
+        receipts_dir: None,
     });
     d.unlock(keys);
     net.start();
     tor.report(RawStatus::Ready);
     let (tx, _rx) = sync_channel(64);
-    let ctx = ConnCtx { id: 1, outbox: tx, close: Arc::new(|| {}) };
+    let ctx = ConnCtx { id: 1, peer_pid: None, outbox: tx, close: Arc::new(|| {}) };
     let req = json!({"v":1,"id":1,"method":"swap.prepare","idem":idem(1),"params":prepare_params()});
     let p = d.handle_payload(&ctx, &serde_json::to_vec(&req).unwrap()).unwrap()["ok"].clone();
     confirmer::drain(
@@ -1157,8 +1232,14 @@ fn receipt_verify_reports_valid_invalid_and_pin_mismatch() {
         (f["valid"].as_bool(), f["error"].as_str(), f["device_key_match"].as_bool()),
         (Some(false), Some("UnexpectedSigner"), Some(false))
     );
+    // Without a pin, a self-consistent receipt by another key is not valid:
+    // its own envelope key proves nothing.
     let f = h.ok("receipt.verify", None, json!({"receipt": other.to_json()}));
-    assert_eq!((f["valid"].as_bool(), f["device_key_match"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(
+        (f["valid"].as_bool(), f["signature_valid"].as_bool(), f["trusted_key_verified"].as_bool()),
+        (Some(false), Some(true), Some(false))
+    );
+    assert_eq!((f["device_key_match"].as_bool(), f["error"].as_str()), (Some(false), Some("UntrustedSigner")));
     // Params are strict.
     assert_eq!(h.code("receipt.verify", None, json!({})), "E_PARAMS");
     assert_eq!(h.code("receipt.verify", None, json!({"receipt": "x"})), "E_PARAMS");
@@ -1172,6 +1253,9 @@ fn status_balances_come_from_the_engine_and_the_zephyr_backend() {
     let h = harness();
     // Unknown is null, never zero.
     assert_eq!(h.ok("status", None, json!({}))["balances"], Value::Null);
+    // That status started a background refresh: let it finish first, so it
+    // cannot interleave with the explicit refreshes below.
+    wait_until("the background refresh", || !h.daemon.balances_refreshing());
     h.daemon.refresh_balances(Some(zeroize::Zeroizing::new([4u8; 64])));
     let b = h.ok("status", None, json!({}))["balances"].clone();
     assert_eq!(b["sol"]["lamports"], "2500000000");
@@ -1183,6 +1267,7 @@ fn status_balances_come_from_the_engine_and_the_zephyr_backend() {
     *h.engine.sol.lock().unwrap() = Err("solana_rpc_needs_two_operators".into());
     h.zephyr.state.lock().unwrap().fail = Some("wallet_rpc_http_500".into());
     h.daemon.refresh_balances(Some(zeroize::Zeroizing::new([4u8; 64])));
+    wait_until("the background refresh", || !h.daemon.balances_refreshing());
     h.clock.advance(crate::daemon::BALANCE_STALE_MS);
     let b = h.ok("status", None, json!({}))["balances"].clone();
     assert_eq!((b["sol"]["lamports"].as_str(), b["stale"].as_bool()), (Some("2500000000"), Some(true)));
@@ -1226,4 +1311,208 @@ fn unfinished_swaps_are_resumed_from_disk_at_start() {
     let st = h.ok("swap.status", None, json!({"intent_id": "ee".repeat(16)}));
     assert_eq!(st["escrow"]["state"], "Settled");
     assert!(h.ok("receipt.get", None, json!({"swap_id": "ee".repeat(16)}))["receipt"].is_object());
+}
+
+// ---------------------------------------------------------------- WP8
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !f() {
+        assert!(std::time::Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn resumed_job(intent: &str, swap: &str) -> crate::executor::SwapJob {
+    crate::executor::SwapJob {
+        intent_id: intent.into(),
+        summary: json!({"intent_id": intent, "pair": "zephyr:ZPH", "created_at_ms": T0,
+                        "expires_at_ms": T0 + 120_000, "firm_quote_id": "a0".repeat(16), "maker_id": MAKER}),
+        summary_digest: "dd".repeat(32),
+        quote: Value::Null,
+        resume_swap_id: Some(swap.into()),
+    }
+}
+
+#[test]
+fn restart_with_a_wal_swap_waits_for_tor_and_stays_visible() {
+    // A restart: Tor is still bootstrapping (as arti is for seconds) when
+    // the executor finds an unfinished swap on disk.
+    let h = harness();
+    h.tor.report(RawStatus::Bootstrapping);
+    *h.engine.net.lock().unwrap() = Some(h.daemon.net().clone());
+    h.daemon.set_resume_backoff(std::time::Duration::from_millis(20), std::time::Duration::from_millis(80));
+    let intent = "ee".repeat(16);
+    h.engine.pending.lock().unwrap().push(resumed_job(&intent, &"ab".repeat(32)));
+    let workers = h.daemon.spawn_executor().unwrap();
+    assert_eq!(workers.len(), crate::daemon::EXECUTOR_WORKERS);
+
+    // It waits for Tor: not aborted with E_TOR_DOWN, never started.
+    wait_until("waiting_for_tor", || h.daemon.escrow_view(&intent).is_some_and(|v| v.reason == "waiting_for_tor"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let v = h.daemon.escrow_view(&intent).unwrap();
+    assert_eq!((v.phase, v.error_code), (Phase::Waiting, None), "a live WAL swap is never failed for Tor");
+    assert_eq!((h.engine.run_count(), h.engine.tor_refusals.load(Ordering::SeqCst)), (0, 0));
+
+    // Visible meanwhile, in swap.status (with the code recomputed from its
+    // confirmed digest) and in status.active_swaps.
+    let st = h.ok("swap.status", None, json!({"intent_id": intent}));
+    assert_eq!((st["state"].as_str(), st["reason"].as_str()), (Some("confirmed"), Some("resumed_from_wal")));
+    let want_code = crate::intent::confirm_code(&[0xdd; 32]);
+    assert_eq!(st["confirm_code"].as_str(), Some(want_code.as_str()));
+    assert_eq!(st["escrow"]["reason"], "waiting_for_tor");
+    let active = h.ok("status", None, json!({}))["active_swaps"].clone();
+    assert!(active.as_array().unwrap().iter().any(|s| s["intent_id"] == intent.as_str() && s["state"] == "confirmed"));
+
+    // Tor becomes READY: the swap resumes and finishes cleanly.
+    h.tor.report(RawStatus::Ready);
+    wait_until("the resumed swap to finish", || h.daemon.escrow_view(&intent).is_some_and(|v| v.phase == Phase::Done));
+    let v = h.daemon.escrow_view(&intent).unwrap();
+    assert_eq!((v.state, v.receipt, v.error_code), (Some(EscrowState::Settled), true, None));
+    assert_eq!(h.engine.run_count(), 1);
+    let st = h.ok("swap.status", None, json!({"intent_id": intent}));
+    assert_eq!(st["escrow"]["state"], "Settled");
+    h.daemon.shutdown();
+}
+
+#[test]
+fn tor_dropping_while_a_wal_swap_resumes_is_retried_not_failed() {
+    let h = harness();
+    h.daemon.set_resume_backoff(std::time::Duration::from_millis(5), std::time::Duration::from_millis(20));
+    let intent = "e1".repeat(16);
+    h.engine.pending.lock().unwrap().push(resumed_job(&intent, &"ab".repeat(32)));
+    // Tor is READY at the gate, but the first three attempts meet E_TOR_DOWN.
+    h.engine.tor_failures.store(3, Ordering::SeqCst);
+    assert_eq!(h.daemon.queue_resumed_jobs(), 1);
+    assert_eq!(h.daemon.run_queued_jobs(), 1);
+    assert_eq!(h.engine.tor_refusals.load(Ordering::SeqCst), 3);
+    let v = h.daemon.escrow_view(&intent).unwrap();
+    assert_eq!((v.phase, v.state, v.error_code), (Phase::Done, Some(EscrowState::Settled), None));
+    // A new (never negotiated) swap that meets E_TOR_DOWN fails at once: it
+    // has no WAL and nothing on chain.
+    let h2 = harness();
+    let id = confirm_one(&h2);
+    h2.engine.tor_failures.store(1, Ordering::SeqCst);
+    h2.daemon.run_queued_jobs();
+    assert_eq!(h2.daemon.escrow_view(&id).unwrap().error_code, Some("E_TOR_DOWN"));
+}
+
+#[test]
+fn a_stalled_swap_does_not_starve_the_others() {
+    let h = harness();
+    let stalled = "51".repeat(16);
+    let other = "52".repeat(16);
+    *h.engine.stall.lock().unwrap() = Some(stalled.clone());
+    h.engine
+        .pending
+        .lock()
+        .unwrap()
+        .extend([resumed_job(&stalled, &"ab".repeat(32)), resumed_job(&other, &"cd".repeat(32))]);
+    let _w = h.daemon.spawn_executor().unwrap();
+    // The second swap finishes while the first one is stuck.
+    wait_until("the second swap", || h.daemon.escrow_view(&other).is_some_and(|v| v.phase == Phase::Done));
+    assert_eq!(h.engine.finished.lock().unwrap().clone(), vec![other.clone()]);
+    assert!(h.daemon.escrow_view(&stalled).is_some_and(|v| v.phase != Phase::Done));
+    assert_eq!(h.daemon.running_jobs(), 1);
+    // The same swap is never run twice at once: a duplicate job waits.
+    h.engine.pending.lock().unwrap().push(resumed_job(&stalled, &"ab".repeat(32)));
+    h.daemon.queue_resumed_jobs();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!((h.daemon.running_jobs(), h.daemon.queued_jobs()), (1, 1));
+    h.engine.release_stall();
+    wait_until("the stalled swap", || h.engine.finished.lock().unwrap().len() == 3);
+    h.daemon.shutdown();
+}
+
+#[test]
+fn prepare_refuses_nodes_one_block_apart_on_different_forks() {
+    let h = harness();
+    h.nodes.set(NodeObs { height: 1_000, top_hash: [0x11; 32] }, NodeObs { height: 1_001, top_hash: [0x33; 32] });
+    h.nodes.set_hash(crate::nodes::NodeId::A, 999, [0x11; 32]);
+    h.nodes.set_hash(crate::nodes::NodeId::B, 999, [0x22; 32]);
+    let e = h.err("swap.prepare", Some(&idem(1)), prepare_params());
+    assert_eq!(
+        (e["code"].as_str(), e["detail"]["reason"].as_str()),
+        (Some("E_NODES_DIVERGED"), Some("common_hash_mismatch"))
+    );
+    // Same chain one block apart: accepted.
+    h.nodes.set_hash(crate::nodes::NodeId::B, 999, [0x11; 32]);
+    h.prepare(2);
+}
+
+#[test]
+fn a_mismatched_code_cancels_with_e_confirm_mismatch() {
+    let h = harness();
+    let p = h.prepare(1);
+    let id = p["intent_id"].as_str().unwrap().to_owned();
+    let out = confirmer::drain(&h.daemon, &ScriptedConfirmer::with([Verdict::Mismatch]));
+    match &out[..] {
+        [Outcome::Rejected(e)] => assert_eq!(e.code, ErrorCode::ConfirmMismatch),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.state_of(&id), IntentState::Cancelled);
+    assert_eq!(h.ok("swap.status", None, json!({"intent_id": id}))["reason"], "confirm_mismatch");
+    assert_eq!(h.daemon.queued_jobs(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn receipts_survive_a_restart_with_their_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("receipts");
+    crate::paths::ensure_private_dir(&receipts).unwrap();
+    let mk = |engine: ScriptedEngine| {
+        let clock = Arc::new(ManualClock::new(T0));
+        let tor = Arc::new(MockTor::default());
+        let net = NetMonitor::new(Some(tor.clone()), clock.clone());
+        let keys = UnlockedKeys::from_parts([3u8; 32], [4u8; 64]);
+        let d = Daemon::new(Deps {
+            policy: policy(),
+            clock: clock.clone(),
+            net: net.clone(),
+            quotes: Arc::new(GatedQuotes::new(net.clone(), sample_quote(T0))),
+            nodes: Arc::new(FixedNodes::agreeing(1_000)),
+            device_pubkey: Some(keys.device_pubkey()),
+            confirmer: "scripted",
+            telemetry: None,
+            engine: Some(Arc::new(engine)),
+            zephyr: None,
+            receipts_dir: Some(receipts.clone()),
+        });
+        d.unlock(keys);
+        net.start();
+        tor.report(RawStatus::Ready);
+        d
+    };
+    let d = mk(ScriptedEngine::completing());
+    let (tx, _rx) = sync_channel(64);
+    let ctx = ConnCtx { id: 1, peer_pid: None, outbox: tx, close: Arc::new(|| {}) };
+    let call = |d: &Daemon, req: Value| d.handle_payload(&ctx, &serde_json::to_vec(&req).unwrap()).unwrap();
+    let p =
+        call(&d, json!({"v":1,"id":1,"method":"swap.prepare","idem":idem(1),"params":prepare_params()}))["ok"].clone();
+    let id = p["intent_id"].as_str().unwrap().to_owned();
+    confirmer::drain(
+        &d,
+        &ScriptedConfirmer::with([Verdict::Approve { code: p["confirm_code"].as_str().unwrap().into() }]),
+    );
+    d.run_queued_jobs();
+    let before = call(&d, json!({"v":1,"id":2,"method":"receipt.get","params":{"swap_id": id}}))["ok"].clone();
+    assert_eq!(before["receipt"]["outcome"], "completed");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = receipts.join(format!("{}.json", "ab".repeat(32)));
+        assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    drop(d);
+    // A restarted walletd serves the same receipts, by swap id and intent id.
+    let d2 = mk(ScriptedEngine::completing());
+    let by_intent = call(&d2, json!({"v":1,"id":3,"method":"receipt.get","params":{"swap_id": id}}))["ok"].clone();
+    let by_swap =
+        call(&d2, json!({"v":1,"id":4,"method":"receipt.get","params":{"swap_id": "ab".repeat(32)}}))["ok"].clone();
+    assert_eq!((&by_intent, &by_swap), (&before, &before));
+    let pk = call(&d2, json!({"v":1,"id":5,"method":"hello"}))["ok"]["device_pubkey"].clone();
+    let v =
+        call(&d2, json!({"v":1,"id":6,"method":"receipt.verify","params":{"receipt": by_swap, "pubkey": pk}}))["ok"]
+            .clone();
+    assert_eq!((v["valid"].as_bool(), v["outcome"].as_str()), (Some(true), Some("completed")));
 }

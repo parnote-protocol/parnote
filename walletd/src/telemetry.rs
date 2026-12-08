@@ -156,6 +156,10 @@ impl Telemetry {
         };
         let (agreement, reason) = match (&ra, &rb) {
             (Ok(x), Ok(y)) => match check_agreement(x, y, self.max_skew) {
+                // Tips at different heights are not known to share a chain
+                // until the common-height hashes are compared (the swap
+                // path's `nodes::verify_agreement`): never shown as agree.
+                Ok(()) if x.height != y.height => ("unverified", json!("heights_differ")),
                 Ok(()) => ("agree", Value::Null),
                 Err(e) => ("diverged", e.detail.get("reason").cloned().unwrap_or(Value::Null)),
             },
@@ -291,7 +295,9 @@ mod tests {
             reply(r#"{"version":1,"slot":250000,"next_leaf_index":1248,"checked_at":1}"#),
         );
         let v = tm.nodes().unwrap();
-        assert_eq!((v["agreement"].as_str(), v["cached"].as_bool()), (Some("agree"), Some(false)));
+        // One block apart: not known to share a chain, never "agree".
+        assert_eq!((v["agreement"].as_str(), v["cached"].as_bool()), (Some("unverified"), Some(false)));
+        assert_eq!(v["agreement_reason"], "heights_differ");
         assert_eq!((v["node_a"]["height"].as_u64(), v["node_b"]["height"].as_u64()), (Some(500), Some(501)));
         assert_eq!(v["mirror"]["slot"], 250000);
         assert_eq!(t.connect_count(), 3);

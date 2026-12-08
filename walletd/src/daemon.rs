@@ -17,12 +17,23 @@
 //!    and expiry (`E_QUOTE_STALE`), output floor (`E_BOUNDS`), windows
 //!    (`E_DEADLINE`)
 //! 8. Node A / Node B tips over Tor (`E_TOR_DOWN`, `E_NODE_UNREACHABLE`) and
-//!    their agreement (`E_NODES_DIVERGED`)
+//!    their agreement (`E_NODES_DIVERGED`), the block hashes at the common
+//!    height included when the tips differ in height
 //! 9. Tor still `READY` after the network round trips (`E_TOR_DOWN`)
 //! 10. capacity (`E_CAPACITY`), then the intent is recorded and its prompt
 //!     queued for the out-of-band confirmer.
+//!
+//! The executor runs confirmed swaps on a bounded pool of
+//! [`EXECUTOR_WORKERS`] threads with a per-swap lock (one swap never runs
+//! twice at once), so a stalled swap holds one worker and never starves the
+//! others. A swap resumed from its WAL after a restart waits for Tor
+//! `READY` before it starts, and an `E_TOR_DOWN` while it resumes is
+//! retried with bounded backoff instead of failing it: a live WAL swap is
+//! never abandoned because `arti` was still bootstrapping. Resumed swaps
+//! stay visible in `swap.status` and `status.active_swaps`, with the
+//! `confirm_code` recomputed from their confirmed digest (display only).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -39,12 +50,12 @@ use crate::confirmer::{ConfirmPrompt, ConfirmQueue, OobGesture};
 use crate::error::{ErrorCode, WireError};
 use crate::executor::{EngineCtx, EngineEvent, EscrowView, ExecFailure, Outcome, SwapEngine, SwapJob};
 use crate::frame::{self, FrameError, MAX_FRAME};
-use crate::intent::{ConfirmInput, Intent, IntentStore, Summary, new_intent_id};
+use crate::intent::{ConfirmInput, Intent, IntentStore, Owner, Summary, new_intent_id};
 use crate::keystore::UnlockedKeys;
-use crate::nodes::{NodePair, check_agreement};
+use crate::nodes::{NodePair, verify_agreement};
 use crate::proto::{self, EVENT_NET_STATE, EVENT_SWAP_STATE, METHODS, PROTO_VERSION, Params, Parsed, Request};
 use crate::quote::{Direction, QuoteRequest, QuoteSource, check_quote, is_hex32};
-use crate::receipt::{EscrowSignatures, NodeView, OriginReceipt, SignedReceipt, ZephyrLeg, sign};
+use crate::receipt::{EscrowSignatures, NodeView, OriginReceipt, ReceiptStore, SignedReceipt, ZephyrLeg, sign};
 use crate::telemetry::Telemetry;
 use crate::tor::NetMonitor;
 use crate::zephyr::{ZEPHYR_ASSETS, ZephyrWalletBackend};
@@ -53,6 +64,11 @@ use zeroize::Zeroizing;
 pub const WALLETD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Depth of each connection's outbound queue (responses and pushes).
 pub const OUTBOX_DEPTH: usize = 64;
+/// Swaps the executor runs at once.
+pub const EXECUTOR_WORKERS: usize = 4;
+/// First and largest pause between attempts of a resumed swap that found
+/// Tor down.
+pub const RESUME_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 
 /// A frame queued for one connection.
 pub type OutFrame = Arc<Vec<u8>>;
@@ -61,6 +77,8 @@ pub type OutFrame = Arc<Vec<u8>>;
 #[derive(Clone)]
 pub struct ConnCtx {
     pub id: u64,
+    /// The peer's process id, from the kernel (`SO_PEERCRED`), when known.
+    pub peer_pid: Option<i64>,
     pub outbox: SyncSender<OutFrame>,
     /// Forcibly closes the connection (slow subscriber).
     pub close: Arc<dyn Fn() + Send + Sync>,
@@ -100,6 +118,11 @@ impl Hub {
 
     pub fn count(&self) -> usize {
         lock(&self.subs).len()
+    }
+
+    /// Whether connection `id` is subscribed.
+    pub fn contains(&self, id: u64) -> bool {
+        lock(&self.subs).iter().any(|s| s.id == id)
     }
 
     /// Sends one event to every subscriber. Returns how many got it.
@@ -149,6 +172,9 @@ pub struct Deps {
     pub engine: Option<Arc<dyn SwapEngine>>,
     /// The Zephyr wallet behind `status.balances.zephyr`.
     pub zephyr: Option<Arc<dyn ZephyrWalletBackend>>,
+    /// Where signed receipts are kept (a private directory); `None` keeps
+    /// them in memory only (tests).
+    pub receipts_dir: Option<std::path::PathBuf>,
 }
 
 impl core::fmt::Debug for Deps {
@@ -183,7 +209,13 @@ pub struct Daemon {
     /// Summaries of resumed jobs whose intent predates this process.
     resumed: Mutex<BTreeMap<String, (Value, String)>>,
     jobs: Mutex<VecDeque<SwapJob>>,
+    /// Intent ids a worker is running (the per-swap lock).
+    running: Mutex<BTreeSet<String>>,
     exec_wake: (Mutex<bool>, Condvar),
+    /// Wakes sleeping jobs only at shutdown.
+    stop_wake: (Mutex<()>, Condvar),
+    resume_backoff: Mutex<(Duration, Duration)>,
+    receipt_store: Option<ReceiptStore>,
     balances: Mutex<BalanceCache>,
     me: std::sync::Weak<Daemon>,
 }
@@ -218,13 +250,19 @@ impl Daemon {
         d.net.on_change(move |s| {
             h2.broadcast(EVENT_NET_STATE, s.to_json());
         });
+        let receipt_store = d.receipts_dir.map(ReceiptStore::new);
+        // Receipts signed before a restart, by this device's key only.
+        let loaded: BTreeMap<String, SignedReceipt> = receipt_store
+            .as_ref()
+            .map(|st| st.load(d.device_pubkey.as_ref()).into_iter().collect())
+            .unwrap_or_default();
         Arc::new_cyclic(|me| Daemon {
             me: me.clone(),
             intents: Mutex::new(IntentStore::new(d.policy.max_prepared_intents)),
             policy: d.policy,
             clock: d.clock,
             keys: Mutex::new(KeyState { pubkey: d.device_pubkey, unlocked: None }),
-            receipts: Mutex::new(BTreeMap::new()),
+            receipts: Mutex::new(loaded),
             net: d.net,
             quotes: d.quotes,
             nodes: d.nodes,
@@ -241,9 +279,18 @@ impl Daemon {
             escrows: Mutex::new(BTreeMap::new()),
             resumed: Mutex::new(BTreeMap::new()),
             jobs: Mutex::new(VecDeque::new()),
+            running: Mutex::new(BTreeSet::new()),
             exec_wake: (Mutex::new(false), Condvar::new()),
+            stop_wake: (Mutex::new(()), Condvar::new()),
+            resume_backoff: Mutex::new(RESUME_BACKOFF),
+            receipt_store,
             balances: Mutex::new(BalanceCache::default()),
         })
+    }
+
+    /// The backoff of resumed swaps that find Tor down (tests shorten it).
+    pub fn set_resume_backoff(&self, first: Duration, max: Duration) {
+        *lock(&self.resume_backoff) = (first, max.max(first));
     }
 
     /// Unlocks with keys opened out of band (TTY or passphrase file).
@@ -306,8 +353,8 @@ impl Daemon {
             "hello" => self.hello(req),
             "status" => self.status(req),
             "subscribe" => self.subscribe(conn, req),
-            "swap.prepare" => self.swap_prepare(req),
-            "swap.cancel" => self.swap_cancel(req),
+            "swap.prepare" => self.swap_prepare(conn, req),
+            "swap.cancel" => self.swap_cancel(conn, req),
             "swap.status" => self.swap_status(req),
             "maker.inventory" => self.maker_inventory(req),
             "receipt.get" => self.receipt_get(req),
@@ -364,10 +411,20 @@ impl Daemon {
         let now = self.clock.now_ms();
         let (active, expired) = lock(&self.intents).active(now);
         self.push_intents(&expired);
-        let swaps: Vec<Value> = active
+        let mut swaps: Vec<Value> = active
             .iter()
             .map(|i| json!({"intent_id": i.id, "state": i.state.as_str(), "expires_at_ms": i.expires_at_ms}))
             .collect();
+        // Swaps resumed from their WAL have no intent in this process; they
+        // are listed too, so a client learns of them after a restart.
+        for (id, (summary, _)) in lock(&self.resumed).iter() {
+            swaps.push(json!({
+                "intent_id": id,
+                "state": "confirmed",
+                "reason": "resumed_from_wal",
+                "expires_at_ms": summary.get("expires_at_ms").cloned().unwrap_or(Value::Null),
+            }));
+        }
         Ok(json!({
             "locked": self.is_locked(),
             "network": self.policy.network.as_str(),
@@ -390,7 +447,7 @@ impl Daemon {
         }))
     }
 
-    fn swap_prepare(&self, req: Request) -> Result<Value, WireError> {
+    fn swap_prepare(&self, conn: &ConnCtx, req: Request) -> Result<Value, WireError> {
         let idem = req.idem.clone().ok_or_else(|| WireError::params("idem", "required"))?;
         // 1. params
         let mut p = Params::new(req.params);
@@ -454,7 +511,7 @@ impl Daemon {
             q.fee_summary().ok_or_else(|| WireError::new(ErrorCode::QuoteStale).with("reason", "fee_overflow"))?;
         // 8. nodes
         let (a, b) = self.nodes.observe()?;
-        check_agreement(&a, &b, pol.max_node_height_skew)?;
+        verify_agreement(self.nodes.as_ref(), &a, &b, pol.max_node_height_skew)?;
         // 9. Tor still up after the round trips
         self.net.require_ready()?;
         // 10. record
@@ -491,8 +548,15 @@ impl Daemon {
             "created_at_ms": now,
             "expires_at_ms": now + INTENT_TTL_MS,
         }));
-        let it =
-            lock(&self.intents).insert_prepared(idem, intent_id, summary, q.expires_at.saturating_mul(1000), now)?;
+        let owner = Owner { conn: conn.id, pid: conn.peer_pid };
+        let it = lock(&self.intents).insert_prepared(
+            idem,
+            intent_id,
+            summary,
+            q.expires_at.saturating_mul(1000),
+            now,
+            owner,
+        )?;
         // Keep raw quotes of prepared intents only (cancelled and expired
         // intents never reach the executor).
         let prepared: Vec<String> = lock(&self.intents)
@@ -528,21 +592,27 @@ impl Daemon {
         Ok(id)
     }
 
-    fn swap_cancel(&self, req: Request) -> Result<Value, WireError> {
+    /// `swap.cancel`: only the client that prepared the intent (same
+    /// connection, or same process after a reconnect) may cancel it. The
+    /// intent's queued prompt is dropped and a confirmer asking about it is
+    /// stopped at once (a hook's process group is killed).
+    fn swap_cancel(&self, conn: &ConnCtx, req: Request) -> Result<Value, WireError> {
         let idem = req.idem.clone().ok_or_else(|| WireError::params("idem", "required"))?;
         let mut p = Params::new(req.params);
         let id = Self::intent_id_param(&mut p)?;
         p.finish()?;
         let now = self.clock.now_ms();
+        let who = Owner { conn: conn.id, pid: conn.peer_pid };
         let mut st = lock(&self.intents);
         // Apply expiry first so an expiry discovered here is still announced.
         let pre = st.get(&id, now);
-        let r = st.cancel(idem, &id, now);
+        let r = st.cancel(idem, &id, now, &who);
         drop(st);
         if let Some((it, true)) = pre {
             self.push_intents(&[it]);
         }
         let events = r?;
+        self.queue.cancel(&id);
         self.push_intents(&events);
         Ok(json!({"intent_id": id, "state": "cancelled"}))
     }
@@ -564,14 +634,19 @@ impl Daemon {
             }
             None => match lock(&self.resumed).get(&id) {
                 // A swap resumed from its WAL after a restart: its intent is
-                // gone, its confirmed summary is in the sidecar.
+                // gone, its confirmed summary is in the sidecar. Its code is
+                // recomputed from the digest the user confirmed (display
+                // only: the swap is past confirmation), so a client checks
+                // it exactly as it checks a prepared intent.
                 Some((summary, digest)) => Ok(json!({
                     "intent_id": id,
                     "state": "confirmed",
                     "reason": "resumed_from_wal",
                     "summary": summary,
                     "summary_digest": digest,
-                    "confirm_code": Value::Null,
+                    "confirm_code": hex::decode_n::<32>(digest)
+                        .map(|d| Value::String(crate::intent::confirm_code(&d)))
+                        .unwrap_or(Value::Null),
                     "created_at_ms": summary.get("created_at_ms").cloned().unwrap_or(Value::Null),
                     "expires_at_ms": summary.get("expires_at_ms").cloned().unwrap_or(Value::Null),
                     "escrow": escrow,
@@ -604,18 +679,27 @@ impl Daemon {
     }
 
     /// Signs and stores a receipt (called by the swap executor), findable
-    /// by its `swap_id` and, when given, by the intent id.
+    /// by its `swap_id` and, when given, by the intent id. It is written to
+    /// disk (`0600`) before it is served; a failed write is reported (the
+    /// receipt stays served from memory).
     pub fn record_receipt(&self, r: OriginReceipt, intent_id: Option<&str>) -> Result<SignedReceipt, WireError> {
         let k = lock(&self.keys);
         let keys = k.unlocked.as_ref().ok_or_else(|| WireError::new(ErrorCode::Locked))?;
         let s =
             sign(r, keys.device()).map_err(|_| WireError::new(ErrorCode::Internal).with("reason", "receipt_sign"))?;
         drop(k);
-        let mut g = lock(&self.receipts);
-        g.insert(s.receipt.swap_id.clone(), s.clone());
-        if let Some(i) = intent_id {
-            g.insert(i.to_owned(), s.clone());
+        let saved = match &self.receipt_store {
+            Some(st) => st.save(&s, intent_id),
+            None => Ok(()),
+        };
+        {
+            let mut g = lock(&self.receipts);
+            g.insert(s.receipt.swap_id.clone(), s.clone());
+            if let Some(i) = intent_id {
+                g.insert(i.to_owned(), s.clone());
+            }
         }
+        saved.map_err(|_| WireError::new(ErrorCode::Internal).with("reason", "receipt_not_persisted"))?;
         Ok(s)
     }
 
@@ -640,17 +724,28 @@ impl Daemon {
         let own = self.device_pubkey().map(|k| hex::encode(k.as_bytes()));
         let device_key_match = env_key.is_some() && env_key == own;
         let text = serde_json::to_string(&receipt).map_err(|_| WireError::new(ErrorCode::Internal))?;
+        // A self-consistent signature proves nothing on its own: `valid`
+        // needs the signer to be the pinned key or this walletd's own.
         Ok(match crate::receipt::verify(&text, pin.as_ref()) {
-            Ok(r) => json!({
-                "valid": true,
-                "pinned": pin.is_some(),
-                "device_key_match": device_key_match,
-                "device_pubkey": env_key,
-                "swap_id": r.swap_id,
-                "summary_digest": r.summary_digest,
-            }),
+            Ok(r) => {
+                let trusted = pin.is_some() || device_key_match;
+                json!({
+                    "valid": trusted,
+                    "signature_valid": true,
+                    "trusted_key_verified": trusted,
+                    "pinned": pin.is_some(),
+                    "device_key_match": device_key_match,
+                    "device_pubkey": env_key,
+                    "swap_id": r.swap_id,
+                    "summary_digest": r.summary_digest,
+                    "outcome": r.outcome,
+                    "error": if trusted { Value::Null } else { json!("UntrustedSigner") },
+                })
+            }
             Err(e) => json!({
                 "valid": false,
+                "signature_valid": false,
+                "trusted_key_verified": false,
                 "pinned": pin.is_some(),
                 "device_key_match": device_key_match,
                 "device_pubkey": env_key,
@@ -719,6 +814,12 @@ impl Daemon {
             }
             None => Value::Null,
         }
+    }
+
+    /// Whether a background balance refresh runs (tests).
+    #[cfg(test)]
+    pub(crate) fn balances_refreshing(&self) -> bool {
+        lock(&self.balances).refreshing
     }
 
     /// One balance observation (SOL through the engine, Zephyr through the
@@ -813,7 +914,8 @@ impl Daemon {
         }
     }
 
-    /// Cancels after a denial, a timeout or an unavailable confirmer.
+    /// Cancels after a denial, a mismatch, a timeout or an unavailable
+    /// confirmer.
     pub(crate) fn cancel_from_confirmer(&self, id: &str, reason: &'static str) -> WireError {
         let now = self.clock.now_ms();
         let changed = lock(&self.intents).cancel_internal(id, reason, now);
@@ -823,6 +925,8 @@ impl Daemon {
         }
         if expired {
             WireError::new(ErrorCode::IntentExpired).with("intent_id", id)
+        } else if reason == "confirm_mismatch" {
+            WireError::new(ErrorCode::ConfirmMismatch).with("intent_id", id)
         } else {
             WireError::new(ErrorCode::ConfirmDenied).with("intent_id", id).with("reason", reason)
         }
@@ -872,6 +976,19 @@ impl Daemon {
         self.queue.shutdown();
         self.wake_sweeper();
         self.wake_executor();
+        let (m, cv) = &self.stop_wake;
+        let _g = lock(m);
+        cv.notify_all();
+    }
+
+    /// Sleeps up to `d`; `false` once walletd is shutting down.
+    fn sleep_unless_stopping(&self, d: Duration) -> bool {
+        let (m, cv) = &self.stop_wake;
+        let g = lock(m);
+        if !self.stopping.load(Ordering::SeqCst) {
+            let _ = cv.wait_timeout(g, d).unwrap_or_else(|e| e.into_inner());
+        }
+        !self.stopping.load(Ordering::SeqCst)
     }
 
     // ------------------------------------------------------------ executor
@@ -927,27 +1044,57 @@ impl Daemon {
         lock(&self.escrows).get(intent_id).cloned()
     }
 
-    /// Starts the executor thread. Unfinished swaps found on disk are queued
-    /// first, so a restart resumes them from their WAL.
-    pub fn spawn_executor(self: &Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    /// Starts the executor's [`EXECUTOR_WORKERS`] worker threads.
+    /// Unfinished swaps found on disk are queued first, so a restart resumes
+    /// them from their WAL (each one waiting for Tor `READY`).
+    pub fn spawn_executor(self: &Arc<Self>) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
         self.queue_resumed_jobs();
-        let me = self.clone();
-        std::thread::Builder::new().name("walletd-executor".into()).spawn(move || {
-            while !me.stopping.load(Ordering::SeqCst) {
-                let job = lock(&me.jobs).pop_front();
-                match job {
-                    Some(j) => me.run_job(j),
-                    None => {
-                        let (m, cv) = &me.exec_wake;
-                        let mut woke = lock(m);
-                        if !*woke {
-                            woke = cv.wait(woke).unwrap_or_else(|e| e.into_inner());
+        self.spawn_workers(EXECUTOR_WORKERS)
+    }
+
+    /// Starts `n` executor workers (see [`Daemon::spawn_executor`]).
+    pub fn spawn_workers(self: &Arc<Self>, n: usize) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
+        let mut out = Vec::new();
+        for i in 0..n.max(1) {
+            let me = self.clone();
+            out.push(std::thread::Builder::new().name(format!("walletd-executor-{i}")).spawn(move || {
+                while !me.stopping.load(Ordering::SeqCst) {
+                    match me.take_job() {
+                        Some(j) => {
+                            let id = j.intent_id.clone();
+                            me.run_job(j);
+                            lock(&me.running).remove(&id);
+                            // A job held back by the per-swap lock may run now.
+                            me.wake_executor();
                         }
-                        *woke = false;
+                        None => {
+                            let (m, cv) = &me.exec_wake;
+                            let mut woke = lock(m);
+                            if !*woke {
+                                woke = cv.wait(woke).unwrap_or_else(|e| e.into_inner());
+                            }
+                            *woke = false;
+                        }
                     }
                 }
-            }
-        })
+            })?);
+        }
+        Ok(out)
+    }
+
+    /// The oldest queued job whose swap no worker runs, marked running.
+    fn take_job(&self) -> Option<SwapJob> {
+        let mut jobs = lock(&self.jobs);
+        let mut running = lock(&self.running);
+        let i = jobs.iter().position(|j| !running.contains(&j.intent_id))?;
+        let j = jobs.remove(i)?;
+        running.insert(j.intent_id.clone());
+        Some(j)
+    }
+
+    /// How many swaps workers run now (tests and audits).
+    pub fn running_jobs(&self) -> usize {
+        lock(&self.running).len()
     }
 
     /// Queues the engine's unfinished swaps (WAL and sidecar on disk).
@@ -983,18 +1130,63 @@ impl Daemon {
         lock(&self.jobs).len()
     }
 
-    /// Runs one job to its end.
+    /// Shows a resumed swap waiting (for Tor) without failing it.
+    fn note_waiting(&self, job: &SwapJob, reason: &str) {
+        let now = self.clock.now_ms();
+        let v = {
+            let mut g = lock(&self.escrows);
+            let v = g.entry(job.intent_id.clone()).or_default();
+            if v.reason == reason && v.phase == crate::executor::Phase::Waiting {
+                return;
+            }
+            v.phase = crate::executor::Phase::Waiting;
+            v.reason = reason.to_owned();
+            v.at_ms = now;
+            v.clone()
+        };
+        self.push_escrow(&job.intent_id, &job.summary_digest, &v);
+    }
+
+    /// Runs one job to its end. A job resumed from its WAL first waits for
+    /// Tor `READY`, and an `E_TOR_DOWN` while it resumes is retried with
+    /// bounded backoff (never turned into a failure): its funds are on
+    /// chain. Returns early only at shutdown (the WAL resumes it next start).
     pub fn run_job(&self, job: SwapJob) {
         let Some(engine) = self.engine.clone() else { return };
-        let seed = lock(&self.keys).unlocked.as_ref().map(|k| Zeroizing::new(*k.seed()));
-        let now = self.clock.now_ms();
-        let Some(seed) = seed else {
-            self.finish_job(&job, Err(ExecFailure::new(ErrorCode::Locked, "wallet_locked")), now);
-            return;
-        };
-        let mut ctx = JobCtx { d: self, intent_id: job.intent_id.clone(), digest: job.summary_digest.clone() };
-        let r = engine.execute(&job, &seed, &mut ctx);
-        self.finish_job(&job, r, self.clock.now_ms());
+        let resumed = job.resume_swap_id.is_some();
+        let mut backoff = lock(&self.resume_backoff).0;
+        loop {
+            if resumed {
+                while !self.net.is_ready() {
+                    self.note_waiting(&job, "waiting_for_tor");
+                    if !self.sleep_unless_stopping(lock(&self.resume_backoff).0) {
+                        return;
+                    }
+                }
+            }
+            let seed = lock(&self.keys).unlocked.as_ref().map(|k| Zeroizing::new(*k.seed()));
+            let Some(seed) = seed else {
+                self.finish_job(&job, Err(ExecFailure::new(ErrorCode::Locked, "wallet_locked")), self.clock.now_ms());
+                return;
+            };
+            let mut ctx = JobCtx { d: self, intent_id: job.intent_id.clone(), digest: job.summary_digest.clone() };
+            let r = engine.execute(&job, &seed, &mut ctx);
+            drop(seed);
+            match r {
+                Err(f) if resumed && f.code == ErrorCode::TorDown => {
+                    self.note_waiting(&job, "tor_down_retrying");
+                    if !self.sleep_unless_stopping(backoff) {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(lock(&self.resume_backoff).1);
+                }
+                Err(f) if resumed && f.reason == "shutdown_resume_on_restart" => return,
+                r => {
+                    self.finish_job(&job, r, self.clock.now_ms());
+                    return;
+                }
+            }
+        }
     }
 
     fn finish_job(&self, job: &SwapJob, r: Result<Outcome, ExecFailure>, now: u64) {
@@ -1052,6 +1244,7 @@ impl Daemon {
             node_a: node(a),
             node_b: node(b),
             summary_digest: job.summary_digest.clone(),
+            outcome: v.outcome.map(crate::executor::Outcome::as_str).unwrap_or("unknown").to_owned(),
         }
     }
 
@@ -1083,12 +1276,7 @@ impl EngineCtx for JobCtx<'_> {
     }
 
     fn sleep(&mut self, dur: Duration) -> bool {
-        let (m, cv) = &self.d.exec_wake;
-        let g = lock(m);
-        if !self.d.stopping.load(Ordering::SeqCst) {
-            let _ = cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner());
-        }
-        !self.d.stopping.load(Ordering::SeqCst)
+        self.d.sleep_unless_stopping(dur)
     }
 
     fn now_ms(&self) -> u64 {

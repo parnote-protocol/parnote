@@ -28,13 +28,15 @@ The live smoke test bootstraps `arti` from empty directories, waits for `READY`,
 | :--- | :--- |
 | `parnote-walletd init [--data-dir DIR] [--passphrase-file FILE]` | Creates the encrypted keystore (passphrase from the terminal with echo off, or from a `0600` file) |
 | `parnote-walletd serve [--data-dir DIR] [--config FILE] [--confirmer tty\|hook\|none] [--confirm-hook PATH] [--unlock-tty \| --passphrase-file FILE] [--no-tor] [--network devnet\|mainnet] [--allow-devnet-https-over-tor] [--zephyr-node-a URL] [--zephyr-node-b URL]` | Serves the IPC socket |
-| `parnote-walletd confirm` | The hook dialog program: one prompt line on stdin, the answer in a desktop dialog (Linux `zenity` or `kdialog`) or on the controlling terminal, one verdict line on stdout |
-| `parnote-walletd verify-receipt FILE [--pubkey HEX]` | Offline `OriginReceipt` verification (exit `0` valid, `3` invalid) |
+| `parnote-walletd confirm` | The hook dialog program: one prompt line on stdin, the answer in a desktop dialog (Linux `/usr/bin/zenity` or `/usr/bin/kdialog`) or on the controlling terminal, one verdict line on stdout |
+| `parnote-walletd verify-receipt FILE (--pubkey HEX \| --allow-self-signed)` | Offline `OriginReceipt` verification against the device key pinned at pairing (exit `0` valid and signed by `--pubkey`, `3` invalid); `--allow-self-signed` only checks self-consistency (exit `4`, `valid` `false`, `trusted_key_verified` `false`) |
 | `parnote-walletd version` | Prints the version |
 
 `--network` overrides the policy's `network`. `--allow-devnet-https-over-tor` is a usage error unless the resulting network is `devnet`. `--zephyr-node-a` and `--zephyr-node-b` override the policy's node URLs. With `--network devnet --allow-devnet-https-over-tor`, walletd adds the default Devnet maker (`Fy3ebqc8XAYfUe1q5X9ah29aE5rst7KMCjQrYBX3cJBU` at `https://maker-api-dev.parnote.org`), the public Solana RPC leg `https://api.devnet.solana.com` and the mirror `https://mirror-dev.parnote.org`, unless `walletd.json` sets them (see Policy).
 
-Exit codes, for every subcommand: `0` success, `1` runtime failure, `2` usage error (unknown command or option, missing or malformed value), `3` receipt verification failure.
+Exit codes, for every subcommand: `0` success, `1` runtime failure, `2` usage error (unknown command or option, missing or malformed value, `verify-receipt` without `--pubkey` or `--allow-self-signed`), `3` receipt verification failure, `4` a self-consistent receipt whose signer is not a trusted key (`--allow-self-signed`).
+
+Files that may hold secrets (`walletd.json`, `--passphrase-file`) are opened once with `O_NOFOLLOW` and checked on the open descriptor: a regular file owned by walletd's user, no group or other permission bits, at most 64 KiB, read into a buffer wiped on drop. A terminal passphrase is read byte by byte into such a buffer. `init` and `serve` create the data root `0700` (or refuse a loose one) before anything else. On Linux the process sets `PR_SET_DUMPABLE` to `0` and `RLIMIT_CORE` to `0` at start.
 
 The keystore is unlocked out of band at start (`--unlock-tty` or `--passphrase-file`); there is no unlock method on the socket. Logs are one JSON object per line on stderr.
 
@@ -47,6 +49,7 @@ Everything lives under the Tier-3 deny root `~/.local/share/parnote/`, which the
 | `run/` | `0700` | `walletd.sock` (`0600`) |
 | `walletd/` | `0700` | `keystore.json` (`0600`), `walletd.json` (optional policy), `arti/state`, `arti/cache` |
 | `walletd/swaps/` | `0700` | Per swap: `<swap_id>.wal`, `<swap_id>.head` and the resume sidecar `<swap_id>.job.json` (all `0600`); `key_allocator.json`, `burned_keys.bin` |
+| `walletd/receipts/` | `0700` | Signed receipts: `<swap_id>.json` and `intent-<intent_id>.json` (`0600`) |
 
 An existing directory with group or other permission bits, owned by another user, or replaced by a symlink is refused, never repaired. A live socket at the path makes a second instance refuse to start; a stale one is replaced.
 
@@ -58,7 +61,7 @@ An existing directory with group or other permission bits, owned by another user
 | macOS | `run/walletd.sock` | `LOCAL_PEERCRED`: `uid` match; `LOCAL_PEERPID` logged |
 | Windows | `\\.\pipe\parnote-walletd-<user SID>` | Design in `src/transport/windows.rs` (DACL for the user SID only, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`); the server refuses to listen until the Win32 module lands with WP4 |
 
-The executable path is an audit signal only. The security boundary is the out-of-band confirmation. At most 16 connections are served; the next gets `E_CAPACITY` with `id` `0`.
+The executable path is an audit signal only. The security boundary is the out-of-band confirmation. At most 16 connections are served. A new connection at that limit closes the connection idle the longest (between frames and not subscribed); only when every connection is busy or subscribed does it get `E_CAPACITY` with `id` `0`. Once the first byte of a frame arrives, the rest of the header and the payload must follow within one `10 s` wall-clock deadline (not a per-read timeout), so a client dripping bytes cannot hold a connection.
 
 ## Wire contract
 
@@ -90,11 +93,11 @@ There is deliberately no `swap.confirm`, and no method approves, signs or unlock
 | `status` | none | `locked`, `network`, `tor`, `balances` (see Balances; `null` means unknown, never zero), `active_swaps` |
 | `subscribe` | none | `subscribed`, `events`, `net` (current snapshot); then `swap.state` and `net.state` pushes |
 | `swap.prepare` | `pair` (escrow `asset_chain_tag`, such as `zephyr:ZPH`), `direction` (`sol_to_zph` or `zph_to_sol`), `amount_in`, `min_out`, `max_slippage_bps`, `maker_id` (base58 maker key), `quote_id` (32 hex) | `intent_id`, `state` (`prepared`), `summary`, `summary_digest`, `confirm_code`, `expires_at_ms`, `confirm_via` |
-| `swap.cancel` | `intent_id` | `intent_id`, `state` (`cancelled`) |
-| `swap.status` | `intent_id` | `intent_id`, `state`, `reason`, `summary`, `summary_digest`, `confirm_code`, `created_at_ms`, `expires_at_ms`, `escrow` (`null` until the executor takes the intent; see Swap executor). A swap resumed after a restart answers with `state` `confirmed` and `reason` `resumed_from_wal` |
+| `swap.cancel` | `intent_id` | `intent_id`, `state` (`cancelled`). Only the client that prepared the intent (the same connection, or the same process after a reconnect, by `SO_PEERCRED` pid) may cancel it; any other gets `E_STATE` (`not_intent_owner`). A cancel drops the intent's queued confirmer prompt and stops a confirmer asking about it (a hook's process group is killed) |
+| `swap.status` | `intent_id` | `intent_id`, `state`, `reason`, `summary`, `summary_digest`, `confirm_code`, `created_at_ms`, `expires_at_ms`, `escrow` (`null` until the executor takes the intent; see Swap executor). A swap resumed after a restart answers with `state` `confirmed`, `reason` `resumed_from_wal` and the `confirm_code` recomputed from its confirmed digest (display only), and is listed in `status.active_swaps` |
 | `maker.inventory` | none | `enabled` (`false` until the maker backend), `reason`, `balances`, `open_escrows` |
 | `receipt.get` | `swap_id` (the swap id or the intent id) | The signed `OriginReceipt` envelope |
-| `receipt.verify` | `receipt` (the envelope object), optional `pubkey` (64 lowercase hex pin) | `valid`, `pinned`, `device_key_match` (the envelope's key is this walletd's device key), `device_pubkey`, then `swap_id` and `summary_digest` when valid or `error` (`Parse`, `Format`, `Version`, `Pubkey`, `UnexpectedSigner`, `Signature`, `Canonical`) when not |
+| `receipt.verify` | `receipt` (the envelope object), optional `pubkey` (64 lowercase hex pin) | `valid` (the signature verifies and the signer is the pinned key or this walletd's device key), `signature_valid`, `trusted_key_verified`, `pinned`, `device_key_match`, `device_pubkey`, then `swap_id`, `summary_digest` and `outcome` when the signature verifies, and `error` (`Parse`, `Format`, `Version`, `Pubkey`, `UnexpectedSigner`, `Signature`, `Canonical`, or `UntrustedSigner` for a self-consistent receipt by an unknown key) when not valid |
 | `telemetry.nodes` | none | Node A, Node B and mirror view (see Telemetry) |
 | `maker.market` | optional `maker_id` (base58), optional `asset` (default `zephyr:ZPH`) | `maker_id`, `asset`, `observed_at_ms`, `announcement` and `indicative` (strict JSON bodies or `null`) with `announcement_error` and `indicative_error` (`{code, reason, http_status}` or `null`) |
 
@@ -118,7 +121,7 @@ A subscriber whose 64-frame queue is full is disconnected, so a client never mis
 | `E_LOCKED` | Keystore locked | none |
 | `E_BOUNDS` | Outside policy | `field`, `reason`, `limit` (and `quoted_out` for `quote_below_min_out`) |
 | `E_QUOTE_STALE` | Firm quote mismatched, expiring or expired | `reason` (`terms_mismatch`, `amount_mismatch`, `bad_quote_id`, `fee_mismatch`, `fee_overflow`, `expiring`, `maker_unavailable`, `expired_before_confirmation`) |
-| `E_NODES_DIVERGED` | Node A and Node B disagree, or none configured | `reason` (`same_height_different_top`, `height_skew`, `unconfigured`), `node_a`, `node_b`, `max_height_skew` |
+| `E_NODES_DIVERGED` | Node A and Node B disagree, or none configured | `reason` (`same_height_different_top`, `height_skew`, `common_hash_mismatch`, `common_hash_unavailable`, `common_hash_empty`, `lower_tip_reorganized`, `no_common_height`, `unconfigured`), `node_a`, `node_b`, `max_height_skew`, and `common_height`, `common_hash_a`, `common_hash_b` for the common-height checks |
 | `E_TOR_DOWN` | Tor not `READY`; no network attempt was made | `tor`, `reason` |
 | `E_DEADLINE` | Quote timelocks unsafe | `reason` (`t0_too_short`, `claim_window_too_short`, `windows_not_disjoint`) |
 | `E_IDEMPOTENT_REPLAY` | `idem` already used by a request that changed state | `idem`, `method`, `intent_id` |
@@ -143,7 +146,7 @@ Checks run in this fixed order, so the same request in the same state always yie
 5. Tor `READY` (`E_TOR_DOWN`).
 6. Firm quote re-fetched by walletd over Tor from the maker's endpoint (`GET /quote`): `E_TOR_DOWN`, `E_MAKER_UNREACHABLE`, or `E_QUOTE_STALE` on `503`.
 7. Quote terms, amount and `quote_id`, then the fee math (`fee_mismatch` unless `deployer_fee_lamports == floor(payout_amount * deployer_fee_bps / 10000)` with `deployer_fee_bps <= 200`; `fee_overflow` if `vault_required` overflows `u64`), then remaining validity (all `E_QUOTE_STALE`), quoted output against `min_out` (`E_BOUNDS`), timelock windows (`E_DEADLINE`).
-8. Node A and Node B tips over Tor (`E_TOR_DOWN`, `E_NODE_UNREACHABLE`), then their agreement (`E_NODES_DIVERGED`).
+8. Node A and Node B tips over Tor (`E_TOR_DOWN`, `E_NODE_UNREACHABLE`), then their agreement (`E_NODES_DIVERGED`): when the heights differ within `max_node_height_skew`, both nodes' block hashes at the common height (`get_block_header_by_height` at `min(hA, hB) - 1`) must be present, non-zero, equal and equal to the lower node's top hash.
 9. Tor still `READY` after the round trips (`E_TOR_DOWN`).
 10. Capacity (`E_CAPACITY`, at most 8 `prepared` intents), then the intent is recorded and its prompt queued for the confirmer.
 
@@ -186,14 +189,14 @@ confirm_code   = format("{:06}", u64_be(summary_digest[0..8]) mod 1000000)
 ## Out-of-band confirmation
 
 1. `swap.prepare` returns `confirm_code`; Parnote Studio shows it with the summary.
-2. walletd's confirmer shows the same summary, digest and code outside Studio, and the user types the code there.
+2. walletd's confirmer shows the same summary and digest outside Studio, never the code, and the user types the code Studio shows. Only an exact match approves; three mismatches cancel the intent (`confirm_mismatch`, `E_CONFIRM_MISMATCH`).
 3. Only the confirmer can move the intent to `confirmed`: `IntentStore::confirm` requires an `OobGesture`, a type only `src/confirmer.rs` can construct, so the IPC dispatcher cannot express the transition at all.
 4. An intent gets exactly one confirmation attempt. A wrong code (`confirm_mismatch`), a quote that expired meanwhile (`quote_stale`), Tor not `READY` (`tor_down`), a denial, a confirmer timeout or an unavailable confirmer cancels it. An intent unconfirmed after `120 s` (strictly more than `120000` ms after `created_at_ms`) is `expired`.
 
 | Confirmer | Use |
 | :--- | :--- |
 | `tty` (default) | Prompts on `/dev/tty` (never stdin); up to three typed attempts; Enter, `n`, `no` or `deny` denies |
-| `hook` | Runs `--confirm-hook PATH confirm` (default: `parnote-walletd confirm`) per prompt |
+| `hook` | Runs `--confirm-hook PATH confirm` (default: `parnote-walletd confirm`) per prompt, in a process group of its own |
 | `none` | Approves nothing; every intent is cancelled (`confirmer_unavailable`) |
 
 Hook protocol: walletd writes one line to the program's stdin:
@@ -208,16 +211,16 @@ and reads one line from its stdout, within the intent's remaining lifetime:
 {"verdict":"approve","code":"042917"}
 ```
 
-or `{"verdict":"deny"}`. A non-zero exit, unparsable output or a timeout never approves.
+or `{"verdict":"deny"}` or `{"verdict":"mismatch"}`. A non-zero exit, unparsable output or a timeout never approves. The `confirm_code` in the prompt is for the program's own comparison and must never be displayed. stdin stays open while the program runs: its end of file (a cancel, a timeout, walletd gone) tells the program to give up. The wait never blocks: walletd polls the exit with `try_wait`, reads one newline-terminated line of at most 4096 bytes (a background process that inherited stdout cannot hold it), and at the deadline or on `swap.cancel` closes stdin, then kills the program's process group with `SIGKILL`.
 
 ### Linux desktop dialog
 
-`parnote-walletd confirm` shows a native dialog when `$DISPLAY` or `$WAYLAND_DISPLAY` is set and `zenity` or `kdialog` is found on `$PATH` (searched by walletd itself, never through a shell; `zenity` is preferred):
+`parnote-walletd confirm` shows a native dialog when `$DISPLAY` or `$WAYLAND_DISPLAY` is set. The dialog program is taken only from the fixed paths `/usr/bin/zenity`, then `/usr/bin/kdialog`, never from `$PATH`, and only if it is a regular executable owned by root (`uid 0`) that its group and others cannot write (`mode & 0o022 == 0`), in a directory with the same properties: a same-user fake `~/.local/bin/zenity` is never run. The dialog runs with `PATH=/usr/bin:/bin` in a process group of its own:
 
-- `zenity`: a `--text-info` window with the exact summary lines, the fee lines, the `summary_digest` and the 6-digit `confirm_code` as plain text (read from stdin, so no markup is interpreted), then an `--entry` window for the code (its fixed label is Pango-escaped).
+- `zenity`: a `--text-info` window with the exact summary lines, the fee lines and the `summary_digest` as plain text (read from stdin, so no markup is interpreted), then an `--entry` window for the code (its fixed label is Pango-escaped).
 - `kdialog`: one `--inputbox` with the same text and the code entry.
 
-The typed code is compared locally, up to three tries; after the third mismatch the last code is submitted so the intent store rejects it (`E_CONFIRM_MISMATCH`). Cancel, an empty entry, `n`, `no` or `deny` denies. A dialog still open at the intent's deadline is killed (`timeout`). A dialog that cannot be started or exits abnormally falls back to the terminal prompt; with no terminal either the verdict is `unavailable`. The dialog only produces a verdict inside the hook child process: only `src/confirmer.rs` can create the `OobGesture`.
+Neither shows the `confirm_code`: the user types the code Parnote Studio shows. The typed code is compared locally, up to three tries; only an exact match is `approve`, and the third mismatch is `mismatch` (the intent store, the authority, checks the code again in constant time). Cancel, an empty entry, `n`, `no` or `deny` denies. A dialog still open at the intent's deadline is killed (`timeout`). A dialog that cannot be started or exits abnormally falls back to the terminal prompt; with no terminal either the verdict is `unavailable`. The dialog only produces a verdict inside the hook child process: only `src/confirmer.rs` can create the `OobGesture`.
 
 ## Strict fail-closed Tor
 
@@ -284,9 +287,11 @@ The engine (`src/engine.rs`) is `parnote-ffi-common`'s `CommonClient` and `Commo
 2. Reserve a swap key index, build the offer, solve the maker's proof of work, `POST /swap/init`, check the returned terms against the quote and the offer, prove the swap keys, run `check_agreed_terms` on the RPC quorum clocks, `POST /swap/confirm`.
 3. Open the durable session (WAL under `walletd/swaps/`, written and read back before every action) and write the resume sidecar.
 4. Step the session to a terminal outcome: `open_swap_public`, the Zephyr lock, `set_ready`, `claim` or `refund`, the joint-output sweep and `settle_public`. Every escrow transaction is signed with a fresh `recent_blockhash` from the RPC quorum, never a durable nonce. Waits pause `swap_step_interval_s`; transient RPC or wallet errors back off and retry; anything else stops the job with a typed error.
-5. Sign the `OriginReceipt` and store it under the swap id and the intent id.
+Before anything is signed or funded, the terms of `/swap/init` are bound to the confirmed summary: `t0`, `t_ready_deadline` and `t2` must sit at the confirmed `t0_offset_s`, `t2_offset_s - claim_window_s` and `t2_offset_s` from the negotiation time, at most `300 s` earlier and `1800 s` later (`E_DEADLINE`), and the output may fall short of `quoted_out`, and the input exceed `amount_in`, by at most `max_slippage_bps` together, never below `min_out` (`E_BOUNDS`).
 
-Jobs run one at a time, in confirmation order. At start, walletd resumes every swap whose sidecar is not marked done, from its WAL. The Devnet profile is `v0.1.0-devnet-rc2`: pool `3gwugYbaw7CtD1kHn4vTSo67ePhR28rvEr6JW2SEY1qG`, escrow (50 bps) `BmxMUPLYJKSsPwQtArLHwU29SdELKnvWrcLWAGR7G8mH`, frozen ALT `5uSAK9Kvsmq2G1JAdMHx4EAMotpEuKWVdj7FgDq8E7g1`; the SDK verifies both program ELFs against the chain before the first swap. The engine needs Solana RPC legs from at least two distinct operators (`solana_rpc_needs_two_operators` otherwise) and a configured Zephyr backend (`zephyr_backend_unconfigured`).
+5. Sign the `OriginReceipt` with the swap's terminal `outcome`, write it to `walletd/receipts/` and serve it under the swap id and the intent id.
+
+Swaps run on a pool of 4 executor workers with a per-swap lock (one swap never runs twice at once), so a stalled swap never starves the others. At start, walletd resumes every swap whose sidecar is not marked done, from its WAL: each one waits for Tor `READY` first (`reason` `waiting_for_tor`), and an `E_TOR_DOWN` while it resumes is retried with backoff from `1 s` doubling to `60 s` (`tor_down_retrying`), never turned into a failure. Every outbound HTTP exchange has a total wall-clock deadline (`120 s` through Tor, `600 s` to a loopback wallet RPC, `60 s` per node request) on top of the transports' per-read timeouts. The Devnet profile is `v0.1.0-devnet-rc2`: pool `3gwugYbaw7CtD1kHn4vTSo67ePhR28rvEr6JW2SEY1qG`, escrow (50 bps) `BmxMUPLYJKSsPwQtArLHwU29SdELKnvWrcLWAGR7G8mH`, frozen ALT `5uSAK9Kvsmq2G1JAdMHx4EAMotpEuKWVdj7FgDq8E7g1`; the SDK verifies both program ELFs against the chain before the first swap. The engine needs Solana RPC legs from at least two distinct operators (`solana_rpc_needs_two_operators` otherwise) and a configured Zephyr backend (`zephyr_backend_unconfigured`).
 
 ### Escrow object
 
@@ -317,14 +322,14 @@ The Zephyr side of a swap is one trait (`src/zephyr.rs`) in `parnote-sdk-core`'s
 
 ## `OriginReceipt`
 
-A JSON record of one swap's provenance signed with the Ed25519 device key when the swap reaches a terminal outcome: `quote_id`, maker key, announcement hash (SHA-256 of the signed `MakerAnnouncementV1` bytes) and signature, `terms_hash` (the swap id), escrow PDA, the `open`, `set_ready`, `claim`, `refund` and `settle_*` signatures, the Zephyr transaction id (the sweep, else the lock) and depth, Node A and Node B heights and top hashes at decision time, and the confirmed `summary_digest`. `receipt.verify` checks an envelope against this walletd's key; `parnote-walletd verify-receipt` checks a file offline.
+A JSON record of one swap's provenance signed with the Ed25519 device key when the swap reaches a terminal outcome: `quote_id`, maker key, announcement hash (SHA-256 of the signed `MakerAnnouncementV1` bytes) and signature, `terms_hash` (the swap id), escrow PDA, the `open`, `set_ready`, `claim`, `refund` and `settle_*` signatures, the Zephyr transaction id (the sweep, else the lock) and depth, Node A and Node B heights and top hashes at decision time, the confirmed `summary_digest`, and the terminal `outcome` (`completed`, `refunded`, `never_opened`, `punished`). Receipts are written to `walletd/receipts/` (`0600`) and loaded again at start, so a restart loses none. `receipt.verify` checks an envelope against this walletd's key; `parnote-walletd verify-receipt` checks a file offline against `--pubkey`.
 
 ```text
-signed message = "parnote-walletd-origin-receipt-v1" || 0x00 || JCS(receipt)
-envelope       = {"format":"parnote-walletd-origin-receipt","v":1,"receipt":{...},"device_pubkey":"<64 hex>","sig":"<128 hex>"}
+signed message = "parnote-walletd-origin-receipt-v2" || 0x00 || JCS(receipt)
+envelope       = {"format":"parnote-walletd-origin-receipt","v":2,"receipt":{...},"device_pubkey":"<64 hex>","sig":"<128 hex>"}
 ```
 
-Verification parses strictly (repeated keys are refused), checks the format and version, optionally pins the device key, and verifies with `verify_strict`. This is unrelated to the shielded-pool Read-Only Origin Receipt v1 of `parnote-sdk-core` (ADR-001); the domain tags differ.
+Verification parses strictly (repeated keys are refused), checks the format and version, and verifies with `verify_strict`. The envelope's `device_pubkey` proves nothing by itself (anyone can sign a self-consistent receipt with a key of their own), so a receipt is `valid` only against a pinned key: `--pubkey` offline, the pinned or own device key over IPC. This is unrelated to the shielded-pool Read-Only Origin Receipt v1 of `parnote-sdk-core` (ADR-001); the domain tags differ.
 
 ## Policy (`walletd/walletd.json`)
 

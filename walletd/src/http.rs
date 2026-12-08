@@ -17,6 +17,11 @@
 //! `parnote-sdk-core`'s `HttpTransport` (the `wallet2` backend), so the swap
 //! engine has no network path of its own.
 //!
+//! Every exchange has a total wall-clock deadline ([`TOR_REQUEST_DEADLINE`],
+//! [`LOOPBACK_REQUEST_DEADLINE`]) checked between reads, on top of the
+//! transports' per-operation timeouts, so a server that drips one byte at
+//! a time cannot hold a caller longer than that.
+//!
 //! Loopback endpoints may carry HTTP Digest credentials (`zephyr-wallet-rpc
 //! --rpc-login`, MD5, `qop=auth`): a `401` with a Digest challenge is answered
 //! once.
@@ -25,6 +30,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use md5::{Digest as _, Md5};
 use parnote_ffi_common::callbacks::HostHttpTransportCallback;
@@ -44,6 +50,43 @@ use crate::tor::{ByteStream, NetError, NetMonitor, is_v3_onion};
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 /// Largest request body sent.
 pub const MAX_REQUEST: usize = 1024 * 1024;
+/// Total wall-clock budget of one exchange through Tor.
+pub const TOR_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+/// Total wall-clock budget of one exchange with the operator's loopback
+/// `zephyr-wallet-rpc` (a refresh or a sweep can take minutes).
+pub const LOOPBACK_REQUEST_DEADLINE: Duration = Duration::from_secs(600);
+
+/// Why [`read_bounded`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadLimit {
+    TooLarge,
+    Deadline,
+    Io,
+}
+
+/// Reads to end of stream, at most `max` bytes, and gives up once
+/// `deadline` has passed (checked before every read; one read is bounded
+/// by the transport's own timeout).
+pub fn read_bounded<R: Read + ?Sized>(r: &mut R, max: usize, deadline: Instant) -> Result<Vec<u8>, ReadLimit> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ReadLimit::Deadline);
+        }
+        match r.read(&mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => {
+                if buf.len() + n > max {
+                    return Err(ReadLimit::TooLarge);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(ReadLimit::Io),
+        }
+    }
+}
 
 /// HTTP Digest credentials of a loopback endpoint.
 #[derive(Clone)]
@@ -266,6 +309,11 @@ impl HttpClient {
         authorization: Option<String>,
     ) -> Result<(Reply, Option<String>), HttpError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now()
+            + match r.target {
+                Target::Tor(_) => TOR_REQUEST_DEADLINE,
+                Target::Loopback(..) => LOOPBACK_REQUEST_DEADLINE,
+            };
         let mut s = self.open(&r.target)?;
         let mut req = Zeroizing::new(format!(
             "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: parnote-walletd\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
@@ -292,11 +340,11 @@ impl HttpClient {
         }
         s.write_all(&bytes).map_err(|_| self.io_failure(&r.target, "write"))?;
         s.flush().map_err(|_| self.io_failure(&r.target, "write"))?;
-        let mut buf = Vec::new();
-        s.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut buf).map_err(|_| self.io_failure(&r.target, "read"))?;
-        if buf.len() > MAX_RESPONSE {
-            return Err(HttpError::Unreachable("response_too_large".into()));
-        }
+        let buf = read_bounded(&mut s, MAX_RESPONSE, deadline).map_err(|e| match e {
+            ReadLimit::TooLarge => HttpError::Unreachable("response_too_large".into()),
+            ReadLimit::Deadline => HttpError::Unreachable("deadline_exceeded".into()),
+            ReadLimit::Io => self.io_failure(&r.target, "read"),
+        })?;
         parse_response(&buf).map_err(|e| HttpError::Unreachable(e.into()))
     }
 
@@ -539,6 +587,41 @@ impl HttpTransport for SdkHttp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reader that drips one byte per call, sleeping `delay` each time.
+    struct Drip {
+        left: usize,
+        delay: Duration,
+    }
+
+    impl Read for Drip {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.delay);
+            self.left -= 1;
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn reads_have_a_wall_clock_deadline_and_a_size_bound() {
+        // A server dripping one byte every 20 ms for 10 s is cut off at the
+        // 150 ms deadline, whatever the per-read timeout.
+        let t = Instant::now();
+        let mut d = Drip { left: 500, delay: Duration::from_millis(20) };
+        assert_eq!(
+            read_bounded(&mut d, 1 << 20, Instant::now() + Duration::from_millis(150)),
+            Err(ReadLimit::Deadline)
+        );
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let mut d = Drip { left: 10, delay: Duration::ZERO };
+        assert_eq!(read_bounded(&mut d, 5, Instant::now() + Duration::from_secs(5)), Err(ReadLimit::TooLarge));
+        let mut d = Drip { left: 5, delay: Duration::ZERO };
+        assert_eq!(read_bounded(&mut d, 5, Instant::now() + Duration::from_secs(5)).unwrap().len(), 5);
+    }
     use crate::clock::ManualClock;
     use crate::tor::mock::{MockTor, RecordingTls};
     use crate::tor::{NetPolicy, RawStatus};

@@ -11,7 +11,7 @@
 //! | [`frame`], [`proto`], [`error`] | WP1: length-prefixed JSON framing, wire contract, typed error codes |
 //! | [`transport`], `server`, [`paths`] | WP1: `0700`/`0600` Unix socket, peer `uid` checks, Windows pipe design |
 //! | [`keystore`], [`receipt`], [`jcs`] | WP1: encrypted keystore, Ed25519-signed `OriginReceipt` |
-//! | [`intent`], [`confirmer`], [`daemon`] | WP2: intent lifecycle, out-of-band confirmation, dispatch |
+//! | [`intent`], [`confirmer`], [`daemon`], [`child`] | WP2: intent lifecycle, out-of-band confirmation, dispatch, bounded confirmer processes |
 //! | [`tor`], [`quote`], [`nodes`] | WP3: strict fail-closed Tor gate, firm quote re-fetch, node agreement |
 //! | [`endpoint`], [`nodes::HttpNodePair`], [`gui_dialog`] | Part 2: onion and Devnet HTTPS-over-Tor endpoints, dual Zephyr daemons, Linux dialog confirmer |
 //! | [`executor`], [`engine`], [`negotiate`], [`wal`], [`profile`] | M2.5: swap executor over `parnote-ffi-common` (Devnet RC2 pins), maker negotiation, durable WAL and resume |
@@ -33,6 +33,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod child;
 pub mod clock;
 pub mod config;
 pub mod confirmer;

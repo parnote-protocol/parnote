@@ -9,17 +9,25 @@
 //!                                 [--network devnet|mainnet] [--allow-devnet-https-over-tor]
 //!                                 [--zephyr-node-a URL] [--zephyr-node-b URL]
 //! parnote-walletd confirm         (dialog program for the hook confirmer)
-//! parnote-walletd verify-receipt FILE [--pubkey HEX]
+//! parnote-walletd verify-receipt FILE (--pubkey HEX | --allow-self-signed)
 //! parnote-walletd version
 //! ```
 //!
 //! Exit codes: `0` success, `1` runtime failure, `2` usage error (every
 //! subcommand: unknown command or option, missing or malformed value), `3`
-//! receipt verification failure.
+//! receipt verification failure, `4` a receipt whose signature is
+//! self-consistent but whose signer is not a trusted key
+//! (`--allow-self-signed`). `verify-receipt` exits `0` only for a receipt
+//! signed by the key given with `--pubkey`: the envelope's own key proves
+//! nothing, anyone can sign with a key of their own.
+//!
+//! At start, on Linux, the process makes itself non-dumpable
+//! (`PR_SET_DUMPABLE 0`: no core dump, no same-user `ptrace` or
+//! `/proc/<pid>/mem` read) and sets `RLIMIT_CORE` to `0`.
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -34,7 +42,7 @@ use parnote_walletd::executor::SwapEngine;
 use parnote_walletd::http::{Credentials, HttpClient};
 use parnote_walletd::keystore::{KdfParams, KeystoreFile, UnlockedKeys};
 use parnote_walletd::nodes::{HttpNodePair, NodePair, UnconfiguredNodes};
-use parnote_walletd::paths::{Layout, ensure_private_dir};
+use parnote_walletd::paths::{Layout, MAX_PRIVATE_FILE, ensure_private_dir, read_private_file};
 use parnote_walletd::quote::MakerHttpQuoteSource;
 use parnote_walletd::receipt;
 use parnote_walletd::telemetry::Telemetry;
@@ -51,7 +59,7 @@ const USAGE: &str = "usage: parnote-walletd <init|serve|confirm|verify-receipt|v
                   [--network devnet|mainnet] [--allow-devnet-https-over-tor]\n\
                   [--zephyr-node-a URL] [--zephyr-node-b URL]\n\
   confirm         read one prompt on stdin, ask on the terminal, print one verdict\n\
-  verify-receipt  FILE [--pubkey HEX]\n\
+  verify-receipt  FILE (--pubkey HEX | --allow-self-signed)\n\
   version";
 
 struct Args {
@@ -114,17 +122,11 @@ fn layout(a: &mut Args) -> Result<Layout, Failure> {
     }
 }
 
-/// Reads a passphrase file that only its owner can read.
+/// Reads a passphrase file once: no symlink, a regular `0600` file of this
+/// user, at most 64 KiB, checked on the open descriptor
+/// ([`read_private_file`]), into a buffer wiped on drop.
 fn read_passphrase_file(p: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let md = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if md.permissions().mode() & 0o077 != 0 {
-            return Err(format!("{} must not be readable by group or others (chmod 600)", p.display()));
-        }
-    }
-    let mut b = Zeroizing::new(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?);
+    let mut b = read_private_file(p, MAX_PRIVATE_FILE).map_err(|e| format!("{}: {e}", p.display()))?;
     if b.last() == Some(&b'\n') {
         b.pop();
         if b.last() == Some(&b'\r') {
@@ -135,6 +137,37 @@ fn read_passphrase_file(p: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
         return Err("empty passphrase".into());
     }
     Ok(b)
+}
+
+/// Longest passphrase read from the terminal.
+const MAX_TTY_PASSPHRASE: usize = 1024;
+
+/// Reads one line, byte by byte (no buffered reader keeps a copy), into a
+/// buffer allocated once at its final size and wiped on drop.
+fn read_secret_line(r: &mut impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_TTY_PASSPHRASE));
+    let mut b = Zeroizing::new([0u8; 1]);
+    loop {
+        match r.read(&mut b[..]) {
+            Ok(0) => break,
+            Ok(_) if b[0] == b'\n' => break,
+            Ok(_) => {
+                if line.len() >= MAX_TTY_PASSPHRASE {
+                    return Err("passphrase too long".into());
+                }
+                line.push(b[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("empty passphrase".into());
+    }
+    Ok(line)
 }
 
 /// Prompts on the controlling terminal with echo off.
@@ -151,16 +184,21 @@ fn read_passphrase_tty(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let _ = write!(w, "{prompt}");
     let _ = w.flush();
     tcsetattr(&tty, SetArg::TCSAFLUSH, &quiet).map_err(|e| e.to_string())?;
-    let mut line = Zeroizing::new(String::new());
-    let r = std::io::BufReader::new(&tty).read_line(&mut line);
+    let r = read_secret_line(&mut &tty);
     let _ = tcsetattr(&tty, SetArg::TCSAFLUSH, &saved);
-    r.map_err(|e| e.to_string())?;
-    let t = line.trim_end_matches(['\n', '\r']);
-    if t.is_empty() {
-        return Err("empty passphrase".into());
-    }
-    Ok(Zeroizing::new(t.as_bytes().to_vec()))
+    r
 }
+
+/// Process hardening at start (Linux): not dumpable, no core files.
+#[cfg(target_os = "linux")]
+fn harden_process() {
+    use nix::sys::resource::{Resource, setrlimit};
+    let _ = nix::sys::prctl::set_dumpable(false);
+    let _ = setrlimit(Resource::RLIMIT_CORE, 0, 0);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn harden_process() {}
 
 #[cfg(not(unix))]
 fn read_passphrase_tty(_prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -171,6 +209,8 @@ fn cmd_init(mut a: Args) -> Result<(), Failure> {
     let l = layout(&mut a)?;
     let pf = a.value("--passphrase-file")?;
     a.done()?;
+    // The data root first, private, before anything is created under it.
+    ensure_private_dir(&l.root).map_err(|e| format!("{}: {e}", l.root.display()))?;
     let pass = match pf {
         Some(p) => read_passphrase_file(Path::new(&p))?,
         None => {
@@ -259,6 +299,8 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     if unlock_tty && pf.is_some() {
         return Err(Failure::Usage("--unlock-tty and --passphrase-file are exclusive".into()));
     }
+    // The data root first, private, before anything is read or created.
+    ensure_private_dir(&l.root).map_err(|e| format!("{}: {e}", l.root.display()))?;
 
     let default_cfg = l.walletd_dir().join("walletd.json");
     let mut policy = match config.map(PathBuf::from).or_else(|| default_cfg.exists().then_some(default_cfg)) {
@@ -309,7 +351,7 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     // The executor's transport: Tor, plus the operator's loopback wallet RPCs.
     let http = HttpClient::new(net.clone());
     let creds = match &policy.zephyr_wallet_rpc_login {
-        Some(c) => Some(Credentials::parse(c).map_err(Failure::Runtime)?),
+        Some(c) => Some(Credentials::parse(c.expose()).map_err(Failure::Runtime)?),
         None => None,
     };
     let zephyr: Option<Arc<dyn ZephyrWalletBackend>> =
@@ -336,6 +378,7 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     let swaps = l.swaps();
     ensure_private_dir(&l.walletd_dir()).map_err(|e| format!("{}: {e}", l.walletd_dir().display()))?;
     ensure_private_dir(&swaps).map_err(|e| format!("{}: {e}", swaps.display()))?;
+    ensure_private_dir(&l.receipts()).map_err(|e| format!("{}: {e}", l.receipts().display()))?;
     let engine: Arc<dyn SwapEngine> = Arc::new(FfiSwapEngine::new(
         http.clone(),
         zephyr.clone(),
@@ -383,6 +426,7 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
         telemetry: Some(telemetry),
         engine: Some(engine),
         zephyr,
+        receipts_dir: Some(l.receipts()),
     });
     if let Some(k) = keys {
         daemon.unlock(k);
@@ -418,13 +462,25 @@ fn cmd_serve(_a: Args) -> Result<(), Failure> {
     parnote_walletd::transport::windows::bind("").map_err(|e| Failure::Runtime(e.to_string()))
 }
 
-fn cmd_verify(mut a: Args) -> Result<bool, Failure> {
+/// `verify-receipt`: `Ok(0)` only for a receipt signed by the pinned key,
+/// `Ok(3)` for an invalid one, `Ok(4)` for a self-consistent receipt whose
+/// signer is not trusted (only with `--allow-self-signed`).
+fn cmd_verify(mut a: Args) -> Result<u8, Failure> {
     let pubkey = a.value("--pubkey")?;
+    let allow_self = a.flag("--allow-self-signed");
     if a.rest.is_empty() || a.rest[0].starts_with("--") {
         return Err(Failure::Usage("verify-receipt needs FILE".into()));
     }
     let file = a.rest.remove(0);
     a.done()?;
+    if pubkey.is_some() && allow_self {
+        return Err(Failure::Usage("--pubkey and --allow-self-signed are exclusive".into()));
+    }
+    if pubkey.is_none() && !allow_self {
+        return Err(Failure::Usage(
+            "verify-receipt needs --pubkey HEX (the device key pinned at pairing); --allow-self-signed checks only that the receipt is self-consistent".into(),
+        ));
+    }
     let pinned = match pubkey {
         Some(h) => {
             let b: [u8; 32] = parnote_sdk_core::hex::decode_n(&h)
@@ -437,18 +493,32 @@ fn cmd_verify(mut a: Args) -> Result<bool, Failure> {
         None => None,
     };
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-    match receipt::verify(&text, pinned.as_ref()) {
+    let (v, code) = verify_report(&text, pinned.as_ref());
+    println!("{v}");
+    Ok(code)
+}
+
+/// The JSON report and exit code of `verify-receipt`.
+fn verify_report(text: &str, pinned: Option<&ed25519_dalek::VerifyingKey>) -> (Value, u8) {
+    match receipt::verify(text, pinned) {
         Ok(r) => {
-            println!(
-                "{}",
-                json!({"valid": true, "pinned": pinned.is_some(), "swap_id": r.swap_id, "summary_digest": r.summary_digest})
-            );
-            Ok(true)
+            let trusted = pinned.is_some();
+            let v = json!({
+                "valid": trusted,
+                "signature_valid": true,
+                "trusted_key_verified": trusted,
+                "pinned": trusted,
+                "swap_id": r.swap_id,
+                "summary_digest": r.summary_digest,
+                "outcome": r.outcome,
+            });
+            (v, if trusted { 0 } else { 4 })
         }
-        Err(e) => {
-            println!("{}", json!({"valid": false, "error": format!("{e:?}")}));
-            Ok(false)
-        }
+        Err(e) => (
+            json!({"valid": false, "signature_valid": false, "trusted_key_verified": false,
+                   "pinned": pinned.is_some(), "error": format!("{e:?}")}),
+            3,
+        ),
     }
 }
 
@@ -458,13 +528,14 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
+    harden_process();
     let cmd = argv.remove(0);
     let args = Args { rest: argv };
     let r: Result<u8, Failure> = match cmd.as_str() {
         "init" => cmd_init(args).map(|_| 0u8),
         "serve" => cmd_serve(args).map(|_| 0u8),
         "confirm" => return ExitCode::from(confirmer::hook_main(SystemClock.now_ms()).clamp(0, 255) as u8),
-        "verify-receipt" => cmd_verify(args).map(|ok| if ok { 0 } else { 3 }),
+        "verify-receipt" => cmd_verify(args),
         "version" | "--version" => match args.done() {
             Ok(()) => {
                 println!("parnote-walletd {}", env!("CARGO_PKG_VERSION"));
@@ -548,6 +619,11 @@ mod tests {
         assert!(matches!(cmd_verify(args(&["--pubkey"])), Err(Failure::Usage(_))));
         assert!(matches!(cmd_verify(args(&["f.json", "--pubkey", "zz"])), Err(Failure::Usage(_))));
         assert!(matches!(cmd_verify(args(&["f.json", "extra"])), Err(Failure::Usage(_))));
+        // Without a pinned key (or the explicit opt-in) there is nothing to
+        // verify against: a usage error, never `valid` with exit 0.
+        assert!(matches!(cmd_verify(args(&["f.json"])), Err(Failure::Usage(_))));
+        let k = "11".repeat(32);
+        assert!(matches!(cmd_verify(args(&["f.json", "--pubkey", &k, "--allow-self-signed"])), Err(Failure::Usage(_))));
         assert!(matches!(cmd_init(args(&["--data-dir"])), Err(Failure::Usage(_))));
         assert!(matches!(cmd_init(args(&["--data-dir", "/nonexistent", "--bogus"])), Err(Failure::Usage(_))));
         #[cfg(unix)]
@@ -556,9 +632,143 @@ mod tests {
             assert!(matches!(cmd_serve(args(&["--network"])), Err(Failure::Usage(_))));
         }
         // A missing file is a runtime failure, not a usage error.
-        assert!(matches!(cmd_verify(args(&["/nonexistent/receipt.json"])), Err(Failure::Runtime(_))));
+        assert!(matches!(
+            cmd_verify(args(&["/nonexistent/receipt.json", "--allow-self-signed"])),
+            Err(Failure::Runtime(_))
+        ));
         assert_eq!(exit_code(Err(Failure::Usage("x".into()))), ExitCode::from(2));
         assert_eq!(exit_code(Err(Failure::Runtime("x".into()))), ExitCode::from(1));
         assert_eq!(exit_code(Ok(3)), ExitCode::from(3));
+    }
+
+    fn signed(seed: u8, outcome: &str) -> (String, ed25519_dalek::VerifyingKey) {
+        let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let mut r = parnote_walletd::receipt::OriginReceipt {
+            swap_id: "ab".repeat(32),
+            network: "devnet".into(),
+            created_at_ms: 1,
+            quote_id: "a0".repeat(16),
+            maker_key: "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4".into(),
+            maker_announcement_hash: "11".repeat(32),
+            maker_announcement_sig: "22".repeat(64),
+            terms_hash: "ab".repeat(32),
+            escrow_pda: None,
+            solana: Default::default(),
+            zephyr: Default::default(),
+            node_a: parnote_walletd::receipt::NodeView { height: 1, top_hash: "55".repeat(32) },
+            node_b: parnote_walletd::receipt::NodeView { height: 1, top_hash: "55".repeat(32) },
+            summary_digest: "cd".repeat(32),
+            outcome: String::new(),
+        };
+        r.outcome = outcome.into();
+        let s = receipt::sign(r, &k).unwrap();
+        (s.to_json().to_string(), k.verifying_key())
+    }
+
+    #[test]
+    fn verify_receipt_needs_the_pinned_key_for_exit_0() {
+        let (text, device) = signed(1, "refunded");
+        let (forged, _) = signed(2, "completed");
+        // Matching pinned key: valid, exit 0, outcome under the signature.
+        let (v, code) = verify_report(&text, Some(&device));
+        assert_eq!((code, v["valid"].as_bool(), v["trusted_key_verified"].as_bool()), (0, Some(true), Some(true)));
+        assert_eq!(v["outcome"], "refunded");
+        // A self-signed forgery against the pinned key: invalid, exit 3.
+        let (v, code) = verify_report(&forged, Some(&device));
+        assert_eq!((code, v["valid"].as_bool(), v["error"].as_str()), (3, Some(false), Some("UnexpectedSigner")));
+        // --allow-self-signed: self-consistent, but never valid nor exit 0.
+        let (v, code) = verify_report(&forged, None);
+        assert_eq!(
+            (code, v["valid"].as_bool(), v["signature_valid"].as_bool(), v["trusted_key_verified"].as_bool()),
+            (4, Some(false), Some(true), Some(false))
+        );
+        // A tampered outcome breaks the signature.
+        let tampered = text.replace("refunded", "completed");
+        assert_eq!(verify_report(&tampered, Some(&device)).1, 3);
+        // End to end through the command, with files on disk.
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("r.json");
+        std::fs::write(&f, &text).unwrap();
+        let fs = f.display().to_string();
+        let pk = parnote_sdk_core::hex::encode(device.as_bytes());
+        assert_eq!(cmd_verify(args(&[&fs, "--pubkey", &pk])).ok(), Some(0));
+        let other =
+            parnote_sdk_core::hex::encode(ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().as_bytes());
+        assert_eq!(cmd_verify(args(&[&fs, "--pubkey", &other])).ok(), Some(3));
+        assert_eq!(cmd_verify(args(&[&fs, "--allow-self-signed"])).ok(), Some(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passphrase_file_and_policy_refuse_symlinks_and_loose_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let pass = t.path().join("pass");
+        std::fs::write(&pass, b"hunter2\n").unwrap();
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(&**read_passphrase_file(&pass).unwrap(), b"hunter2");
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_passphrase_file(&pass).unwrap_err().contains("chmod 600"));
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = t.path().join("pass-link");
+        std::os::unix::fs::symlink(&pass, &link).unwrap();
+        assert!(read_passphrase_file(&link).unwrap_err().contains("symlink"));
+
+        let cfg = t.path().join("walletd.json");
+        std::fs::write(&cfg, b"{}").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Policy::load(&cfg).is_ok());
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(Policy::load(&cfg).unwrap_err().contains("chmod 600"));
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg_link = t.path().join("walletd-link.json");
+        std::os::unix::fs::symlink(&cfg, &cfg_link).unwrap();
+        assert!(Policy::load(&cfg_link).unwrap_err().contains("symlink"));
+        std::fs::write(&cfg, vec![b' '; 70_000]).unwrap();
+        assert!(Policy::load(&cfg).is_err());
+    }
+
+    #[test]
+    fn terminal_passphrases_are_read_byte_by_byte() {
+        let mut c = std::io::Cursor::new(b"secret\r\nrest".to_vec());
+        assert_eq!(&**read_secret_line(&mut c).unwrap(), b"secret");
+        // Only the first line was consumed.
+        assert_eq!(c.position(), 8);
+        assert!(read_secret_line(&mut std::io::Cursor::new(b"\n".to_vec())).is_err());
+        let long = vec![b'a'; MAX_TTY_PASSPHRASE + 1];
+        assert!(read_secret_line(&mut std::io::Cursor::new(long)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardening_makes_the_process_undumpable_without_core_files() {
+        harden_process();
+        assert_eq!(nix::sys::prctl::get_dumpable().ok(), Some(false));
+        let (soft, hard) = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_CORE).unwrap();
+        assert_eq!((soft, hard), (0, 0));
+    }
+
+    #[test]
+    fn init_makes_the_data_root_private_first() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("parnote");
+        let missing = t.path().join("no-such-passphrase-file").display().to_string();
+        // The root is created 0700 before anything else (the passphrase file
+        // is then missing: a runtime failure after the root exists).
+        let r = cmd_init(args(&["--data-dir", &root.display().to_string(), "--passphrase-file", &missing]));
+        assert!(matches!(r, Err(Failure::Runtime(_))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+            // A loose root is refused, never silently repaired.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let r = cmd_init(args(&["--data-dir", &root.display().to_string(), "--passphrase-file", &missing]));
+            match r {
+                Err(Failure::Runtime(e)) => assert!(e.contains("0700"), "{e}"),
+                _ => panic!("loose root accepted"),
+            }
+            assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o755);
+        }
     }
 }

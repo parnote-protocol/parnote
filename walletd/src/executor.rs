@@ -415,6 +415,17 @@ pub mod mock {
         pub seeds: Mutex<Vec<[u8; 64]>>,
         pub sol: Mutex<Result<(String, u64), String>>,
         pub pending: Mutex<Vec<SwapJob>>,
+        /// Like the real engine: `E_TOR_DOWN` while this monitor is not
+        /// `READY` (counted in `tor_refusals`).
+        pub net: Mutex<Option<std::sync::Arc<crate::tor::NetMonitor>>>,
+        /// The next this many executions fail with `E_TOR_DOWN`.
+        pub tor_failures: AtomicUsize,
+        pub tor_refusals: AtomicUsize,
+        /// Executions of this intent stall until `release` is raised.
+        pub stall: Mutex<Option<String>>,
+        pub release: (Mutex<bool>, std::sync::Condvar),
+        /// Intent ids, in the order executions finished.
+        pub finished: Mutex<Vec<String>>,
     }
 
     impl ScriptedEngine {
@@ -448,7 +459,18 @@ pub mod mock {
                 seeds: Mutex::new(vec![]),
                 sol: Mutex::new(Ok(("4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4".into(), 2_500_000_000))),
                 pending: Mutex::new(vec![]),
+                net: Mutex::new(None),
+                tor_failures: AtomicUsize::new(0),
+                tor_refusals: AtomicUsize::new(0),
+                stall: Mutex::new(None),
+                release: (Mutex::new(false), std::sync::Condvar::new()),
+                finished: Mutex::new(vec![]),
             }
+        }
+
+        pub fn release_stall(&self) {
+            *self.release.0.lock().unwrap() = true;
+            self.release.1.notify_all();
         }
 
         pub fn failing(code: ErrorCode, reason: &str) -> Self {
@@ -468,12 +490,35 @@ pub mod mock {
             "scripted"
         }
 
-        fn execute(&self, _job: &SwapJob, seed: &[u8; 64], ctx: &mut dyn EngineCtx) -> Result<Outcome, ExecFailure> {
+        fn execute(&self, job: &SwapJob, seed: &[u8; 64], ctx: &mut dyn EngineCtx) -> Result<Outcome, ExecFailure> {
+            let take_failure = || {
+                let mut n = self.tor_failures.load(Ordering::SeqCst);
+                while n > 0 {
+                    match self.tor_failures.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                        Ok(_) => return true,
+                        Err(x) => n = x,
+                    }
+                }
+                false
+            };
+            let tor_down = self.net.lock().unwrap().as_ref().is_some_and(|n| !n.is_ready()) || take_failure();
+            if tor_down {
+                self.tor_refusals.fetch_add(1, Ordering::SeqCst);
+                return Err(ExecFailure::new(ErrorCode::TorDown, "tor_not_ready"));
+            }
             self.runs.fetch_add(1, Ordering::SeqCst);
             self.seeds.lock().unwrap().push(*seed);
-            for e in self.script.lock().unwrap().iter() {
-                ctx.event(e.clone());
+            if self.stall.lock().unwrap().as_deref() == Some(job.intent_id.as_str()) {
+                let mut g = self.release.0.lock().unwrap();
+                while !*g {
+                    g = self.release.1.wait(g).unwrap();
+                }
             }
+            let script = self.script.lock().unwrap().clone();
+            for e in script {
+                ctx.event(e);
+            }
+            self.finished.lock().unwrap().push(job.intent_id.clone());
             self.result.lock().unwrap().clone()
         }
 

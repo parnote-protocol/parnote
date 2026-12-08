@@ -6,12 +6,47 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 use crate::endpoint::Endpoint;
 use crate::engine::SolanaRpc;
 use crate::profile;
 use crate::tor::NetPolicy;
+
+/// A secret string of `walletd.json` (an RPC bearer token, a wallet RPC
+/// login): held in a buffer wiped on drop, never printed by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Secret(Zeroizing::new(s.into()))
+    }
+
+    /// The secret itself, for the one place that sends it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Secret(Zeroizing::new(String::deserialize(d)?)))
+    }
+}
 
 /// Fixed intent lifetime: an unconfirmed intent expires after `120 s`.
 pub const INTENT_TTL_MS: u64 = 120_000;
@@ -114,7 +149,7 @@ pub struct Policy {
     /// wallets (required with `zephyr_wallet_rpc`).
     pub zephyr_ephemeral_wallet_rpc: Option<String>,
     /// `user:password` for `--rpc-login` on both loopback wallet RPCs.
-    pub zephyr_wallet_rpc_login: Option<String>,
+    pub zephyr_wallet_rpc_login: Option<Secret>,
     /// Pause between engine steps while a swap waits, seconds (`2..=120`).
     pub swap_step_interval_s: u64,
 }
@@ -180,12 +215,16 @@ pub fn wallet_rpc_target(url: &str, loopback_only: bool) -> Result<Option<u16>, 
 }
 
 impl Policy {
-    /// Loads `walletd.json`; unknown keys are an error. Endpoints depend on
-    /// the command line (`--network`, `--allow-devnet-https-over-tor`), so the
-    /// caller finishes with [`Policy::validate_with`].
+    /// Loads `walletd.json`; unknown keys are an error. The file is opened
+    /// once without following a symlink and must be a regular `0600` file of
+    /// this user, at most 64 KiB ([`crate::paths::read_private_file`]): it can
+    /// hold RPC credentials. Endpoints depend on the command line
+    /// (`--network`, `--allow-devnet-https-over-tor`), so the caller finishes
+    /// with [`Policy::validate_with`].
     pub fn load(path: &Path) -> Result<Self, String> {
-        let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let p: Policy = serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = crate::paths::read_private_file(path, crate::paths::MAX_PRIVATE_FILE)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let p: Policy = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         p.validate_bounds()?;
         Ok(p)
     }
@@ -241,7 +280,7 @@ impl Policy {
             _ => return Err("zephyr_wallet_rpc and zephyr_ephemeral_wallet_rpc must be configured together".into()),
         }
         if let Some(l) = &self.zephyr_wallet_rpc_login {
-            crate::http::Credentials::parse(l).map_err(|e| format!("zephyr_wallet_rpc_login: {e}"))?;
+            crate::http::Credentials::parse(l.expose()).map_err(|e| format!("zephyr_wallet_rpc_login: {e}"))?;
         }
         if !(2..=120).contains(&self.swap_step_interval_s) {
             return Err("swap_step_interval_s must be in 2..=120".into());

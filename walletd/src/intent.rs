@@ -12,6 +12,13 @@
 //! IPC dispatcher has no way to obtain one: the guarantee is checked by the
 //! compiler, not by convention.
 //!
+//! Ownership: an intent remembers the client that prepared it ([`Owner`]:
+//! its connection and, where the kernel reports it, its process id).
+//! `swap.cancel` from any other client is refused with `E_STATE`
+//! (`not_intent_owner`), so one same-user process cannot cancel the intents
+//! another prepared. A client that reconnects keeps its process id and so
+//! its intents.
+//!
 //! Idempotency: every state-changing request carries `idem`. The first
 //! request with a given `idem` that changes state records it; any later
 //! request with the same `idem` (on any method) gets `E_IDEMPOTENT_REPLAY`
@@ -100,6 +107,23 @@ pub fn new_intent_id() -> String {
     hex::encode(&b)
 }
 
+/// The client an intent belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Owner {
+    /// The connection that prepared it.
+    pub conn: u64,
+    /// The peer's process id (`SO_PEERCRED`), when known.
+    pub pid: Option<i64>,
+}
+
+impl Owner {
+    /// Whether `who` may act on an intent owned by `self`: the same
+    /// connection, or the same known process (a reconnect).
+    pub fn admits(&self, who: &Owner) -> bool {
+        self.conn == who.conn || matches!((self.pid, who.pid), (Some(a), Some(b)) if a == b)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Intent {
     pub id: String,
@@ -114,6 +138,7 @@ pub struct Intent {
     /// When the firm quote expires (ms); checked again at confirmation.
     pub quote_expires_at_ms: u64,
     pub updated_at_ms: u64,
+    pub owner: Owner,
 }
 
 impl Intent {
@@ -246,6 +271,7 @@ impl IntentStore {
         summary: Summary,
         quote_expires_at_ms: u64,
         now_ms: u64,
+        owner: Owner,
     ) -> Result<Intent, WireError> {
         self.check_idem(&idem, now_ms)?;
         self.sweep(now_ms);
@@ -266,6 +292,7 @@ impl IntentStore {
             expires_at_ms: now_ms + INTENT_TTL_MS,
             quote_expires_at_ms,
             updated_at_ms: now_ms,
+            owner,
         };
         self.record_idem(idem, "swap.prepare", &id, now_ms)?;
         self.intents.insert(id, it.clone());
@@ -291,11 +318,14 @@ impl IntentStore {
         (active, expired)
     }
 
-    /// `swap.cancel` from IPC.
-    pub fn cancel(&mut self, idem: Idem, id: &str, now_ms: u64) -> Result<Vec<Intent>, WireError> {
+    /// `swap.cancel` from IPC, by `who` (see [`Owner`]).
+    pub fn cancel(&mut self, idem: Idem, id: &str, now_ms: u64, who: &Owner) -> Result<Vec<Intent>, WireError> {
         self.check_idem(&idem, now_ms)?;
         let mut events = Vec::new();
         let it = self.intents.get_mut(id).ok_or_else(|| not_found(id))?;
+        if !it.owner.admits(who) {
+            return Err(WireError::new(ErrorCode::State).with("intent_id", id).with("reason", "not_intent_owner"));
+        }
         if Self::expire_one(it, now_ms) {
             events.push(it.clone());
         }
@@ -406,6 +436,7 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_796_350_000_000;
+    const OWNER: Owner = Owner { conn: 1, pid: Some(100) };
 
     fn idem(n: u8) -> Idem {
         Idem::parse(&format!("{n:02x}").repeat(16)).unwrap()
@@ -446,26 +477,48 @@ mod tests {
     #[test]
     fn idem_replay_is_rejected_on_any_method() {
         let mut st = IntentStore::new(8);
-        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0).unwrap();
-        let e = st.insert_prepared(idem(1), "bb".repeat(16), summary(2), T0 + 60_000, T0 + 1).unwrap_err();
+        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0, OWNER).unwrap();
+        let e = st.insert_prepared(idem(1), "bb".repeat(16), summary(2), T0 + 60_000, T0 + 1, OWNER).unwrap_err();
         assert_eq!(e.code, ErrorCode::IdempotentReplay);
         assert_eq!(e.detail["intent_id"], Value::String(it.id.clone()));
         assert_eq!(e.detail["method"], "swap.prepare");
-        let e = st.cancel(idem(1), &it.id, T0 + 2).unwrap_err();
+        let e = st.cancel(idem(1), &it.id, T0 + 2, &OWNER).unwrap_err();
         assert_eq!(e.code, ErrorCode::IdempotentReplay);
         // Cancel with a fresh key works; replaying that key is rejected too.
-        st.cancel(idem(2), &it.id, T0 + 3).unwrap();
-        assert_eq!(st.cancel(idem(2), &it.id, T0 + 4).unwrap_err().code, ErrorCode::IdempotentReplay);
+        st.cancel(idem(2), &it.id, T0 + 3, &OWNER).unwrap();
+        assert_eq!(st.cancel(idem(2), &it.id, T0 + 4, &OWNER).unwrap_err().code, ErrorCode::IdempotentReplay);
+    }
+
+    #[test]
+    fn only_the_preparing_client_can_cancel() {
+        let mut st = IntentStore::new(8);
+        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0, OWNER).unwrap();
+        // Another connection of another process: refused, idem not consumed.
+        let stranger = Owner { conn: 2, pid: Some(200) };
+        let e = st.cancel(idem(2), &it.id, T0 + 1, &stranger).unwrap_err();
+        assert_eq!((e.code, e.detail["reason"].as_str()), (ErrorCode::State, Some("not_intent_owner")));
+        assert!(st.check_idem(&idem(2), T0 + 1).is_ok());
+        // A connection without a known pid is not admitted on pid alone.
+        let unknown = Owner { conn: 3, pid: None };
+        assert!(st.cancel(idem(2), &it.id, T0 + 1, &unknown).is_err());
+        assert_eq!(st.get(&it.id, T0 + 1).unwrap().0.state, IntentState::Prepared);
+        // The same process on a new connection (a reconnect) may cancel.
+        let reconnect = Owner { conn: 9, pid: Some(100) };
+        st.cancel(idem(2), &it.id, T0 + 2, &reconnect).unwrap();
+        assert_eq!(st.get(&it.id, T0 + 2).unwrap().0.state, IntentState::Cancelled);
+        // The same connection always may.
+        let it2 = st.insert_prepared(idem(3), "bb".repeat(16), summary(2), T0 + 60_000, T0, OWNER).unwrap();
+        st.cancel(idem(4), &it2.id, T0 + 3, &Owner { conn: 1, pid: None }).unwrap();
     }
 
     #[test]
     fn failed_requests_do_not_consume_idem() {
         let mut st = IntentStore::new(1);
-        st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0).unwrap();
-        let e = st.insert_prepared(idem(2), "bb".repeat(16), summary(2), T0 + 60_000, T0).unwrap_err();
+        st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0, OWNER).unwrap();
+        let e = st.insert_prepared(idem(2), "bb".repeat(16), summary(2), T0 + 60_000, T0, OWNER).unwrap_err();
         assert_eq!(e.code, ErrorCode::Capacity);
         assert!(st.check_idem(&idem(2), T0).is_ok());
-        let e = st.cancel(idem(3), "cc", T0).unwrap_err();
+        let e = st.cancel(idem(3), "cc", T0, &OWNER).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
         assert!(st.check_idem(&idem(3), T0).is_ok());
     }
@@ -473,7 +526,7 @@ mod tests {
     #[test]
     fn idem_records_age_out_after_retention() {
         let mut st = IntentStore::new(8);
-        st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0).unwrap();
+        st.insert_prepared(idem(1), "aa".repeat(16), summary(1), T0 + 60_000, T0, OWNER).unwrap();
         assert!(st.check_idem(&idem(1), T0 + IDEM_RETENTION_MS - 1).is_err());
         assert!(st.check_idem(&idem(1), T0 + IDEM_RETENTION_MS).is_ok());
     }
@@ -481,19 +534,19 @@ mod tests {
     #[test]
     fn expiry_boundary_is_exactly_120_s() {
         let mut st = IntentStore::new(8);
-        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), u64::MAX, T0).unwrap();
+        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), u64::MAX, T0, OWNER).unwrap();
         assert_eq!(it.expires_at_ms, T0 + 120_000);
         assert_eq!(st.get(&it.id, T0 + 120_000).unwrap().0.state, IntentState::Prepared);
         let (got, changed) = st.get(&it.id, T0 + 120_001).unwrap();
         assert_eq!((got.state, got.reason, changed), (IntentState::Expired, "ttl_elapsed", true));
-        let e = st.cancel(idem(2), &it.id, T0 + 120_002).unwrap_err();
+        let e = st.cancel(idem(2), &it.id, T0 + 120_002, &OWNER).unwrap_err();
         assert_eq!(e.code, ErrorCode::IntentExpired);
     }
 
     #[test]
     fn sweep_reports_expiries_once_and_prunes_later() {
         let mut st = IntentStore::new(8);
-        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), u64::MAX, T0).unwrap();
+        let it = st.insert_prepared(idem(1), "aa".repeat(16), summary(1), u64::MAX, T0, OWNER).unwrap();
         assert_eq!(st.next_expiry(), Some(T0 + 120_000));
         assert!(st.sweep(T0 + 120_000).is_empty());
         let ex = st.sweep(T0 + 120_001);

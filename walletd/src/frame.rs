@@ -147,6 +147,17 @@ impl Decoder {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
+        // Never buffer more than one maximal frame: a push that would grow
+        // the buffer past `HEADER_LEN + MAX_FRAME` is refused before any
+        // byte is copied, so the decoder's memory is bounded whatever the
+        // caller feeds it.
+        if self.buf.len().saturating_add(bytes.len()) > HEADER_LEN + MAX_FRAME {
+            let e =
+                FrameError::Oversized(u32::try_from(self.buf.len().saturating_add(bytes.len())).unwrap_or(u32::MAX));
+            self.failed = Some(e.clone());
+            self.buf.clear();
+            return Err(e);
+        }
         self.buf.extend_from_slice(bytes);
         if self.buf.len() >= HEADER_LEN {
             let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
@@ -192,8 +203,7 @@ impl Decoder {
         Ok(Some(payload))
     }
 
-    /// Bytes buffered but not yet returned (never above `HEADER_LEN + MAX_FRAME`
-    /// plus one push).
+    /// Bytes buffered but not yet returned (never above `HEADER_LEN + MAX_FRAME`).
     pub fn buffered(&self) -> usize {
         self.buf.len()
     }
@@ -421,6 +431,26 @@ mod tests {
     }
 
     #[test]
+    fn decoder_push_is_bounded_before_copying() {
+        // A maximal frame fits exactly.
+        let mut d = Decoder::new();
+        let max = encode(&vec![b' '; MAX_FRAME]).unwrap();
+        d.push(&max).unwrap();
+        assert_eq!(d.buffered(), HEADER_LEN + MAX_FRAME);
+        // One more byte would exceed the bound: refused, nothing copied.
+        assert!(matches!(d.push(b"x"), Err(FrameError::Oversized(_))));
+        assert_eq!(d.buffered(), 0);
+        assert!(d.push(b"{}").is_err(), "stays failed");
+        // A single oversized push is refused before any copy too, even
+        // when its header announces a valid length.
+        let mut d = Decoder::new();
+        let mut big = encode(b"{}").unwrap();
+        big.extend(vec![0u8; HEADER_LEN + MAX_FRAME]);
+        assert!(matches!(d.push(&big), Err(FrameError::Oversized(_))));
+        assert_eq!(d.buffered(), 0);
+    }
+
+    #[test]
     fn decoder_checks_the_following_header_eagerly() {
         let mut bytes = encode(b"{}").unwrap();
         bytes.extend_from_slice(&0u32.to_be_bytes());
@@ -487,7 +517,7 @@ mod tests {
                 while let Ok(Some(f)) = d.next_frame() {
                     let _ = parse_object(&f);
                 }
-                assert!(d.buffered() <= HEADER_LEN + MAX_FRAME + 8);
+                assert!(d.buffered() <= HEADER_LEN + MAX_FRAME);
             }
             let _ = read_frame(&mut Cursor::new(bytes.clone()));
             let _ = parse_object(&bytes);
