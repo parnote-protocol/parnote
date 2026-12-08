@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities responsibly to **`info@parnote.org`**.
+Please report security vulnerabilities responsibly to **`security@parnote.org`**.
 
 Do not open public GitHub issues for unpatched cryptographic, circuit, on-chain program, or key-management vulnerabilities.
 

@@ -30,7 +30,7 @@ mod entrypoint {
         "=======BEGIN SECURITY.TXT V1=======\0",
         "name\0Parnote Pool\0",
         "project_url\0https://parnote.org\0",
-        "contacts\0email:info@parnote.org\0",
+        "contacts\0email:security@parnote.org\0",
         "policy\0https://github.com/parnote-protocol/parnote/blob/main/SECURITY.md\0",
         "source_code\0https://github.com/parnote-protocol/parnote\0",
         "preferred_languages\0en\0",
