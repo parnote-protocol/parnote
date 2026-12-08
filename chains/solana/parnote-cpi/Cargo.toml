@@ -16,6 +16,7 @@ default = []
 # (base58 or hex) if set at compile time. NEVER enable for a mainnet build:
 # without it the build requires the Phase 5 mainnet program ID.
 devnet-test-id = []
+devnet-rc2-pool = ["devnet-test-id"]
 
 [dependencies]
 pinocchio = { workspace = true }

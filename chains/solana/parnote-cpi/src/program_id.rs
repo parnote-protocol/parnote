@@ -53,10 +53,16 @@ const _: () = assert!(
 );
 
 /// The pinned `parnote-pool` program ID for this build.
-#[cfg(feature = "devnet-test-id")]
+#[cfg(all(feature = "devnet-test-id", not(feature = "devnet-rc2-pool")))]
 pub const POOL_PROGRAM_ID: Address = Address::new_from_array(match option_env!("PARNOTE_POOL_PROGRAM_ID") {
     Some(s) => parse_program_id(s),
     None => PLACEHOLDER_POOL_PROGRAM_ID,
+});
+
+#[cfg(feature = "devnet-rc2-pool")]
+pub const POOL_PROGRAM_ID: Address = Address::new_from_array(match option_env!("PARNOTE_POOL_PROGRAM_ID") {
+    Some(s) => parse_program_id(s),
+    None => parse_program_id("3gwugYbaw7CtD1kHn4vTSo67ePhR28rvEr6JW2SEY1qG"),
 });
 
 /// Devnet sentinel (Gate 2.2 audit P1-2): every `devnet-test-id` binary

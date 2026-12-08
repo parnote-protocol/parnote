@@ -16,6 +16,9 @@ default = []
 # if set at compile time). NEVER enable for a mainnet build: without it the
 # build stops with a compile_error! until Phase 5 pins the mainnet pool ID.
 devnet-test-id = ["parnote-cpi/devnet-test-id"]
+devnet-rc2-fee50 = ["devnet-test-id", "parnote-cpi/devnet-rc2-pool"]
+devnet-rc2-fee100 = ["devnet-test-id", "parnote-cpi/devnet-rc2-pool"]
+devnet-rc2-fee10 = ["devnet-test-id", "parnote-cpi/devnet-rc2-pool"]
 
 [dependencies]
 parnote-cpi = { workspace = true }

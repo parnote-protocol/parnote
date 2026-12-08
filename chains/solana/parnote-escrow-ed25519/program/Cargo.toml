@@ -14,6 +14,9 @@ crate-type = ["cdylib"]
 default = []
 # Use the Devnet/test POOL_PROGRAM_ID. NEVER enable for a mainnet build.
 devnet-test-id = ["parnote-escrow-ed25519/devnet-test-id"]
+devnet-rc2-fee50 = ["parnote-escrow-ed25519/devnet-rc2-fee50"]
+devnet-rc2-fee100 = ["parnote-escrow-ed25519/devnet-rc2-fee100"]
+devnet-rc2-fee10 = ["parnote-escrow-ed25519/devnet-rc2-fee10"]
 
 [dependencies]
 parnote-escrow-ed25519 = { workspace = true }
