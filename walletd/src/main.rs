@@ -196,20 +196,38 @@ fn read_passphrase_tty(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     r
 }
 
+/// One hardening step that failed: its name and the OS error. Hardening
+/// is best effort (walletd still serves without it), but a failure is
+/// logged as a `hardening_failed` warning, never silently dropped.
+type HardeningFailure = (&'static str, String);
+
+fn hardening_step<E: std::fmt::Display>(out: &mut Vec<HardeningFailure>, step: &'static str, r: Result<(), E>) {
+    if let Err(e) = r {
+        out.push((step, e.to_string()));
+    }
+}
+
 /// Process hardening at start (Linux): not dumpable, no core files.
 #[cfg(target_os = "linux")]
-fn harden_process() {
+fn harden_process() -> Vec<HardeningFailure> {
     use nix::sys::resource::{Resource, setrlimit};
-    let _ = nix::sys::prctl::set_dumpable(false);
-    let _ = setrlimit(Resource::RLIMIT_CORE, 0, 0);
+    let mut failed = Vec::new();
+    hardening_step(&mut failed, "prctl_set_dumpable_0", nix::sys::prctl::set_dumpable(false));
+    hardening_step(&mut failed, "rlimit_core_0", setrlimit(Resource::RLIMIT_CORE, 0, 0));
+    failed
 }
 
 /// Process hardening at start (macOS): `PT_DENY_ATTACH` (no debugger or
 /// same-user `task_for_pid` attach) and no core files (`RLIMIT_CORE` 0).
+/// secmem-proc 0.3.9's `disable_tracing_prctl` is the macOS
+/// `ptrace(PT_DENY_ATTACH)` call (its `cfg` covers Linux, FreeBSD and
+/// macOS); there is no separate `ptrace` component.
 #[cfg(target_os = "macos")]
-fn harden_process() {
-    let _ = secmem_proc::components::disable_tracing_prctl();
-    let _ = secmem_proc::components::disable_core_dumps_rlimit();
+fn harden_process() -> Vec<HardeningFailure> {
+    let mut failed = Vec::new();
+    hardening_step(&mut failed, "ptrace_deny_attach", secmem_proc::components::disable_tracing_prctl());
+    hardening_step(&mut failed, "rlimit_core_0", secmem_proc::components::disable_core_dumps_rlimit());
+    failed
 }
 
 /// Process hardening at start (Windows): a protected process DACL granting
@@ -217,12 +235,23 @@ fn harden_process() {
 /// `SYNCHRONIZE`, so no same-user process can read walletd's memory
 /// (`PROCESS_VM_READ`) or inject into it.
 #[cfg(windows)]
-fn harden_process() {
-    let _ = secmem_proc::components::set_default_dacl_winapi();
+fn harden_process() -> Vec<HardeningFailure> {
+    let mut failed = Vec::new();
+    hardening_step(&mut failed, "process_dacl", secmem_proc::components::set_default_dacl_winapi());
+    failed
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn harden_process() {}
+fn harden_process() -> Vec<HardeningFailure> {
+    vec![("platform", "no process hardening on this platform".into())]
+}
+
+/// Hardens the process and logs every step that failed as a warning.
+fn harden_and_log() {
+    for (step, error) in harden_process() {
+        log(json!({"event": "hardening_failed", "level": "warn", "step": step, "error": error}));
+    }
+}
 
 #[cfg(not(unix))]
 fn read_passphrase_tty(_prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -578,7 +607,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
-    harden_process();
+    harden_and_log();
     let cmd = argv.remove(0);
     let args = Args { rest: argv };
     let r: Result<u8, Failure> = match cmd.as_str() {
@@ -792,10 +821,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn hardening_makes_the_process_undumpable_without_core_files() {
-        harden_process();
+        assert_eq!(harden_process(), Vec::<HardeningFailure>::new(), "every hardening step succeeds");
         assert_eq!(nix::sys::prctl::get_dumpable().ok(), Some(false));
         let (soft, hard) = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_CORE).unwrap();
         assert_eq!((soft, hard), (0, 0));
+    }
+
+    #[test]
+    fn hardening_failures_are_reported_never_dropped() {
+        let mut failed = Vec::new();
+        hardening_step(&mut failed, "ok", Ok::<(), String>(()));
+        hardening_step(&mut failed, "denied", Err("EPERM"));
+        assert_eq!(failed, vec![("denied", "EPERM".to_owned())]);
     }
 
     #[test]

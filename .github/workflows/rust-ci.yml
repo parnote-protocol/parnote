@@ -16,6 +16,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_DENY_VERSION: 0.22.2
+  CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
 
 jobs:
   rust-test:
@@ -70,10 +72,15 @@ jobs:
         working-directory: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
           rustup default stable
+          # A workspace with its own rust-toolchain.toml (walletd) gets
+          # exactly that toolchain and its components.
+          if [ -f rust-toolchain.toml ]; then rustup toolchain install; fi
           rustc --version
           cargo --version
       - name: Install spec vector Node dependencies
@@ -87,23 +94,69 @@ jobs:
         run: cargo test --locked ${{ matrix.test_args }}
 
   # walletd's own gates (walletd/AGENTS.md): clippy and the tests in both
-  # feature configurations. The macOS and Windows builds of walletd run in
-  # parnote-studio's ci-release workflow, beside Studio.
+  # feature configurations (the default-feature tests run in the rust-test
+  # matrix above), and the dependency policy (deny.toml). walletd builds
+  # with its pinned toolchain (walletd/rust-toolchain.toml).
   walletd-gates:
-    name: walletd (clippy, both feature sets)
+    name: walletd (clippy, both feature sets, cargo deny)
     runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: walletd
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
-          rustup default stable
+          rustup toolchain install
+          rustc --version
+          cargo --version
+      - name: Install cargo-deny (pinned by SHA-256)
+        run: |
+          t=cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$t.tar.gz" \
+              "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$t.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$t.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/$t.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$t" >>"$GITHUB_PATH"
+      - name: Dependency policy (cargo deny)
+        run: cargo deny --locked check advisories bans licenses sources
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy (no default features)
         run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Tests (no default features)
         run: cargo test --locked --no-default-features
+
+  # walletd on macOS and Windows: clippy in both feature configurations
+  # (the platform layers compile only there), and on Windows the named-pipe
+  # transport's own tests against a real pipe. The release builds run in
+  # parnote-studio's ci-release workflow, beside Studio.
+  walletd-platforms:
+    name: walletd (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: walletd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Named-pipe transport tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --no-default-features --lib 'transport::'

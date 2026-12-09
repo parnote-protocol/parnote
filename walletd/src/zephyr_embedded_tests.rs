@@ -28,6 +28,10 @@ const CHAIN_BLOCKS: u64 = 100;
 const FUNDED_INDEX: u64 = 100;
 const FUNDING: u64 = 50 * COIN;
 
+fn honest_fee() -> FeeEstimate {
+    FeeEstimate { fee: 20_000, quantization_mask: 10_000, fees: vec![20_000, 80_000, 320_000, 4_000_000] }
+}
+
 fn secret(seed: u64) -> SecretKey {
     let mut b = [0u8; 32];
     b[..8].copy_from_slice(&seed.to_le_bytes());
@@ -69,6 +73,11 @@ struct Chain {
     next_global: u64,
     pool: Vec<Transaction>,
     mined: HashMap<String, (u64, Vec<u8>)>,
+    /// What `get_fee_estimate` answers (a hostile node inflates it).
+    fee: FeeEstimate,
+    /// `gettransactions` blobs served instead of the real ones, by txid (a
+    /// hostile node).
+    facts_override: HashMap<String, Vec<u8>>,
 }
 
 impl Chain {
@@ -81,6 +90,8 @@ impl Chain {
             next_global: 0,
             pool: Vec::new(),
             mined: HashMap::new(),
+            fee: honest_fee(),
+            facts_override: HashMap::new(),
         };
         for (ordinal, asset) in Asset::ALL.iter().enumerate() {
             let mut list = Vec::new();
@@ -260,8 +271,7 @@ impl Daemon for Node {
         Ok(HF)
     }
     fn fee_estimate(&self) -> Result<FeeEstimate, DaemonError> {
-        drop(self.c());
-        Ok(FeeEstimate { fee: 20_000, quantization_mask: 10_000, fees: vec![20_000, 80_000, 320_000, 4_000_000] })
+        Ok(self.c().fee.clone())
     }
     fn block_hash(&self, height: u64) -> Result<[u8; 32], DaemonError> {
         self.c().ids.get(height as usize).copied().ok_or(DaemonError::HttpStatus(404))
@@ -371,7 +381,7 @@ impl ChainFacts for Node {
                     in_pool: false,
                     block_height: *h,
                     double_spend_seen: Some(false),
-                    blob: blob.clone(),
+                    blob: c.facts_override.get(id).unwrap_or(blob).clone(),
                 });
             } else if let Some(p) = c.pool.iter().find(|p| &to_hex(&p.hash()) == id) {
                 out.push(TxFact {
@@ -774,3 +784,343 @@ struct EpeeHashes {
     start_height: u64,
 }
 cuprate_epee_encoding::epee_object!(EpeeHashes, status: String, start_height: u64,);
+
+// M3b regression tests.
+
+/// Two identical chains, for Node A and Node B to disagree on one fact.
+fn twin_chains() -> (Arc<Mutex<Chain>>, Arc<Mutex<Chain>>) {
+    let keys = derive_keys(&SEED);
+    let a = Arc::new(Mutex::new(Chain::new(&primary_address(&keys))));
+    let b = Arc::new(Mutex::new(Chain::new(&primary_address(&keys))));
+    (a, b)
+}
+
+/// The byte range of output `i`'s 8-byte encrypted amount in a compact
+/// RingCT base (`type || varint(fee) || ecdhInfo[8 * n] || outPk[32 * n]`).
+fn ecdh_amount_range(tx: &Transaction, i: usize) -> std::ops::Range<usize> {
+    let varint = tx.rct_base[1..].iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+    let at = 1 + varint + 8 * i;
+    at..at + 8
+}
+
+fn varint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while v >= 0x80 {
+        out.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+    out
+}
+
+/// M3-05: concurrent `build_lock`s neither lose a `locks.json` record nor
+/// lock one split twice.
+#[test]
+fn concurrent_build_locks_never_lose_a_record_or_lock_a_split_twice() {
+    let h = Harness::new();
+    let (s1, s2, s3) = (split(31).0, split(32).0, split(33).0);
+    std::thread::scope(|t| {
+        // Two different splits at once (two assets, so two inputs).
+        let a = t.spawn(|| h.backend.build_lock("ZPH", &s1, COIN));
+        let b = t.spawn(|| h.backend.build_lock("ZSD", &s2, 2 * COIN));
+        assert!(a.join().unwrap().unwrap().is_some());
+        assert!(b.join().unwrap().unwrap().is_some());
+    });
+    let results: Vec<_> = std::thread::scope(|t| {
+        // Two workers racing on the same split: exactly one lock.
+        let x = t.spawn(|| h.backend.build_lock("ZRS", &s3, COIN));
+        let y = t.spawn(|| h.backend.build_lock("ZRS", &s3, COIN));
+        vec![x.join().unwrap(), y.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+    let refused: Vec<&str> = results.iter().filter_map(|r| r.as_ref().err()).map(|e| e.0.as_str()).collect();
+    assert_eq!(refused, ["lock_already_built"]);
+    let locks = h.backend.locks().unwrap();
+    let mut splits: Vec<&str> = locks.iter().map(|l| l.split.as_str()).collect();
+    splits.sort_unstable();
+    let mut want = vec![s1.address.as_str(), s2.address.as_str(), s3.address.as_str()];
+    want.sort_unstable();
+    assert_eq!(splits, want, "every record kept, each split once");
+}
+
+/// M3-24: an unreadable `locks.json` is an error, never an empty ledger.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_lock_ledger_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    let (sp, _, _) = split(34);
+    h.backend.build_lock("ZPH", &sp, COIN).unwrap();
+    // The directory holding locks.json cannot be searched: `exists()` would
+    // say "no file" (an empty ledger and a second lock); `try_exists` errs.
+    let dir = h.backend.dir.clone();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let probe = std::fs::metadata(dir.join(LOCKS_FILE));
+    let r = h.backend.build_lock("ZPH", &sp, COIN);
+    let o = h.backend.own_outgoing("ZPH", &sp);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if probe.is_ok() {
+        // Running as root: permissions do not bind, nothing to show.
+        return;
+    }
+    assert_eq!(r.unwrap_err().0, "locks_unreadable");
+    assert_eq!(o.unwrap(), OwnOutgoing::Unknown);
+}
+
+/// M3-06: an inflated quantization mask or per-byte fee from a hostile
+/// node is refused before `locks.json` is written or anything is relayed.
+#[test]
+fn inflated_fee_or_mask_is_refused_before_any_record_or_relay() {
+    type Make = fn(&mut Chain, &mut Chain);
+    let hostile: [(&str, Make, &str); 4] = [
+        ("one node's mask", |_, b| b.fee.quantization_mask = 1_000_000_000_000, "E_NODES_DIVERGED"),
+        (
+            "both nodes' mask",
+            |a, b| {
+                a.fee.quantization_mask = 1_000_000_000_000;
+                b.fee.quantization_mask = 1_000_000_000_000;
+            },
+            "E_BOUNDS",
+        ),
+        (
+            "a zero mask",
+            |a, b| {
+                a.fee.quantization_mask = 0;
+                b.fee.quantization_mask = 0;
+            },
+            "E_BOUNDS",
+        ),
+        ("one node's per-byte fee", |_, b| b.fee.fees = vec![u64::MAX / 4; 4], "safety ceiling"),
+    ];
+    for (what, make, want) in hostile {
+        let (a, b) = twin_chains();
+        let h = Harness::over(a.clone(), b.clone());
+        // A lock built and mined under honest fees, for the sweep below.
+        let (sp, s, v) = split(41);
+        let built = h.backend.build_lock("ZPH", &sp, 4 * COIN).unwrap().unwrap();
+        let tx = Transaction::from_bytes(&built.tx_metadata).unwrap();
+        for c in [&a, &b] {
+            c.lock().unwrap().pool.push(tx.clone());
+            c.lock().unwrap().mine(10);
+        }
+        let lock_height = a.lock().unwrap().ids.len() as u64 - 11;
+        make(&mut a.lock().unwrap(), &mut b.lock().unwrap());
+
+        let (sp2, _, _) = split(42);
+        let e = h.backend.build_lock("ZSD", &sp2, COIN).unwrap_err().0;
+        assert!(e.contains(want), "{what}: {e}");
+        assert_eq!(h.backend.locks().unwrap().len(), 1, "{what}: no record written");
+        assert_eq!(h.backend.own_outgoing("ZSD", &sp2).unwrap(), OwnOutgoing::NotFound, "{what}");
+        assert!(h.backend.estimate_fee("ZPH", COIN).is_err(), "{what}");
+        let req = SweepRequest {
+            split: sp.clone(),
+            spend_key: s,
+            view_key: v,
+            asset_type: "ZPH".into(),
+            restore_height: lock_height,
+            destination: h.backend.receive_address().unwrap(),
+        };
+        let e = h.backend.sweep_output(&req).unwrap_err().0;
+        assert!(e.contains(want), "{what}: {e}");
+        assert!(a.lock().unwrap().pool.is_empty() && b.lock().unwrap().pool.is_empty(), "{what}: nothing relayed");
+        assert!(!h.backend.split_path("sweep-relay", &sp.address).exists(), "{what}: no sweep record");
+    }
+}
+
+/// M3-06: the fee policy of a built transaction, on its own RingCT bytes.
+#[test]
+fn the_fee_ceiling_is_checked_on_the_built_transaction() {
+    let h = Harness::new();
+    let (sp, _, _) = split(43);
+    let built = h.backend.build_lock("ZPH", &sp, COIN).unwrap().unwrap();
+    let mut tx = h
+        .backend
+        .with_wallet(false, |w| {
+            w.transfer(
+                Asset::Zph,
+                Asset::Zph,
+                vec![Destination { address: standard_address(&split(44).0.address)?, amount: COIN }],
+                0,
+                Vec::new(),
+                FEE_PRIORITY,
+                0,
+                false,
+                true,
+            )
+            .map_err(svc)
+        })
+        .unwrap()
+        .remove(0);
+    assert!(built.fee > 0 && built.fee <= fee_ceiling(tx.weight));
+    check_fee(&tx).unwrap();
+    // The builder's record disagrees with what the chain would burn.
+    tx.fee += 1;
+    assert_eq!(check_fee(&tx).unwrap_err().0, "fee_mismatch");
+    // A RingCT fee above the ceiling of the transaction's own weight.
+    let huge = fee_ceiling(4 * tx.weight);
+    let old = tx.tx.rct_base[1..].iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+    let mut base = vec![tx.tx.rct_base[0]];
+    base.extend(varint(huge));
+    base.extend_from_slice(&tx.tx.rct_base[1 + old..]);
+    tx.tx.rct_base = base;
+    tx.fee = huge;
+    assert!(check_fee(&tx).unwrap_err().0.starts_with("fee_above_policy_ceiling:"));
+    assert_eq!(fee_ceiling(1000), 1000 * POLICY_MAX_FEE_PER_BYTE);
+    assert_eq!(fee_ceiling(1).checked_rem(MAX_FEE_QUANTIZATION_MASK), Some(0));
+}
+
+/// M3-07: a forged encrypted amount against a commitment to the real
+/// amount is never credited: the lock check never reports it confirmed,
+/// and walletd's own commitment check refuses it.
+#[test]
+fn a_forged_encrypted_amount_is_never_confirmed() {
+    let h = Harness::new();
+    let (sp, _, v) = split(51);
+    let real = COIN;
+    let forged = 100 * COIN;
+    let built = h.backend.build_lock("ZPH", &sp, real).unwrap().unwrap();
+    let honest = Transaction::from_bytes(&built.tx_metadata).unwrap();
+    let scanner = WalletScanner::new(ZEPHYR_NETWORK, PublicKey(sp.spend), SecretKey(v.to_bytes()), &[]);
+    let owned = scanner.scan_transaction(&ScannableTransaction::from_transaction(&honest).unwrap(), 0).unwrap();
+    let out = owned[0].clone();
+    assert!(wire_amount_check(&out, &built.tx_metadata), "the honest output passes");
+
+    // The same transaction with the split output's ecdhInfo re-encrypted to
+    // `forged`; its outPk still commits to `real`.
+    let mut tx = honest.clone();
+    let r = ecdh_amount_range(&tx, out.output_index as usize);
+    let delta: Vec<u8> = real.to_le_bytes().iter().zip(forged.to_le_bytes()).map(|(a, b)| a ^ b).collect();
+    for (byte, d) in tx.rct_base[r].iter_mut().zip(delta) {
+        *byte ^= d;
+    }
+    // The scanner drops it: the opening does not match the commitment.
+    assert!(scanner.scan_transaction(&ScannableTransaction::from_transaction(&tx).unwrap(), 0).unwrap().is_empty());
+    // walletd's check refuses it too, for an output claiming the forged
+    // amount (and for the honest output against the forged bytes).
+    let mut claim = out.clone();
+    claim.tx_hash = zephyr_crypto::Hash(tx.hash());
+    claim.amount = forged;
+    assert!(!wire_amount_check(&claim, &tx.to_bytes()));
+    claim.amount = real;
+    assert!(!wire_amount_check(&claim, &tx.to_bytes()));
+    // The honest output against another transaction's bytes is refused.
+    assert!(!wire_amount_check(&out, &tx.to_bytes()));
+
+    // Mined and buried, the forged lock is never confirmed for `forged`.
+    let lock_height = h.chain.lock().unwrap().ids.len() as u64;
+    h.chain.lock().unwrap().pool.push(tx);
+    h.mine(10);
+    let verdict = h.backend.check_lock(&lock_req(&sp, v, "ZPH", forged, lock_height)).unwrap();
+    assert!(!matches!(verdict, LockVerdict::Confirmed { .. }), "{verdict:?}");
+}
+
+/// M3-07: the amount is re-checked against the bytes both nodes serve:
+/// served bytes with the same prefix (keys, asset, extra) as the scanned
+/// transaction but a forged `ecdhInfo` are never confirmed.
+#[test]
+fn a_lock_whose_served_bytes_differ_from_the_scanned_ones_is_rejected() {
+    let (a, b) = twin_chains();
+    let h = Harness::over(a.clone(), b.clone());
+    let (sp, _, v) = split(52);
+    let amount = 2 * COIN;
+    let built = h.backend.build_lock("ZPH", &sp, amount).unwrap().unwrap();
+    let tx = Transaction::from_bytes(&built.tx_metadata).unwrap();
+    for c in [&a, &b] {
+        c.lock().unwrap().pool.push(tx.clone());
+        c.lock().unwrap().mine(10);
+    }
+    let height = a.lock().unwrap().ids.len() as u64 - 11;
+    let req = lock_req(&sp, v, "ZPH", amount, height);
+    assert!(matches!(h.backend.check_lock(&req).unwrap(), LockVerdict::Confirmed { .. }));
+    // Both nodes now serve, under this txid, the same transaction with every
+    // output's encrypted amount altered: the prefix facts (one key match,
+    // the asset, unlock time, extra) are unchanged.
+    let mut forged = tx.clone();
+    for i in 0..forged.prefix.vout.len() {
+        let r = ecdh_amount_range(&forged, i);
+        forged.rct_base[r.start] ^= 0x01;
+    }
+    for c in [&a, &b] {
+        c.lock().unwrap().facts_override.insert(built.tx_hash.clone(), forged.to_bytes());
+    }
+    let verdict = h.backend.check_lock(&req).unwrap();
+    match &verdict {
+        LockVerdict::Rejected { reasons, .. } => {
+            assert!(reasons.iter().any(|r| r.contains("wire RingCT amount")), "{reasons:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The lock of `split(seed)`, relayed and buried, and its sweep request.
+fn swept_lock(h: &Harness, seed: u8, amount: u64) -> SweepRequest {
+    let (sp, s, v) = split(seed);
+    let built = h.backend.build_lock("ZYS", &sp, amount).unwrap().unwrap();
+    h.backend.relay_lock("ZYS", &built).unwrap();
+    let lock_height = h.chain.lock().unwrap().ids.len() as u64;
+    h.mine(10);
+    SweepRequest {
+        split: sp,
+        spend_key: s,
+        view_key: v,
+        asset_type: "ZYS".into(),
+        restore_height: lock_height,
+        destination: h.backend.receive_address().unwrap(),
+    }
+}
+
+/// M3-14: a sweep is recorded before it is relayed and reported again
+/// only while a node still has it; dropped by both, it is swept anew.
+#[test]
+fn a_dropped_sweep_is_swept_again() {
+    let h = Harness::new();
+    let req = swept_lock(&h, 61, 5 * COIN);
+    let first = h.backend.sweep_output(&req).unwrap();
+    assert_eq!(first.remaining_balance, Some(0));
+    let record = h.backend.split_path("sweep-relay", &req.split.address);
+    let rec: SweepRecord = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(rec.receipt(), first);
+    assert!(h.backend.split_path("sweep", &req.split.address).exists(), "the split wallet is stored");
+    // Still in the pool: the same sweep, nothing new relayed.
+    assert_eq!(h.backend.sweep_output(&req).unwrap(), first);
+    assert_eq!(h.chain.lock().unwrap().pool.len(), 1);
+
+    // Both nodes drop it (one shared chain here): swept anew.
+    h.chain.lock().unwrap().pool.clear();
+    let second = h.backend.sweep_output(&req).unwrap();
+    assert_ne!(second.tx_hashes, first.tx_hashes);
+    assert_eq!(second.amount + second.fee, 5 * COIN);
+    let pool: Vec<String> = h.chain.lock().unwrap().pool.iter().map(|t| to_hex(&t.hash())).collect();
+    assert_eq!(pool, second.tx_hashes);
+    // Mined: still the answer, and confirmed.
+    h.mine(10);
+    assert_eq!(h.backend.sweep_output(&req).unwrap().tx_hashes, second.tx_hashes);
+    assert_eq!(h.backend.sweep_confirmed(&second.tx_hashes, 10).unwrap(), Some(second.tx_hashes[0].clone()));
+}
+
+/// M3-14: a sweep zephyr-rs relayed itself (a `Pending` entry of the split
+/// wallet, as M3 built them) is reported only while a node still has it.
+#[test]
+fn a_dropped_pending_sweep_in_the_wallet_history_is_swept_again() {
+    let h = Harness::new();
+    let req = swept_lock(&h, 62, 3 * COIN);
+    let keys =
+        keys_from_secrets(ZEPHYR_NETWORK, SecretKey(req.spend_key.to_bytes()), SecretKey(req.view_key.to_bytes()));
+    let wallet = h.backend.split_path("sweep", &req.split.address);
+    let legacy = {
+        let mut w = h.backend.sweep_wallet(&keys, &wallet, req.restore_height).unwrap();
+        let dest = standard_address(&req.destination).unwrap();
+        let built = w.sweep_all(Asset::Zys, dest, 0, Vec::new(), FEE_PRIORITY, 1, 0, 0, false).unwrap();
+        w.store().unwrap();
+        to_hex(&built[0].tx_hash.0)
+    };
+    // In the pool: reported, nothing new relayed.
+    assert_eq!(h.backend.sweep_output(&req).unwrap().tx_hashes, std::slice::from_ref(&legacy));
+    assert_eq!(h.chain.lock().unwrap().pool.len(), 1);
+    // Dropped: the wallet is rebuilt from the chain and the output swept anew.
+    h.chain.lock().unwrap().pool.clear();
+    let again = h.backend.sweep_output(&req).unwrap();
+    assert_ne!(again.tx_hashes, [legacy]);
+    assert_eq!(again.amount + again.fee, 3 * COIN);
+    assert_eq!(h.chain.lock().unwrap().pool.len(), 1);
+}

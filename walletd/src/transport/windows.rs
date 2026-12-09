@@ -26,22 +26,41 @@
 //! (`whoami /user /fo csv /nh`, never from `PATH`), parsed strictly by
 //! [`super::parse_whoami_sid`].
 //!
-//! Each connection has a reader thread doing blocking reads into a bounded
-//! channel, so the server's frame deadline is a `recv_timeout` and an
-//! eviction wakes the reader at once. An evicted client that stays connected
-//! keeps that thread blocked until it goes away (a same-user client; the
-//! out-of-band confirmer, not the transport, is the security boundary).
+//! **I/O.** Every pipe instance is overlapped and driven by one small
+//! process-wide tokio runtime ([`runtime`], one `walletd-pipe-io` worker),
+//! through interprocess's tokio listener (the same options and security
+//! descriptor as above, so the same kernel checks). This module starts no
+//! thread per connection: the server's connection thread reads and its
+//! writer thread writes, each call one `block_on` of a single overlapped
+//! operation, bounded by the handle's deadline and raced against the
+//! connection's close signal. So:
+//!
+//! - a read and a write in flight together never wait on each other (a
+//!   synchronous, non-overlapped handle would serialize them and a pending
+//!   read would hold every response back);
+//! - [`IpcStream::set_write_deadline`] is real: a write the client does not
+//!   drain in time fails with `TimedOut`, so stalled subscribers cannot hold
+//!   the server's writer threads (and through them its connection slots);
+//! - [`IpcStream::close`] wakes any read or write in flight at once with
+//!   `ConnectionAborted` and skips interprocess's flush-on-drop thread, so
+//!   the pipe handle closes as soon as the last clone drops and the client
+//!   is disconnected. mio cancels the pending read then; a write still in
+//!   flight keeps the kernel instance until it completes or the client goes
+//!   away (mio never cancels writes, so delivered responses are not cut
+//!   short), but no walletd thread waits for it.
 
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use interprocess::os::windows::named_pipe::{DuplexPipeStream, PipeListener, PipeListenerOptions, PipeMode, pipe_mode};
+use interprocess::os::windows::named_pipe::tokio::{DuplexPipeStream as AsyncPipe, PipeListener as AsyncListener};
+use interprocess::os::windows::named_pipe::{DuplexPipeStream, PipeListenerOptions, PipeMode, pipe_mode};
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
 use widestring::U16CString;
 
 use super::{PeerError, PeerIdentity, PeerUser, parse_whoami_sid, pipe_name_for_sid, pipe_sddl};
@@ -52,8 +71,6 @@ pub const WHOAMI: &str = r"C:\Windows\System32\whoami.exe";
 
 /// Kernel buffer of each direction: one whole frame and its header.
 const PIPE_BUFFER: u32 = 65_536 + 4;
-/// Chunks a connection's reader may hold before it waits for the server.
-const READ_QUEUE: usize = 16;
 
 /// The current user's SID, from [`WHOAMI`].
 pub fn expected_user() -> Result<PeerUser, PeerError> {
@@ -70,10 +87,31 @@ pub fn expected_user() -> Result<PeerUser, PeerError> {
     parse_whoami_sid(&text).map(PeerUser::Sid).ok_or_else(|| PeerError::Unavailable("whoami output".into()))
 }
 
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+/// The pipe transport's runtime (see the module docs), built on first use.
+/// It lives for the rest of the process, so it is never dropped from inside
+/// an async context.
+fn runtime() -> io::Result<&'static Runtime> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("walletd-pipe-io")
+        .enable_io()
+        .enable_time()
+        .build()?;
+    // A concurrent first use may have won: its runtime is kept, this one
+    // dropped (outside any async context).
+    Ok(RUNTIME.get_or_init(|| rt))
+}
+
 /// The listening pipe.
 #[derive(Debug)]
 pub struct PipeServer {
-    listener: PipeListener<pipe_mode::Bytes, pipe_mode::Bytes>,
+    listener: AsyncListener<pipe_mode::Bytes, pipe_mode::Bytes>,
+    rt: &'static Runtime,
     name: String,
     sid: String,
 }
@@ -85,14 +123,18 @@ impl PipeServer {
 }
 
 /// Creates the pipe of `sid` (see the module docs). Fails closed: a
-/// malformed SID, a descriptor that cannot be built or a name already
-/// taken is an error, and nothing listens.
+/// malformed SID, a descriptor that cannot be built, a runtime that cannot
+/// start or a name already taken is an error, and nothing listens.
 pub fn bind(sid: &str) -> io::Result<PipeServer> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_owned());
     let name = pipe_name_for_sid(sid).ok_or_else(|| bad("malformed user SID"))?;
     let sddl = pipe_sddl(sid).ok_or_else(|| bad("malformed user SID"))?;
     let wide = U16CString::from_str(&sddl).map_err(|_| bad("SDDL holds a NUL"))?;
     let sd = SecurityDescriptor::deserialize(&wide)?;
+    let rt = runtime()?;
+    // The first instance (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and every later
+    // one share these options, the descriptor included.
+    let _in_runtime = rt.enter();
     let listener = PipeListenerOptions::new()
         .path(name.as_str())
         .mode(PipeMode::Bytes)
@@ -100,70 +142,78 @@ pub fn bind(sid: &str) -> io::Result<PipeServer> {
         .input_buffer_size_hint(PIPE_BUFFER)
         .output_buffer_size_hint(PIPE_BUFFER)
         .security_descriptor(Some(sd))
-        .create_duplex::<pipe_mode::Bytes>()?;
-    Ok(PipeServer { listener, name, sid: sid.to_owned() })
+        .create_tokio_duplex::<pipe_mode::Bytes>()?;
+    Ok(PipeServer { listener, rt, name, sid: sid.to_owned() })
 }
-
-type Chunk = io::Result<Vec<u8>>;
 
 #[derive(Debug)]
 struct Shared {
-    pipe: DuplexPipeStream<pipe_mode::Bytes>,
-    closed: AtomicBool,
-    /// Wakes a reader waiting on the channel when the connection is closed.
-    wake: SyncSender<Chunk>,
-    rx: Mutex<Receiver<Chunk>>,
-    write: Mutex<()>,
+    pipe: AsyncPipe<pipe_mode::Bytes>,
+    rt: &'static Runtime,
+    /// `true` once [`IpcStream::close`] ran: every read or write in flight
+    /// returns at once, every later one fails.
+    closed: watch::Sender<bool>,
+    read_deadline: Mutex<Option<Duration>>,
+    write_deadline: Mutex<Option<Duration>>,
 }
 
-/// One accepted connection (every clone shares the pipe and its reader).
+impl Shared {
+    fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// Runs one pipe operation on the runtime, bounded by `deadline`
+    /// (`TimedOut`) and ended early by [`IpcStream::close`]
+    /// (`ConnectionAborted`).
+    fn run<T>(&self, deadline: Option<Duration>, op: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow_and_update() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.rt.block_on(async move {
+            let bounded = async {
+                match deadline {
+                    Some(d) => {
+                        tokio::time::timeout(d, op).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                    }
+                    None => op.await,
+                }
+            };
+            tokio::select! {
+                r = bounded => r,
+                _ = closed.wait_for(|c| *c) => Err(io::ErrorKind::ConnectionAborted.into()),
+            }
+        })
+    }
+}
+
+fn get(m: &Mutex<Option<Duration>>) -> Option<Duration> {
+    *m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn set(m: &Mutex<Option<Duration>>, d: Option<Duration>) {
+    *m.lock().unwrap_or_else(|p| p.into_inner()) = d;
+}
+
+/// One accepted connection. Every clone shares the pipe, its deadlines
+/// (as the clones of a Unix socket share its timeouts) and its close
+/// signal.
 #[derive(Debug)]
 pub struct PipeConn {
     shared: Arc<Shared>,
-    pending: Vec<u8>,
-    read_deadline: Mutex<Option<Duration>>,
     sid: String,
 }
 
 impl PipeConn {
-    fn new(pipe: DuplexPipeStream<pipe_mode::Bytes>, sid: String) -> io::Result<Self> {
-        let (tx, rx) = sync_channel::<Chunk>(READ_QUEUE);
-        let shared = Arc::new(Shared {
+    fn new(pipe: AsyncPipe<pipe_mode::Bytes>, rt: &'static Runtime, sid: String) -> Self {
+        let shared = Shared {
             pipe,
-            closed: AtomicBool::new(false),
-            wake: tx.clone(),
-            rx: Mutex::new(rx),
-            write: Mutex::new(()),
-        });
-        let reader = shared.clone();
-        std::thread::Builder::new().name("walletd-pipe-reader".into()).spawn(move || {
-            let mut buf = vec![0u8; PIPE_BUFFER as usize];
-            loop {
-                if reader.closed.load(Ordering::SeqCst) {
-                    break;
-                }
-                match (&reader.pipe).read(&mut buf) {
-                    Ok(0) => {
-                        let _ = tx.send(Ok(Vec::new()));
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
-                    }
-                }
-            }
-        })?;
-        Ok(PipeConn { shared, pending: Vec::new(), read_deadline: Mutex::new(None), sid })
-    }
-
-    fn deadline(&self) -> Option<Duration> {
-        *self.read_deadline.lock().unwrap_or_else(|p| p.into_inner())
+            rt,
+            closed: watch::Sender::new(false),
+            read_deadline: Mutex::new(None),
+            write_deadline: Mutex::new(None),
+        };
+        PipeConn { shared: Arc::new(shared), sid }
     }
 }
 
@@ -172,72 +222,57 @@ impl Read for PipeConn {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.pending.is_empty() {
-            if self.shared.closed.load(Ordering::SeqCst) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            let until = self.deadline().map(|d| Instant::now() + d);
-            let rx = self.shared.rx.lock().unwrap_or_else(|p| p.into_inner());
-            let msg = match until {
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(u) => rx.recv_timeout(u.saturating_duration_since(Instant::now())),
-            };
-            drop(rx);
-            match msg {
-                Ok(Ok(chunk)) if chunk.is_empty() => return Ok(0),
-                Ok(Ok(chunk)) => self.pending = chunk,
-                Ok(Err(e)) => return Err(e),
-                Err(RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
-                Err(RecvTimeoutError::Disconnected) => return Ok(0),
-            }
-            if self.shared.closed.load(Ordering::SeqCst) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-        }
-        let n = out.len().min(self.pending.len());
-        out[..n].copy_from_slice(&self.pending[..n]);
-        self.pending.drain(..n);
-        Ok(n)
+        let s = &*self.shared;
+        s.run(get(&s.read_deadline), async {
+            let mut pipe = &s.pipe;
+            pipe.read(out).await
+        })
     }
 }
 
 impl Write for PipeConn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.shared.closed.load(Ordering::SeqCst) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+        if buf.is_empty() {
+            return Ok(0);
         }
-        let _one = self.shared.write.lock().unwrap_or_else(|p| p.into_inner());
-        (&self.shared.pipe).write(buf)
+        let s = &*self.shared;
+        let r = s.run(get(&s.write_deadline), async {
+            let mut pipe = &s.pipe;
+            pipe.write(buf).await
+        });
+        if matches!(&r, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+            // A client that does not drain its pipe in time is gone: the
+            // connection ends for every handle (the server closes it too).
+            self.close();
+        }
+        r
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        // Each write hands its bytes to the kernel; there is no user-space
+        // buffer to push.
+        if self.shared.is_closed() { Err(io::ErrorKind::ConnectionAborted.into()) } else { Ok(()) }
     }
 }
 
 impl IpcStream for PipeConn {
     fn try_clone_stream(&self) -> io::Result<Self> {
-        Ok(PipeConn {
-            shared: self.shared.clone(),
-            pending: Vec::new(),
-            read_deadline: Mutex::new(None),
-            sid: self.sid.clone(),
-        })
+        Ok(PipeConn { shared: self.shared.clone(), sid: self.sid.clone() })
     }
 
     fn close(&self) {
-        self.shared.closed.store(true, Ordering::SeqCst);
-        let _ = self.shared.wake.try_send(Err(io::ErrorKind::ConnectionAborted.into()));
+        // No flush-on-drop thread: the handle closes with the last clone.
+        self.shared.pipe.assume_flushed();
+        self.shared.closed.send_replace(true);
     }
 
     fn set_read_deadline(&self, d: Option<Duration>) -> io::Result<()> {
-        *self.read_deadline.lock().unwrap_or_else(|p| p.into_inner()) = d;
+        set(&self.shared.read_deadline, d);
         Ok(())
     }
 
-    fn set_write_deadline(&self, _d: Option<Duration>) -> io::Result<()> {
-        // A blocking pipe write waits for Studio to read; Studio reads
-        // continuously, and a stuck write ends with the connection.
+    fn set_write_deadline(&self, d: Option<Duration>) -> io::Result<()> {
+        set(&self.shared.write_deadline, d);
         Ok(())
     }
 
@@ -255,11 +290,125 @@ impl IpcStream for PipeConn {
 impl IpcListener for PipeServer {
     type Stream = PipeConn;
 
+    /// Waits for the next client. Nothing is started for it here: the
+    /// server's capacity check runs before any per-connection work.
     fn accept_next(&self) -> io::Result<PipeConn> {
-        PipeConn::new(self.listener.accept()?, self.sid.clone())
+        let pipe = self.rt.block_on(self.listener.accept())?;
+        Ok(PipeConn::new(pipe, self.rt, self.sid.clone()))
     }
 
     fn wake(path: &Path) {
         let _ = DuplexPipeStream::<pipe_mode::Bytes>::connect_by_path(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Run on Windows only (`cargo test --lib transport::windows`): a real
+    //! pipe under a test-only name, the walletd server side against a plain
+    //! client.
+    use std::time::Instant;
+
+    use super::*;
+
+    fn pair(tag: &str) -> (PipeServer, PipeConn, DuplexPipeStream<pipe_mode::Bytes>) {
+        let sid = match expected_user().unwrap() {
+            PeerUser::Sid(s) => s,
+            PeerUser::Uid(_) => unreachable!(),
+        };
+        let rt = runtime().unwrap();
+        let name = format!(r"\\.\pipe\parnote-walletd-test-{tag}-{}", std::process::id());
+        let sddl = pipe_sddl(&sid).unwrap();
+        let sd = SecurityDescriptor::deserialize(&U16CString::from_str(&sddl).unwrap()).unwrap();
+        let _in = rt.enter();
+        let listener = PipeListenerOptions::new()
+            .path(name.as_str())
+            .mode(PipeMode::Bytes)
+            .accept_remote(false)
+            .input_buffer_size_hint(PIPE_BUFFER)
+            .output_buffer_size_hint(PIPE_BUFFER)
+            .security_descriptor(Some(sd))
+            .create_tokio_duplex::<pipe_mode::Bytes>()
+            .unwrap();
+        drop(_in);
+        let server = PipeServer { listener, rt, name: name.clone(), sid };
+        let client = std::thread::spawn(move || DuplexPipeStream::<pipe_mode::Bytes>::connect_by_path(name.as_str()));
+        let conn = server.accept_next().unwrap();
+        (server, conn, client.join().unwrap().unwrap())
+    }
+
+    /// M3-04: a read pending on the connection never holds a response back.
+    #[test]
+    fn a_pending_read_never_blocks_a_write() {
+        let (_srv, conn, mut client) = pair("rw");
+        let mut reader = conn.try_clone_stream().unwrap();
+        let blocked = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            reader.read(&mut b).map(|n| b[..n].to_vec())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let mut w = conn.try_clone_stream().unwrap();
+        w.set_write_deadline(Some(Duration::from_secs(2))).unwrap();
+        w.write_all(b"pong").unwrap();
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"pong");
+        client.write_all(b"ping").unwrap();
+        assert_eq!(blocked.join().unwrap().unwrap(), b"ping");
+    }
+
+    /// M3-10: `close` wakes a blocked read and disconnects the client.
+    #[test]
+    fn close_wakes_a_blocked_read_and_disconnects_the_client() {
+        let (_srv, conn, mut client) = pair("close");
+        let mut reader = conn.try_clone_stream().unwrap();
+        let blocked = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            reader.read(&mut b).map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        conn.close();
+        let e = blocked.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop(conn);
+        let mut b = [0u8; 1];
+        // EOF (interprocess maps a broken pipe to `Ok(0)`) or an error: gone.
+        assert!(!matches!(client.read(&mut b), Ok(n) if n > 0));
+    }
+
+    /// After `close`, every handle fails at once, reads and writes alike.
+    #[test]
+    fn a_closed_connection_refuses_every_handle() {
+        let (_srv, conn, _client) = pair("closed");
+        let (mut r, mut w) = (conn.try_clone_stream().unwrap(), conn.try_clone_stream().unwrap());
+        conn.close();
+        assert_eq!(r.read(&mut [0u8; 1]).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(w.write(b"x").unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(w.flush().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    /// M3-10: a client that never drains its pipe makes the write fail by
+    /// its deadline instead of holding the writer thread.
+    #[test]
+    fn a_stalled_client_hits_the_write_deadline() {
+        let (_srv, conn, _client) = pair("stall");
+        let mut w = conn.try_clone_stream().unwrap();
+        w.set_write_deadline(Some(Duration::from_millis(500))).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let t = Instant::now();
+        let mut failed = None;
+        for _ in 0..64 {
+            if let Err(e) = w.write_all(&chunk) {
+                failed = Some(e.kind());
+                break;
+            }
+        }
+        assert_eq!(failed, Some(io::ErrorKind::TimedOut));
+        assert!(t.elapsed() < Duration::from_secs(10));
+        // The connection is closed for every handle after the timeout.
+        let mut r = conn.try_clone_stream().unwrap();
+        assert_eq!(r.read(&mut [0u8; 1]).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
     }
 }

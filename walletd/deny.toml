@@ -61,6 +61,12 @@ deny = [
     { name = "reqwest" },
     { name = "hyper" },
     { name = "tungstenite" },
+    # No C or C++ Zephyr / RandomX code in walletd: `zephyr-pow` is the only
+    # zephyr-rs crate that links C++ (RandomX), and `randomx-rs` is the
+    # RandomX binding itself. walletd never verifies proof of work (the two
+    # nodes it cross-checks do), so neither may enter its graph.
+    { name = "zephyr-pow", reason = "links RandomX (C++); walletd stays free of C/C++ Zephyr code" },
+    { name = "randomx-rs", reason = "RandomX C++ binding; walletd stays free of C/C++ Zephyr code" },
 ]
 
 [sources]

@@ -79,6 +79,24 @@ const DIALOG_PATH: &str = "/usr/bin:/bin";
 #[cfg(windows)]
 const DIALOG_PATH: &str = r"C:\Windows\System32";
 
+/// The only variables of walletd's environment a Windows PowerShell dialog
+/// inherits (matched case-insensitively, as Windows does): what PowerShell
+/// and Windows Forms need to start. Everything else is cleared, so
+/// `PSModulePath`, `COR_ENABLE_PROFILING` / `COR_PROFILER*`,
+/// `DOTNET_STARTUP_HOOKS` and the like cannot load code into the dialog
+/// that asks for the spend confirmation.
+pub const POWERSHELL_ENV_ALLOW: [&str; 7] =
+    ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"];
+
+/// The allowlisted part of `vars` ([`POWERSHELL_ENV_ALLOW`]).
+pub fn powershell_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter()
+        .filter(|(k, _)| k.to_str().is_some_and(|k| POWERSHELL_ENV_ALLOW.iter().any(|a| a.eq_ignore_ascii_case(k))))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
     Zenity,
@@ -370,7 +388,12 @@ fn run_env(
     abort: &AtomicBool,
 ) -> ChildEnd {
     let mut cmd = Command::new(&d.program);
-    cmd.args(&d.prefix).args(args).env("PATH", DIALOG_PATH);
+    cmd.args(&d.prefix).args(args);
+    if d.kind == DialogKind::PowerShell {
+        // A minimal environment (see `POWERSHELL_ENV_ALLOW`).
+        cmd.env_clear().envs(powershell_env(std::env::vars_os()));
+    }
+    cmd.env("PATH", DIALOG_PATH);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -596,6 +619,26 @@ mod tests {
     }
 
     #[test]
+    fn powershell_inherits_only_the_allowlisted_variables() {
+        use std::ffi::OsString;
+        let vars = [
+            ("SystemRoot", r"C:\Windows"),
+            ("windir", r"C:\Windows"),
+            ("TEMP", r"C:\t"),
+            ("USERPROFILE", r"C:\Users\u"),
+            ("PSModulePath", r"C:\evil"),
+            ("COR_ENABLE_PROFILING", "1"),
+            ("COR_PROFILER", "{00000000-0000-0000-0000-000000000000}"),
+            ("COR_PROFILER_PATH", r"C:\evil.dll"),
+            ("DOTNET_STARTUP_HOOKS", r"C:\evil.dll"),
+            ("PATH", r"C:\evil"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let kept: Vec<String> = powershell_env(vars).into_iter().map(|(k, _)| k.into_string().unwrap()).collect();
+        assert_eq!(kept, ["SystemRoot", "windir", "TEMP", "USERPROFILE"]);
+    }
+
+    #[test]
     fn verdict_mapping_with_fake_dialogs() {
         let t = tempfile::tempdir().unwrap();
         let dump = t.path().join("summary.txt");
@@ -679,13 +722,15 @@ mod tests {
         let owrong = fake(t.path(), "owrong", os, "echo 999999; exit 0");
         assert_eq!(run_dialog(&owrong, &prompt(), w, &no), GuiResult::Verdict(Verdict::Mismatch));
 
-        // Windows PowerShell: the text and title come from the environment.
+        // Windows PowerShell: the text and title come from the environment,
+        // which holds nothing else of walletd's (no HOME, no USER, ...).
         let ps = DialogKind::PowerShell;
         let pok = fake(
             t.path(),
             "pok",
             ps,
             "[ \"$6\" = -EncodedCommand ] || exit 7; \
+             [ -z \"$HOME$USER$CARGO$CARGO_MANIFEST_DIR$PSModulePath\" ] || exit 11; \
              case \"$PARNOTE_CONFIRM_TEXT\" in *042917*) exit 8;; *'deployer fee 5000000'*) ;; *) exit 9;; esac; \
              [ \"$PARNOTE_CONFIRM_TITLE\" = 'parnote-walletd: confirm a spend' ] || exit 10; echo 042917; exit 0",
         );

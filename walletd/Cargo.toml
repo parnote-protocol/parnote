@@ -98,9 +98,14 @@ secmem-proc = "0.3.9"
 # `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
 # `PIPE_REJECT_REMOTE_CLIENTS` and a security descriptor parsed from SDDL
 # (the current user's SID only), plus the client's process id for the
-# audit log. `widestring` carries the SDDL string.
+# audit log. `widestring` carries the SDDL string. Its `tokio` feature
+# hands each instance to tokio's overlapped named pipe, so a pending read
+# never blocks a write, writes have real deadlines and `close` cancels
+# what is in flight (tokio is already in the default graph through arti;
+# here it is unconditional on Windows, pure Rust over mio and windows-sys).
 [target.'cfg(windows)'.dependencies]
-interprocess = { version = "2.4", default-features = false }
+interprocess = { version = "2.4", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 widestring = "1"
 
 [dev-dependencies]

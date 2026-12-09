@@ -145,15 +145,32 @@ pub fn read_private_file(p: &Path, max: u64) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(buf)
 }
 
-/// Writes `bytes` to `p` atomically with mode `0600`: a temporary file in
-/// the same directory (never following a symlink), `fsync`, rename, then
-/// `fsync` of the directory.
+/// Temporary files of [`write_private_atomic`] made by this process.
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A fresh temporary sibling of `p`, `.<name>.<pid>.<seq>.tmp`: unique per
+/// process and per call, so concurrent writers (two threads, or two
+/// processes over the same directory) never share or delete each other's
+/// temporary file.
+fn temp_sibling(p: &Path) -> io::Result<PathBuf> {
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "atomic write target has no UTF-8 file name"))?;
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(p.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id())))
+}
+
+/// Writes `bytes` to `p` atomically with mode `0600`: a fresh temporary
+/// file in the same directory ([`temp_sibling`], created exclusively,
+/// never following a symlink), `fsync`, rename, then `fsync` of the
+/// directory. A failure removes the temporary file and leaves `p` as it
+/// was.
 #[cfg(unix)]
 pub fn write_private_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = p.with_extension("tmp");
-    let _ = fs::remove_file(&tmp);
-    {
+    let tmp = temp_sibling(p)?;
+    let staged = (|| {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -162,26 +179,37 @@ pub fn write_private_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, p)
+    })();
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, p)?;
     if let Some(d) = p.parent() {
         fs::File::open(d)?.sync_all()?;
     }
     Ok(())
 }
 
-/// Windows: the same temporary file, `create_new`, flush to disk and rename,
+/// Windows: the same fresh temporary file, created exclusively, written
+/// and flushed to disk (`sync_all`, `FlushFileBuffers`) before the rename,
 /// inside a private directory whose owner-only DACL the file inherits.
 #[cfg(not(unix))]
 pub fn write_private_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = p.with_extension("tmp");
-    let _ = fs::remove_file(&tmp);
-    {
+    let tmp = temp_sibling(p)?;
+    let staged = (|| {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, p)
+    })();
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, p)
+    Ok(())
 }
 
 /// Creates `dir` with mode `0700` if missing (parents with the default
@@ -336,6 +364,48 @@ mod tests {
         write_private_atomic(&w, b"2").unwrap();
         assert_eq!(fs::read(&w).unwrap(), b"2");
         assert_eq!(fs::metadata(&w).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn atomic_writes_use_a_fresh_temporary_file_each_time() {
+        let t = tempfile::tempdir().unwrap();
+        let w = t.path().join("locks.json");
+        let (a, b) = (temp_sibling(&w).unwrap(), temp_sibling(&w).unwrap());
+        assert_ne!(a, b, "two writes never share a temporary file");
+        assert_eq!(a.parent(), Some(t.path()));
+        let n = a.file_name().unwrap().to_str().unwrap();
+        assert!(n.starts_with(".locks.json.") && n.ends_with(".tmp"), "{n}");
+        assert!(n.contains(&format!(".{}.", std::process::id())), "{n}");
+        // A stale file at the old fixed name is neither used nor removed.
+        fs::write(t.path().join("locks.tmp"), b"stale").unwrap();
+        // Many concurrent writers: every write lands whole, no temporary
+        // file is left behind.
+        let threads: Vec<_> = (0..8u8)
+            .map(|i| {
+                let w = w.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        write_private_atomic(&w, &[b'a' + i; 64]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        let got = fs::read(&w).unwrap();
+        assert_eq!(got.len(), 64);
+        assert!(got.iter().all(|c| *c == got[0]), "a write landed whole");
+        let mut names: Vec<String> =
+            fs::read_dir(t.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["locks.json", "locks.tmp"]);
+        assert_eq!(fs::read(t.path().join("locks.tmp")).unwrap(), b"stale");
+        // A failed write (the target is a directory) cleans up after itself.
+        let d = t.path().join("dir.json");
+        fs::create_dir(&d).unwrap();
+        assert!(write_private_atomic(&d, b"x").is_err());
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 3);
     }
 
     #[test]

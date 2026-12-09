@@ -36,7 +36,7 @@ use zephyr_wallet_rpc::daemon::{
     BlockAssetTypeOutputIndices, BlockCompleteEntry, BlockOutputIndices, BlocksResponse, DaemonError, DaemonInfo,
     DaemonTransaction, FeeEstimate, HashList, OutputDistribution, OutputKey, OutputQuery, SendRawTransactionResponse,
 };
-use zephyr_wallet_rpc::wallet::{Daemon, FEE_ESTIMATE_GRACE_BLOCKS};
+use zephyr_wallet_rpc::wallet::{Daemon, FEE_ESTIMATE_GRACE_BLOCKS, MAX_FEE_QUANTIZATION_MASK};
 
 use crate::http::{HttpClient, ZEPHYR_DAEMON_MAX_RESPONSE};
 
@@ -79,6 +79,18 @@ pub trait ChainFacts: Daemon + Sync {
 
 fn diverged(reason: impl Into<String>) -> DaemonError {
     DaemonError::Status { status: DIVERGED.into(), reason: reason.into() }
+}
+
+/// A fee quantization mask walletd accepts: `1..=MAX_FEE_QUANTIZATION_MASK`
+/// (`E_BOUNDS` otherwise).
+pub fn check_quantization_mask(mask: u64) -> Result<(), DaemonError> {
+    if mask == 0 || mask > MAX_FEE_QUANTIZATION_MASK {
+        return Err(DaemonError::Status {
+            status: "E_BOUNDS".into(),
+            reason: format!("fee_quantization_mask_out_of_bounds:{mask}"),
+        });
+    }
+    Ok(())
 }
 
 fn check_status(status: &str, reason: &str) -> Result<(), DaemonError> {
@@ -672,18 +684,22 @@ impl Daemon for DualDaemon {
         Ok(va)
     }
 
-    /// The higher of both nodes' fees at every priority (zephyr-rs then caps
-    /// it at `max_fee_per_byte`).
+    /// The higher of both nodes' per-byte fees at every priority (zephyr-rs
+    /// then caps it at `max_fee_per_byte`). The quantization mask is a
+    /// consensus constant (`10^(12 - 8)` in C++), so it must be the same on
+    /// both nodes (else `E_NODES_DIVERGED`) and within
+    /// [`MAX_FEE_QUANTIZATION_MASK`] (else `E_BOUNDS`): a hostile mask would
+    /// round every fee up to its own step.
     fn fee_estimate(&self) -> Result<FeeEstimate, DaemonError> {
         let (fa, fb) = (self.a.fee_estimate()?, self.b.fee_estimate()?);
+        if fa.quantization_mask != fb.quantization_mask {
+            return Err(diverged("fee_quantization_mask_mismatch"));
+        }
+        check_quantization_mask(fa.quantization_mask)?;
         let n = fa.fees.len().max(fb.fees.len());
         let fees =
             (0..n).map(|i| fa.fees.get(i).copied().unwrap_or(0).max(fb.fees.get(i).copied().unwrap_or(0))).collect();
-        Ok(FeeEstimate {
-            fee: fa.fee.max(fb.fee),
-            quantization_mask: fa.quantization_mask.max(fb.quantization_mask),
-            fees,
-        })
+        Ok(FeeEstimate { fee: fa.fee.max(fb.fee), quantization_mask: fa.quantization_mask, fees })
     }
 
     fn block_hash(&self, height: u64) -> Result<[u8; 32], DaemonError> {

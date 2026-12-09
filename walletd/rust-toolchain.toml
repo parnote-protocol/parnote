@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The one compiler walletd is built and gated with: its CI jobs, release
+# builds and Parnote Studio's ci-release all use exactly this toolchain.
+# `rust-version` in Cargo.toml stays the minimum supported version.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

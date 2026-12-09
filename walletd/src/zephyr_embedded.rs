@@ -27,13 +27,20 @@
 //! | Method | How |
 //! | :--- | :--- |
 //! | `balances` | refresh, then the unspent total of `ZPH`, `ZSD`, `ZRS`, `ZYS` (account 0) |
-//! | `build_lock` | refresh, `transfer` of exactly `amount` to the split address (`unlock_time` 0, not relayed), local RingCT self-verification (CLSAG, Bulletproofs+, balance), the lock recorded in `locks.json` |
+//! | `build_lock` | under the process-wide ledger lock: the one-lock-per-split check, refresh, `transfer` of exactly `amount` to the split address (`unlock_time` 0, not relayed), local RingCT self-verification (CLSAG, Bulletproofs+, balance), the fee policy ceiling, the lock recorded in `locks.json` |
 //! | `relay_lock` | the blob's hash checked, then `send_raw_transaction` (idempotent: a transaction either node already knows counts as relayed) |
 //! | `lock_output` | `build_lock` then `relay_lock` |
 //! | `own_outgoing` | `locks.json` (a lock ever built for the split is `Found`, so a lock is never sent twice) |
-//! | `check_lock` | an ephemeral view-only wallet of `(S, v)` refreshed from `zeph_height_hint - 10`, plus the pool, scanned; each output's facts from both nodes; `parnote-sdk-core`'s Section 10.2 predicate decides |
-//! | `sweep_output` | an ephemeral spend wallet of `(s, v)` refreshed from `restore_height - 10`, `sweep_all` of the asset to the destination (idempotent: a sweep already relayed is reported again) |
+//! | `check_lock` | an ephemeral view-only wallet of `(S, v)` refreshed from `zeph_height_hint - 10`, plus the pool, scanned; each output's facts from both nodes, its amount re-checked against the transaction both nodes serve (`ecdhInfo` and the Pedersen commitment `outPk`); `parnote-sdk-core`'s Section 10.2 predicate decides |
+//! | `sweep_output` | an ephemeral spend wallet of `(s, v)` refreshed from `restore_height - 10`, `sweep_all` of the asset to the destination built without relaying, the fee policy ceiling, the sweep recorded (`split/sweep-relay-*.json`), then relayed and the wallet stored. Idempotent: a recorded sweep still in the pool or mined is reported again; one both nodes dropped is swept anew |
 //! | `tx_confirmations`, `chain_tip`, `chain_paused` | both nodes |
+//!
+//! **Fees.** Every wallet walletd opens has `max_fee_per_byte` set to
+//! [`POLICY_MAX_FEE_PER_BYTE`] (zephyr-rs refuses a higher daemon estimate
+//! before building), the dual daemon refuses a quantization mask the nodes
+//! disagree on or above `MAX_FEE_QUANTIZATION_MASK`, and every built
+//! transaction's on-chain fee is checked against [`fee_ceiling`] of its own
+//! weight before anything is recorded or relayed.
 //!
 //! Known limits: a lock relayed through `relay_lock` is not marked as a
 //! pending spend in `wallet.json` until it is mined, so a second lock built
@@ -50,23 +57,28 @@ use parnote_sdk_core::wallet::{BuiltLock, LockCheckRequest, LockReceipt, LockVer
 use parnote_sdk_core::wallet::{SweepReceipt, SweepRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use zephyr_crypto::{Address, AddressKind, PublicKey, SecretKey, hash_to_scalar, public_key_from_secret, to_hex};
+use zephyr_crypto::pedersen::CommitmentOpening;
+use zephyr_crypto::{
+    Address, AddressKind, PublicKey, SecretKey, decode_ecdh_v2, derivation_to_secret_key, from_hex, hash_to_scalar,
+    public_key_from_secret, to_hex,
+};
 use zephyr_primitives::types::{Transaction, TxOutTarget};
 use zephyr_primitives::{Asset, Network};
-use zephyr_wallet::tx_builder::{calculate_fee_from_weight, estimate_tx_weight};
+use zephyr_wallet::tx_builder::{BuiltTransaction, calculate_fee_from_weight, estimate_tx_weight, transaction_weight};
 use zephyr_wallet::{
     BalanceTracker, DEFAULT_RING_SIZE, Destination, OwnedOutput, ScannableTransaction, TransferKind, WalletScanner,
 };
 use zephyr_wallet_rpc::daemon::DaemonError;
 use zephyr_wallet_rpc::wallet::{
-    DEFAULT_MAX_FEE_PER_BYTE, Daemon, ServiceError, WalletKeys, WalletService, keys_from_secrets,
+    DEFAULT_MAX_FEE_PER_BYTE, Daemon, MAX_FEE_QUANTIZATION_MASK, ServiceError, WalletKeys, WalletService,
+    keys_from_secrets,
 };
 use zeroize::Zeroizing;
 
 use crate::http::HttpClient;
 use crate::paths::{ensure_private_dir, write_private_atomic};
 use crate::zephyr::{BackendError, ZEPHYR_ASSETS, ZephyrWalletBackend, scrub};
-use crate::zephyr_daemon::{ChainFacts, DualDaemon, TorDaemon};
+use crate::zephyr_daemon::{ChainFacts, DualDaemon, TorDaemon, check_quantization_mask};
 
 /// Domain of the Zephyr spend key derived from the keystore seed.
 pub const ZEPHYR_KEY_DOMAIN: &[u8] = b"parnote-walletd-zephyr-spend-v1";
@@ -79,9 +91,49 @@ pub const FEE_PRIORITY: u32 = 1;
 /// The scan of a split address starts this many blocks before its hint.
 pub const SCAN_MARGIN: u64 = 10;
 
+/// walletd's ceiling on the per-byte fee of every transaction it builds:
+/// zephyr-rs's default ceiling (100 times `FEE_PER_BYTE`), set explicitly on
+/// every wallet walletd opens, so a change of that default upstream cannot
+/// loosen it.
+pub const POLICY_MAX_FEE_PER_BYTE: u64 = DEFAULT_MAX_FEE_PER_BYTE;
+
 const WALLET_FILE: &str = "wallet.json";
 const LOCKS_FILE: &str = "locks.json";
 const LOCKS_MAX: u64 = 4 * 1024 * 1024;
+const SWEEP_RECORD_MAX: u64 = 1024 * 1024;
+
+/// Held across the one-lock-per-split check, the build and the record of
+/// every `build_lock` (and every write of `locks.json`), process-wide: two
+/// executor workers can neither lock the same split twice nor lose each
+/// other's record.
+static LOCK_LEDGER: Mutex<()> = Mutex::new(());
+
+/// Held across every `sweep_output`, process-wide: two sweeps of one split
+/// never interleave their check, build, record and relay.
+static SWEEP_LEDGER: Mutex<()> = Mutex::new(());
+
+/// The most walletd lets a transaction of `weight` pay: `weight` times
+/// [`POLICY_MAX_FEE_PER_BYTE`], rounded up to the largest quantization mask
+/// walletd accepts.
+pub fn fee_ceiling(weight: u64) -> u64 {
+    calculate_fee_from_weight(POLICY_MAX_FEE_PER_BYTE, weight, MAX_FEE_QUANTIZATION_MASK)
+}
+
+/// The fee policy of one built transaction, before it is recorded or
+/// relayed: the fee its RingCT section pays (what the chain burns) equals
+/// the builder's and is within [`fee_ceiling`] of the weight of its own
+/// bytes.
+fn check_fee(tx: &BuiltTransaction) -> Result<(), BackendError> {
+    let paid = tx.tx.rct().map_err(|_| BackendError::new("fee_unreadable"))?.base.fee;
+    if paid != tx.fee {
+        return Err(BackendError::new("fee_mismatch"));
+    }
+    let weight = transaction_weight(&tx.tx, tx.blob().len());
+    if paid > fee_ceiling(weight) {
+        return Err(BackendError::new(format!("fee_above_policy_ceiling:{paid}>{}", fee_ceiling(weight))));
+    }
+    Ok(())
+}
 
 /// Asks whether network calls may be made (walletd's Tor gate).
 pub type Gate = Arc<dyn Fn() -> Result<(), BackendError> + Send + Sync>;
@@ -161,9 +213,47 @@ struct LocksFile {
     locks: Vec<LockRecord>,
 }
 
-/// zephyr-rs's `WalletService` over the dual daemon.
+/// One sweep walletd built and relayed (`split/sweep-relay-*.json`),
+/// written before the first relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepRecord {
+    v: u32,
+    asset: String,
+    txs: Vec<SweptTx>,
+    remaining_balance: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweptTx {
+    tx_hash: String,
+    blob: String,
+    amount: u64,
+    fee: u64,
+}
+
+impl SweepRecord {
+    fn receipt(&self) -> SweepReceipt {
+        SweepReceipt {
+            tx_hashes: self.txs.iter().map(|t| t.tx_hash.clone()).collect(),
+            amount: self.txs.iter().fold(0u64, |a, t| a.saturating_add(t.amount)),
+            fee: self.txs.iter().fold(0u64, |a, t| a.saturating_add(t.fee)),
+            remaining_balance: Some(self.remaining_balance),
+        }
+    }
+}
+
+/// zephyr-rs's `WalletService` over the dual daemon, under walletd's fee
+/// policy ([`POLICY_MAX_FEE_PER_BYTE`]).
 fn open_wallet(chain: &DualDaemon, keys: WalletKeys, path: PathBuf) -> Result<WalletService, BackendError> {
-    WalletService::open(keys, path, Box::new(chain.clone()) as Box<dyn Daemon>).map_err(svc)
+    let mut w = WalletService::open(keys, path, Box::new(chain.clone()) as Box<dyn Daemon>).map_err(svc)?;
+    w.max_fee_per_byte = POLICY_MAX_FEE_PER_BYTE;
+    Ok(w)
+}
+
+fn guard_static(m: &'static Mutex<()>) -> MutexGuard<'static, ()> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The embedded backend (see the module docs).
@@ -271,9 +361,12 @@ impl EmbeddedZephyrBackend {
         r
     }
 
+    /// `locks.json`; a missing file is an empty ledger, any other failure
+    /// (an I/O error asking whether it exists included) is an error, never
+    /// an empty ledger.
     fn read_locks(&self) -> Result<LocksFile, BackendError> {
         let p = self.dir.join(LOCKS_FILE);
-        if !p.exists() {
+        if !p.try_exists().map_err(|_| BackendError::new("locks_unreadable"))? {
             return Ok(LocksFile { v: 1, locks: Vec::new() });
         }
         let b = crate::paths::read_private_file(&p, LOCKS_MAX).map_err(|_| BackendError::new("locks_unreadable"))?;
@@ -284,7 +377,8 @@ impl EmbeddedZephyrBackend {
         Ok(f)
     }
 
-    fn record_lock(&self, rec: LockRecord) -> Result<(), BackendError> {
+    /// Appends `rec` to `locks.json`. The caller holds [`LOCK_LEDGER`].
+    fn record_lock(&self, _ledger: &MutexGuard<'static, ()>, rec: LockRecord) -> Result<(), BackendError> {
         let mut f = self.read_locks()?;
         f.v = 1;
         f.locks.push(rec);
@@ -300,11 +394,98 @@ impl EmbeddedZephyrBackend {
     fn info(&self) -> Result<zephyr_wallet_rpc::daemon::DaemonInfo, BackendError> {
         self.chain.get_info().map_err(dmn)
     }
+
+    /// Relays one transaction through Node A. Idempotent: a transaction
+    /// either node already knows counts as relayed.
+    fn relay_blob(&self, blob: &[u8], hash: &str) -> Result<(), BackendError> {
+        match self.chain.send_raw_transaction(&to_hex(blob), false) {
+            Ok(r) if !r.not_relayed => Ok(()),
+            Ok(_) => Err(BackendError::new("not_relayed")),
+            Err(e) => {
+                let known = self.chain.tx_facts(&[hash.to_owned()]).map_err(dmn)?;
+                if known.is_empty() { Err(dmn(e)) } else { Ok(()) }
+            }
+        }
+    }
+
+    /// Whether every transaction of `hashes` is still in a pool or mined
+    /// (known to either node). A divergence or an unreachable node is an
+    /// error, never a "dropped".
+    fn all_alive(&self, hashes: &[String]) -> Result<bool, BackendError> {
+        if hashes.is_empty() {
+            return Ok(true);
+        }
+        let known = self.chain.tx_facts(hashes).map_err(dmn)?;
+        Ok(hashes.iter().all(|h| known.iter().any(|k| k.tx_hash == h.to_ascii_lowercase())))
+    }
+
+    fn read_sweep_record(&self, p: &Path) -> Result<Option<SweepRecord>, BackendError> {
+        if !p.try_exists().map_err(|_| BackendError::new("sweep_record_unreadable"))? {
+            return Ok(None);
+        }
+        let b = crate::paths::read_private_file(p, SWEEP_RECORD_MAX)
+            .map_err(|_| BackendError::new("sweep_record_unreadable"))?;
+        let r: SweepRecord = serde_json::from_slice(&b).map_err(|_| BackendError::new("sweep_record_corrupt"))?;
+        if r.v != 1 {
+            return Err(BackendError::new("sweep_record_version"));
+        }
+        Ok(Some(r))
+    }
+
+    /// Forgets a sweep both nodes dropped: its record and the split wallet
+    /// that still counts its inputs as spent (the wallet is rebuilt from
+    /// the chain by the next refresh).
+    fn forget_sweep(&self, record: &Path, wallet: &Path) -> Result<(), BackendError> {
+        for p in [record, wallet] {
+            match std::fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(BackendError::new("sweep_reset_failed")),
+            }
+        }
+        Ok(())
+    }
+
+    /// The split wallet of a sweep, refreshed and stored.
+    fn sweep_wallet(&self, keys: &WalletKeys, path: &Path, restore_height: u64) -> Result<WalletService, BackendError> {
+        let mut w = open_wallet(&self.chain, keys.clone(), path.to_path_buf())?;
+        w.refresh(restore_height.saturating_sub(SCAN_MARGIN)).map_err(svc)?;
+        w.store().map_err(svc)?;
+        Ok(w)
+    }
 }
 
 /// The unspent total of `asset` in account 0.
 fn total(w: &WalletService, asset: Asset) -> u64 {
     w.balance_per_subaddress(asset, 0).values().fold(0u64, |t, b| t.saturating_add(b.balance))
+}
+
+/// The amount of a candidate output, checked again by walletd against the
+/// transaction both nodes serve (`blob`), independently of the scan that
+/// found it: the blob hashes to the output's transaction, the output at its
+/// index carries its one-time key and is RingCT (never a miner output's
+/// plaintext amount), its `ecdhInfo` decodes under the output's own
+/// derivation to the scanned amount and mask, and that opening is the
+/// output's Pedersen commitment, `mask * G + amount * H == outPk`. A forged
+/// encrypted amount against a commitment to another amount fails here.
+fn wire_amount_check(o: &OwnedOutput, blob: &[u8]) -> bool {
+    let Ok(tx) = Transaction::from_bytes(blob) else { return false };
+    if tx.hash() != o.tx_hash.0 {
+        return false;
+    }
+    let Ok(stx) = ScannableTransaction::from_transaction(&tx) else { return false };
+    if stx.coinbase {
+        return false;
+    }
+    let Some(out) = stx.outputs.iter().find(|x| x.index == o.output_index) else { return false };
+    let (Some(masked), Some(commitment)) = (out.rct_amount, out.out_pk) else { return false };
+    if out.key != o.public_key {
+        return false;
+    }
+    let decoded = decode_ecdh_v2(masked, &derivation_to_secret_key(&o.derivation, o.output_index));
+    decoded.amount == o.amount
+        && decoded.mask == o.mask
+        && CommitmentOpening::new(decoded.mask.clone(), decoded.amount).commitment() == commitment
 }
 
 /// The facts of one candidate output (`parnote-sdk-core` Section 10.2).
@@ -333,10 +514,12 @@ fn output_facts(
         wire_asset_type: None,
         outputs_to_split_in_tx: in_tx,
         extra_ok: false,
-        // The amount was decrypted from this transaction's own RingCT
-        // `ecdhInfo` by the scanner, which also checked the commitment.
-        wire_amount_ok: Some(true),
+        // Checked against the transaction both nodes serve (below); `None`
+        // while no node knows it (the predicate then fails on the daemon
+        // facts anyway).
+        wire_amount_ok: None,
     };
+    f.wire_amount_ok = d.map(|d| wire_amount_check(o, &d.blob));
     if let Some(tx) = d.and_then(|d| Transaction::from_bytes(&d.blob).ok()) {
         f.unlock_time = Some(tx.prefix.unlock_time);
         let hits: Vec<&[u8]> = tx
@@ -399,35 +582,92 @@ impl ZephyrWalletBackend for EmbeddedZephyrBackend {
         if keys.spend_public.0 != req.split.spend {
             return Err(BackendError::new("split_spend_key_mismatch"));
         }
-        let mut w = open_wallet(&self.chain, keys, self.split_path("sweep", &req.split.address))?;
-        w.refresh(req.restore_height.saturating_sub(SCAN_MARGIN)).map_err(svc)?;
-        w.store().map_err(svc)?;
-        // Idempotent: a sweep this split wallet already relayed is the answer.
+        let _one = guard_static(&SWEEP_LEDGER);
+        let wallet_path = self.split_path("sweep", &req.split.address);
+        let record_path = self.split_path("sweep-relay", &req.split.address);
+
+        // Idempotent: a sweep walletd recorded is the answer while it is in
+        // a pool or mined; dropped by both nodes, it is swept anew.
+        if let Some(rec) = self.read_sweep_record(&record_path)? {
+            if rec.asset != req.asset_type {
+                return Err(BackendError::new("sweep_asset_mismatch"));
+            }
+            let hashes: Vec<String> = rec.txs.iter().map(|t| t.tx_hash.clone()).collect();
+            if self.all_alive(&hashes)? {
+                return Ok(rec.receipt());
+            }
+            self.forget_sweep(&record_path, &wallet_path)?;
+        }
+        let mut w = self.sweep_wallet(&keys, &wallet_path, req.restore_height)?;
+        // A sweep the split wallet's own history holds: mined (`Out`, found
+        // by the scan) or relayed by zephyr-rs itself (`Pending`). It is the
+        // answer only while every `Pending` one is still known to a node.
         let earlier: Vec<_> = w
             .history(Some(0))
             .into_iter()
             .filter(|h| h.record.asset == asset && matches!(h.record.kind, TransferKind::Out | TransferKind::Pending))
             .collect();
         if !earlier.is_empty() {
-            return Ok(SweepReceipt {
-                tx_hashes: earlier.iter().map(|h| to_hex(&h.record.txid.0)).collect(),
-                amount: earlier.iter().fold(0u64, |t, h| t.saturating_add(h.record.amount)),
-                fee: earlier.iter().fold(0u64, |t, h| t.saturating_add(h.record.fee)),
-                remaining_balance: Some(total(&w, asset)),
-            });
+            let pending: Vec<String> = earlier
+                .iter()
+                .filter(|h| h.record.kind == TransferKind::Pending)
+                .map(|h| to_hex(&h.record.txid.0))
+                .collect();
+            if self.all_alive(&pending)? {
+                return Ok(SweepReceipt {
+                    tx_hashes: earlier.iter().map(|h| to_hex(&h.record.txid.0)).collect(),
+                    amount: earlier.iter().fold(0u64, |t, h| t.saturating_add(h.record.amount)),
+                    fee: earlier.iter().fold(0u64, |t, h| t.saturating_add(h.record.fee)),
+                    remaining_balance: Some(total(&w, asset)),
+                });
+            }
+            drop(w);
+            self.forget_sweep(&record_path, &wallet_path)?;
+            w = self.sweep_wallet(&keys, &wallet_path, req.restore_height)?;
         }
-        if total(&w, asset) == 0 {
+        let before = total(&w, asset);
+        if before == 0 {
             return Err(BackendError::new("split_output_not_found"));
         }
-        let built = w.sweep_all(asset, dest, 0, Vec::new(), FEE_PRIORITY, 1, 0, 0, false).map_err(svc)?;
-        Ok(SweepReceipt {
-            tx_hashes: built.iter().map(|t| to_hex(&t.tx_hash.0)).collect(),
-            amount: built.iter().fold(0u64, |t, b| t.saturating_add(b.amount)),
-            fee: built.iter().fold(0u64, |t, b| t.saturating_add(b.fee)),
-            // Pending spends leave the unspent set: what is left is dust or
-            // a locked output (`Some(0)` for the exact sweep).
-            remaining_balance: Some(total(&w, asset)),
-        })
+        // Built, checked and recorded before any relay.
+        let built = w.sweep_all(asset, dest, 0, Vec::new(), FEE_PRIORITY, 1, 0, 0, true).map_err(svc)?;
+        if built.is_empty() {
+            return Err(BackendError::new("sweep_not_built"));
+        }
+        for tx in &built {
+            check_fee(tx)?;
+        }
+        // What the inputs of the sweep leave unspent: dust or a locked
+        // output (`0` for the exact sweep).
+        let spent: u64 = w
+            .tracker()
+            .outputs()
+            .filter(|o| {
+                o.asset == asset && built.iter().any(|t| o.key_image.is_some_and(|k| t.spent_key_images.contains(&k)))
+            })
+            .fold(0u64, |t, o| t.saturating_add(o.amount));
+        let rec = SweepRecord {
+            v: 1,
+            asset: req.asset_type.clone(),
+            txs: built
+                .iter()
+                .map(|t| SweptTx {
+                    tx_hash: to_hex(&t.tx_hash.0),
+                    blob: to_hex(&t.blob()),
+                    amount: t.amount,
+                    fee: t.fee,
+                })
+                .collect(),
+            remaining_balance: before.saturating_sub(spent),
+        };
+        let bytes = serde_json::to_vec(&rec).map_err(|_| BackendError::new("sweep_record_encode"))?;
+        write_private_atomic(&record_path, &bytes).map_err(|_| BackendError::new("sweep_record_write"))?;
+        for t in &rec.txs {
+            let blob = from_hex(&t.blob).map_err(|_| BackendError::new("sweep_record_corrupt"))?;
+            self.relay_blob(&blob, &t.tx_hash)?;
+        }
+        w.store().map_err(svc)?;
+        Ok(rec.receipt())
     }
 
     fn tx_confirmations(&self, txid: &str) -> Result<Option<u64>, BackendError> {
@@ -465,8 +705,9 @@ impl ZephyrWalletBackend for EmbeddedZephyrBackend {
         wire(asset)?;
         self.ready()?;
         let fees = self.chain.fee_estimate().map_err(dmn)?;
+        check_quantization_mask(fees.quantization_mask).map_err(dmn)?;
         let base = fees.base_fee(FEE_PRIORITY);
-        if base > DEFAULT_MAX_FEE_PER_BYTE {
+        if base > POLICY_MAX_FEE_PER_BYTE {
             return Err(BackendError::new("fee_estimate_above_ceiling"));
         }
         // Two inputs, the destination and change.
@@ -521,6 +762,8 @@ impl ZephyrWalletBackend for EmbeddedZephyrBackend {
         if amount == 0 {
             return Err(BackendError::new("lock_amount_zero"));
         }
+        // Check, build and record under one process-wide lock.
+        let ledger = guard_static(&LOCK_LEDGER);
         if self.read_locks()?.locks.iter().any(|l| l.split == split.address) {
             // One lock per split address, ever.
             return Err(BackendError::new("lock_already_built"));
@@ -538,14 +781,18 @@ impl ZephyrWalletBackend for EmbeddedZephyrBackend {
         if tx.tx.prefix.unlock_time != 0 {
             return Err(BackendError::new("lock_unlock_time_not_zero"));
         }
+        check_fee(tx)?;
         let tx_hash = to_hex(&tx.tx_hash.0);
-        self.record_lock(LockRecord {
-            split: split.address.clone(),
-            asset: asset.to_owned(),
-            amount,
-            tx_hash: tx_hash.clone(),
-            fee: tx.fee,
-        })?;
+        self.record_lock(
+            &ledger,
+            LockRecord {
+                split: split.address.clone(),
+                asset: asset.to_owned(),
+                amount,
+                tx_hash: tx_hash.clone(),
+                fee: tx.fee,
+            },
+        )?;
         Ok(Some(BuiltLock { tx_hash, tx_metadata: tx.blob(), fee: tx.fee }))
     }
 
@@ -556,17 +803,9 @@ impl ZephyrWalletBackend for EmbeddedZephyrBackend {
         if hash != built.tx_hash.to_ascii_lowercase() {
             return Err(BackendError::new("lock_blob_hash_mismatch"));
         }
-        match self.chain.send_raw_transaction(&to_hex(&built.tx_metadata), false) {
-            Ok(r) if !r.not_relayed => {}
-            Ok(_) => return Err(BackendError::new("lock_not_relayed")),
-            Err(e) => {
-                // Relayed before (a resumed swap): either node knows it.
-                let known = self.chain.tx_facts(std::slice::from_ref(&hash)).map_err(dmn)?;
-                if known.is_empty() {
-                    return Err(dmn(e));
-                }
-            }
-        }
+        // Relayed before (a resumed swap): either node knows it.
+        self.relay_blob(&built.tx_metadata, &hash)
+            .map_err(|e| if e.0 == "not_relayed" { BackendError::new("lock_not_relayed") } else { e })?;
         Ok(LockReceipt { tx_hash: hash, fee: built.fee })
     }
 

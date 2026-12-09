@@ -58,7 +58,9 @@ pub trait IpcStream: Read + Write + Send + Sync + Sized + 'static {
 /// The listening endpoint.
 pub trait IpcListener: Send {
     type Stream: IpcStream;
-    /// Waits for the next connection.
+    /// Waits for the next connection. Starts nothing for it (no thread, no
+    /// read): [`Server::serve`] checks its connection capacity first, and
+    /// only an admitted connection gets a thread.
     fn accept_next(&self) -> io::Result<Self::Stream>;
     /// Unblocks a pending [`IpcListener::accept_next`] (connects once to the
     /// endpoint at `path`).
@@ -230,6 +232,8 @@ impl<L: IpcListener> Server<L> {
                 }
             };
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            // Capacity first: nothing runs for this connection (no thread,
+            // no read) until it is admitted.
             if self.active.load(Ordering::SeqCst) >= self.max_conns
                 && let Some(victim) = self.evict_idle()
             {
@@ -239,6 +243,8 @@ impl<L: IpcListener> Server<L> {
                     .with("table", "connections")
                     .with("limit", self.max_conns as u64);
                 let mut s = stream;
+                // Bounded on every platform (the Windows pipe included), so a
+                // refused client that never reads cannot stall the accept loop.
                 let _ = s.set_write_deadline(Some(WRITE_TIMEOUT));
                 if let Ok(f) = frame::encode_json(&proto::err(0, &e)) {
                     let _ = s.write_all(&f);
