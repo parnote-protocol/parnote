@@ -91,3 +91,55 @@ fn cancel_kills_the_hooks_desktop_dialog_promptly() {
     }
     q.done();
 }
+
+/// `Razzer R2 P4`, end to end: the real `parnote-walletd confirm` hook gets
+/// no confirm code (its fake dialog would refuse if any argument or stdin
+/// carried it), returns only what the user typed, and walletd checks it:
+/// the right code approves, three wrong codes are a mismatch after exactly
+/// three hook runs.
+#[test]
+fn real_hook_never_receives_the_code_and_walletd_checks_it() {
+    let t = tempfile::tempdir().unwrap();
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let prompt = ConfirmPrompt {
+        intent_id: "ab".repeat(16),
+        summary: json!({"pair": "zephyr:ZPH", "amount_in": "1000000000"}),
+        summary_digest: "cd".repeat(32),
+        confirm_code: "042917".into(),
+        expires_at_ms: now_ms + 60_000,
+    };
+    let run = |typed: &str| {
+        let log = t.path().join(format!("{typed}.log"));
+        let script = t.path().join(format!("{typed}.sh"));
+        // `--text-info` gets the summary on stdin; `--entry` plays the user.
+        std::fs::write(
+            &script,
+            format!(
+                "for a; do case \"$a\" in *042917*) exit 8;; esac; done\n\
+                 case \"$1\" in --text-info) cat >> '{log}'; exit 0;; --entry) echo entry >> '{log}'; echo {typed}; exit 0;; esac\n\
+                 exit 9\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let hook = HookConfirmer {
+            program: "/usr/bin/env".into(),
+            args: vec![
+                format!("PARNOTE_WALLETD_TEST_DIALOG={}", script.display()),
+                "DISPLAY=:0".into(),
+                env!("CARGO_BIN_EXE_parnote-walletd").into(),
+                "confirm".into(),
+            ],
+        };
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let v = hook.confirm(&prompt, Duration::from_secs(30), &flag);
+        (v, std::fs::read_to_string(&log).unwrap_or_default())
+    };
+    let (v, shown) = run("042917");
+    assert_eq!(v, Verdict::Approve { code: "042917".into() });
+    assert!(shown.contains(&"cd".repeat(32)) && !shown.contains("042917"), "{shown}");
+    let (v, shown) = run("111111");
+    assert_eq!(v, Verdict::Mismatch);
+    assert_eq!(shown.matches("entry").count(), 3, "three hook runs, one entry each: {shown}");
+    assert_eq!(shown.matches(&"cd".repeat(32)).count(), 1, "the summary window on attempt 0 only");
+}

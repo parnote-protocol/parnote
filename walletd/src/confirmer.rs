@@ -8,17 +8,23 @@
 //! - [`TtyConfirmer`]: the controlling terminal (`/dev/tty`, never stdin), for
 //!   headless and CLI use. The user types the 6-digit code.
 //! - [`HookConfirmer`]: runs a dialog program, by default
-//!   `parnote-walletd confirm`, in a process group of its own, writing the
-//!   prompt as one JSON line to its stdin (held open: its end of file tells
-//!   the program to give up) and reading one JSON verdict line from its
+//!   `parnote-walletd confirm`, in a process group of its own, writing a
+//!   [`HookPrompt`] as one JSON line to its stdin (held open: its end of file
+//!   tells the program to give up) and reading one [`Entry`] line from its
 //!   stdout, bounded by the intent's lifetime ([`crate::child`]). A native
 //!   dialog (Linux window, macOS `NSAlert`, Windows `TaskDialogIndirect`)
 //!   plugs in here.
 //! - [`NoConfirmer`]: nothing can be approved; every intent is cancelled
 //!   (`confirmer_unavailable`).
 //!
-//! No confirmer ever displays the `confirm_code`: the user types the code
-//! Parnote Studio shows, and only an exact match is an approval.
+//! No confirmer ever displays the `confirm_code`, and no hook program ever
+//! receives it (`Razzer R2 P4`): a [`HookPrompt`] has no code field, the hook
+//! only returns what the user typed, and walletd itself compares each entry
+//! with the expected code in constant time ([`check_entries`]), at most
+//! [`CONFIRM_ATTEMPTS`] times within the intent's lifetime. A malicious or
+//! compromised hook therefore cannot approve without the code the user reads
+//! in Parnote Studio; it can only guess, and three wrong guesses cancel the
+//! intent.
 //! `swap.cancel` removes a queued prompt and aborts the one being asked
 //! ([`ConfirmQueue::cancel`]), killing a hook's process group.
 //!
@@ -56,8 +62,9 @@ impl OobGesture {
     }
 }
 
-/// What the confirmer gets: the same summary, digest and code the GUI got.
-/// The code is for the comparison only; it is never displayed.
+/// What the confirmer gets inside walletd: the same summary, digest and code
+/// the GUI got. The code is for walletd's own comparison only: it is never
+/// displayed and never serialized (a hook gets a [`HookPrompt`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfirmPrompt {
     pub intent_id: String,
@@ -78,33 +85,157 @@ impl ConfirmPrompt {
         }
     }
 
+    /// The hook-facing view of attempt `attempt`: everything but the code.
+    pub fn hook_prompt(&self, attempt: u32) -> HookPrompt {
+        HookPrompt {
+            intent_id: self.intent_id.clone(),
+            summary: self.summary.clone(),
+            summary_digest: self.summary_digest.clone(),
+            attempt,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+/// Kind tag of the hook prompt line.
+pub const HOOK_PROMPT_KIND: &str = "parnote-walletd-confirm-prompt";
+/// Hook protocol version. `2` dropped `confirm_code` from the prompt and
+/// `approve` / `mismatch` from the reply (`Razzer R2 P4`).
+pub const HOOK_PROTOCOL_V: u64 = 2;
+/// Entries walletd accepts for one intent before it cancels it with
+/// `confirm_mismatch`.
+pub const CONFIRM_ATTEMPTS: u32 = 3;
+
+/// The prompt line written to a hook program: the summary, the digest, the
+/// attempt number (`0`, then `1` and `2` after a mismatch) and the deadline.
+/// It has no `confirm_code` field, by construction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookPrompt {
+    pub intent_id: String,
+    pub summary: Value,
+    pub summary_digest: String,
+    pub attempt: u32,
+    pub expires_at_ms: u64,
+}
+
+impl HookPrompt {
     pub fn to_json(&self) -> Value {
         json!({
-            "kind": "parnote-walletd-confirm-prompt",
-            "v": 1,
+            "kind": HOOK_PROMPT_KIND,
+            "v": HOOK_PROTOCOL_V,
             "intent_id": self.intent_id,
             "summary": self.summary,
             "summary_digest": self.summary_digest,
-            "confirm_code": self.confirm_code,
+            "attempt": self.attempt,
             "expires_at_ms": self.expires_at_ms,
         })
     }
 
+    /// Strict: the kind, version `2`, every field, an attempt below
+    /// [`CONFIRM_ATTEMPTS`], and no `confirm_code` key (a prompt carrying one
+    /// is refused rather than silently ignored).
     pub fn from_json(v: &Value) -> Option<Self> {
-        if v.get("kind")?.as_str()? != "parnote-walletd-confirm-prompt" || v.get("v")?.as_u64()? != 1 {
+        if v.get("kind")?.as_str()? != HOOK_PROMPT_KIND
+            || v.get("v")?.as_u64()? != HOOK_PROTOCOL_V
+            || v.get("confirm_code").is_some()
+        {
             return None;
         }
-        Some(ConfirmPrompt {
+        let attempt = u32::try_from(v.get("attempt")?.as_u64()?).ok().filter(|a| *a < CONFIRM_ATTEMPTS)?;
+        Some(HookPrompt {
             intent_id: v.get("intent_id")?.as_str()?.to_owned(),
             summary: v.get("summary")?.clone(),
             summary_digest: v.get("summary_digest")?.as_str()?.to_owned(),
-            confirm_code: v.get("confirm_code")?.as_str()?.to_owned(),
+            attempt,
             expires_at_ms: v.get("expires_at_ms")?.as_u64()?,
         })
     }
 }
 
-/// A confirmer's answer.
+/// What a dialog collected for one attempt: never a decision on the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// The user typed this (trimmed, not a deny word); walletd compares it.
+    Code(String),
+    Deny,
+    Timeout,
+    Unavailable(String),
+}
+
+impl Entry {
+    /// One typed line: empty, `n`, `no` or `deny` denies; anything else is a
+    /// code for walletd to check.
+    pub fn typed(line: &str) -> Self {
+        let t = line.trim();
+        if t.is_empty() || matches!(t, "n" | "no" | "deny") { Entry::Deny } else { Entry::Code(t.to_owned()) }
+    }
+
+    /// The hook reply line.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Entry::Code(code) => json!({"verdict": "entered", "code": code}),
+            Entry::Deny => json!({"verdict": "deny"}),
+            Entry::Timeout => json!({"verdict": "timeout"}),
+            Entry::Unavailable(r) => json!({"verdict": "unavailable", "reason": r}),
+        }
+    }
+
+    /// Parses a hook reply. A hook cannot approve: the protocol `1` verdicts
+    /// `approve` and `mismatch` are refused like any unknown verdict.
+    pub fn from_json(v: &Value) -> Option<Self> {
+        match v.get("verdict")?.as_str()? {
+            "entered" => Some(Entry::typed(v.get("code")?.as_str()?)),
+            "deny" => Some(Entry::Deny),
+            "timeout" => Some(Entry::Timeout),
+            "unavailable" => Some(Entry::Unavailable(v.get("reason").and_then(Value::as_str).unwrap_or("").into())),
+            _ => None,
+        }
+    }
+}
+
+/// Constant-time code comparison (the length is not secret: always 6).
+fn code_matches(typed: &str, want: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let (t, w) = (typed.as_bytes(), want.as_bytes());
+    t.len() == w.len() && bool::from(t.ct_eq(w))
+}
+
+/// walletd's side of every confirmer: asks `ask` for up to
+/// [`CONFIRM_ATTEMPTS`] entries, each bounded by what is left of `within`,
+/// and compares each entered code with `p.confirm_code` in constant time.
+/// Only a match is [`Verdict::Approve`]; the third mismatch is
+/// [`Verdict::Mismatch`]. `ask` never sees the code. A raised `cancel` stops
+/// before the next attempt.
+pub fn check_entries(
+    p: &ConfirmPrompt,
+    within: Duration,
+    cancel: &AtomicBool,
+    mut ask: impl FnMut(&HookPrompt, Duration) -> Entry,
+) -> Verdict {
+    let deadline = Instant::now() + within;
+    for attempt in 0..CONFIRM_ATTEMPTS {
+        if cancel.load(Ordering::SeqCst) {
+            return Verdict::Unavailable("cancelled".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Verdict::Timeout;
+        }
+        match ask(&p.hook_prompt(attempt), left) {
+            Entry::Code(c) => match Entry::typed(&c) {
+                Entry::Code(t) if code_matches(&t, &p.confirm_code) => return Verdict::Approve { code: t },
+                Entry::Code(_) => {}
+                _ => return Verdict::Deny,
+            },
+            Entry::Deny => return Verdict::Deny,
+            Entry::Timeout => return Verdict::Timeout,
+            Entry::Unavailable(r) => return Verdict::Unavailable(r),
+        }
+    }
+    Verdict::Mismatch
+}
+
+/// A confirmer's answer, inside walletd (never parsed from a hook).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// The user approved by typing this code.
@@ -116,32 +247,6 @@ pub enum Verdict {
     Mismatch,
     Timeout,
     Unavailable(String),
-}
-
-impl Verdict {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Verdict::Approve { code } => json!({"verdict": "approve", "code": code}),
-            Verdict::Deny => json!({"verdict": "deny"}),
-            Verdict::Mismatch => json!({"verdict": "mismatch"}),
-            Verdict::Timeout => json!({"verdict": "timeout"}),
-            Verdict::Unavailable(r) => json!({"verdict": "unavailable", "reason": r}),
-        }
-    }
-
-    pub fn from_json(v: &Value) -> Option<Self> {
-        match v.get("verdict")?.as_str()? {
-            "approve" => {
-                let code = v.get("code")?.as_str()?;
-                Some(Verdict::Approve { code: code.to_owned() })
-            }
-            "deny" => Some(Verdict::Deny),
-            "mismatch" => Some(Verdict::Mismatch),
-            "timeout" => Some(Verdict::Timeout),
-            "unavailable" => Some(Verdict::Unavailable(v.get("reason").and_then(Value::as_str).unwrap_or("").into())),
-            _ => None,
-        }
-    }
 }
 
 /// A source of human verdicts outside the IPC socket. `cancel` is raised
@@ -208,9 +313,10 @@ pub fn fee_lines(summary: &Value) -> Vec<String> {
 }
 
 /// The text every confirmer shows: each summary key and value, sorted, then
-/// the fee lines and the `summary_digest`. Never the `confirm_code`: the
-/// user must read it in Parnote Studio and type it here.
-pub fn summary_text(p: &ConfirmPrompt) -> String {
+/// the fee lines and the `summary_digest`. Never the `confirm_code` (a
+/// [`HookPrompt`] has none): the user must read it in Parnote Studio and
+/// type it here.
+pub fn summary_text(p: &HookPrompt) -> String {
     use core::fmt::Write as _;
     let mut out = String::from("parnote-walletd: confirm a spend prepared by Parnote Studio\n");
     if let Value::Object(m) = &p.summary {
@@ -234,10 +340,50 @@ pub fn summary_text(p: &ConfirmPrompt) -> String {
 /// How often a waiting terminal dialog looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-/// Renders the prompt and reads up to three typed lines. An empty line,
-/// `n`, `no` or `deny` denies; only the exact code approves. Three
-/// mismatches are [`Verdict::Mismatch`] (the intent is cancelled with
-/// `E_CONFIRM_MISMATCH`). A raised `cancel` ends the dialog at once.
+/// One terminal attempt: attempt `0` renders the summary (lines typed
+/// before it belong to nobody and are dropped); a later attempt says the
+/// previous code did not match. Reads one line ([`Entry::typed`]); the code
+/// is checked by walletd ([`check_entries`]), never here. A raised `cancel`
+/// ends the dialog at once.
+pub fn tty_entry(
+    p: &HookPrompt,
+    lines: &Receiver<String>,
+    out: &mut dyn Write,
+    within: Duration,
+    cancel: &AtomicBool,
+) -> Entry {
+    let deadline = Instant::now() + within;
+    if p.attempt == 0 {
+        while lines.try_recv().is_ok() {}
+        let _ = write!(out, "\n{}", summary_text(p));
+    } else {
+        let _ = writeln!(out, "code does not match");
+    }
+    let _ = write!(out, "Type the confirm code shown in Parnote Studio to approve (Enter denies): ");
+    let _ = out.flush();
+    let line = loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = writeln!(out, "\ncancelled");
+            return Entry::Unavailable("cancelled".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let _ = writeln!(out, "\ntimed out");
+            return Entry::Timeout;
+        }
+        match lines.recv_timeout(left.min(CANCEL_POLL)) {
+            Ok(l) => break l,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Entry::Unavailable("tty_closed".into()),
+        }
+    };
+    Entry::typed(&line)
+}
+
+/// The in-process terminal dialog: [`tty_entry`] per attempt, checked by
+/// [`check_entries`]. Up to three typed lines; an empty line, `n`, `no` or
+/// `deny` denies; only the exact code approves; three mismatches are
+/// [`Verdict::Mismatch`] (the intent is cancelled with `E_CONFIRM_MISMATCH`).
 pub fn dialog(
     p: &ConfirmPrompt,
     lines: &Receiver<String>,
@@ -245,41 +391,14 @@ pub fn dialog(
     within: Duration,
     cancel: &AtomicBool,
 ) -> Verdict {
-    let deadline = Instant::now() + within;
-    // Lines typed before this prompt belong to nobody.
-    while lines.try_recv().is_ok() {}
-    let _ = write!(out, "\n{}", summary_text(p));
-    for _ in 0..3 {
-        let _ = write!(out, "Type the confirm code shown in Parnote Studio to approve (Enter denies): ");
-        let _ = out.flush();
-        let line = loop {
-            if cancel.load(Ordering::SeqCst) {
-                let _ = writeln!(out, "\ncancelled");
-                return Verdict::Unavailable("cancelled".into());
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let _ = writeln!(out, "\ntimed out");
-                return Verdict::Timeout;
-            }
-            match lines.recv_timeout(left.min(CANCEL_POLL)) {
-                Ok(l) => break l,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Verdict::Unavailable("tty_closed".into()),
-            }
-        };
-        let t = line.trim();
-        if t.is_empty() || matches!(t, "n" | "no" | "deny") {
-            let _ = writeln!(out, "denied");
-            return Verdict::Deny;
-        }
-        if t == p.confirm_code {
-            let _ = writeln!(out, "approved");
-            return Verdict::Approve { code: t.to_owned() };
-        }
-        let _ = writeln!(out, "code does not match");
-    }
-    Verdict::Mismatch
+    let v = check_entries(p, within, cancel, |hp, left| tty_entry(hp, lines, out, left, cancel));
+    let _ = match &v {
+        Verdict::Approve { .. } => writeln!(out, "approved"),
+        Verdict::Deny => writeln!(out, "denied"),
+        Verdict::Mismatch => writeln!(out, "code does not match"),
+        Verdict::Timeout | Verdict::Unavailable(_) => Ok(()),
+    };
+    v
 }
 
 /// Confirms on the controlling terminal. One reader thread owns the
@@ -317,6 +436,15 @@ impl TtyConfirmer {
     }
 }
 
+impl TtyConfirmer {
+    /// One terminal attempt for the hook dialog program ([`tty_entry`]).
+    pub fn entry(&self, p: &HookPrompt, within: Duration, cancel: &AtomicBool) -> Entry {
+        let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        tty_entry(p, &lines, &mut *out, within, cancel)
+    }
+}
+
 impl Confirmer for TtyConfirmer {
     fn confirm(&self, p: &ConfirmPrompt, within: Duration, cancel: &AtomicBool) -> Verdict {
         let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,24 +471,36 @@ impl HookConfirmer {
     }
 }
 
-impl Confirmer for HookConfirmer {
-    fn confirm(&self, p: &ConfirmPrompt, within: Duration, cancel: &AtomicBool) -> Verdict {
+impl HookConfirmer {
+    /// One hook run for one attempt: writes the [`HookPrompt`] (no code) and
+    /// reads one [`Entry`]. A hook reply of `approve` or `mismatch`
+    /// (protocol `1`) is `hook_bad_output`: a hook supplies input only.
+    fn ask(&self, hp: &HookPrompt, within: Duration, cancel: &AtomicBool) -> Entry {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
-        let line = format!("{}\n", p.to_json());
+        let line = format!("{}\n", hp.to_json());
         let deadline = Instant::now() + within;
         match crate::child::run(cmd, crate::child::Input::BytesHeld(line.as_bytes()), deadline, cancel) {
-            crate::child::ChildEnd::SpawnFailed => Verdict::Unavailable("hook_spawn_failed".into()),
-            crate::child::ChildEnd::TimedOut => Verdict::Timeout,
-            crate::child::ChildEnd::Aborted => Verdict::Unavailable("cancelled".into()),
+            crate::child::ChildEnd::SpawnFailed => Entry::Unavailable("hook_spawn_failed".into()),
+            crate::child::ChildEnd::TimedOut => Entry::Timeout,
+            crate::child::ChildEnd::Aborted => Entry::Unavailable("cancelled".into()),
             crate::child::ChildEnd::Exited { code: Some(0), line } => {
-                match crate::frame::parse_strict(&line).ok().and_then(|v| Verdict::from_json(&v)) {
-                    Some(v) => v,
-                    None => Verdict::Unavailable("hook_bad_output".into()),
+                match crate::frame::parse_strict(&line).ok().and_then(|v| Entry::from_json(&v)) {
+                    Some(e) => e,
+                    None => Entry::Unavailable("hook_bad_output".into()),
                 }
             }
-            crate::child::ChildEnd::Exited { .. } => Verdict::Unavailable("hook_exit_status".into()),
+            crate::child::ChildEnd::Exited { .. } => Entry::Unavailable("hook_exit_status".into()),
         }
+    }
+}
+
+impl Confirmer for HookConfirmer {
+    /// Runs the hook once per attempt (`attempt` `0`, `1`, `2`), all within
+    /// the intent's remaining lifetime, and checks every entered code itself
+    /// ([`check_entries`]).
+    fn confirm(&self, p: &ConfirmPrompt, within: Duration, cancel: &AtomicBool) -> Verdict {
+        check_entries(p, within, cancel, |hp, left| self.ask(hp, left, cancel))
     }
 
     fn name(&self) -> &'static str {
@@ -372,11 +512,12 @@ impl Confirmer for HookConfirmer {
 /// (`swap.cancel`, a timeout, or walletd gone): open dialogs are killed.
 static HOOK_ABORT: AtomicBool = AtomicBool::new(false);
 
-/// The `parnote-walletd confirm` dialog program: one prompt line on stdin,
-/// the user's answer in a desktop dialog (Linux `zenity` or `kdialog` at
-/// their fixed system paths, see [`crate::gui_dialog`]) or else on the
-/// controlling terminal, one verdict line on stdout. The end of stdin
-/// (walletd gave up) aborts the dialog.
+/// The `parnote-walletd confirm` dialog program: one [`HookPrompt`] line on
+/// stdin (never the code), one entry in a desktop dialog (Linux `zenity` or
+/// `kdialog` at their fixed system paths, see [`crate::gui_dialog`]) or else
+/// on the controlling terminal, one [`Entry`] line on stdout. walletd checks
+/// the code and runs the program again for the next attempt. The end of
+/// stdin (walletd gave up) aborts the dialog.
 pub fn hook_main(now_ms: u64) -> i32 {
     let mut line = String::new();
     {
@@ -385,8 +526,7 @@ pub fn hook_main(now_ms: u64) -> i32 {
             return 2;
         }
     }
-    let Some(prompt) = crate::frame::parse_strict(line.trim_end()).ok().and_then(|v| ConfirmPrompt::from_json(&v))
-    else {
+    let Some(prompt) = crate::frame::parse_strict(line.trim_end()).ok().and_then(|v| HookPrompt::from_json(&v)) else {
         return 2;
     };
     // Watch for walletd closing stdin: nothing else is ever written there.
@@ -408,19 +548,19 @@ pub fn hook_main(now_ms: u64) -> i32 {
             deadline.saturating_duration_since(Instant::now()),
             &HOOK_ABORT,
         ) {
-            crate::gui_dialog::GuiResult::Verdict(v) => Some(v),
+            crate::gui_dialog::GuiResult::Entry(e) => Some(e),
             crate::gui_dialog::GuiResult::Fallback(_) => None,
         }
     });
-    let verdict = match gui {
-        Some(v) => v,
-        None if HOOK_ABORT.load(Ordering::SeqCst) => Verdict::Timeout,
+    let entry = match gui {
+        Some(e) => e,
+        None if HOOK_ABORT.load(Ordering::SeqCst) => Entry::Timeout,
         None => match TtyConfirmer::open() {
-            Ok(t) => t.confirm(&prompt, deadline.saturating_duration_since(Instant::now()), &HOOK_ABORT),
-            Err(_) => Verdict::Unavailable("no_tty".into()),
+            Ok(t) => t.entry(&prompt, deadline.saturating_duration_since(Instant::now()), &HOOK_ABORT),
+            Err(_) => Entry::Unavailable("no_tty".into()),
         },
     };
-    println!("{}", verdict.to_json());
+    println!("{}", entry.to_json());
     0
 }
 
@@ -638,7 +778,7 @@ mod tests {
         assert_eq!(v, Verdict::Approve { code: "042917".into() });
         assert!(out.contains("zephyr:ZPH") && out.contains(&"cd".repeat(32)));
         assert!(!out.contains("042917"), "the prompt never displays the confirm code: {out}");
-        assert!(!summary_text(&prompt()).contains("042917"));
+        assert!(!summary_text(&prompt().hook_prompt(0)).contains("042917"));
     }
 
     #[test]
@@ -661,7 +801,7 @@ mod tests {
         assert!(fee_lines(&json!({"pair": "zephyr:ZPH"})).is_empty());
         let mut p = prompt();
         p.summary = s;
-        assert!(summary_text(&p).contains("The maker locks 1010000000 lamports"));
+        assert!(summary_text(&p.hook_prompt(0)).contains("The maker locks 1010000000 lamports"));
     }
 
     #[test]
@@ -694,27 +834,74 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2));
     }
 
+    /// `Razzer R2 P4`: the hook prompt never carries the confirm code, and a
+    /// prompt that does (or a protocol `1` prompt) is refused by the hook.
     #[test]
-    fn prompt_and_verdict_json_roundtrip() {
+    fn hook_prompt_never_serializes_the_confirm_code() {
         let p = prompt();
-        assert_eq!(ConfirmPrompt::from_json(&p.to_json()), Some(p));
-        for v in [
-            Verdict::Approve { code: "000001".into() },
-            Verdict::Deny,
-            Verdict::Mismatch,
-            Verdict::Timeout,
-            Verdict::Unavailable("x".into()),
-        ] {
-            assert_eq!(Verdict::from_json(&v.to_json()), Some(v));
+        for a in 0..CONFIRM_ATTEMPTS {
+            let hp = p.hook_prompt(a);
+            let wire = hp.to_json().to_string();
+            assert!(!wire.contains("042917"), "the hook prompt never carries the code: {wire}");
+            assert!(!wire.contains("confirm_code"), "{wire}");
+            assert_eq!(HookPrompt::from_json(&hp.to_json()), Some(hp));
         }
-        assert_eq!(Verdict::from_json(&json!({"verdict": "approve"})), None);
-        assert_eq!(Verdict::from_json(&json!({"verdict": "yes"})), None);
+        let mut leaky = p.hook_prompt(0).to_json();
+        leaky["confirm_code"] = json!("042917");
+        assert_eq!(HookPrompt::from_json(&leaky), None, "a prompt with a code is refused");
+        let mut v1 = p.hook_prompt(0).to_json();
+        v1["v"] = json!(1);
+        assert_eq!(HookPrompt::from_json(&v1), None);
+        let mut a3 = p.hook_prompt(0).to_json();
+        a3["attempt"] = json!(CONFIRM_ATTEMPTS);
+        assert_eq!(HookPrompt::from_json(&a3), None);
+    }
+
+    #[test]
+    fn hook_entry_json_roundtrip_and_no_hook_side_approval() {
+        for e in [Entry::Code("000001".into()), Entry::Deny, Entry::Timeout, Entry::Unavailable("x".into())] {
+            assert_eq!(Entry::from_json(&e.to_json()), Some(e));
+        }
+        assert_eq!(Entry::from_json(&json!({"verdict": "entered", "code": " no "})), Some(Entry::Deny));
+        assert_eq!(Entry::from_json(&json!({"verdict": "entered"})), None);
+        // Protocol 1 decisions are not accepted from a hook.
+        assert_eq!(Entry::from_json(&json!({"verdict": "approve", "code": "042917"})), None);
+        assert_eq!(Entry::from_json(&json!({"verdict": "mismatch"})), None);
+        assert_eq!(Entry::from_json(&json!({"verdict": "yes"})), None);
+    }
+
+    /// walletd itself checks every entry, three attempts at most, and the
+    /// asking side only ever sees code-free prompts.
+    #[test]
+    fn check_entries_compares_in_walletd_with_three_attempts() {
+        let p = prompt();
+        let no = AtomicBool::new(false);
+        let w = Duration::from_secs(5);
+        let mut seen = vec![];
+        let v = check_entries(&p, w, &no, |hp, _| {
+            seen.push(hp.attempt);
+            assert!(!hp.to_json().to_string().contains("042917"));
+            Entry::Code("111111".into())
+        });
+        assert_eq!(v, Verdict::Mismatch);
+        assert_eq!(seen, [0, 1, 2], "exactly three attempts");
+        let v = check_entries(&p, w, &no, |hp, _| Entry::Code(if hp.attempt == 2 { "042917" } else { "0" }.into()));
+        assert_eq!(v, Verdict::Approve { code: "042917".into() });
+        // Same length, one digit off; a longer string with the code as prefix.
+        assert_eq!(check_entries(&p, w, &no, |_, _| Entry::Code("042918".into())), Verdict::Mismatch);
+        assert_eq!(check_entries(&p, w, &no, |_, _| Entry::Code("0429170".into())), Verdict::Mismatch);
+        assert_eq!(check_entries(&p, w, &no, |_, _| Entry::Code("deny".into())), Verdict::Deny);
+        assert_eq!(check_entries(&p, w, &no, |_, _| Entry::Timeout), Verdict::Timeout);
+        assert_eq!(check_entries(&p, Duration::ZERO, &no, |_, _| unreachable!()), Verdict::Timeout);
+        let yes = AtomicBool::new(true);
+        assert_eq!(check_entries(&p, w, &yes, |_, _| unreachable!()), Verdict::Unavailable("cancelled".into()));
     }
 
     #[cfg(unix)]
     #[test]
-    fn hook_confirmer_runs_a_program_and_parses_its_verdict() {
+    fn hook_confirmer_runs_a_program_and_checks_its_entry() {
         let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("stdin.log");
         let script = |name: &str, body: &str| {
             use std::os::unix::fs::PermissionsExt;
             let p = t.path().join(name);
@@ -722,18 +909,44 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
             p
         };
+        // Records every prompt line it is given; would deny if it ever saw the code.
         let ok = script(
             "ok",
-            r#"read line; case "$line" in *042917*) echo '{"verdict":"approve","code":"042917"}';; *) echo '{"verdict":"deny"}';; esac"#,
+            &format!(
+                r#"read line; printf '%s\n' "$line" >> '{}'; case "$line" in *042917*) echo '{{"verdict":"deny"}}';; *) echo '{{"verdict":"entered","code":"042917"}}';; esac"#,
+                log.display()
+            ),
         );
+        let wrong = script(
+            "wrong",
+            &format!(
+                r#"read line; printf '%s\n' "$line" >> '{}'; echo '{{"verdict":"entered","code":"111111"}}'"#,
+                log.display()
+            ),
+        );
+        let third = script(
+            "third",
+            r#"read line; case "$line" in *'"attempt":2'*) echo '{"verdict":"entered","code":"042917"}';; *) echo '{"verdict":"entered","code":"000000"}';; esac"#,
+        );
+        let legacy = script("legacy", r#"read line; echo '{"verdict":"approve","code":"042917"}'"#);
         let deny = script("deny", r#"read line; echo '{"verdict":"deny"}'"#);
         let bad = script("bad", r#"read line; echo 'approve'"#);
-        let fail = script("fail", r#"read line; echo '{"verdict":"approve","code":"042917"}'; exit 3"#);
+        let fail = script("fail", r#"read line; echo '{"verdict":"entered","code":"042917"}'; exit 3"#);
         let slow = script("slow", "read line; sleep 5; echo '{\"verdict\":\"deny\"}'");
         let h = |p: PathBuf| HookConfirmer { program: p, args: vec![] };
         let w = Duration::from_secs(5);
         let no = AtomicBool::new(false);
         assert_eq!(h(ok).confirm(&prompt(), w, &no), Verdict::Approve { code: "042917".into() });
+        assert_eq!(h(wrong).confirm(&prompt(), w, &no), Verdict::Mismatch);
+        let lines = std::fs::read_to_string(&log).unwrap();
+        // Regression (Razzer R2 P4): no prompt handed to a hook carries the code.
+        assert!(!lines.contains("042917") && !lines.contains("confirm_code"), "{lines}");
+        assert_eq!(lines.lines().count(), 4, "one run for `ok`, three for `wrong`: {lines}");
+        for a in 0..3 {
+            assert!(lines.contains(&format!("\"attempt\":{a}")), "{lines}");
+        }
+        assert_eq!(h(third).confirm(&prompt(), w, &no), Verdict::Approve { code: "042917".into() });
+        assert_eq!(h(legacy).confirm(&prompt(), w, &no), Verdict::Unavailable("hook_bad_output".into()));
         assert_eq!(h(deny).confirm(&prompt(), w, &no), Verdict::Deny);
         assert_eq!(h(bad).confirm(&prompt(), w, &no), Verdict::Unavailable("hook_bad_output".into()));
         assert_eq!(h(fail).confirm(&prompt(), w, &no), Verdict::Unavailable("hook_exit_status".into()));

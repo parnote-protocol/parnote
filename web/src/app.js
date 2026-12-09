@@ -2204,9 +2204,10 @@ function renderOracleLine() {
   const { ticker } = selectedAsset();
   const a = v.assets.find((x) => x.asset === ticker);
   const line = a ? `${ticker} ${a.status}${a.spot_sol_e8 ? `, ${spotText(a)}` : ""}` : `no ${ticker} entry in the oracle snapshot`;
-  out.textContent = `Snapshot ${v.sequence}: ${line}${v.alerts.length ? ` (non-OK entries: ${v.alerts.length})` : ""}`;
+  const gap = v.unverified_gap ? " (chain gap not verified)" : "";
+  out.textContent = `Snapshot ${v.sequence}: ${line}${v.alerts.length ? ` (non-OK entries: ${v.alerts.length})` : ""}${gap}`;
   out.title = a && a.spot_sol_e8 ? `spot_sol_e8 ${a.spot_sol_e8}` : "";
-  out.parentElement.className = a && a.status === "OK" ? "meta-row" : "meta-row row-alert";
+  out.parentElement.className = a && a.status === "OK" && !v.unverified_gap ? "meta-row" : "meta-row row-alert";
 }
 
 async function refreshOracle() {
@@ -2226,11 +2227,20 @@ async function refreshOracle() {
     box.replaceChildren(el("p", { class: "note quiet" }, "No verified oracle snapshot."));
     return;
   }
-  alertBox("oracle-alert", v.alerts.length ? `Non-OK status: ${v.alerts.join("; ")}` : "");
+  // A sequence gap the Worker could not bridge: the snapshot is signed and
+  // fresh, but equivocation across the gap was not ruled out (Razzer R2 N1).
+  const notes = [v.alerts.length ? `Non-OK status: ${v.alerts.join("; ")}` : "", v.unverified_gap ? `Chain gap not verified: ${v.chain_note}` : ""];
+  alertBox("oracle-alert", notes.filter(Boolean).join(" "));
   view.oracle = v;
   renderOracleLine();
   box.replaceChildren(
     metaRow("Sequence", String(v.sequence)),
+    el(
+      "div",
+      { class: `meta-row${v.unverified_gap ? " row-alert" : ""}` },
+      el("span", { class: "meta-key" }, "Hash chain"),
+      el("span", { class: "meta-val" }, v.unverified_gap ? "gap not verified" : !v.chain_anchored ? "first snapshot this session" : v.gap_bridged ? `linked (${v.gap_bridged} missed snapshots verified)` : "linked"),
+    ),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, "Signed at"), el("span", { class: "meta-val" }, timeVal(v.timestamp))),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, "Expires"), el("span", { class: "meta-val" }, timeVal(v.expires_at))),
     metaRow("SOL/USD", v.sol_usd_status),

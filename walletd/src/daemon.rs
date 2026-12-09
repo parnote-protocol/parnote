@@ -13,9 +13,10 @@
 //! 4. static policy bounds (`E_BOUNDS`)
 //! 5. Tor `READY` (`E_TOR_DOWN`)
 //! 6. firm quote re-fetch over Tor (`E_TOR_DOWN`, `E_MAKER_UNREACHABLE`, `E_QUOTE_STALE`)
-//! 7. quote terms, amount and id, fee math (`fee_mismatch`, `fee_overflow`)
-//!    and expiry (`E_QUOTE_STALE`), output floor (`E_BOUNDS`), windows
-//!    (`E_DEADLINE`)
+//! 7. the maker's Ed25519 signature over the quote echo with the pinned
+//!    maker key (`signed_quote_*`), quote terms, amount and id, fee math
+//!    (`fee_mismatch`, `fee_overflow`) and expiry (`E_QUOTE_STALE`), output
+//!    floor (`E_BOUNDS`), windows (`E_DEADLINE`)
 //! 8. Node A / Node B tips over Tor (`E_TOR_DOWN`, `E_NODE_UNREACHABLE`) and
 //!    their agreement (`E_NODES_DIVERGED`), the block hashes at the common
 //!    height included when the tips differ in height

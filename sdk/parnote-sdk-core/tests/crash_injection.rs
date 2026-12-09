@@ -1667,6 +1667,91 @@ fn secret_resigns_succeed_after_prolonged_quorum_outage() {
     );
 }
 
+/// Razzer R2 P1: once `SECRET_BROADCAST(claim)` is durable, Bob never signs a
+/// fresh `claim(s_b)` inside `[tcd - 120, tcd)`: a blockhash signed there could
+/// land at or after `tcd`, fail, and still publish `s_b` on-chain. Bytes signed
+/// before the cutoff are only rebroadcast. The quorum-outage fallback (device
+/// clock plus `SDK_CLOCK_SKEW_MAX`) fails closed the same way.
+#[test]
+fn claim_resign_cutoff_never_signs_inside_final_window() {
+    use parnote_sdk_core::consts::{SDK_CLAIM_RETRY_CUTOFF, SDK_CLOCK_SKEW_MAX};
+    let mut w = World::new(Scenario::Happy);
+    w.chain.status = Some(Status::Ready);
+    let tcd = START + 1_800;
+    w.chain.tcd = tcd;
+    let mut rng = TestRng::new("razzer-r2-p1");
+    let auth = w.bob.root.bob_claim_auth(0);
+    let payer = parnote_sdk_core::keys::address(&auth);
+    {
+        let mut o = w.observe(&w.bob);
+        o.quorum.as_mut().unwrap().state = Some(EscrowState::Full(open_full(&w)));
+        o.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+        let s = w.bob.session.as_mut().unwrap();
+        assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Lock);
+        s.prepare(&Action::Lock, &payer, &mut rng).unwrap();
+        s.mark_lock_sent("lock-0", &mut rng).unwrap();
+    }
+    let at = |w: &World, now: i64, mono: u64| {
+        let mut o = w.observe(&w.bob);
+        o.quorum.as_mut().unwrap().clocks = Clocks { now_lo: now - 5, now_hi: now };
+        o.device_utc = now;
+        o.monotonic_ms = mono;
+        o
+    };
+    let outage = |w: &World, device_utc: i64, mono: u64| {
+        let mut o = w.observe(&w.bob);
+        o.quorum = None;
+        o.quorum_height = None;
+        o.device_utc = device_utc;
+        o.monotonic_ms = mono;
+        o
+    };
+    let mut bh = 0u8;
+    let mut sign = |s: &mut SwapSession<MemWal>, rng: &mut TestRng, height: u64| {
+        let Prepared::Escrow { ixs, .. } = s.prepare(&Action::Escrow(EscrowIxKind::Claim), &payer, rng).unwrap() else {
+            unreachable!()
+        };
+        bh += 1;
+        let mut tx = Transaction::unsigned(Message::compile_legacy(&payer, &ixs, [bh; 32]).unwrap());
+        tx.sign(&[&auth]).unwrap();
+        s.mark_signed(EscrowIxKind::Claim, &tx.signature(), height + 150, &tx.serialize(), rng).unwrap();
+    };
+    let h = w.chain.height;
+    // Initial claim (records SECRET_BROADCAST(claim)).
+    let o = at(&w, START, 0);
+    let s = w.bob.session.as_mut().unwrap();
+    assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
+    sign(s, &mut rng, h);
+    // (a) A re-sign one second before the cutoff is still allowed.
+    let o = at(&w, tcd - SDK_CLAIM_RETRY_CUTOFF - 1, 30_000);
+    let s = w.bob.session.as_mut().unwrap();
+    assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
+    sign(s, &mut rng, h);
+    // (b) Inside [tcd - 120, tcd): the re-sign cadence has elapsed, yet only
+    // the identical pre-cutoff bytes are rebroadcast.
+    for (i, now) in [tcd - SDK_CLAIM_RETRY_CUTOFF, tcd - 90, tcd - 1].into_iter().enumerate() {
+        let o = at(&w, now, 60_000 + 30_000 * i as u64);
+        let s = w.bob.session.as_mut().unwrap();
+        match s.decide(&o, &mut rng).unwrap() {
+            Action::Rebroadcast { kind: EscrowIxKind::Claim, txs } => assert_eq!(txs.len(), 2),
+            other => panic!("tcd - {}: expected rebroadcast only, got {other:?}", tcd - now),
+        }
+        assert!(s.prepare(&Action::Escrow(EscrowIxKind::Claim), &payer, &mut rng).is_err());
+    }
+    // Once now_lo reaches tcd nothing is sent any more.
+    let o = at(&w, tcd + 5, 200_000);
+    let s = w.bob.session.as_mut().unwrap();
+    assert!(matches!(s.decide(&o, &mut rng).unwrap(), Action::Wait(_)));
+    // (c) Quorum outage: the device clock must clear the cutoff by the full skew margin.
+    let o = outage(&w, tcd - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX, 230_000);
+    let s = w.bob.session.as_mut().unwrap();
+    assert!(matches!(s.decide(&o, &mut rng).unwrap(), Action::Rebroadcast { kind: EscrowIxKind::Claim, .. }));
+    let o = outage(&w, tcd - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX - 1, 230_000);
+    let s = w.bob.session.as_mut().unwrap();
+    assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
+    assert_eq!(s.wal_state().in_flight.iter().filter(|f| f.kind == EscrowIxKind::Claim).count(), 2);
+}
+
 /// R2-N-P2-03: two-phase `Action::RelayLock` works end-to-end in `World`, is
 /// strictly forbidden in `Ready`, and obeys every lock-time guard in `Open`
 /// (falling back to `ReconcileLock` when any guard fails).

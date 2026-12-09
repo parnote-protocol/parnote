@@ -18,7 +18,10 @@
 //!   returns [`Action::Rebroadcast`] (the identical signed bytes, to every
 //!   endpoint) between re-signs, and a fresh fee-escalated re-sign every
 //!   [`SECRET_RESIGN_INTERVAL_MS`] on the monotonic clock, until a quorum
-//!   terminal view or the deadline (`tcd` / `t2`).
+//!   terminal view or the deadline (`tcd` / `t2`). Fresh re-signs stop at
+//!   `deadline - 120` s ([`rules::secret_resign_allowed`]) so a failed late
+//!   landing can never publish the secret after the deadline; only identical
+//!   bytes signed before that cutoff are rebroadcast in the last `120` s.
 //! - A transaction of a different kind blocks (the `set_ready` / `refund`
 //!   exclusion) until it landed or expired, where expiry needs the quorum
 //!   height above its `lastValidBlockHeight` and an escrow view at a context
@@ -1352,19 +1355,31 @@ impl<W: WalStorage> SwapSession<W> {
 
     /// The post-`SECRET_BROADCAST` step: a fresh re-sign on the cadence,
     /// otherwise a rebroadcast of the identical signed bytes.
-    fn secret_step(&self, kind: EscrowIxKind, mono: u64) -> Action {
-        if self.last_secret_prepare_ms.is_none_or(|t| mono.saturating_sub(t) >= SECRET_RESIGN_INTERVAL_MS) {
+    /// One item 5 retry step. `resign_ok` is the re-sign cutoff
+    /// ([`rules::claim_retry_allowed`] / [`rules::refund_retry_allowed`]): past
+    /// it no fresh blockhash is ever signed and only identical bytes signed
+    /// before the cutoff are rebroadcast (`Razzer R2 P1`).
+    fn secret_step(&self, kind: EscrowIxKind, mono: u64, resign_ok: bool) -> Action {
+        if resign_ok && self.last_secret_prepare_ms.is_none_or(|t| mono.saturating_sub(t) >= SECRET_RESIGN_INTERVAL_MS)
+        {
             return Action::Escrow(kind);
         }
         let txs: Vec<Vec<u8>> =
             self.st.in_flight.iter().filter(|f| f.kind == kind && !f.wire.is_empty()).map(|f| f.wire.clone()).collect();
-        if txs.is_empty() { Action::Wait("secret retry cadence") } else { Action::Rebroadcast { kind, txs } }
+        match (txs.is_empty(), resign_ok) {
+            (false, _) => Action::Rebroadcast { kind, txs },
+            (true, true) => Action::Wait("secret retry cadence"),
+            (true, false) => Action::Wait("secret re-sign cutoff reached; nothing left to rebroadcast"),
+        }
     }
 
     fn retry_without_quorum(&self, obs: &Observation) -> Action {
         match self.st.secret {
-            Some(SecretKind::Refund) => self.secret_step(EscrowIxKind::Refund, obs.monotonic_ms),
-            Some(SecretKind::Claim) => self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms),
+            Some(SecretKind::Refund) => self.refund_retry(None, obs),
+            Some(SecretKind::Claim) => {
+                let ok = rules::claim_retry_allowed(None, obs.device_utc, self.last_t_claim_deadline);
+                self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms, ok)
+            }
             None => Action::Wait("no >= 2-operator finalized view"),
         }
     }
@@ -1510,7 +1525,7 @@ impl<W: WalStorage> SwapSession<W> {
         match self.role {
             Role::Alice => {
                 if self.st.secret == Some(SecretKind::Refund) {
-                    return Ok(self.refund_retry(Some(c.now_lo), obs.monotonic_ms));
+                    return Ok(self.refund_retry(Some(&c), obs));
                 }
                 if self.in_flight_of(EscrowIxKind::SetReady) {
                     return Ok(Action::Wait("set_ready in flight"));
@@ -1619,7 +1634,7 @@ impl<W: WalStorage> SwapSession<W> {
         match self.role {
             Role::Alice => {
                 if self.st.secret == Some(SecretKind::Refund) {
-                    return Ok(self.refund_retry(Some(c.now_lo), obs.monotonic_ms));
+                    return Ok(self.refund_retry(Some(&c), obs));
                 }
                 let start = *self.ready_timer_ms.get_or_insert(obs.monotonic_ms);
                 let elapsed = obs.monotonic_ms.saturating_sub(start);
@@ -1648,8 +1663,9 @@ impl<W: WalStorage> SwapSession<W> {
             }
             Role::Bob => {
                 if self.st.secret == Some(SecretKind::Claim) {
-                    if rules::claim_retry_allowed(Some(c.now_lo), tcd) {
-                        return Ok(self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms));
+                    if rules::claim_rebroadcast_allowed(Some(c.now_lo), tcd) {
+                        let ok = rules::claim_retry_allowed(Some(c.now_hi), obs.device_utc, Some(tcd));
+                        return Ok(self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms, ok));
                     }
                     return Ok(self.punish_or_wait_at(c.now_lo));
                 }
@@ -1676,11 +1692,12 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
-    fn refund_retry(&self, now_lo: Option<i64>, mono: u64) -> Action {
-        if !rules::refund_retry_allowed(now_lo, self.terms.t2) {
+    fn refund_retry(&self, clocks: Option<&Clocks>, obs: &Observation) -> Action {
+        if !rules::refund_rebroadcast_allowed(clocks.map(|c| c.now_lo), self.terms.t2) {
             return Action::Wait("refund window over");
         }
-        self.secret_step(EscrowIxKind::Refund, mono)
+        let ok = rules::refund_retry_allowed(clocks.map(|c| c.now_hi), obs.device_utc, self.terms.t2);
+        self.secret_step(EscrowIxKind::Refund, obs.monotonic_ms, ok)
     }
 
     fn punish_or_wait(&self) -> Action {

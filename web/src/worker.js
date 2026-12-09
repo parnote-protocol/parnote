@@ -32,6 +32,7 @@ import { verifyBuildFeatures } from "./lib/build.js";
 import { DEVNET_RESTORE_HEIGHT, balanceView, createLazy, createSecretGuard, createZephyrSession, tickerOf, verifyDigest, zephyrIdle } from "./lib/zephyr.js";
 import { VAULT_ANCHOR_META_KEY, VAULT_ANCHOR_SLOT, createVaultStore } from "./lib/vault.js";
 import { createSwapDriver, observeTarget, priceBoundsArg, swapView } from "./lib/swap.js";
+import { checkOracleSnapshot } from "./lib/oracle.js";
 
 // Replaced by the build (scripts/build.mjs); a missing value fails closed.
 const BUILD = {
@@ -2456,27 +2457,25 @@ const HANDLERS = {
   },
 
   async oracle(msg) {
-    const url = `${serviceBase("oracle_api", msg.api)}/latest`;
-    const r = await fetch(url, { credentials: "omit", cache: "no-store", signal: netSignal() });
+    const base = serviceBase("oracle_api", msg.api);
+    const opts = { credentials: "omit", cache: "no-store" };
+    const r = await fetch(`${base}/latest`, { ...opts, signal: netSignal() });
     if (!r.ok) throw new Error(`ORACLE: ${r.status}`);
     const raw = await r.text();
-    const prev = state.oraclePrev;
-    const now = Date.now() / 1000;
-    // Signature chain, env, genesis, TTL and expiry first (no anchor).
-    let v = JSON.parse(sdk.verifyOracleSnapshot(raw, undefined, undefined, now));
-    if (v.verified && prev) {
-      if (v.sequence < prev.sequence) {
-        v = { verified: false, error: `rollback: sequence ${v.sequence} is below the ${prev.sequence} already seen` };
-      } else if (v.sequence === prev.sequence && v.payload_sha256 !== prev.sha) {
-        v = { verified: false, error: `equivocation: two different snapshots claim sequence ${v.sequence}` };
-      } else if (v.sequence === prev.sequence + 1) {
-        // Contiguous: the prev_snapshot_sha256 hash chain must link.
-        v = JSON.parse(sdk.verifyOracleSnapshot(raw, prev.sequence, prev.sha, now));
-      } else if (v.sequence > prev.sequence + 1) {
-        v.chain_note = `sequences ${prev.sequence + 1} to ${v.sequence - 1} were not observed; hash-chain linkage not checked across the gap`;
-      }
-    }
-    if (v.verified && (!prev || v.sequence > prev.sequence)) state.oraclePrev = { sequence: v.sequence, sha: v.payload_sha256 };
+    // Rollback, equivocation and the hash chain against the last accepted
+    // snapshot; a sequence gap is bridged through /snapshot/{seq}, or else
+    // flagged with unverified_gap (src/lib/oracle.js).
+    const { v, anchor } = await checkOracleSnapshot({
+      raw,
+      prev: state.oraclePrev,
+      now: Date.now() / 1000,
+      verify: (doc, seq, sha, at) => JSON.parse(sdk.verifyOracleSnapshot(doc, seq, sha, at)),
+      fetchSnapshot: async (seq) => {
+        const s = await fetch(`${base}/snapshot/${seq}`, { ...opts, signal: netSignal() });
+        return { ok: s.ok, status: s.status, text: s.ok ? await s.text() : "" };
+      },
+    });
+    if (anchor) state.oraclePrev = anchor;
     return v;
   },
 

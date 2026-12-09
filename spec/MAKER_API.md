@@ -106,6 +106,14 @@ Stateless quote endpoint. MUST allocate zero swap key indices and persist zero s
 
 `asset_status` is `"OK"` or `"RESERVE_RATIO_WIDENED"` (Section 4.1). `reserve_ratio_bps` (base-10 integer string) is present when the maker's feed for the asset reports a Zephyr reserve ratio.
 
+### Signed Quote Echo
+
+The response also carries `signed_quote`, an object with `quote_id`, `direction`, `asset`, `bid_e8`, `ask_e8`, `price_e8`, `payout_amount`, `target_amount` (strings), `expires_at` (integer) and `signature_hex` (`128`-char hex). The taker echoes it in `POST /swap/init`.
+
+- Signing preimage: `b"parnote-maker-quote-v1\x00" || utf8(JCS(p))`, where `p` holds the echoed `ask_e8`, `asset`, `bid_e8`, `direction`, `expires_at`, `payout_amount`, `price_e8`, `quote_id` and `target_amount`, plus the maker's `cluster_genesis_hash`, `deployer_fee_bps`, `env`, `escrow_program_id` and `maker_key`.
+- Key: `maker_key` (Ed25519, verified with `verify_strict`).
+- A taker MUST verify the signature with the maker key it pinned (never one taken from the response) and with its own pinned `env`, `cluster_genesis_hash`, `escrow_program_id` and `deployer_fee_bps`, and MUST require every echoed field to equal the same field of the response, before it shows the quote for confirmation and again before it signs or funds anything. A missing, malformed or invalid signature fails closed.
+
 ## 4. `GET /quote/indicative` (Per Served Asset)
 
 Signed indicative two-sided quote for `parnote-directory`, quote aggregators and wallets. The optional `asset` query parameter selects one served asset (Section 4.1); it defaults to `"zephyr:ZPH"`. If the query names an asset the maker does not serve, the maker MUST return `400 INVALID_REQUEST`. A stale feed of the requested asset is `503 PRICE_STALE`; a reserve-ratio pause of the requested asset is `503 PAUSED`. Neither affects the other assets.

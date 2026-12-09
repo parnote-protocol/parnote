@@ -13,6 +13,16 @@
 //! `Punished`); `claim_stipend` is funded by Alice and disbursed to Bob's
 //! claim key inside `set_ready` for his claim fees. Alice's vault therefore
 //! holds `payout_amount + deployer_fee + claim_stipend`.
+//!
+//! Maker authenticity (`Razzer R2 N3`): transport authentication (the onion
+//! address, or TLS over Tor on Devnet) is not the only check. Every quote
+//! answer carries a `signed_quote` echo, and [`verify_signed_quote`] checks
+//! the maker's Ed25519 signature over it with the pinned `maker_key`, binds
+//! every echoed field to the quote walletd acts on, and binds the signature
+//! to walletd's own pinned deployment ([`QuoteSigContext`]). It runs at
+//! `swap.prepare` ([`check_quote`], before the user is asked) and again in
+//! the executor (`negotiate::check_quote`, before anything is signed or
+//! funded). Any failure is `E_QUOTE_STALE` with a stable reason.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -24,7 +34,7 @@ use serde_json::{Value, json};
 use parnote_sdk_core::consts::MAX_DEPLOYER_FEE_BPS;
 use parnote_sdk_core::escrow::deployer_fee;
 
-use crate::config::Policy;
+use crate::config::{Network, Policy};
 use crate::endpoint::{self, Endpoint};
 use crate::error::{ErrorCode, WireError};
 use crate::proto::parse_dec_u64;
@@ -290,8 +300,153 @@ pub fn parse_http_quote(raw: &[u8]) -> Result<FirmQuote, WireError> {
     })
 }
 
+/// Domain prefix of the maker's quote signature (`maker/src/pricing.rs`
+/// `MAKER_QUOTE_DOMAIN`).
+pub const MAKER_QUOTE_DOMAIN: &[u8] = b"parnote-maker-quote-v1\x00";
+
+/// Solana Devnet genesis hash (base58).
+pub const DEVNET_GENESIS_HASH: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
+/// The deployment a maker's quote signature commits to, besides the quote
+/// itself. walletd fills it from its own pins, never from the maker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuoteSigContext {
+    /// The maker's `env` (`"dev"` or `"prod"`).
+    pub env: &'static str,
+    pub cluster_genesis_hash: &'static str,
+    pub escrow_program_id: &'static str,
+    pub deployer_fee_bps: u16,
+}
+
+impl QuoteSigContext {
+    /// The pinned context of `network`; `None` on Mainnet, which has no
+    /// profile yet (a quote is then refused, never accepted unverified).
+    pub fn for_network(network: Network) -> Option<Self> {
+        match network {
+            Network::Devnet => Some(QuoteSigContext {
+                env: "dev",
+                cluster_genesis_hash: DEVNET_GENESIS_HASH,
+                escrow_program_id: crate::profile::ESCROW_PROGRAM_ID,
+                deployer_fee_bps: crate::profile::ESCROW_FEE_BPS,
+            }),
+            Network::Mainnet => None,
+        }
+    }
+}
+
+/// Verifies the maker's Ed25519 signature (`verify_strict`) over the
+/// `signed_quote` echo of a strict-parsed `GET /quote` answer `raw`, with
+/// the pinned `maker_key` (base58), exactly as `maker/src/pricing.rs`
+/// `sign_quote` builds it: `MAKER_QUOTE_DOMAIN || JCS({ask_e8, asset,
+/// bid_e8, cluster_genesis_hash, deployer_fee_bps, direction, env,
+/// escrow_program_id, expires_at, maker_key, payout_amount, price_e8,
+/// quote_id, target_amount})`, the deployment fields from `cx`.
+///
+/// Before the signature, every echoed field walletd relies on must equal the
+/// answer's own (`quote_id`, `direction`, `asset`, `payout_amount`,
+/// `target_amount`, `expires_at`, and `bid_e8` / `ask_e8` / `price_e8` when
+/// the answer has them), and the answer's `maker_key`, `escrow_program_id`
+/// and `deployer_fee_bps` must match the pins, so an unsigned field can never
+/// steer the swap. Returns a stable reason token on failure.
+pub fn verify_signed_quote(raw: &Value, maker_key: &str, cx: &QuoteSigContext) -> Result<(), &'static str> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let echo = raw.get("signed_quote").filter(|v| v.is_object()).ok_or("signed_quote_missing")?;
+    let es = |k: &str| echo.get(k).and_then(Value::as_str);
+    let rs = |k: &str| raw.get(k).and_then(Value::as_str);
+    if rs("maker_key") != Some(maker_key) {
+        return Err("signed_quote_maker_key_mismatch");
+    }
+    if rs("escrow_program_id").is_some_and(|p| p != cx.escrow_program_id)
+        || raw.get("deployer_fee_bps").and_then(Value::as_u64) != Some(u64::from(cx.deployer_fee_bps))
+    {
+        return Err("signed_quote_deployment_mismatch");
+    }
+    for k in ["quote_id", "direction", "asset", "payout_amount", "target_amount"] {
+        if es(k).is_none() || es(k) != rs(k) {
+            return Err("signed_quote_fields_differ");
+        }
+    }
+    for k in ["bid_e8", "ask_e8", "price_e8"] {
+        if es(k).is_none() || raw.get(k).is_some_and(|_| es(k) != rs(k)) {
+            return Err("signed_quote_fields_differ");
+        }
+    }
+    let expires_at = echo.get("expires_at").and_then(Value::as_i64).ok_or("signed_quote_fields_differ")?;
+    if raw.get("expires_at").and_then(Value::as_i64) != Some(expires_at) {
+        return Err("signed_quote_fields_differ");
+    }
+    let sig: [u8; 64] = es("signature_hex")
+        .and_then(|h| parnote_sdk_core::hex::decode_n(h).ok())
+        .ok_or("signed_quote_bad_signature")?;
+    let pk = parnote_sdk_core::solana::pubkey::Pubkey::from_base58(maker_key)
+        .ok()
+        .and_then(|k| VerifyingKey::from_bytes(&k.0).ok())
+        .ok_or("signed_quote_bad_maker_key")?;
+    let payload = json!({
+        "ask_e8": es("ask_e8"),
+        "asset": es("asset"),
+        "bid_e8": es("bid_e8"),
+        "cluster_genesis_hash": cx.cluster_genesis_hash,
+        "deployer_fee_bps": cx.deployer_fee_bps,
+        "direction": es("direction"),
+        "env": cx.env,
+        "escrow_program_id": cx.escrow_program_id,
+        "expires_at": expires_at,
+        "maker_key": maker_key,
+        "payout_amount": es("payout_amount"),
+        "price_e8": es("price_e8"),
+        "quote_id": es("quote_id"),
+        "target_amount": es("target_amount"),
+    });
+    let jcs = crate::jcs::to_jcs(&payload).map_err(|_| "signed_quote_not_canonical")?;
+    let mut msg = Vec::with_capacity(MAKER_QUOTE_DOMAIN.len() + jcs.len());
+    msg.extend_from_slice(MAKER_QUOTE_DOMAIN);
+    msg.extend_from_slice(jcs.as_bytes());
+    pk.verify_strict(&msg, &Signature::from_bytes(&sig)).map_err(|_| "signed_quote_signature_invalid")
+}
+
+/// Test maker key (a fixed seed) and its signer: the counterpart of
+/// `maker/src/pricing.rs` `sign_quote`, for unit tests only.
+#[cfg(test)]
+pub(crate) fn test_maker_sk() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
+}
+
+/// Base58 of [`test_maker_sk`]'s public key.
+#[cfg(test)]
+pub(crate) const TEST_MAKER_KEY: &str = "uY46ibBrA5pEsx4z8iiQ6BpNeBuMR6weo4u2ubREB9q";
+
+/// Writes a `signed_quote` echo of `raw` signed by `sk` (Devnet context),
+/// as the maker does. `raw` keeps its own fields; the echo copies them.
+#[cfg(test)]
+pub(crate) fn sign_test_quote(raw: &mut Value, sk: &ed25519_dalek::SigningKey) {
+    use ed25519_dalek::Signer;
+    let cx = QuoteSigContext::for_network(Network::Devnet).expect("devnet");
+    let g = |k: &str, d: &str| raw.get(k).and_then(Value::as_str).unwrap_or(d).to_owned();
+    let maker_key = parnote_sdk_core::solana::pubkey::Pubkey(sk.verifying_key().to_bytes()).to_base58();
+    let mut echo = json!({
+        "quote_id": g("quote_id", ""), "direction": g("direction", ""), "asset": g("asset", ""),
+        "bid_e8": g("bid_e8", "4966224481"), "ask_e8": g("ask_e8", "5041090935"),
+        "price_e8": g("price_e8", "4966224481"), "payout_amount": g("payout_amount", ""),
+        "target_amount": g("target_amount", ""), "expires_at": raw["expires_at"].as_i64().unwrap_or(0),
+    });
+    let payload = json!({
+        "ask_e8": echo["ask_e8"], "asset": echo["asset"], "bid_e8": echo["bid_e8"],
+        "cluster_genesis_hash": cx.cluster_genesis_hash, "deployer_fee_bps": cx.deployer_fee_bps,
+        "direction": echo["direction"], "env": cx.env, "escrow_program_id": cx.escrow_program_id,
+        "expires_at": echo["expires_at"], "maker_key": maker_key, "payout_amount": echo["payout_amount"],
+        "price_e8": echo["price_e8"], "quote_id": echo["quote_id"], "target_amount": echo["target_amount"],
+    });
+    let mut msg = MAKER_QUOTE_DOMAIN.to_vec();
+    msg.extend_from_slice(crate::jcs::to_jcs(&payload).unwrap().as_bytes());
+    echo["signature_hex"] = json!(parnote_sdk_core::hex::encode(&sk.sign(&msg).to_bytes()));
+    raw["signed_quote"] = echo;
+}
+
 /// Checks a firm quote against the request and the policy, in a fixed order:
-/// terms, amount and quote id (`E_QUOTE_STALE`), fee math (`E_QUOTE_STALE`
+/// the maker's signature over the quote ([`verify_signed_quote`], for every
+/// quote parsed from a maker answer; `E_QUOTE_STALE`), terms, amount and
+/// quote id (`E_QUOTE_STALE`), fee math (`E_QUOTE_STALE`
 /// `fee_mismatch` then `fee_overflow`), remaining validity (`E_QUOTE_STALE`),
 /// output floor (`E_BOUNDS`), timelock windows (`E_DEADLINE`).
 pub fn check_quote(
@@ -302,6 +457,12 @@ pub fn check_quote(
     policy: &Policy,
 ) -> Result<(), WireError> {
     let stale = |reason: &str| WireError::new(ErrorCode::QuoteStale).with("reason", reason);
+    // `raw` is `Value::Null` only for quotes built in-process by unit tests;
+    // `parse_http_quote`, the only production constructor, always fills it.
+    if !q.raw.is_null() {
+        let cx = QuoteSigContext::for_network(policy.network).ok_or_else(|| stale("signed_quote_no_profile"))?;
+        verify_signed_quote(&q.raw, &req.maker_key, &cx).map_err(stale)?;
+    }
     if q.maker_key != req.maker_key || q.asset != req.asset || q.direction != req.direction {
         return Err(stale("terms_mismatch"));
     }
@@ -458,6 +619,12 @@ mod tests {
     }
 
     #[test]
+    fn test_maker_key_matches_its_seed() {
+        let pk = parnote_sdk_core::solana::pubkey::Pubkey(test_maker_sk().verifying_key().to_bytes());
+        assert_eq!(pk.to_base58(), TEST_MAKER_KEY);
+    }
+
+    #[test]
     fn parses_the_spec_example_response() {
         let q = parse_http_quote(&http(200, &quote_body(1_796_350_120))).unwrap();
         assert_eq!(q.amount_in(), 1_000_000_000);
@@ -477,6 +644,68 @@ mod tests {
         assert_eq!(e.code, ErrorCode::MakerUnreachable);
         let e = parse_http_quote(&http(200, "{\"a\":1,\"a\":2}")).unwrap_err();
         assert_eq!(e.detail["reason"], "body_not_strict_json");
+    }
+
+    /// A maker answer signed by the test maker, as `parse_http_quote` sees it.
+    fn signed_answer() -> (QuoteRequest, Value) {
+        let mut v: Value = serde_json::from_str(&quote_body(1_796_350_120)).unwrap();
+        v["maker_key"] = json!(TEST_MAKER_KEY);
+        v["escrow_program_id"] = json!(crate::profile::ESCROW_PROGRAM_ID);
+        sign_test_quote(&mut v, &test_maker_sk());
+        (QuoteRequest { maker_key: TEST_MAKER_KEY.into(), ..req() }, v)
+    }
+
+    /// `Razzer R2 N3`: the maker's Ed25519 signature over the quote echo is
+    /// verified with the pinned key at `swap.prepare`; a forged, tampered,
+    /// foreign-key or missing signature is refused before the user is asked.
+    #[test]
+    fn check_quote_verifies_the_maker_signature() {
+        let p = Policy::default();
+        assert_eq!(p.network, Network::Devnet);
+        let (r, v) = signed_answer();
+        let reason = |v: &Value, r: &QuoteRequest, p: &Policy| {
+            let q = parse_http_quote(&http(200, &v.to_string())).unwrap();
+            check_quote(r, 1, &q, NOW, p).err().map(|e| (e.code, e.detail["reason"].as_str().unwrap().to_owned()))
+        };
+        assert_eq!(reason(&v, &r, &p), None, "a genuine signed quote passes");
+        let stale = |s: &str| Some((ErrorCode::QuoteStale, s.to_owned()));
+
+        // Tampered signature bytes.
+        let mut t = v.clone();
+        let mut sig = t["signed_quote"]["signature_hex"].as_str().unwrap().to_owned();
+        sig.replace_range(0..2, if &sig[0..2] == "00" { "01" } else { "00" });
+        t["signed_quote"]["signature_hex"] = json!(sig);
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_signature_invalid"));
+        // Malformed signature.
+        t["signed_quote"]["signature_hex"] = json!("zz");
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_bad_signature"));
+        // A price the maker never signed, consistently in the answer and the echo.
+        let mut t = v.clone();
+        t["bid_e8"] = json!("1");
+        t["signed_quote"]["bid_e8"] = json!("1");
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_signature_invalid"));
+        // An answer field that differs from the signed echo.
+        let mut t = v.clone();
+        t["target_amount"] = json!("49786400422026");
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_fields_differ"));
+        // Signed by another key but claiming the pinned maker.
+        let mut t = v.clone();
+        sign_test_quote(&mut t, &ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]));
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_signature_invalid"));
+        // Missing echo.
+        let mut t = v.clone();
+        t.as_object_mut().unwrap().remove("signed_quote");
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_missing"));
+        // Another escrow deployment or fee tier than the pins.
+        let mut t = v.clone();
+        t["escrow_program_id"] = json!(crate::profile::POOL_PROGRAM_ID);
+        assert_eq!(reason(&t, &r, &p), stale("signed_quote_deployment_mismatch"));
+        // A maker other than the one requested (pinned).
+        let r2 = QuoteRequest { maker_key: "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4".into(), ..req() };
+        assert_eq!(reason(&v, &r2, &p), stale("signed_quote_maker_key_mismatch"));
+        // Mainnet has no pinned context: refused, never accepted unverified.
+        let pm = Policy { network: Network::Mainnet, ..Policy::default() };
+        assert_eq!(reason(&v, &r, &pm), stale("signed_quote_no_profile"));
     }
 
     #[test]

@@ -2,8 +2,10 @@
 //! The normative SDK signing rules of `ESCROW_ED25519.md` Section 6.4 as pure
 //! predicates. Every "not before" condition uses `now_lo`, every "not after"
 //! condition uses `now_hi`. The clock vetoes bind only the **initial**
-//! broadcast of a secret; once `SECRET_BROADCAST(kind)` is durable, retries
-//! are governed by [`claim_retry_allowed`] / [`refund_retry_allowed`] alone.
+//! broadcast of a secret; once `SECRET_BROADCAST(kind)` is durable, re-signs
+//! are governed by [`claim_retry_allowed`] / [`refund_retry_allowed`] alone
+//! and rebroadcasts of identical bytes by [`claim_rebroadcast_allowed`] /
+//! [`refund_rebroadcast_allowed`].
 
 use crate::{
     consts::*,
@@ -88,15 +90,58 @@ pub fn initial_refund_from_open_allowed(
     t0 <= c.now_lo && c.now_hi <= t2.saturating_sub(SDK_REFUND_CUTOFF)
 }
 
-/// Item 5: after `SECRET_BROADCAST(claim)` Bob retries until `tcd` (or `>= 2`
-/// RPCs report a terminal state). `now_lo = None` means fewer than two RPCs
-/// answered: keep retrying.
-pub fn claim_retry_allowed(now_lo: Option<i64>, tcd: i64) -> bool {
+/// Item 5 re-sign gate shared by `claim(s_b)` and `refund(s_a)`.
+///
+/// A secret-carrying transaction that lands at or after its on-chain deadline
+/// fails, yet still publishes the secret in a block, where the counterparty can
+/// read it and also take the other side (`claim` after `tcd`: Alice refunds and
+/// sweeps; `refund` after `t2`: Bob punishes and sweeps). A Solana blockhash
+/// keeps a signed transaction landable for `BLOCKHASH_VALID_BLOCKS = 150`
+/// blocks, about 60 s nominal and about 90 s under slow slots. The `120` s
+/// cutoff covers that lifetime plus the roughly `13` s lag of the
+/// `"finalized"` clock behind the tip, so no transaction signed under this
+/// gate can land at or after `deadline`.
+///
+/// Fails closed: with a quorum clock the "not after" bound uses `now_hi`
+/// (Section 6.4 convention); without one (fewer than two RPCs answered) only
+/// the device clock is left, so it must be before the cutoff by the full
+/// `SDK_CLOCK_SKEW_MAX` margin. The device clock never extends the window when
+/// a quorum clock exists, so local skew alone never stops an early retry.
+pub fn secret_resign_allowed(now_hi: Option<i64>, device_utc: i64, deadline: i64, cutoff_s: i64) -> bool {
+    let cutoff = deadline.saturating_sub(cutoff_s);
+    match now_hi {
+        Some(hi) => hi < cutoff,
+        None => device_utc.saturating_add(SDK_CLOCK_SKEW_MAX) < cutoff,
+    }
+}
+
+/// Item 5: after `SECRET_BROADCAST(claim)` Bob re-signs `claim(s_b)` with a
+/// fresh blockhash only before `tcd - SDK_CLAIM_RETRY_CUTOFF`
+/// ([`secret_resign_allowed`]). An unknown `tcd` (no `Ready` view this run)
+/// refuses.
+pub fn claim_retry_allowed(now_hi: Option<i64>, device_utc: i64, tcd: Option<i64>) -> bool {
+    tcd.is_some_and(|tcd| secret_resign_allowed(now_hi, device_utc, tcd, SDK_CLAIM_RETRY_CUTOFF))
+}
+
+/// Item 5: after `SECRET_BROADCAST(refund)` Alice re-signs `refund(s_a)` with
+/// a fresh blockhash only before `t2 - SDK_REFUND_RETRY_CUTOFF`
+/// ([`secret_resign_allowed`]).
+pub fn refund_retry_allowed(now_hi: Option<i64>, device_utc: i64, t2: i64) -> bool {
+    secret_resign_allowed(now_hi, device_utc, t2, SDK_REFUND_RETRY_CUTOFF)
+}
+
+/// Item 5: identical signed bytes of an earlier `claim(s_b)` may be
+/// rebroadcast until `tcd` (or `>= 2` RPCs report a terminal state). Those
+/// bytes were signed under [`claim_retry_allowed`], so their blockhash expires
+/// before `tcd` and a rebroadcast adds no exposure. `now_lo = None` means
+/// fewer than two RPCs answered: keep rebroadcasting.
+pub fn claim_rebroadcast_allowed(now_lo: Option<i64>, tcd: i64) -> bool {
     now_lo.is_none_or(|lo| lo < tcd)
 }
 
-/// Item 5: after `SECRET_BROADCAST(refund)` Alice retries until `t2`.
-pub fn refund_retry_allowed(now_lo: Option<i64>, t2: i64) -> bool {
+/// Item 5: identical signed bytes of an earlier `refund(s_a)` may be
+/// rebroadcast until `t2`.
+pub fn refund_rebroadcast_allowed(now_lo: Option<i64>, t2: i64) -> bool {
     now_lo.is_none_or(|lo| lo < t2)
 }
 
@@ -317,5 +362,72 @@ pub fn set_ready_memo_and_escalation(clocks: Option<&Clocks>, t_ready_deadline: 
             (true, false)
         }
         _ => (false, true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TCD: i64 = 1_000_000;
+    const T2: i64 = 2_000_000;
+
+    /// `Razzer R2 P1` (a): re-signs well before `tcd - 120` stay allowed, on
+    /// the quorum clock and on the device-clock fallback alike.
+    #[test]
+    fn claim_resign_allowed_well_before_cutoff() {
+        assert_eq!(SDK_CLAIM_RETRY_CUTOFF, 120);
+        for hi in [TCD - 600, TCD - 300, TCD - 121] {
+            assert!(claim_retry_allowed(Some(hi), hi, Some(TCD)), "now_hi = tcd - {}", TCD - hi);
+        }
+        // Device clock skew never stops an early retry when a quorum clock exists.
+        assert!(claim_retry_allowed(Some(TCD - 300), TCD + 10_000, Some(TCD)));
+        // No quorum: the device clock must clear the cutoff by SDK_CLOCK_SKEW_MAX.
+        let last_ok = TCD - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX - 1;
+        assert!(claim_retry_allowed(None, last_ok, Some(TCD)));
+    }
+
+    /// `Razzer R2 P1` (b): every re-sign inside `[tcd - 120, tcd)` (and after)
+    /// is refused, so no fresh blockhash can carry `s_b` past `tcd`.
+    #[test]
+    fn claim_resign_refused_inside_final_window() {
+        for hi in [TCD - 120, TCD - 119, TCD - 90, TCD - 1, TCD, TCD + 1, i64::MAX] {
+            assert!(!claim_retry_allowed(Some(hi), TCD - 10_000, Some(TCD)), "now_hi = {hi}");
+        }
+        // No quorum: refused once the device clock plus the skew margin reaches the cutoff.
+        let first_refused = TCD - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX;
+        for d in [first_refused, first_refused + 1, TCD - 1, TCD, i64::MAX] {
+            assert!(!claim_retry_allowed(None, d, Some(TCD)), "device_utc = {d}");
+        }
+        // Unknown tcd (no `Ready` view this run) fails closed.
+        assert!(!claim_retry_allowed(Some(0), 0, None));
+        assert!(!claim_retry_allowed(None, 0, None));
+        // Saturating arithmetic: an extreme deadline never wraps into "allowed".
+        assert!(!claim_retry_allowed(Some(i64::MIN), i64::MIN, Some(i64::MIN)));
+    }
+
+    /// Identical bytes signed before the cutoff may still be rebroadcast until
+    /// `tcd` (their blockhash expires first), never at or after it.
+    #[test]
+    fn claim_rebroadcast_runs_until_tcd() {
+        assert!(claim_rebroadcast_allowed(Some(TCD - 120), TCD));
+        assert!(claim_rebroadcast_allowed(Some(TCD - 1), TCD));
+        assert!(claim_rebroadcast_allowed(None, TCD));
+        assert!(!claim_rebroadcast_allowed(Some(TCD), TCD));
+    }
+
+    /// The same gate protects `refund(s_a)` against a failed landing after `t2`.
+    #[test]
+    fn refund_resign_cutoff_mirrors_claim() {
+        assert_eq!(SDK_REFUND_RETRY_CUTOFF, 120);
+        assert!(refund_retry_allowed(Some(T2 - 121), 0, T2));
+        assert!(refund_retry_allowed(Some(T2 - 900), T2 + 10_000, T2));
+        for hi in [T2 - 120, T2 - 1, T2] {
+            assert!(!refund_retry_allowed(Some(hi), 0, T2), "now_hi = {hi}");
+        }
+        assert!(refund_retry_allowed(None, T2 - 241, T2));
+        assert!(!refund_retry_allowed(None, T2 - 240, T2));
+        assert!(refund_rebroadcast_allowed(Some(T2 - 1), T2));
+        assert!(!refund_rebroadcast_allowed(Some(T2), T2));
     }
 }

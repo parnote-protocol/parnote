@@ -66,8 +66,14 @@ pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
 pub const SWAP_TERMS_LEN: usize = 304;
 
 pub const SDK_CLAIM_CUTOFF: i64 = 600;
+/// Re-sign cutoff of `claim(s_b)` once `SECRET_BROADCAST(claim)` is durable:
+/// no fresh blockhash is signed at or after `tcd - 120` (Section 6.4 item 5).
+pub const SDK_CLAIM_RETRY_CUTOFF: i64 = 120;
 pub const SDK_REFUND_START_DELAY: i64 = 60;
 pub const SDK_REFUND_CUTOFF: i64 = 900;
+/// Re-sign cutoff of `refund(s_a)` once `SECRET_BROADCAST(refund)` is durable:
+/// no fresh blockhash is signed at or after `t2 - 120` (Section 6.4 item 5).
+pub const SDK_REFUND_RETRY_CUTOFF: i64 = 120;
 pub const SDK_LOCK_CUTOFF: i64 = 300;
 pub const SDK_T0_FLOOR: i64 = 900;
 /// `t0` floor for a maker acting as Bob for a `SOL -> ZEPH` taker.

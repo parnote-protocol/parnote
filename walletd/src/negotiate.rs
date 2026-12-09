@@ -119,8 +119,11 @@ pub struct CheckedQuote {
 }
 
 /// Checks the raw `GET /quote` answer against the confirmed `summary` and
-/// the pinned deployment.
-pub fn check_quote(raw: &Value, summary: &Value, now_utc: u64) -> R<CheckedQuote> {
+/// the pinned deployment `cx`, including the maker's Ed25519 signature over
+/// the `signed_quote` echo with the confirmed (pinned) maker key
+/// ([`crate::quote::verify_signed_quote`], `Razzer R2 N3`), before anything
+/// is signed or funded.
+pub fn check_quote(raw: &Value, summary: &Value, now_utc: u64, cx: &crate::quote::QuoteSigContext) -> R<CheckedQuote> {
     reject_floats(raw)?;
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let direction = sum_str(summary, "direction").to_owned();
@@ -215,6 +218,7 @@ pub fn check_quote(raw: &Value, summary: &Value, now_utc: u64) -> R<CheckedQuote
     if echo.get("quote_id").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() != Some(nonce.as_str()) {
         return Err(tok("signed_quote_not_bound_to_pow_nonce"));
     }
+    crate::quote::verify_signed_quote(raw, maker_key, cx).map_err(tok)?;
     Ok(CheckedQuote {
         direction,
         asset,
@@ -479,7 +483,17 @@ pub fn confirm_body(a: &Agreed, poks: &CommonPartyPoks) -> R<Value> {
 pub(crate) mod tests {
     use super::*;
 
-    pub const MAKER: &str = "Fy3ebqc8XAYfUe1q5X9ah29aE5rst7KMCjQrYBX3cJBU";
+    /// The signing test maker (`crate::quote::test_maker_sk`).
+    pub const MAKER: &str = crate::quote::TEST_MAKER_KEY;
+
+    fn dev() -> crate::quote::QuoteSigContext {
+        crate::quote::QuoteSigContext::for_network(crate::config::Network::Devnet).unwrap()
+    }
+
+    /// [`super::check_quote`] with the pinned Devnet context.
+    fn check_quote(raw: &Value, summary: &Value, now_utc: u64) -> R<CheckedQuote> {
+        super::check_quote(raw, summary, now_utc, &dev())
+    }
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     pub fn summary() -> Value {
@@ -495,16 +509,18 @@ pub(crate) mod tests {
     }
 
     pub fn raw_quote() -> Value {
-        json!({
+        let mut r = json!({
             "asset": "zephyr:ZPH", "asset_status": "OK", "claim_stipend_lamports": "5000000",
             "claim_window_s": 1800, "deployer_fee_bps": 50, "deployer_fee_lamports": "5000000",
             "direction": "sol_to_zph", "escrow_program_id": profile::ESCROW_PROGRAM_ID,
             "expires_at": 1_796_350_120u64, "include_oracle_memo_default": true, "maker_key": MAKER,
             "payout_amount": "1000000000",
             "pow_challenge": {"expires_at": 1_796_350_120u64, "maker_key": MAKER, "nonce_hex": NONCE, "pow_bits": 8},
-            "quote_id": NONCE, "signed_quote": {"quote_id": NONCE}, "t0_offset_s": 3600, "t2_offset_s": 14400,
+            "quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": 14400,
             "target_amount": "49786400422025", "target_min_conf": 10
-        })
+        });
+        crate::quote::sign_test_quote(&mut r, &crate::quote::test_maker_sk());
+        r
     }
 
     #[test]
@@ -525,6 +541,17 @@ pub(crate) mod tests {
             assert_eq!(check_quote(&r, &summary(), 1_796_350_000).unwrap_err(), want, "{k}");
         }
         assert_eq!(check_quote(&raw_quote(), &summary(), 1_796_350_120).unwrap_err(), "quote_expired_before_execution");
+        // Razzer R2 N3: the executor re-verifies the maker's signature over the
+        // echo before anything is signed or funded.
+        let mut r = raw_quote();
+        r["signed_quote"]["signature_hex"] = json!("00".repeat(64));
+        assert_eq!(check_quote(&r, &summary(), 1_796_350_000).unwrap_err(), "signed_quote_signature_invalid");
+        let mut r = raw_quote();
+        r["signed_quote"]["price_e8"] = json!("1");
+        assert_eq!(check_quote(&r, &summary(), 1_796_350_000).unwrap_err(), "signed_quote_signature_invalid");
+        let mut r = raw_quote();
+        r["signed_quote"].as_object_mut().unwrap().remove("signature_hex");
+        assert_eq!(check_quote(&r, &summary(), 1_796_350_000).unwrap_err(), "signed_quote_bad_signature");
         let mut r = raw_quote();
         r["pow_challenge"]["pow_bits"] = json!(25);
         assert_eq!(check_quote(&r, &summary(), 1).unwrap_err(), "pow_bits_above_limit");

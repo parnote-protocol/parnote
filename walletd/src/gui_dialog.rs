@@ -18,12 +18,12 @@
 //!   label is Pango-escaped).
 //! - `kdialog`: one `--inputbox` with the same text and the code entry.
 //!
-//! The `confirm_code` is never shown in the dialog: the user must type the
-//! code Parnote Studio displays, which binds the approval to what Studio
-//! shows. The typed code is compared locally (up to three tries); only an
-//! exact match returns [`Verdict::Approve`], and three mismatches return
-//! [`Verdict::Mismatch`] (the intent store, the authority, checks the code
-//! again in constant time). Cancel denies. A dialog that cannot be started
+//! The `confirm_code` is never shown in the dialog, and the hook process
+//! never has it (`Razzer R2 P4`): the user must type the code Parnote Studio
+//! displays, which binds the approval to what Studio shows. One run collects
+//! one [`Entry`]; walletd compares it with the code in constant time and runs
+//! the hook again with the next `attempt` after a mismatch (up to three
+//! tries). Cancel denies. A dialog that cannot be started
 //! or exits abnormally falls back to the terminal. The remaining intent
 //! lifetime is enforced: a dialog still open at the deadline, or when the
 //! hook is told to give up (its stdin closes on `swap.cancel`), is killed
@@ -48,7 +48,7 @@
 //! `kdialog`), never show the `confirm_code`, and are killed with their
 //! process tree at the deadline or on `swap.cancel`.
 //!
-//! This module only produces a [`Verdict`] inside the hook child process.
+//! This module only produces an [`Entry`] inside the hook child process.
 //! It cannot create an `OobGesture`: only [`crate::confirmer`] can.
 
 use std::ffi::OsStr;
@@ -58,7 +58,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::child::{self, ChildEnd, Input};
-use crate::confirmer::{ConfirmPrompt, Verdict, summary_text};
+use crate::confirmer::{Entry, HookPrompt, summary_text};
 
 /// Window title of every dialog.
 pub const TITLE: &str = "parnote-walletd: confirm a spend";
@@ -127,10 +127,10 @@ pub struct DialogProgram {
     pub prefix: Vec<String>,
 }
 
-/// What the desktop dialog decided.
+/// What the desktop dialog collected for one attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiResult {
-    Verdict(Verdict),
+    Entry(Entry),
     /// The dialog could not be used; ask on the terminal instead.
     Fallback(&'static str),
 }
@@ -404,45 +404,39 @@ fn run_env(
     child::run(cmd, input, deadline, abort)
 }
 
-/// Shows the prompt and returns the verdict, or asks for the terminal
-/// fall back. `abort` ends the dialog at once (the verdict is `timeout`).
-pub fn run_dialog(d: &DialogProgram, p: &ConfirmPrompt, within: Duration, abort: &AtomicBool) -> GuiResult {
+/// Shows attempt `p.attempt` of the prompt and returns what the user
+/// entered, or asks for the terminal fall back. The summary window of
+/// `zenity` is shown on attempt `0` only. `abort` ends the dialog at once
+/// (the entry is `timeout`). The code is never compared here.
+pub fn run_dialog(d: &DialogProgram, p: &HookPrompt, within: Duration, abort: &AtomicBool) -> GuiResult {
     let deadline = Instant::now() + within;
     let summary = summary_text(p);
-    if d.kind == DialogKind::Zenity {
+    if d.kind == DialogKind::Zenity && p.attempt == 0 {
         match run(d, &zenity_summary_args(), Some(&summary), deadline, abort) {
             ChildEnd::Exited { code: Some(0), .. } => {}
-            ChildEnd::Exited { code: Some(1), .. } => return GuiResult::Verdict(Verdict::Deny),
-            ChildEnd::TimedOut | ChildEnd::Aborted => return GuiResult::Verdict(Verdict::Timeout),
+            ChildEnd::Exited { code: Some(1), .. } => return GuiResult::Entry(Entry::Deny),
+            ChildEnd::TimedOut | ChildEnd::Aborted => return GuiResult::Entry(Entry::Timeout),
             ChildEnd::Exited { .. } => return GuiResult::Fallback("dialog_exit_status"),
             ChildEnd::SpawnFailed => return GuiResult::Fallback("dialog_spawn_failed"),
         }
     }
-    for attempt in 0..3 {
-        let text = powershell_text(&summary, attempt);
-        let (args, env) = match d.kind {
-            DialogKind::Zenity => (zenity_entry_args(attempt), vec![]),
-            DialogKind::Kdialog => (kdialog_args(&summary, attempt), vec![]),
-            DialogKind::Osascript => (osascript_args(&summary, attempt), vec![]),
-            DialogKind::PowerShell => {
-                (powershell_args(), vec![("PARNOTE_CONFIRM_TEXT", text.as_str()), ("PARNOTE_CONFIRM_TITLE", TITLE)])
-            }
-        };
-        let typed = match run_env(d, &args, &env, None, deadline, abort) {
-            ChildEnd::Exited { code: Some(0), line } => line.trim().to_owned(),
-            ChildEnd::Exited { code: Some(1), .. } => return GuiResult::Verdict(Verdict::Deny),
-            ChildEnd::TimedOut | ChildEnd::Aborted => return GuiResult::Verdict(Verdict::Timeout),
-            ChildEnd::Exited { .. } => return GuiResult::Fallback("dialog_exit_status"),
-            ChildEnd::SpawnFailed => return GuiResult::Fallback("dialog_spawn_failed"),
-        };
-        if typed.is_empty() || matches!(typed.as_str(), "n" | "no" | "deny") {
-            return GuiResult::Verdict(Verdict::Deny);
+    let attempt = p.attempt;
+    let text = powershell_text(&summary, attempt);
+    let (args, env) = match d.kind {
+        DialogKind::Zenity => (zenity_entry_args(attempt), vec![]),
+        DialogKind::Kdialog => (kdialog_args(&summary, attempt), vec![]),
+        DialogKind::Osascript => (osascript_args(&summary, attempt), vec![]),
+        DialogKind::PowerShell => {
+            (powershell_args(), vec![("PARNOTE_CONFIRM_TEXT", text.as_str()), ("PARNOTE_CONFIRM_TITLE", TITLE)])
         }
-        if typed == p.confirm_code {
-            return GuiResult::Verdict(Verdict::Approve { code: typed });
-        }
+    };
+    match run_env(d, &args, &env, None, deadline, abort) {
+        ChildEnd::Exited { code: Some(0), line } => GuiResult::Entry(Entry::typed(&line)),
+        ChildEnd::Exited { code: Some(1), .. } => GuiResult::Entry(Entry::Deny),
+        ChildEnd::TimedOut | ChildEnd::Aborted => GuiResult::Entry(Entry::Timeout),
+        ChildEnd::Exited { .. } => GuiResult::Fallback("dialog_exit_status"),
+        ChildEnd::SpawnFailed => GuiResult::Fallback("dialog_spawn_failed"),
     }
-    GuiResult::Verdict(Verdict::Mismatch)
 }
 
 #[cfg(test)]
@@ -513,8 +507,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn prompt() -> ConfirmPrompt {
-        ConfirmPrompt {
+    /// The hook-side prompt: it has no `confirm_code`. The fake dialogs below
+    /// play a user who types `042917` and fail if it ever appears in their
+    /// arguments, stdin or environment.
+    fn prompt() -> HookPrompt {
+        HookPrompt {
             intent_id: "ab".repeat(16),
             summary: json!({
                 "pair": "zephyr:ZPH",
@@ -529,9 +526,17 @@ mod tests {
                 "taker_sol_credit_lamports": "0",
             }),
             summary_digest: "cd".repeat(32),
-            confirm_code: "042917".into(),
+            attempt: 0,
             expires_at_ms: 1,
         }
+    }
+
+    fn retry_prompt() -> HookPrompt {
+        HookPrompt { attempt: 1, ..prompt() }
+    }
+
+    fn code(c: &str) -> GuiResult {
+        GuiResult::Entry(Entry::Code(c.into()))
     }
 
     fn exe(dir: &Path, name: &str, mode: u32) -> PathBuf {
@@ -654,36 +659,44 @@ mod tests {
                 dump.display()
             ),
         );
-        assert_eq!(run_dialog(&ok, &prompt(), w, &no), GuiResult::Verdict(Verdict::Approve { code: "042917".into() }));
+        assert_eq!(run_dialog(&ok, &prompt(), w, &no), code("042917"));
         let shown = std::fs::read_to_string(&dump).unwrap();
         assert!(shown.contains(&"cd".repeat(32)) && shown.contains("deployer fee 5000000 (50 bps)"));
         assert!(!shown.contains("042917"), "the dialog text never carries the confirm code");
 
         let cancel = fake(t.path(), "zcancel", z, "cat >/dev/null; exit 1");
-        assert_eq!(run_dialog(&cancel, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        assert_eq!(run_dialog(&cancel, &prompt(), w, &no), GuiResult::Entry(Entry::Deny));
         let deny_entry =
             fake(t.path(), "zdeny", z, "case \"$1\" in --text-info) cat >/dev/null; exit 0;; esac; exit 1");
-        assert_eq!(run_dialog(&deny_entry, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
-        // A wrong code three times is a mismatch, never an approval.
+        assert_eq!(run_dialog(&deny_entry, &prompt(), w, &no), GuiResult::Entry(Entry::Deny));
+        // A wrong code is handed back as typed: walletd, not the dialog, decides.
         let wrong = fake(
             t.path(),
             "zwrong",
             z,
             "case \"$1\" in --text-info) cat >/dev/null; exit 0;; esac; echo 111111; exit 0",
         );
-        assert_eq!(run_dialog(&wrong, &prompt(), w, &no), GuiResult::Verdict(Verdict::Mismatch));
+        assert_eq!(run_dialog(&wrong, &prompt(), w, &no), code("111111"));
+        // A retry (attempt 1) skips the summary window and says the code did not match.
+        let zretry = fake(
+            t.path(),
+            "zretry",
+            z,
+            "case \"$1\" in --text-info) exit 9;; esac; case \"$5\" in 'The code does not match.'*) echo 042917;; esac; exit 0",
+        );
+        assert_eq!(run_dialog(&zretry, &retry_prompt(), w, &no), code("042917"));
         let empty =
             fake(t.path(), "zempty", z, "case \"$1\" in --text-info) cat >/dev/null; exit 0;; esac; echo; exit 0");
-        assert_eq!(run_dialog(&empty, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        assert_eq!(run_dialog(&empty, &prompt(), w, &no), GuiResult::Entry(Entry::Deny));
         let broken = fake(t.path(), "zbroken", z, "exit 255");
         assert_eq!(run_dialog(&broken, &prompt(), w, &no), GuiResult::Fallback("dialog_exit_status"));
         let missing = DialogProgram { kind: z, program: t.path().join("missing"), prefix: vec![] };
         assert_eq!(run_dialog(&missing, &prompt(), w, &no), GuiResult::Fallback("dialog_spawn_failed"));
         let slow = fake(t.path(), "zslow", z, "sleep 5");
-        assert_eq!(run_dialog(&slow, &prompt(), Duration::from_millis(300), &no), GuiResult::Verdict(Verdict::Timeout));
+        assert_eq!(run_dialog(&slow, &prompt(), Duration::from_millis(300), &no), GuiResult::Entry(Entry::Timeout));
         // An abort (swap.cancel reaching the hook) ends an open dialog.
         let yes = AtomicBool::new(true);
-        assert_eq!(run_dialog(&slow, &prompt(), w, &yes), GuiResult::Verdict(Verdict::Timeout));
+        assert_eq!(run_dialog(&slow, &prompt(), w, &yes), GuiResult::Entry(Entry::Timeout));
 
         let kd = DialogKind::Kdialog;
         let kok = fake(
@@ -692,19 +705,17 @@ mod tests {
             kd,
             "[ \"$1\" = --title ] && [ \"$3\" = --inputbox ] && case \"$4\" in *042917*) exit 8;; esac; echo 042917; exit 0",
         );
-        assert_eq!(run_dialog(&kok, &prompt(), w, &no), GuiResult::Verdict(Verdict::Approve { code: "042917".into() }));
+        assert_eq!(run_dialog(&kok, &prompt(), w, &no), code("042917"));
         let kretry = fake(
             t.path(),
             "kretry",
             kd,
             "case \"$4\" in *'does not match'*) echo 042917;; *) echo 000000;; esac; exit 0",
         );
-        assert_eq!(
-            run_dialog(&kretry, &prompt(), w, &no),
-            GuiResult::Verdict(Verdict::Approve { code: "042917".into() })
-        );
+        assert_eq!(run_dialog(&kretry, &prompt(), w, &no), code("000000"));
+        assert_eq!(run_dialog(&kretry, &retry_prompt(), w, &no), code("042917"));
         let kcancel = fake(t.path(), "kcancel", kd, "exit 1");
-        assert_eq!(run_dialog(&kcancel, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        assert_eq!(run_dialog(&kcancel, &prompt(), w, &no), GuiResult::Entry(Entry::Deny));
 
         // macOS osascript: the code is typed; the text is argv data.
         let os = DialogKind::Osascript;
@@ -716,11 +727,11 @@ mod tests {
              for a; do case \"$a\" in *042917*) exit 8;; esac; last2=\"$prev\"; prev=\"$a\"; done; \
              case \"$last2\" in *'You lock 1010000000'*) echo 042917; exit 0;; esac; exit 9",
         );
-        assert_eq!(run_dialog(&ook, &prompt(), w, &no), GuiResult::Verdict(Verdict::Approve { code: "042917".into() }));
+        assert_eq!(run_dialog(&ook, &prompt(), w, &no), code("042917"));
         let odeny = fake(t.path(), "odeny", os, "exit 1");
-        assert_eq!(run_dialog(&odeny, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        assert_eq!(run_dialog(&odeny, &prompt(), w, &no), GuiResult::Entry(Entry::Deny));
         let owrong = fake(t.path(), "owrong", os, "echo 999999; exit 0");
-        assert_eq!(run_dialog(&owrong, &prompt(), w, &no), GuiResult::Verdict(Verdict::Mismatch));
+        assert_eq!(run_dialog(&owrong, &prompt(), w, &no), code("999999"));
 
         // Windows PowerShell: the text and title come from the environment,
         // which holds nothing else of walletd's (no HOME, no USER, ...).
@@ -734,10 +745,10 @@ mod tests {
              case \"$PARNOTE_CONFIRM_TEXT\" in *042917*) exit 8;; *'deployer fee 5000000'*) ;; *) exit 9;; esac; \
              [ \"$PARNOTE_CONFIRM_TITLE\" = 'parnote-walletd: confirm a spend' ] || exit 10; echo 042917; exit 0",
         );
-        assert_eq!(run_dialog(&pok, &prompt(), w, &no), GuiResult::Verdict(Verdict::Approve { code: "042917".into() }));
+        assert_eq!(run_dialog(&pok, &prompt(), w, &no), code("042917"));
         let pdeny = fake(t.path(), "pdeny", ps, "exit 1");
-        assert_eq!(run_dialog(&pdeny, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        assert_eq!(run_dialog(&pdeny, &prompt(), w, &no), GuiResult::Entry(Entry::Deny));
         let pslow = fake(t.path(), "pslow", ps, "sleep 5");
-        assert_eq!(run_dialog(&pslow, &prompt(), w, &yes), GuiResult::Verdict(Verdict::Timeout));
+        assert_eq!(run_dialog(&pslow, &prompt(), w, &yes), GuiResult::Entry(Entry::Timeout));
     }
 }

@@ -416,7 +416,10 @@ impl FfiSwapEngine {
         ctx: &mut dyn EngineCtx,
     ) -> Result<(Arc<CommonClient>, CommonSwapSession, CommonRole, Sidecar), ExecFailure> {
         let now_s = ctx.now_ms() / 1000;
-        let q = negotiate::check_quote(&job.quote, &job.summary, now_s).map_err(|r| fail(ErrorCode::QuoteStale, r))?;
+        let cx = crate::quote::QuoteSigContext::for_network(self.cfg.network)
+            .ok_or_else(|| fail(ErrorCode::State, "mainnet_engine_not_available"))?;
+        let q =
+            negotiate::check_quote(&job.quote, &job.summary, now_s, &cx).map_err(|r| fail(ErrorCode::QuoteStale, r))?;
         let base = self.maker_base(&q.maker_key)?.to_owned();
         ctx.event(EngineEvent::Phase(Phase::Negotiating, "maker_announcement".into()));
         let (ann_hash, ann_sig) = self.announcement(&base, &q.maker_key, now_s as i64)?;

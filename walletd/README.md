@@ -127,7 +127,7 @@ A subscriber whose 64-frame queue is full is disconnected, so a client never mis
 | `E_PARAMS` | Missing, extra or ill-typed field | `field`, `reason` |
 | `E_LOCKED` | Keystore locked | none |
 | `E_BOUNDS` | Outside policy | `field`, `reason`, `limit` (and `quoted_out` for `quote_below_min_out`) |
-| `E_QUOTE_STALE` | Firm quote mismatched, expiring or expired | `reason` (`terms_mismatch`, `amount_mismatch`, `bad_quote_id`, `fee_mismatch`, `fee_overflow`, `expiring`, `maker_unavailable`, `expired_before_confirmation`) |
+| `E_QUOTE_STALE` | Firm quote mismatched, expiring or expired | `reason` (`signed_quote_missing`, `signed_quote_maker_key_mismatch`, `signed_quote_deployment_mismatch`, `signed_quote_fields_differ`, `signed_quote_bad_signature`, `signed_quote_bad_maker_key`, `signed_quote_signature_invalid`, `signed_quote_no_profile`, `terms_mismatch`, `amount_mismatch`, `bad_quote_id`, `fee_mismatch`, `fee_overflow`, `expiring`, `maker_unavailable`, `expired_before_confirmation`) |
 | `E_NODES_DIVERGED` | Node A and Node B disagree, or none configured | `reason` (`zero_height`, `zero_top_hash`, `same_height_different_top`, `height_skew`, `common_hash_mismatch`, `common_hash_unavailable`, `common_hash_empty`, `lower_tip_reorganized`, `no_common_height`, `unconfigured`), `node_a`, `node_b`, `max_height_skew`, and `common_height`, `common_hash_a`, `common_hash_b` for the common-height checks |
 | `E_TOR_DOWN` | Tor not `READY`; no network attempt was made | `tor`, `reason` |
 | `E_DEADLINE` | Quote timelocks unsafe | `reason` (`t0_too_short`, `claim_window_too_short`, `windows_not_disjoint`) |
@@ -152,7 +152,7 @@ Checks run in this fixed order, so the same request in the same state always yie
 4. Static policy: served `pair`, `amount_in` range per direction, `min_out > 0`, `max_slippage_bps` cap, known `maker_id` (`E_BOUNDS`).
 5. Tor `READY` (`E_TOR_DOWN`).
 6. Firm quote re-fetched by walletd over Tor from the maker's endpoint (`GET /quote`): `E_TOR_DOWN`, `E_MAKER_UNREACHABLE`, or `E_QUOTE_STALE` on `503`.
-7. Quote terms, amount and `quote_id`, then the fee math (`fee_mismatch` unless `deployer_fee_lamports == floor(payout_amount * deployer_fee_bps / 10000)` with `deployer_fee_bps <= 200`; `fee_overflow` if `vault_required` overflows `u64`), then remaining validity (all `E_QUOTE_STALE`), quoted output against `min_out` (`E_BOUNDS`), timelock windows (`E_DEADLINE`).
+7. The maker's Ed25519 signature over the `signed_quote` echo (`MAKER_API.md` Section 3), verified with the pinned maker key and walletd's own pinned `env`, cluster genesis hash, escrow program and fee tier, every echoed field equal to the answer's own (`signed_quote_*`; Mainnet, with no pinned profile, is `signed_quote_no_profile`), then quote terms, amount and `quote_id`, then the fee math (`fee_mismatch` unless `deployer_fee_lamports == floor(payout_amount * deployer_fee_bps / 10000)` with `deployer_fee_bps <= 200`; `fee_overflow` if `vault_required` overflows `u64`), then remaining validity (all `E_QUOTE_STALE`), quoted output against `min_out` (`E_BOUNDS`), timelock windows (`E_DEADLINE`).
 8. Node A and Node B tips over Tor (`E_TOR_DOWN`, `E_NODE_UNREACHABLE`), then their agreement (`E_NODES_DIVERGED`): a height of `0` or an all-zero top hash never agrees, even when both nodes report it; when the heights differ within `max_node_height_skew`, both nodes' block hashes at the common height (`get_block_header_by_height` at `min(hA, hB) - 1`) must be present, non-zero, equal and equal to the lower node's top hash.
 9. Tor still `READY` after the round trips (`E_TOR_DOWN`).
 10. Capacity (`E_CAPACITY`, at most 8 `prepared` intents), then the intent is recorded and its prompt queued for the confirmer.
@@ -206,19 +206,19 @@ confirm_code   = format("{:06}", u64_be(summary_digest[0..8]) mod 1000000)
 | `hook` | Runs `--confirm-hook PATH confirm` (default: `parnote-walletd confirm`) per prompt, in a process group of its own (Windows: `CREATE_NEW_PROCESS_GROUP`, the tree ended with `C:\Windows\System32\taskkill.exe /T /F`). The desktop confirmer on macOS and Windows |
 | `none` | Approves nothing; every intent is cancelled (`confirmer_unavailable`) |
 
-Hook protocol: walletd writes one line to the program's stdin:
+Hook protocol (`v` `2`): walletd writes one line to the program's stdin. It never contains the `confirm_code`:
 
 ```json
-{"kind":"parnote-walletd-confirm-prompt","v":1,"intent_id":"...","summary":{},"summary_digest":"...","confirm_code":"042917","expires_at_ms":1796350120000}
+{"attempt":0,"expires_at_ms":1796350120000,"intent_id":"...","kind":"parnote-walletd-confirm-prompt","summary":{},"summary_digest":"...","v":2}
 ```
 
-and reads one line from its stdout, within the intent's remaining lifetime:
+and reads one line from its stdout, within the intent's remaining lifetime: what the user typed,
 
 ```json
-{"verdict":"approve","code":"042917"}
+{"verdict":"entered","code":"042917"}
 ```
 
-or `{"verdict":"deny"}` or `{"verdict":"mismatch"}`. A non-zero exit, unparsable output or a timeout never approves. The `confirm_code` in the prompt is for the program's own comparison and must never be displayed. stdin stays open while the program runs: its end of file (a cancel, a timeout, walletd gone) tells the program to give up. The wait never blocks: walletd polls the exit with `try_wait`, reads one newline-terminated line of at most 4096 bytes (a background process that inherited stdout cannot hold it), and at the deadline or on `swap.cancel` closes stdin, gives the program `500 ms` to tidy up, then kills its process group with `SIGKILL`. The program's own dialogs are killed with no grace when its stdin closes, so they are always gone before walletd's grace ends: no dialog is left on screen.
+or `{"verdict":"deny"}`, `{"verdict":"timeout"}` or `{"verdict":"unavailable","reason":"..."}`. The program only collects input; walletd itself compares the entered code with the expected `confirm_code` in constant time. On a mismatch walletd runs the program again with `attempt` `1`, then `2` (the program should say the previous code did not match); the third mismatch cancels the intent (`confirm_mismatch`). All attempts share the intent's `120 s` lifetime. A hook therefore never learns the code and cannot approve on its own: a malicious or compromised hook can only guess, three times. A prompt that carries a `confirm_code` key, a version other than `2` or an `attempt` above `2` is refused by `parnote-walletd confirm`. The protocol `1` replies `approve` and `mismatch`, a non-zero exit, unparsable output or a timeout never approve (`hook_bad_output`, `hook_exit_status`, `timeout`). stdin stays open while the program runs: its end of file (a cancel, a timeout, walletd gone) tells the program to give up. The wait never blocks: walletd polls the exit with `try_wait`, reads one newline-terminated line of at most 4096 bytes (a background process that inherited stdout cannot hold it), and at the deadline or on `swap.cancel` closes stdin, gives the program `500 ms` to tidy up, then kills its process group with `SIGKILL`. The program's own dialogs are killed with no grace when its stdin closes, so they are always gone before walletd's grace ends: no dialog is left on screen.
 
 ### Linux desktop dialog
 
@@ -234,7 +234,7 @@ With `--confirmer hook`, `parnote-walletd confirm` shows the platform's native d
 - macOS: `/usr/bin/osascript`, accepted only if root-owned and not group- or world-writable (the Linux check), runs a fixed AppleScript `display dialog` with a text entry, Approve and Deny buttons. The summary and the title are passed as `argv`, never as script text. `PATH=/usr/bin:/bin`.
 - Windows: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive` runs a fixed Windows Forms dialog (read-only summary, code entry, Approve, Deny) passed with `-EncodedCommand`; the summary and title reach it only through `PARNOTE_CONFIRM_TEXT` and `PARNOTE_CONFIRM_TITLE`. Its environment is cleared and holds only `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP`, `USERPROFILE`, `LOCALAPPDATA`, `APPDATA` (from walletd's), `PATH=C:\Windows\System32` and those two variables, so `PSModulePath`, `COR_PROFILER*` or `DOTNET_STARTUP_HOOKS` cannot load code into it.
 
-Neither shows the `confirm_code`: the user types the code Parnote Studio shows. The typed code is compared locally, up to three tries; only an exact match is `approve`, and the third mismatch is `mismatch` (the intent store, the authority, checks the code again in constant time). Cancel, an empty entry, `n`, `no` or `deny` denies. A dialog still open at the intent's deadline is killed (`timeout`). A dialog that cannot be started or exits abnormally falls back to the terminal prompt; with no terminal either the verdict is `unavailable`. The dialog only produces a verdict inside the hook child process: only `src/confirmer.rs` can create the `OobGesture`. Debug builds also honor `PARNOTE_WALLETD_TEST_DIALOG` (a fake dialog script for the integration tests); release builds do not contain that code.
+Neither shows the `confirm_code`, and the hook process never has it: the user types the code Parnote Studio shows, the dialog returns the entry, and walletd compares it in constant time, up to three tries (one hook run per try; `zenity` shows its summary window on the first try only). Only an exact match approves, and the third mismatch cancels the intent (the intent store, the authority, checks the code again in constant time). Cancel, an empty entry, `n`, `no` or `deny` denies. A dialog still open at the intent's deadline is killed (`timeout`). A dialog that cannot be started or exits abnormally falls back to the terminal prompt; with no terminal either the verdict is `unavailable`. The dialog only produces a verdict inside the hook child process: only `src/confirmer.rs` can create the `OobGesture`. Debug builds also honor `PARNOTE_WALLETD_TEST_DIALOG` (a fake dialog script for the integration tests); release builds do not contain that code.
 
 ## Strict fail-closed Tor
 
@@ -297,7 +297,7 @@ Only the out-of-band confirmer can move an intent to `confirmed`; that transitio
 
 The engine (`src/engine.rs`) is `parnote-ffi-common`'s `CommonClient` and `CommonSwapSession`, the driver of the mobile and browser wallets, wired to walletd's transport, clock, WAL and Zephyr backend:
 
-1. Verify the maker's signed `MakerAnnouncementV1` (escrow program and fee tier pinned) and re-check the firm quote fetched at `swap.prepare` against the confirmed summary: amounts, stipend, fee, depth, claim window, maker key and quote id must be exactly those the user approved (`src/negotiate.rs`).
+1. Verify the maker's signed `MakerAnnouncementV1` (escrow program and fee tier pinned) and re-check the firm quote fetched at `swap.prepare` against the confirmed summary: amounts, stipend, fee, depth, claim window, maker key and quote id must be exactly those the user approved, and the maker's signature over the quote echo is verified again (`src/negotiate.rs`).
 2. Reserve a swap key index, build the offer, solve the maker's proof of work, `POST /swap/init`, check the returned terms against the quote and the offer, prove the swap keys, run `check_agreed_terms` on the RPC quorum clocks, `POST /swap/confirm`.
 3. Open the durable session (WAL under `walletd/swaps/`, written and read back before every action) and write the resume sidecar.
 4. Step the session to a terminal outcome: `open_swap_public`, the Zephyr lock, `set_ready`, `claim` or `refund`, the joint-output sweep and `settle_public`. Every escrow transaction is signed with a fresh `recent_blockhash` from the RPC quorum, never a durable nonce. Waits pause `swap_step_interval_s`; transient RPC or wallet errors back off and retry; anything else stops the job with a typed error.

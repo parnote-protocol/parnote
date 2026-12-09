@@ -14,6 +14,7 @@ A static, single-origin browser wallet for the Parnote shielded `SOL` pool on De
 | `src/lib/jobs.js` | the Worker's two-lane job scheduler and the queued inactivity auto-lock |
 | `src/lib/storage.js` | two-slot atomic OPFS state files (heads, burned keys, key allocator) and the verified WAL append |
 | `src/lib/wallets.js` | the multi-wallet vault index (adoption of a legacy single vault, reconciliation, names, selection, duplicate detection) |
+| `src/lib/oracle.js` | the oracle snapshot chain checks: rollback and equivocation rejected, the next sequence linked, a sequence gap of up to `32` snapshots bridged through `/snapshot/{seq}` (a fork across it rejected), a wider or unavailable gap flagged `unverified_gap: true` with a `chain_note` and shown in the Swap tab |
 | `src/lib/progress.js` | streamed artifact download with progress events (the proving key and the Zephyr wallet library) |
 | `scripts/build-wasm.sh` | builds `sdk/parnote-sdk-wasm` with remapped paths and runs `wasm-bindgen` `0.2.130` |
 | `scripts/build.mjs` | deterministic dist build: `?v=` URLs, SRI, signed `manifest.json`, the verified `myzephyr-ts` files under `zephyr/` |
