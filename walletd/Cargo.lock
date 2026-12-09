@@ -114,6 +114,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,6 +834,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuprate-epee-encoding"
+version = "0.5.0"
+source = "git+https://github.com/Cuprate/cuprate.git?rev=e0dfabc0113bd98e5904028a43ac101a81aaf104#e0dfabc0113bd98e5904028a43ac101a81aaf104"
+dependencies = [
+ "bytes",
+ "cuprate-fixed-bytes",
+ "cuprate-hex",
+ "paste",
+ "ref-cast",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cuprate-fixed-bytes"
+version = "0.1.0"
+source = "git+https://github.com/Cuprate/cuprate.git?rev=e0dfabc0113bd98e5904028a43ac101a81aaf104#e0dfabc0113bd98e5904028a43ac101a81aaf104"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cuprate-hex"
+version = "0.0.0"
+source = "git+https://github.com/Cuprate/cuprate.git?rev=e0dfabc0113bd98e5904028a43ac101a81aaf104#e0dfabc0113bd98e5904028a43ac101a81aaf104"
+dependencies = [
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "curve25519-dalek"
 version = "4.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1182,6 +1219,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "doctest-file"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
+
+[[package]]
 name = "downcast-rs"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1510,6 +1553,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1744,7 +1793,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "allocator-api2",
- "foldhash",
+ "foldhash 0.1.5",
 ]
 
 [[package]]
@@ -1752,6 +1801,9 @@ name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+dependencies = [
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "hashbrown"
@@ -1779,6 +1831,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hex-conservative"
@@ -1788,6 +1843,12 @@ checksum = "db3fef046dca3ca91ee1408a8c1b80ab777e80a4d308d1bf4e7adb3fcb047e08"
 dependencies = [
  "arrayvec",
 ]
+
+[[package]]
+name = "hex-literal"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hkdf"
@@ -2085,6 +2146,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "interprocess"
+version = "2.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3224ab05fe77e9d2dc7bb73963d0f6fdcac2df6cbc2f40d4fae55920193a7e3b"
+dependencies = [
+ "doctest-file",
+ "libc",
+ "recvmsg",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "inventory"
 version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2302,7 +2376,7 @@ version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 dependencies = [
- "spin",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -2466,6 +2540,125 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "monero-borromean"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "monero-ed25519",
+ "monero-io",
+ "std-shims",
+ "zeroize",
+]
+
+[[package]]
+name = "monero-bulletproofs"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "monero-bulletproofs-generators",
+ "monero-ed25519",
+ "monero-io",
+ "monero-primitives",
+ "rand_core 0.6.4",
+ "std-shims",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "monero-bulletproofs-generators"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "monero-ed25519",
+ "monero-io",
+ "monero-primitives",
+ "std-shims",
+]
+
+[[package]]
+name = "monero-clsag"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "group",
+ "monero-ed25519",
+ "monero-io",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "std-shims",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "monero-ed25519"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "crypto-bigint",
+ "curve25519-dalek 4.1.3",
+ "monero-io",
+ "rand_core 0.6.4",
+ "sha3 0.10.9",
+ "std-shims",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "monero-io"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "std-shims",
+]
+
+[[package]]
+name = "monero-mlsag"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "monero-ed25519",
+ "monero-io",
+ "std-shims",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "monero-oxide"
+version = "0.1.4-alpha"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "hex-literal",
+ "monero-borromean",
+ "monero-bulletproofs",
+ "monero-clsag",
+ "monero-ed25519",
+ "monero-io",
+ "monero-mlsag",
+ "monero-primitives",
+ "std-shims",
+ "zeroize",
+]
+
+[[package]]
+name = "monero-primitives"
+version = "0.1.0"
+source = "git+https://github.com/monero-oxide/monero-oxide.git?rev=946ec5f#946ec5f00ff071b129758ee8cba5528539fccfe4"
+dependencies = [
+ "sha3 0.10.9",
 ]
 
 [[package]]
@@ -2796,9 +2989,11 @@ dependencies = [
  "arti-client",
  "bs58",
  "chacha20poly1305",
+ "cuprate-epee-encoding",
  "curve25519-dalek 4.1.3",
  "ed25519-dalek 2.2.0",
  "futures",
+ "interprocess",
  "md-5",
  "nix",
  "parnote-ffi-common",
@@ -2806,6 +3001,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rustls",
  "scrypt",
+ "secmem-proc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2815,6 +3011,13 @@ dependencies = [
  "tor-rtcompat",
  "url",
  "webpki-roots",
+ "widestring",
+ "zephyr-crypto",
+ "zephyr-djed",
+ "zephyr-oracle",
+ "zephyr-primitives",
+ "zephyr-wallet",
+ "zephyr-wallet-rpc",
  "zeroize",
 ]
 
@@ -3103,6 +3306,7 @@ version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
+ "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -3154,6 +3358,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rand_distr"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32cb0b9bc82b0a0876c2dd994a7e7a2683d3e7390ca40e6886785ef0c7e3ee31"
+dependencies = [
+ "num-traits",
+ "rand 0.8.8",
+]
+
+[[package]]
 name = "rand_jitter"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3188,6 +3402,12 @@ dependencies = [
  "libc",
  "rand_core 0.10.1",
 ]
+
+[[package]]
+name = "recvmsg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
 
 [[package]]
 name = "redox_syscall"
@@ -3368,6 +3588,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-linux-procfs"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fc84bf7e9aa16c4f2c758f27412dc9841341e16aa682d9c7ac308fe3ee12056"
+dependencies = [
+ "once_cell",
+ "rustix",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3510,6 +3740,21 @@ dependencies = [
  "pkcs8 0.10.2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "secmem-proc"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cfaf56b712c0a2ee1f03202d1574dad337206f42ec0f4d8aba9f225733bbace"
+dependencies = [
+ "anyhow",
+ "cfg-if",
+ "libc",
+ "rustix",
+ "rustix-linux-procfs",
+ "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]
@@ -3716,6 +3961,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3807,6 +4062,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
+
+[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3885,6 +4146,17 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "std-shims"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "227c4f8561598188d0df96dbe749824576174bba278b5b6bb2eacff1066067d0"
+dependencies = [
+ "hashbrown 0.16.1",
+ "rustversion",
+ "spin 0.10.1",
+]
 
 [[package]]
 name = "strobe-rs"
@@ -5552,6 +5824,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5880,6 +6158,103 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zephyr-crypto"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "monero-oxide",
+ "rand_core 0.6.4",
+ "serde",
+ "sha3 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "zephyr-primitives",
+ "zeroize",
+]
+
+[[package]]
+name = "zephyr-djed"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "zephyr-oracle",
+ "zephyr-primitives",
+]
+
+[[package]]
+name = "zephyr-http"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "md-5",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "zephyr-oracle"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zephyr-primitives",
+]
+
+[[package]]
+name = "zephyr-primitives"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "serde",
+ "sha3 0.10.9",
+]
+
+[[package]]
+name = "zephyr-wallet"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "rand_core 0.6.4",
+ "rand_distr",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zephyr-crypto",
+ "zephyr-djed",
+ "zephyr-oracle",
+ "zephyr-primitives",
+ "zeroize",
+]
+
+[[package]]
+name = "zephyr-wallet-rpc"
+version = "0.1.0"
+source = "git+https://github.com/loki-notfound/zephyr-rs.git?rev=4c5143caa372cad8c54db3d18f0fba6cfc82b54a#4c5143caa372cad8c54db3d18f0fba6cfc82b54a"
+dependencies = [
+ "bytes",
+ "cuprate-epee-encoding",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "thiserror 2.0.21",
+ "zephyr-crypto",
+ "zephyr-djed",
+ "zephyr-http",
+ "zephyr-oracle",
+ "zephyr-primitives",
+ "zephyr-wallet",
+ "zeroize",
 ]
 
 [[package]]

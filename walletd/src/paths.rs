@@ -8,6 +8,14 @@
 //! | `walletd/` | `0700` | `keystore.json` (`0600`), `walletd.json` (`0600`), `arti/` state and cache |
 //! | `walletd/swaps/` | `0700` | WALs, heads, `*.job.json`, `burned_keys.bin`, `key_allocator.json` |
 //! | `walletd/receipts/` | `0700` | signed `OriginReceipt` files (`0600`) |
+//! | `walletd/zephyr/` | `0700` | the embedded Zephyr wallet: `wallet.json`, `locks.json` (`0600`), `split/` |
+//!
+//! On Windows the root is `%LOCALAPPDATA%\parnote` and the endpoint is the
+//! user's named pipe instead of `run/walletd.sock`. Every private directory
+//! gets an owner-only DACL ([`icacls_args`]: inheritance removed, the user
+//! SID granted full control inherited by everything inside, broad groups
+//! removed), so the keystore, `walletd.json`, receipts and the Zephyr
+//! wallet written there are the user's alone.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -24,11 +32,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// `~/.local/share/parnote`, from `HOME`.
+    /// `~/.local/share/parnote`, from `HOME` (Linux, macOS);
+    /// `%LOCALAPPDATA%\parnote` on Windows.
     pub fn default_root() -> io::Result<PathBuf> {
-        match std::env::var_os("HOME") {
-            Some(h) if !h.is_empty() => Ok(PathBuf::from(h).join(".local/share/parnote")),
-            _ => Err(io::Error::new(io::ErrorKind::NotFound, "HOME is not set")),
+        #[cfg(windows)]
+        let (var, sub) = ("LOCALAPPDATA", "parnote");
+        #[cfg(not(windows))]
+        let (var, sub) = ("HOME", ".local/share/parnote");
+        match std::env::var_os(var) {
+            Some(h) if !h.is_empty() => Ok(PathBuf::from(h).join(sub)),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{var} is not set"))),
         }
     }
 
@@ -157,10 +170,17 @@ pub fn write_private_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Windows: the same temporary file, `create_new`, flush to disk and rename,
+/// inside a private directory whose owner-only DACL the file inherits.
 #[cfg(not(unix))]
 pub fn write_private_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = p.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, p)
 }
 
@@ -168,6 +188,8 @@ pub fn write_private_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
 /// mode), then insists that it is a real directory (not a symlink) owned by
 /// the effective user with no group or other permission bits. An existing
 /// directory with looser permissions is refused, never silently changed.
+/// On Windows the owner-only DACL is (re)applied instead, which only ever
+/// tightens access.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
@@ -175,13 +197,13 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut b = fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
-                b.mode(0o700);
+                fs::DirBuilder::new().mode(0o700).create(dir)?;
             }
-            b.create(dir)?;
+            #[cfg(not(unix))]
+            fs::DirBuilder::new().create(dir)?;
         }
         Err(e) => return Err(e),
     }
@@ -210,15 +232,53 @@ pub fn check_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+/// The fixed system binary that sets a Windows directory's DACL (never from
+/// `PATH`).
+pub const ICACLS: &str = r"C:\Windows\System32\icacls.exe";
+
+/// Well-known SIDs removed from a private directory's DACL: Everyone,
+/// Authenticated Users, Users, Administrators, SYSTEM, Creator Owner.
+pub const BROAD_SIDS: [&str; 6] = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-544", "S-1-5-18", "S-1-3-0"];
+
+/// `icacls` arguments that leave `dir` with one access entry: full control
+/// for `sid`, inherited by every file and directory inside (`(OI)(CI)F`),
+/// and no inherited entry from the parent. `None` for a malformed SID.
+pub fn icacls_args(dir: &Path, sid: &str) -> Option<Vec<std::ffi::OsString>> {
+    crate::transport::pipe_name_for_sid(sid)?;
+    let mut a: Vec<std::ffi::OsString> = vec![dir.as_os_str().to_owned(), "/inheritance:r".into()];
+    a.push("/grant:r".into());
+    a.push(format!("*{sid}:(OI)(CI)F").into());
+    a.push("/remove:g".into());
+    a.extend(BROAD_SIDS.iter().map(|w| format!("*{w}").into()));
+    a.push("/q".into());
+    Some(a)
+}
+
+#[cfg(windows)]
 pub fn check_private_dir(dir: &Path) -> io::Result<()> {
-    // Windows: the directory inherits the user profile's ACL; the pipe's own
-    // DACL is the access boundary (see `transport::windows`).
-    if fs::symlink_metadata(dir)?.file_type().is_dir() {
-        Ok(())
-    } else {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, "not a directory"))
+    use crate::transport::{PeerUser, windows::expected_user};
+    if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a directory", dir.display())));
     }
+    let deny = |w: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("{}: {w}", dir.display()));
+    let Ok(PeerUser::Sid(sid)) = expected_user() else {
+        return Err(deny("no user SID for the owner-only DACL"));
+    };
+    let args = icacls_args(dir, &sid).ok_or_else(|| deny("malformed user SID"))?;
+    let ok = std::process::Command::new(ICACLS)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok { Ok(()) } else { Err(deny("cannot set the owner-only DACL")) }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn check_private_dir(dir: &Path) -> io::Result<()> {
+    let _ = dir;
+    Err(io::Error::new(io::ErrorKind::Unsupported, "no private directory check on this platform"))
 }
 
 #[cfg(all(test, unix))]
@@ -283,5 +343,32 @@ mod tests {
         let l = Layout::new(PathBuf::from("/r"));
         assert_eq!(l.socket(), PathBuf::from("/r/run/walletd.sock"));
         assert_eq!(l.keystore(), PathBuf::from("/r/walletd/keystore.json"));
+    }
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use super::*;
+
+    #[test]
+    fn windows_private_dir_acl_is_owner_only() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let a: Vec<String> = icacls_args(Path::new(r"C:\Users\u\AppData\Local\parnote"), sid)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.into_string().unwrap())
+            .collect();
+        assert_eq!(a[0], r"C:\Users\u\AppData\Local\parnote");
+        assert_eq!(&a[1..4], ["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")]);
+        assert_eq!(a[4], "/remove:g");
+        for w in BROAD_SIDS {
+            assert!(a.contains(&format!("*{w}")), "{w}");
+        }
+        assert_eq!(a.last().map(String::as_str), Some("/q"));
+        // A malformed SID never reaches icacls (no argument injection).
+        assert!(icacls_args(Path::new("x"), "S-1-5-21 /grant *S-1-1-0:F").is_none());
+        assert!(icacls_args(Path::new("x"), "").is_none());
+        assert!(Path::new(ICACLS).is_absolute() || cfg!(not(windows)));
+        assert!(ICACLS.starts_with(r"C:\Windows\System32\"));
     }
 }

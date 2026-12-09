@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Unix socket server: accept loop, peer check, framed request loop and a
+//! The local IPC server: accept loop, peer check, framed request loop and a
 //! single writer per connection (responses and pushes share one queue, so
-//! frames never interleave).
+//! frames never interleave). The same loop serves the Unix socket (Linux,
+//! macOS) and the Windows named pipe, through [`IpcListener`] and
+//! [`IpcStream`].
 //!
 //! Idle connections cost no wakeups: the reader blocks on the next header.
 //! Once the first header byte has arrived, the rest of the header and the
@@ -17,9 +19,7 @@
 //! and close. Idle sockets therefore cannot lock Parnote Studio out.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -32,8 +32,7 @@ use crate::daemon::{ConnCtx, Daemon, OUTBOX_DEPTH, OutFrame, frame_error_reply};
 use crate::error::{ErrorCode, WireError};
 use crate::frame::{self, FrameError, HEADER_LEN};
 use crate::proto;
-use crate::transport::unix::peer_identity;
-use crate::transport::{PeerUser, authorize};
+use crate::transport::{PeerError, PeerIdentity, PeerUser, authorize};
 
 pub const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,11 +41,74 @@ pub const MAX_CONNS: usize = 16;
 /// Structured audit log sink (one JSON object per event).
 pub type LogFn = Arc<dyn Fn(Value) + Send + Sync>;
 
+/// One accepted local connection, as the server uses it.
+pub trait IpcStream: Read + Write + Send + Sync + Sized + 'static {
+    /// A second handle on the same connection (the writer, the closer).
+    fn try_clone_stream(&self) -> io::Result<Self>;
+    /// Ends the connection for every handle: a blocked read returns.
+    fn close(&self);
+    /// Bounds every following read (`None`: wait for as long as it takes).
+    fn set_read_deadline(&self, d: Option<Duration>) -> io::Result<()>;
+    /// Bounds every following write.
+    fn set_write_deadline(&self, d: Option<Duration>) -> io::Result<()>;
+    /// Who is on the other end, from the operating system.
+    fn peer(&self) -> Result<PeerIdentity, PeerError>;
+}
+
+/// The listening endpoint.
+pub trait IpcListener: Send {
+    type Stream: IpcStream;
+    /// Waits for the next connection.
+    fn accept_next(&self) -> io::Result<Self::Stream>;
+    /// Unblocks a pending [`IpcListener::accept_next`] (connects once to the
+    /// endpoint at `path`).
+    fn wake(path: &std::path::Path);
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use std::io;
+    use std::net::Shutdown;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    use super::{IpcListener, IpcStream};
+    use crate::transport::{PeerError, PeerIdentity, unix::peer_identity};
+
+    impl IpcStream for UnixStream {
+        fn try_clone_stream(&self) -> io::Result<Self> {
+            self.try_clone()
+        }
+        fn close(&self) {
+            let _ = self.shutdown(Shutdown::Both);
+        }
+        fn set_read_deadline(&self, d: Option<Duration>) -> io::Result<()> {
+            self.set_read_timeout(d)
+        }
+        fn set_write_deadline(&self, d: Option<Duration>) -> io::Result<()> {
+            self.set_write_timeout(d)
+        }
+        fn peer(&self) -> Result<PeerIdentity, PeerError> {
+            peer_identity(self)
+        }
+    }
+
+    impl IpcListener for UnixListener {
+        type Stream = UnixStream;
+        fn accept_next(&self) -> io::Result<UnixStream> {
+            self.accept().map(|(s, _)| s)
+        }
+        fn wake(path: &std::path::Path) {
+            let _ = UnixStream::connect(path);
+        }
+    }
+}
+
 /// What the accept loop knows of one live connection.
 #[derive(Debug)]
-struct Slot {
+struct Slot<S> {
     /// A clone of the stream, to close it when evicted.
-    stream: UnixStream,
+    stream: S,
     state: Arc<SlotState>,
 }
 
@@ -58,10 +120,10 @@ struct SlotState {
     busy: AtomicBool,
 }
 
-type Slots = Arc<Mutex<BTreeMap<u64, Slot>>>;
+type Slots<S> = Arc<Mutex<BTreeMap<u64, Slot<S>>>>;
 
-pub struct Server {
-    listener: UnixListener,
+pub struct Server<L: IpcListener> {
+    listener: L,
     path: PathBuf,
     daemon: Arc<Daemon>,
     expected: PeerUser,
@@ -71,33 +133,40 @@ pub struct Server {
     next_id: AtomicU64,
     stop: Arc<AtomicBool>,
     log: LogFn,
-    slots: Slots,
+    slots: Slots<L::Stream>,
     started: Instant,
 }
 
-impl core::fmt::Debug for Server {
+impl<L: IpcListener> core::fmt::Debug for Server<L> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Server").field("path", &self.path).finish_non_exhaustive()
     }
 }
 
 /// Stops a running [`Server::serve`] loop.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<AtomicBool>,
     path: PathBuf,
+    wake: fn(&std::path::Path),
+}
+
+impl core::fmt::Debug for StopHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StopHandle").field("path", &self.path).finish_non_exhaustive()
+    }
 }
 
 impl StopHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         // Unblock `accept`.
-        let _ = UnixStream::connect(&self.path);
+        (self.wake)(&self.path);
     }
 }
 
-impl Server {
-    pub fn new(listener: UnixListener, path: PathBuf, daemon: Arc<Daemon>, expected: PeerUser, log: LogFn) -> Self {
+impl<L: IpcListener> Server<L> {
+    pub fn new(listener: L, path: PathBuf, daemon: Arc<Daemon>, expected: PeerUser, log: LogFn) -> Self {
         Server {
             listener,
             path,
@@ -137,18 +206,19 @@ impl Server {
             .min_by_key(|(_, s)| s.state.last_ms.load(Ordering::SeqCst))
             .map(|(id, _)| *id)?;
         if let Some(s) = g.remove(&victim) {
-            let _ = s.stream.shutdown(Shutdown::Both);
+            s.stream.close();
         }
         Some(victim)
     }
 
     pub fn stop_handle(&self) -> StopHandle {
-        StopHandle { stop: self.stop.clone(), path: self.path.clone() }
+        StopHandle { stop: self.stop.clone(), path: self.path.clone(), wake: L::wake }
     }
 
     /// Accepts until stopped.
     pub fn serve(self) -> io::Result<()> {
-        for conn in self.listener.incoming() {
+        loop {
+            let conn = self.listener.accept_next();
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -169,17 +239,17 @@ impl Server {
                     .with("table", "connections")
                     .with("limit", self.max_conns as u64);
                 let mut s = stream;
-                let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
+                let _ = s.set_write_deadline(Some(WRITE_TIMEOUT));
                 if let Ok(f) = frame::encode_json(&proto::err(0, &e)) {
-                    let _ = io::Write::write_all(&mut s, &f);
+                    let _ = s.write_all(&f);
                 }
-                let _ = s.shutdown(Shutdown::Both);
+                s.close();
                 (self.log)(json!({"event": "conn_refused", "conn": id, "reason": "capacity"}));
                 continue;
             }
             let state = Arc::new(SlotState::default());
             state.last_ms.store(self.started.elapsed().as_millis() as u64, Ordering::SeqCst);
-            match stream.try_clone() {
+            match stream.try_clone_stream() {
                 Ok(c) => {
                     self.slots
                         .lock()
@@ -187,7 +257,7 @@ impl Server {
                         .insert(id, Slot { stream: c, state: state.clone() });
                 }
                 Err(_) => {
-                    let _ = stream.shutdown(Shutdown::Both);
+                    stream.close();
                     continue;
                 }
             }
@@ -220,14 +290,14 @@ struct ConnParams {
 
 /// Reads into `buf` until full, every read bounded by what is left of
 /// `deadline` (a true wall-clock bound, not a per-read one).
-fn read_full_by(s: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Result<(), FrameError> {
+fn read_full_by<S: IpcStream>(s: &mut S, buf: &mut [u8], deadline: Instant) -> Result<(), FrameError> {
     let mut got = 0;
     while got < buf.len() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(FrameError::Io(io::ErrorKind::TimedOut));
         }
-        s.set_read_timeout(Some(left)).map_err(|e| FrameError::Io(e.kind()))?;
+        s.set_read_deadline(Some(left)).map_err(|e| FrameError::Io(e.kind()))?;
         match s.read(&mut buf[got..]) {
             Ok(0) => return Err(FrameError::Truncated),
             Ok(n) => got += n,
@@ -242,9 +312,13 @@ fn read_full_by(s: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Result
 /// Reads one frame: the first header byte without a timeout (idle is
 /// free), then the rest of the header and the payload within one
 /// wall-clock `deadline`. `busy` is raised from the first byte on.
-fn read_frame_timed(s: &mut UnixStream, deadline: Duration, busy: &AtomicBool) -> Result<Option<Vec<u8>>, FrameError> {
+fn read_frame_timed<S: IpcStream>(
+    s: &mut S,
+    deadline: Duration,
+    busy: &AtomicBool,
+) -> Result<Option<Vec<u8>>, FrameError> {
     let mut hdr = [0u8; HEADER_LEN];
-    s.set_read_timeout(None).map_err(|e| FrameError::Io(e.kind()))?;
+    s.set_read_deadline(None).map_err(|e| FrameError::Io(e.kind()))?;
     loop {
         match s.read(&mut hdr[..1]) {
             Ok(0) => return Ok(None),
@@ -262,33 +336,33 @@ fn read_frame_timed(s: &mut UnixStream, deadline: Duration, busy: &AtomicBool) -
     Ok(Some(buf))
 }
 
-fn handle_conn(mut stream: UnixStream, daemon: &Arc<Daemon>, expected: &PeerUser, conn: &ConnParams, log: &LogFn) {
+fn handle_conn<S: IpcStream>(mut stream: S, daemon: &Arc<Daemon>, expected: &PeerUser, conn: &ConnParams, log: &LogFn) {
     let id = conn.id;
-    let peer = match peer_identity(&stream) {
+    let peer = match stream.peer() {
         Ok(p) => p,
         Err(e) => {
             log(json!({"event": "peer_rejected", "conn": id, "reason": e.to_string()}));
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.close();
             return;
         }
     };
     if let Err(e) = authorize(&peer, expected) {
         log(json!({"event": "peer_rejected", "conn": id, "peer": peer.audit_json(), "reason": e.to_string()}));
-        let _ = stream.shutdown(Shutdown::Both);
+        stream.close();
         return;
     }
     log(json!({"event": "peer_accepted", "conn": id, "peer": peer.audit_json()}));
 
-    let (Ok(mut wstream), Ok(cstream)) = (stream.try_clone(), stream.try_clone()) else {
-        let _ = stream.shutdown(Shutdown::Both);
+    let (Ok(mut wstream), Ok(cstream)) = (stream.try_clone_stream(), stream.try_clone_stream()) else {
+        stream.close();
         return;
     };
-    let _ = wstream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = wstream.set_write_deadline(Some(WRITE_TIMEOUT));
     let (tx, rx) = sync_channel::<OutFrame>(OUTBOX_DEPTH);
     let writer = std::thread::spawn(move || {
         for f in rx {
-            if io::Write::write_all(&mut wstream, &f).is_err() {
-                let _ = wstream.shutdown(Shutdown::Both);
+            if wstream.write_all(&f).is_err() {
+                wstream.close();
                 break;
             }
         }
@@ -298,7 +372,7 @@ fn handle_conn(mut stream: UnixStream, daemon: &Arc<Daemon>, expected: &PeerUser
         peer_pid: peer.pid,
         outbox: tx,
         close: Arc::new(move || {
-            let _ = cstream.shutdown(Shutdown::Both);
+            cstream.close();
         }),
     };
     let send = |v: &Value| -> bool {
@@ -349,6 +423,6 @@ fn handle_conn(mut stream: UnixStream, daemon: &Arc<Daemon>, expected: &PeerUser
     daemon.hub().remove(id);
     drop(ctx);
     let _ = writer.join();
-    let _ = stream.shutdown(Shutdown::Both);
+    stream.close();
     log(json!({"event": "conn_closed", "conn": id}));
 }

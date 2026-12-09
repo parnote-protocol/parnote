@@ -11,7 +11,8 @@
 //!
 //! | Implementation | Use |
 //! | :--- | :--- |
-//! | [`ZephyrRpcBackend`] | Devnet: `parnote-sdk-core`'s hardened `Wallet2` over the operator's `zephyr-wallet-rpc` (loopback or onion) and the two `zephyrd` nodes (Node A primary, Node B independent second daemon), every request through [`crate::http::HttpClient`] |
+//! | [`ZephyrRpcBackend`] | Optional, when `zephyr_wallet_rpc` is configured: `parnote-sdk-core`'s hardened `Wallet2` over the operator's `zephyr-wallet-rpc` (loopback or onion) and the two `zephyrd` nodes (Node A primary, Node B independent second daemon), every request through [`crate::http::HttpClient`] |
+//! | [`crate::zephyr_embedded::EmbeddedZephyrBackend`] | The default: zephyr-rs's pure-Rust wallet inside walletd, its keys derived from the keystore seed at unlock, every daemon request through the Tor gate to both nodes |
 //! | [`MockZephyr`] | Deterministic in-memory chain for tests |
 //! | none configured | The executor refuses to start a swap (`zephyr_backend_unconfigured`); `status.balances.zephyr` is `null` |
 //!
@@ -68,7 +69,7 @@ impl From<parnote_sdk_core::Error> for BackendError {
 
 /// Keeps a reason short and free of anything that looks like key material
 /// (long hex runs are elided).
-fn scrub(s: &str) -> String {
+pub(crate) fn scrub(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(200));
     let mut run = 0usize;
     for c in s.chars() {
@@ -94,6 +95,15 @@ fn scrub(s: &str) -> String {
 /// The target-chain wallet.
 pub trait ZephyrWalletBackend: Send + Sync + core::fmt::Debug {
     fn name(&self) -> &'static str;
+
+    /// walletd was unlocked out of band: a backend that keeps its own keys
+    /// derives them from the keystore seed here (inside walletd only).
+    fn unlock(&self, seed: &[u8; 64]) {
+        let _ = seed;
+    }
+
+    /// walletd was locked: a backend that keeps its own keys wipes them.
+    fn lock(&self) {}
 
     /// The wallet's balance of every asset in [`ZEPHYR_ASSETS`], atomic units.
     fn balances(&self) -> Result<BTreeMap<String, u64>, BackendError>;

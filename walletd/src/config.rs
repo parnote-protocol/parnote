@@ -152,6 +152,9 @@ pub struct Policy {
     pub zephyr_wallet_rpc_login: Option<Secret>,
     /// Pause between engine steps while a swap waits, seconds (`2..=120`).
     pub swap_step_interval_s: u64,
+    /// The embedded Zephyr wallet's first scan starts at this height (`0`:
+    /// from genesis). Only read when no `zephyr_wallet_rpc` is configured.
+    pub zephyr_restore_height: u64,
 }
 
 impl Default for Policy {
@@ -180,6 +183,7 @@ impl Default for Policy {
             zephyr_ephemeral_wallet_rpc: None,
             zephyr_wallet_rpc_login: None,
             swap_step_interval_s: 10,
+            zephyr_restore_height: 0,
         }
     }
 }

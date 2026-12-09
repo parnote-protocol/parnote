@@ -14,6 +14,7 @@ ignore = [
     { id = "RUSTSEC-2026-0620", reason = "nightly-only AVX-512 backend is never selected on stable" },
     { id = "RUSTSEC-2023-0071", reason = "arti verifies relay RSA signatures only; walletd performs no RSA private-key operation" },
     { id = "RUSTSEC-2026-0459", reason = "arti's SQLite directory cache lives in walletd's own 0700 directory; no less trusted party can write the database or its WAL; clears when arti moves to rusqlite 0.41" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 is used only by monero-ed25519's biased_hash (CryptoNote hash-to-point Hp(P)) over public output keys; no secret scalar enters its arithmetic, so timing variability leaks nothing secret" },
 ]
 
 [licenses]
@@ -34,6 +35,10 @@ allow = [
 ]
 exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext" },
+    # Windows only, through `interprocess` (the named-pipe server): 0BSD is
+    # a zero-clause permissive licence, less restrictive than MIT.
+    { allow = ["0BSD"], crate = "recvmsg" },
+    { allow = ["0BSD"], crate = "doctest-file" },
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"
@@ -62,4 +67,12 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# The embedded Zephyr wallet: zephyr-rs pinned to one exact commit in
+# Cargo.toml (`4c5143c`), and the Cuprate Epee codec and monero-oxide at the
+# exact commits zephyr-rs itself pins. Pure Rust; `zephyr-pow` (RandomX, the
+# only C++ crate of zephyr-rs) is never in walletd's graph.
+allow-git = [
+    "https://github.com/loki-notfound/zephyr-rs.git",
+    "https://github.com/Cuprate/cuprate.git",
+    "https://github.com/monero-oxide/monero-oxide.git",
+]

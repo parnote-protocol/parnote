@@ -3,9 +3,9 @@
 //! invariant, deterministic error codes, fail-closed Tor and the real Unix
 //! socket server.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -865,6 +865,7 @@ mod socket {
     use crate::server::Server;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     struct S {
@@ -1559,6 +1560,9 @@ fn many_workers_take_every_job_and_shut_down_cleanly() {
     let mut done = h.engine.finished.lock().unwrap().clone();
     done.sort();
     assert_eq!(done, ids);
+    // A worker leaves the running set only after the engine call returned,
+    // so the last finishes may still be on their way out here.
+    wait_until("workers idle", || (h.daemon.queued_jobs(), h.daemon.running_jobs()) == (0, 0));
     assert_eq!((h.daemon.queued_jobs(), h.daemon.running_jobs()), (0, 0));
     // Shutdown reaches every idle worker: all of them exit.
     h.daemon.shutdown();

@@ -29,6 +29,25 @@
 //! hook is told to give up (its stdin closes on `swap.cancel`), is killed
 //! with its process group.
 //!
+//! macOS and Windows have one native dialog each, again from a fixed system
+//! path only ([`MACOS_DIALOG`], [`WINDOWS_DIALOG`]), and need no display
+//! variable (a desktop session is assumed; without one the dialog fails and
+//! the terminal is asked):
+//!
+//! - macOS: `/usr/bin/osascript` (root-owned, checked like the Linux dialogs)
+//!   runs a fixed AppleScript `display dialog` with a text entry. The summary
+//!   and title are passed as `argv` data, never as script text, so nothing
+//!   in them is ever interpreted. Deny (the cancel button) exits `1`.
+//! - Windows: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+//!   (`-NoProfile -NonInteractive`) runs a fixed Windows Forms dialog
+//!   ([`WINDOWS_SCRIPT`], passed with `-EncodedCommand`); the summary and
+//!   title reach it through the environment (`PARNOTE_CONFIRM_TEXT`,
+//!   `PARNOTE_CONFIRM_TITLE`), never through the script. Deny exits `1`.
+//!
+//! Both show the summary and ask for the code in one dialog (like
+//! `kdialog`), never show the `confirm_code`, and are killed with their
+//! process tree at the deadline or on `swap.cancel`.
+//!
 //! This module only produces a [`Verdict`] inside the hook child process.
 //! It cannot create an `OobGesture`: only [`crate::confirmer`] can.
 
@@ -48,13 +67,37 @@ pub const TITLE: &str = "parnote-walletd: confirm a spend";
 pub const SYSTEM_DIALOGS: [(DialogKind, &str); 2] =
     [(DialogKind::Zenity, "/usr/bin/zenity"), (DialogKind::Kdialog, "/usr/bin/kdialog")];
 
+/// The macOS dialog program.
+pub const MACOS_DIALOG: &str = "/usr/bin/osascript";
+
+/// The Windows dialog program.
+pub const WINDOWS_DIALOG: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
 /// `PATH` of a dialog's environment.
+#[cfg(not(windows))]
 const DIALOG_PATH: &str = "/usr/bin:/bin";
+#[cfg(windows)]
+const DIALOG_PATH: &str = r"C:\Windows\System32";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
     Zenity,
     Kdialog,
+    /// macOS `osascript` (`display dialog` with a text entry).
+    Osascript,
+    /// Windows PowerShell with a Windows Forms dialog.
+    PowerShell,
+}
+
+/// The dialog programs of this platform, in order of preference.
+pub fn platform_dialogs() -> &'static [(DialogKind, &'static str)] {
+    if cfg!(target_os = "macos") {
+        &[(DialogKind::Osascript, MACOS_DIALOG)]
+    } else if cfg!(windows) {
+        &[(DialogKind::PowerShell, WINDOWS_DIALOG)]
+    } else {
+        &SYSTEM_DIALOGS
+    }
 }
 
 /// A dialog program to run: `program prefix... args...`.
@@ -110,7 +153,20 @@ pub fn trusted_system_binary(p: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows: an absolute path inside `C:\Windows\System32` (compared without
+/// case) to an existing regular file. The system directory is writable only
+/// by `TrustedInstaller` and administrators.
+#[cfg(windows)]
+pub fn trusted_system_binary(p: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(p) else {
+        return false;
+    };
+    let s = real.to_string_lossy().to_ascii_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.starts_with(r"c:\windows\system32\") && std::fs::metadata(&real).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn trusted_system_binary(_p: &Path) -> bool {
     false
 }
@@ -140,10 +196,14 @@ pub fn pick_from_env() -> Option<DialogProgram> {
     if let Some(d) = test_dialog() {
         return Some(d);
     }
+    if cfg!(any(target_os = "macos", windows)) {
+        // A desktop session has no display variable to look at.
+        return pick_dialog_from(Some(OsStr::new("desktop")), None, platform_dialogs(), trusted_system_binary);
+    }
     pick_dialog_from(
         std::env::var_os("DISPLAY").as_deref(),
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-        &SYSTEM_DIALOGS,
+        platform_dialogs(),
         trusted_system_binary,
     )
 }
@@ -206,9 +266,114 @@ pub fn kdialog_args(summary: &str, attempt: u32) -> Vec<String> {
     vec!["--title".into(), TITLE.into(), "--inputbox".into(), text]
 }
 
+/// `osascript` arguments: a fixed script, the text and title as `argv`.
+pub fn osascript_args(summary: &str, attempt: u32) -> Vec<String> {
+    let text = format!("{summary}\n{}{ASK}", note(attempt));
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "display dialog (item 1 of argv) with title (item 2 of argv) default answer \"\" \
+         buttons {\"Deny\", \"Approve\"} default button \"Approve\" cancel button \"Deny\" with icon caution",
+        "-e",
+        "return text returned of result",
+        "-e",
+        "end run",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .chain([text, TITLE.to_owned()])
+    .collect()
+}
+
+/// The Windows dialog: the summary (read only), the code entry, Approve and
+/// Deny. The text and title come from the environment, never from here.
+pub const WINDOWS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$f = New-Object System.Windows.Forms.Form
+$f.Text = $env:PARNOTE_CONFIRM_TITLE
+$f.ClientSize = New-Object System.Drawing.Size(760, 560)
+$f.StartPosition = 'CenterScreen'
+$f.TopMost = $true
+$f.FormBorderStyle = 'FixedDialog'
+$f.MaximizeBox = $false
+$f.MinimizeBox = $false
+$t = New-Object System.Windows.Forms.TextBox
+$t.Multiline = $true
+$t.ReadOnly = $true
+$t.ScrollBars = 'Vertical'
+$t.Font = New-Object System.Drawing.Font('Consolas', 10)
+$t.SetBounds(10, 10, 740, 450)
+$t.Text = ($env:PARNOTE_CONFIRM_TEXT -replace "`r?`n", "`r`n")
+$c = New-Object System.Windows.Forms.TextBox
+$c.SetBounds(10, 475, 200, 24)
+$c.MaxLength = 6
+$ok = New-Object System.Windows.Forms.Button
+$ok.Text = 'Approve'
+$ok.SetBounds(560, 515, 90, 30)
+$ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+$no = New-Object System.Windows.Forms.Button
+$no.Text = 'Deny'
+$no.SetBounds(660, 515, 90, 30)
+$no.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+$f.Controls.AddRange(@($t, $c, $ok, $no))
+$f.AcceptButton = $ok
+$f.CancelButton = $no
+$f.Add_Shown({ $c.Focus() })
+if ($f.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { exit 1 }
+[Console]::Out.WriteLine($c.Text.Trim())
+exit 0
+"#;
+
+/// Standard base64 (RFC 4648, padded).
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n =
+            (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        o.push(A[(n >> 18) as usize & 63] as char);
+        o.push(A[(n >> 12) as usize & 63] as char);
+        o.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        o.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    o
+}
+
+/// `powershell.exe` arguments: the fixed script as `-EncodedCommand`
+/// (base64 of its UTF-16LE text).
+pub fn powershell_args() -> Vec<String> {
+    let utf16: Vec<u8> = WINDOWS_SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain([base64(&utf16)])
+        .collect()
+}
+
+/// The text the Windows dialog shows for `attempt`.
+pub fn powershell_text(summary: &str, attempt: u32) -> String {
+    format!("{summary}\n{}{ASK}", note(attempt))
+}
+
 fn run(d: &DialogProgram, args: &[String], stdin: Option<&str>, deadline: Instant, abort: &AtomicBool) -> ChildEnd {
+    run_env(d, args, &[], stdin, deadline, abort)
+}
+
+fn run_env(
+    d: &DialogProgram,
+    args: &[String],
+    env: &[(&str, &str)],
+    stdin: Option<&str>,
+    deadline: Instant,
+    abort: &AtomicBool,
+) -> ChildEnd {
     let mut cmd = Command::new(&d.program);
     cmd.args(&d.prefix).args(args).env("PATH", DIALOG_PATH);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let input = match stdin {
         Some(t) => Input::Bytes(t.as_bytes()),
         None => Input::Null,
@@ -231,11 +396,16 @@ pub fn run_dialog(d: &DialogProgram, p: &ConfirmPrompt, within: Duration, abort:
         }
     }
     for attempt in 0..3 {
-        let args = match d.kind {
-            DialogKind::Zenity => zenity_entry_args(attempt),
-            DialogKind::Kdialog => kdialog_args(&summary, attempt),
+        let text = powershell_text(&summary, attempt);
+        let (args, env) = match d.kind {
+            DialogKind::Zenity => (zenity_entry_args(attempt), vec![]),
+            DialogKind::Kdialog => (kdialog_args(&summary, attempt), vec![]),
+            DialogKind::Osascript => (osascript_args(&summary, attempt), vec![]),
+            DialogKind::PowerShell => {
+                (powershell_args(), vec![("PARNOTE_CONFIRM_TEXT", text.as_str()), ("PARNOTE_CONFIRM_TITLE", TITLE)])
+            }
         };
-        let typed = match run(d, &args, None, deadline, abort) {
+        let typed = match run_env(d, &args, &env, None, deadline, abort) {
             ChildEnd::Exited { code: Some(0), line } => line.trim().to_owned(),
             ChildEnd::Exited { code: Some(1), .. } => return GuiResult::Verdict(Verdict::Deny),
             ChildEnd::TimedOut | ChildEnd::Aborted => return GuiResult::Verdict(Verdict::Timeout),
@@ -250,6 +420,69 @@ pub fn run_dialog(d: &DialogProgram, p: &ConfirmPrompt, within: Duration, abort:
         }
     }
     GuiResult::Verdict(Verdict::Mismatch)
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    fn unbase64(s: &str) -> Vec<u8> {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bits = 0u32;
+        let mut n = 0;
+        let mut out = Vec::new();
+        for c in s.bytes().filter(|c| *c != b'=') {
+            bits = (bits << 6) | A.iter().position(|a| *a == c).unwrap() as u32;
+            n += 6;
+            if n >= 8 {
+                n -= 8;
+                out.push((bits >> n) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64_matches_rfc_4648() {
+        for (i, o) in
+            [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("foobar", "Zm9vYmFy")]
+        {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+    }
+
+    #[test]
+    fn native_dialogs_are_fixed_system_paths_and_never_carry_the_code() {
+        assert_eq!(MACOS_DIALOG, "/usr/bin/osascript");
+        assert!(WINDOWS_DIALOG.starts_with(r"C:\Windows\System32\"));
+        if !cfg!(any(target_os = "macos", windows)) {
+            assert_eq!(platform_dialogs(), &SYSTEM_DIALOGS);
+        }
+        let summary = "You lock 1010000000 lamports\nsummary_digest cdcd";
+        // osascript: the script is fixed; the text and title are the last two
+        // arguments, data for `argv`, never script text.
+        let a = osascript_args(summary, 1);
+        assert_eq!(&a[..2], &["-e", "on run argv"]);
+        assert!(a[3].starts_with("display dialog (item 1 of argv) with title (item 2 of argv)"));
+        assert!(a[3].contains("cancel button \"Deny\""));
+        let n = a.len();
+        assert_eq!(a[n - 1], TITLE);
+        assert!(a[n - 2].starts_with(summary) && a[n - 2].contains("The code does not match. Type the 6-digit"));
+        assert!(a[..n - 2].iter().all(|x| !x.contains("1010000000")), "summary data never enters the script");
+        assert!(!a.concat().contains("042917"));
+        // PowerShell: the encoded command is exactly the fixed script.
+        let p = powershell_args();
+        assert_eq!(
+            &p[..6],
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]
+        );
+        let bytes = unbase64(&p[6]);
+        let utf16: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&utf16).unwrap(), WINDOWS_SCRIPT);
+        assert!(WINDOWS_SCRIPT.contains("$env:PARNOTE_CONFIRM_TEXT") && WINDOWS_SCRIPT.contains("exit 1"));
+        let t = powershell_text(summary, 0);
+        assert!(t.starts_with(summary) && t.ends_with(ASK) && !t.contains("042917"));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -329,7 +562,7 @@ mod tests {
         // pick_from_env takes no PATH at all: whatever it returns names one
         // of the fixed system paths, and passed the ownership checks.
         if let Some(d) = pick_from_env() {
-            assert!(SYSTEM_DIALOGS.iter().any(|(_, p)| Path::new(p) == d.program));
+            assert!(platform_dialogs().iter().any(|(_, p)| Path::new(p) == d.program));
             assert!(trusted_system_binary(&d.program));
         }
         // A root-owned system binary passes (when the system has one).
@@ -429,5 +662,37 @@ mod tests {
         );
         let kcancel = fake(t.path(), "kcancel", kd, "exit 1");
         assert_eq!(run_dialog(&kcancel, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+
+        // macOS osascript: the code is typed; the text is argv data.
+        let os = DialogKind::Osascript;
+        let ook = fake(
+            t.path(),
+            "ook",
+            os,
+            "[ \"$1\" = -e ] && [ \"$2\" = 'on run argv' ] || exit 7; \
+             for a; do case \"$a\" in *042917*) exit 8;; esac; last2=\"$prev\"; prev=\"$a\"; done; \
+             case \"$last2\" in *'You lock 1010000000'*) echo 042917; exit 0;; esac; exit 9",
+        );
+        assert_eq!(run_dialog(&ook, &prompt(), w, &no), GuiResult::Verdict(Verdict::Approve { code: "042917".into() }));
+        let odeny = fake(t.path(), "odeny", os, "exit 1");
+        assert_eq!(run_dialog(&odeny, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        let owrong = fake(t.path(), "owrong", os, "echo 999999; exit 0");
+        assert_eq!(run_dialog(&owrong, &prompt(), w, &no), GuiResult::Verdict(Verdict::Mismatch));
+
+        // Windows PowerShell: the text and title come from the environment.
+        let ps = DialogKind::PowerShell;
+        let pok = fake(
+            t.path(),
+            "pok",
+            ps,
+            "[ \"$6\" = -EncodedCommand ] || exit 7; \
+             case \"$PARNOTE_CONFIRM_TEXT\" in *042917*) exit 8;; *'deployer fee 5000000'*) ;; *) exit 9;; esac; \
+             [ \"$PARNOTE_CONFIRM_TITLE\" = 'parnote-walletd: confirm a spend' ] || exit 10; echo 042917; exit 0",
+        );
+        assert_eq!(run_dialog(&pok, &prompt(), w, &no), GuiResult::Verdict(Verdict::Approve { code: "042917".into() }));
+        let pdeny = fake(t.path(), "pdeny", ps, "exit 1");
+        assert_eq!(run_dialog(&pdeny, &prompt(), w, &no), GuiResult::Verdict(Verdict::Deny));
+        let pslow = fake(t.path(), "pslow", ps, "sleep 5");
+        assert_eq!(run_dialog(&pslow, &prompt(), w, &yes), GuiResult::Verdict(Verdict::Timeout));
     }
 }

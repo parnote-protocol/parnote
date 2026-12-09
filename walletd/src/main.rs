@@ -23,10 +23,13 @@
 //!
 //! At start, on Linux, the process makes itself non-dumpable
 //! (`PR_SET_DUMPABLE 0`: no core dump, no same-user `ptrace` or
-//! `/proc/<pid>/mem` read) and sets `RLIMIT_CORE` to `0`.
+//! `/proc/<pid>/mem` read) and sets `RLIMIT_CORE` to `0`. On macOS it denies
+//! debugger attach (`PT_DENY_ATTACH`) and sets `RLIMIT_CORE` to `0`; on
+//! Windows it sets a protected process DACL without `PROCESS_VM_READ`.
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -49,6 +52,7 @@ use parnote_walletd::telemetry::Telemetry;
 use parnote_walletd::tor::{NetMonitor, NetPolicy, RustlsWrap, TorTransport};
 use parnote_walletd::wal::FileWalStore;
 use parnote_walletd::zephyr::{ZephyrRpcBackend, ZephyrRpcConfig, ZephyrWalletBackend};
+use parnote_walletd::zephyr_embedded::{self, EmbeddedZephyrBackend};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -140,10 +144,13 @@ fn read_passphrase_file(p: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 /// Longest passphrase read from the terminal.
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_TTY_PASSPHRASE: usize = 1024;
 
 /// Reads one line, byte by byte (no buffered reader keeps a copy), into a
-/// buffer allocated once at its final size and wiped on drop.
+/// buffer allocated once at its final size and wiped on drop (the Unix
+/// terminal prompt; Windows takes `--passphrase-file`).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn read_secret_line(r: &mut impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut line = Zeroizing::new(Vec::with_capacity(MAX_TTY_PASSPHRASE));
     let mut b = Zeroizing::new([0u8; 1]);
@@ -197,7 +204,24 @@ fn harden_process() {
     let _ = setrlimit(Resource::RLIMIT_CORE, 0, 0);
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Process hardening at start (macOS): `PT_DENY_ATTACH` (no debugger or
+/// same-user `task_for_pid` attach) and no core files (`RLIMIT_CORE` 0).
+#[cfg(target_os = "macos")]
+fn harden_process() {
+    let _ = secmem_proc::components::disable_tracing_prctl();
+    let _ = secmem_proc::components::disable_core_dumps_rlimit();
+}
+
+/// Process hardening at start (Windows): a protected process DACL granting
+/// only `PROCESS_QUERY_LIMITED_INFORMATION`, `PROCESS_TERMINATE` and
+/// `SYNCHRONIZE`, so no same-user process can read walletd's memory
+/// (`PROCESS_VM_READ`) or inject into it.
+#[cfg(windows)]
+fn harden_process() {
+    let _ = secmem_proc::components::set_default_dacl_winapi();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn harden_process() {}
 
 #[cfg(not(unix))]
@@ -282,7 +306,7 @@ fn apply_net_args(
     Ok(net)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     let l = layout(&mut a)?;
     let config = a.value("--config")?;
@@ -373,6 +397,22 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
             (Some(_), _, None) => {
                 return Err(Failure::Runtime("zephyr_wallet_rpc needs Zephyr Node A and Node B".into()));
             }
+            // The default: the embedded pure-Rust wallet, both nodes over Tor.
+            (None, _, Some((na, nb))) => {
+                let dir = zephyr_embedded::data_dir(&l.walletd_dir());
+                ensure_private_dir(&l.walletd_dir()).map_err(|e| format!("{}: {e}", l.walletd_dir().display()))?;
+                Some(Arc::new(
+                    EmbeddedZephyrBackend::over_tor(
+                        http.clone(),
+                        &na.url(),
+                        &nb.url(),
+                        policy.max_node_height_skew,
+                        dir.clone(),
+                        policy.zephyr_restore_height,
+                    )
+                    .map_err(|e| format!("{}: {e}", dir.display()))?,
+                ))
+            }
             _ => None,
         };
     let swaps = l.swaps();
@@ -431,15 +471,31 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
     if let Some(k) = keys {
         daemon.unlock(k);
     }
-    let listener =
-        parnote_walletd::transport::unix::bind(&l.socket()).map_err(|e| format!("{}: {e}", l.socket().display()))?;
+    // The local endpoint: the `0600` Unix socket, or the user-only pipe.
+    #[cfg(unix)]
+    let (listener, endpoint, expected) = (
+        parnote_walletd::transport::unix::bind(&l.socket()).map_err(|e| format!("{}: {e}", l.socket().display()))?,
+        l.socket(),
+        parnote_walletd::transport::unix::expected_user(),
+    );
+    #[cfg(windows)]
+    let (listener, endpoint, expected) = {
+        use parnote_walletd::transport::{PeerUser, windows};
+        let expected = windows::expected_user().map_err(|e| Failure::Runtime(e.to_string()))?;
+        let PeerUser::Sid(sid) = &expected else {
+            return Err(Failure::Runtime("no user SID".into()));
+        };
+        let listener = windows::bind(sid).map_err(|e| format!("walletd pipe: {e}"))?;
+        let endpoint = PathBuf::from(listener.name());
+        (listener, endpoint, expected)
+    };
     net.start();
     daemon.spawn_sweeper().map_err(|e| e.to_string())?;
     daemon.spawn_executor().map_err(|e| e.to_string())?;
     confirmer::spawn_worker(daemon.clone(), confirmer).map_err(|e| e.to_string())?;
     log(json!({
         "event": "serving",
-        "socket": l.socket().display().to_string(),
+        "socket": endpoint.display().to_string(),
         "network": network,
         "net_policy": net_policy.as_str(),
         "zephyr_nodes": node_urls,
@@ -447,19 +503,13 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
         "locked": daemon.is_locked(),
         "tor": net.snapshot().to_json(),
     }));
-    let server = parnote_walletd::server::Server::new(
-        listener,
-        l.socket(),
-        daemon,
-        parnote_walletd::transport::unix::expected_user(),
-        Arc::new(log),
-    );
+    let server = parnote_walletd::server::Server::new(listener, endpoint, daemon, expected, Arc::new(log));
     server.serve().map_err(|e| Failure::Runtime(e.to_string()))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn cmd_serve(_a: Args) -> Result<(), Failure> {
-    parnote_walletd::transport::windows::bind("").map_err(|e| Failure::Runtime(e.to_string()))
+    Err(Failure::Runtime("walletd has no local IPC endpoint on this platform".into()))
 }
 
 /// `verify-receipt`: `Ok(0)` only for a receipt signed by the pinned key,

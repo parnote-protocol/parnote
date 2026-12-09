@@ -59,6 +59,25 @@ url = "2.5"
 md-5 = "0.10"
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
 
+# The embedded pure-Rust Zephyr wallet (`zephyr_embedded`, the default Zephyr
+# backend): key and address derivation, multi-asset scanning, decoy selection
+# and the CLSAG + Bulletproofs+ transaction builder, all pinned to one exact
+# zephyr-rs commit (`4c5143c`). `zephyr-wallet-rpc` is used only as a library
+# (its `wallet::WalletService` behind the `wallet::Daemon` trait and its Epee
+# response types); its clear-net `DaemonClient` is never constructed: every
+# daemon request goes through walletd's own Tor-gated `http::HttpClient`.
+# `zephyr-pow` (the crate's only C++ link, RandomX) is never in the graph.
+zephyr-primitives = { git = "https://github.com/loki-notfound/zephyr-rs.git", rev = "4c5143caa372cad8c54db3d18f0fba6cfc82b54a" }
+zephyr-oracle = { git = "https://github.com/loki-notfound/zephyr-rs.git", rev = "4c5143caa372cad8c54db3d18f0fba6cfc82b54a" }
+zephyr-djed = { git = "https://github.com/loki-notfound/zephyr-rs.git", rev = "4c5143caa372cad8c54db3d18f0fba6cfc82b54a" }
+zephyr-crypto = { git = "https://github.com/loki-notfound/zephyr-rs.git", rev = "4c5143caa372cad8c54db3d18f0fba6cfc82b54a" }
+zephyr-wallet = { git = "https://github.com/loki-notfound/zephyr-rs.git", rev = "4c5143caa372cad8c54db3d18f0fba6cfc82b54a" }
+zephyr-wallet-rpc = { git = "https://github.com/loki-notfound/zephyr-rs.git", rev = "4c5143caa372cad8c54db3d18f0fba6cfc82b54a" }
+# The Epee binary codec of the daemon's `/get_blocks.bin`, `/get_hashes.bin`
+# and `/get_outs.bin`, at the exact Cuprate commit zephyr-rs pins (the wire
+# format is never reimplemented by hand).
+cuprate-epee-encoding = { git = "https://github.com/Cuprate/cuprate.git", rev = "e0dfabc0113bd98e5904028a43ac101a81aaf104" }
+
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"], optional = true }
 tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time", "sync"], optional = true }
@@ -66,6 +85,23 @@ futures = { version = "0.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", features = ["socket", "fs", "user", "term", "signal", "process", "resource"] }
+
+# macOS and Windows process hardening behind a small safe API, so walletd
+# itself stays `forbid(unsafe_code)`: `PT_DENY_ATTACH` and `RLIMIT_CORE = 0`
+# on macOS, an owner-only process DACL (no `PROCESS_VM_READ` for anyone) on
+# Windows. Linux keeps its own `prctl(PR_SET_DUMPABLE, 0)` path through
+# `nix`, unchanged.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+secmem-proc = "0.3.9"
+
+# The Windows named-pipe server (`transport::windows`): a safe API over
+# `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+# `PIPE_REJECT_REMOTE_CLIENTS` and a security descriptor parsed from SDDL
+# (the current user's SID only), plus the client's process id for the
+# audit log. `widestring` carries the SDDL string.
+[target.'cfg(windows)'.dependencies]
+interprocess = { version = "2.4", default-features = false }
+widestring = "1"
 
 [dev-dependencies]
 tempfile = "3.19"
@@ -79,3 +115,23 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 overflow-checks = true
+
+# Bulletproofs+ proving and CLSAG signing dominate the embedded Zephyr
+# backend's tests. Optimising the curve and proof crates (as zephyr-rs does)
+# keeps `cargo test` fast without changing any walletd code generation.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.monero-ed25519]
+opt-level = 3
+[profile.dev.package.monero-bulletproofs]
+opt-level = 3
+[profile.dev.package.monero-bulletproofs-generators]
+opt-level = 3
+[profile.dev.package.monero-clsag]
+opt-level = 3
+[profile.dev.package.monero-primitives]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3

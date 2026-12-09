@@ -314,12 +314,19 @@ impl Daemon {
     /// Unlocks with keys opened out of band (TTY or passphrase file).
     pub fn unlock(&self, keys: UnlockedKeys) {
         let mut g = lock(&self.keys);
+        if let Some(z) = &self.zephyr {
+            z.unlock(keys.seed());
+        }
         g.pubkey = Some(keys.device_pubkey());
         g.unlocked = Some(keys);
     }
 
     pub fn lock_wallet(&self) {
-        lock(&self.keys).unlocked = None;
+        let mut g = lock(&self.keys);
+        g.unlocked = None;
+        if let Some(z) = &self.zephyr {
+            z.lock();
+        }
     }
 
     pub fn is_locked(&self) -> bool {

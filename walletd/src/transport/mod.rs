@@ -5,7 +5,7 @@
 //! | :--- | :--- | :--- |
 //! | Linux | `~/.local/share/parnote/run/walletd.sock` (dir `0700`, socket `0600`) | `SO_PEERCRED` `uid` must equal walletd's effective `uid`; `pid` and `/proc/<pid>/exe` logged |
 //! | macOS | same path | `LOCAL_PEERCRED` `uid` match; `LOCAL_PEERPID` logged |
-//! | Windows | `\\.\pipe\parnote-walletd-<user SID>` | DACL for the current user SID only, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`; client `pid` logged |
+//! | Windows | `\\.\pipe\parnote-walletd-<user SID>` | DACL for the current user SID only (enforced by the kernel at open), `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`; client `pid` logged |
 //!
 //! Every platform produces a [`PeerIdentity`] and runs the same
 //! [`authorize`] rule. The executable path is an audit signal only:
@@ -87,9 +87,54 @@ pub fn pipe_name_for_sid(sid: &str) -> Option<String> {
     ok.then(|| format!(r"\\.\pipe\parnote-walletd-{sid}"))
 }
 
+/// The SDDL of walletd's pipe: owned by the user SID, a protected DACL (no
+/// inherited entry) with one entry granting `GENERIC_ALL` to that SID. No
+/// `Everyone`, no `Administrators`, no `SYSTEM`. `None` for a malformed SID.
+pub fn pipe_sddl(sid: &str) -> Option<String> {
+    pipe_name_for_sid(sid)?;
+    Some(format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})"))
+}
+
+/// The user SID in `whoami /user /fo csv /nh` output (`"DOMAIN\user","S-1-..."`):
+/// exactly one record, its last field a well-formed SID.
+pub fn parse_whoami_sid(out: &str) -> Option<String> {
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let field = line.rsplit(',').next()?.trim().strip_prefix('"')?.strip_suffix('"')?;
+    pipe_name_for_sid(field).map(|_| field.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_sddl_grants_the_user_only() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let d = pipe_sddl(sid).unwrap();
+        assert_eq!(d, format!("O:{sid}G:{sid}D:P(A;;GA;;;{sid})"));
+        // One ACE, protected, for the user SID: never a well-known group.
+        assert_eq!(d.matches("(A;").count(), 1);
+        for wide in ["WD", "BA", "SY", "AU", "AN", "IU"] {
+            assert!(!d.contains(&format!(";;;{wide})")), "{wide}");
+        }
+        assert_eq!(pipe_sddl("S-1-5-21)(A;;GA;;;WD"), None);
+        assert_eq!(pipe_sddl(""), None);
+    }
+
+    #[test]
+    fn whoami_output_parsing() {
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-512";
+        assert_eq!(parse_whoami_sid(&format!("\"host\\user\",\"{sid}\"\r\n")).as_deref(), Some(sid));
+        assert_eq!(parse_whoami_sid(&format!("\"a,b\\c\",\"{sid}\"")).as_deref(), Some(sid));
+        assert_eq!(parse_whoami_sid(""), None);
+        assert_eq!(parse_whoami_sid("\"host\\user\",\"S-1-5-21-x\""), None);
+        assert_eq!(parse_whoami_sid(&format!("\"u\",\"{sid}\"\n\"v\",\"{sid}\"")), None);
+        assert_eq!(parse_whoami_sid(&format!("\"u\",{sid}")), None);
+    }
 
     fn peer(u: PeerUser) -> PeerIdentity {
         PeerIdentity { user: u, pid: Some(42), exe: Some(PathBuf::from("/usr/bin/parnote-studio")) }

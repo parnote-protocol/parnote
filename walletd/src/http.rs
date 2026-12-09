@@ -50,6 +50,9 @@ use crate::tor::{ByteStream, NetError, NetMonitor, is_v3_onion};
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 /// Largest request body sent.
 pub const MAX_REQUEST: usize = 1024 * 1024;
+/// Largest response accepted from a Zephyr daemon by the embedded wallet
+/// (a `/get_blocks.bin` batch of full blocks with their transactions).
+pub const ZEPHYR_DAEMON_MAX_RESPONSE: usize = 32 * 1024 * 1024;
 /// Total wall-clock budget of one exchange through Tor.
 pub const TOR_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 /// Total wall-clock budget of one exchange with the operator's loopback
@@ -272,6 +275,20 @@ impl HttpClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<Reply, HttpError> {
+        self.request_bounded(method, url, headers, body, MAX_RESPONSE)
+    }
+
+    /// [`HttpClient::request`] with its own response cap: the embedded
+    /// Zephyr wallet's `/get_blocks.bin` batches ([`ZEPHYR_DAEMON_MAX_RESPONSE`]).
+    /// Routing, the Tor gate and the deadlines are the same.
+    pub fn request_bounded(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        max_response: usize,
+    ) -> Result<Reply, HttpError> {
         let r = self.route(url)?;
         if !matches!(method, "GET" | "POST") {
             return Err(HttpError::Refused(WireError::bounds("method", "not_get_or_post", Value::Null)));
@@ -288,7 +305,7 @@ impl HttpClient {
             Target::Loopback(_, port) => lock(&self.loopback).get(port).cloned().flatten(),
             Target::Tor(_) => None,
         };
-        let first = self.exchange(&r, method, headers, body, None)?;
+        let first = self.exchange(&r, method, headers, body, None, max_response)?;
         if first.0.status != 401 {
             return Ok(first.0);
         }
@@ -297,7 +314,7 @@ impl HttpClient {
         };
         let auth = digest_authorization(&c, &chal, method, &r.path, &random_cnonce())
             .ok_or_else(|| HttpError::Unreachable("digest_challenge_unsupported".into()))?;
-        Ok(self.exchange(&r, method, headers, body, Some(auth))?.0)
+        Ok(self.exchange(&r, method, headers, body, Some(auth), max_response)?.0)
     }
 
     fn exchange(
@@ -307,6 +324,7 @@ impl HttpClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         authorization: Option<String>,
+        max_response: usize,
     ) -> Result<(Reply, Option<String>), HttpError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now()
@@ -340,7 +358,7 @@ impl HttpClient {
         }
         s.write_all(&bytes).map_err(|_| self.io_failure(&r.target, "write"))?;
         s.flush().map_err(|_| self.io_failure(&r.target, "write"))?;
-        let buf = read_bounded(&mut s, MAX_RESPONSE, deadline).map_err(|e| match e {
+        let buf = read_bounded(&mut s, max_response, deadline).map_err(|e| match e {
             ReadLimit::TooLarge => HttpError::Unreachable("response_too_large".into()),
             ReadLimit::Deadline => HttpError::Unreachable("deadline_exceeded".into()),
             ReadLimit::Io => self.io_failure(&r.target, "read"),

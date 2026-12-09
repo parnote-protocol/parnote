@@ -85,3 +85,25 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run unit tests
         run: cargo test --locked ${{ matrix.test_args }}
+
+  # walletd's own gates (walletd/AGENTS.md): clippy and the tests in both
+  # feature configurations. The macOS and Windows builds of walletd run in
+  # parnote-studio's ci-release workflow, beside Studio.
+  walletd-gates:
+    name: walletd (clippy, both feature sets)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: walletd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Tests (no default features)
+        run: cargo test --locked --no-default-features

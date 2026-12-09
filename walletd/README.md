@@ -2,7 +2,7 @@
 
 `parnote-walletd` is the L3 wallet daemon behind Parnote Studio (`PARNOTE_STUDIO_M2_PLAN.md`). Parnote Studio (L4) builds requests and renders state. walletd holds the keys, owns all swap network traffic, and is the only process that can approve a spend, through its own out-of-band confirmer.
 
-Status: Milestone 2.5, Devnet preview (Linux first). Milestone 2 Part 1 (WP1 skeleton, keystore, framed IPC and peer checks; WP2 out-of-band confirmer and intent lifecycle; WP3 strict fail-closed `arti` Tor transport), the Part 2 wiring (Devnet HTTPS over Tor, dual Zephyr daemons, the Linux dialog confirmer, maker fee semantics in the spend summary), and Milestone 2.5: the swap executor over `parnote-ffi-common` (open, lock, ready, claim or refund, sweep, settle, with resume from the WAL), the `ZephyrWalletBackend` trait with a `zephyr-wallet-rpc` backend, real `status` balances, the signed `OriginReceipt` of every finished swap, `receipt.verify`, and the Tor-only `telemetry.nodes` and `maker.market` views that let Parnote Studio open no network connection of its own. Mainnet has no swap profile yet: walletd refuses to execute a swap there.
+Status: Milestone 2.5, Devnet preview (Linux first). Milestone 2 Part 1 (WP1 skeleton, keystore, framed IPC and peer checks; WP2 out-of-band confirmer and intent lifecycle; WP3 strict fail-closed `arti` Tor transport), the Part 2 wiring (Devnet HTTPS over Tor, dual Zephyr daemons, the Linux dialog confirmer, maker fee semantics in the spend summary), and Milestone 2.5: the swap executor over `parnote-ffi-common` (open, lock, ready, claim or refund, sweep, settle, with resume from the WAL), the `ZephyrWalletBackend` trait with a `zephyr-wallet-rpc` backend, real `status` balances, the signed `OriginReceipt` of every finished swap, `receipt.verify`, and the Tor-only `telemetry.nodes` and `maker.market` views that let Parnote Studio open no network connection of its own. Milestone 3 adds the embedded pure-Rust Zephyr wallet (zephyr-rs, the default backend: no external `zephyr-wallet-rpc` binary on any platform) and the macOS and Windows platform layers (native confirmers, Windows named pipe, owner-only ACLs, process hardening). Mainnet has no swap profile yet: walletd refuses to execute a swap there.
 
 License: `AGPL-3.0-or-later` (standalone application, like `maker/` and `client/`).
 
@@ -50,8 +50,11 @@ Everything lives under the Tier-3 deny root `~/.local/share/parnote/`, which the
 | `walletd/` | `0700` | `keystore.json` (`0600`), `walletd.json` (optional policy), `arti/state`, `arti/cache` |
 | `walletd/swaps/` | `0700` | Per swap: `<swap_id>.wal`, `<swap_id>.head` and the resume sidecar `<swap_id>.job.json` (all `0600`); `key_allocator.json`, `burned_keys.bin` |
 | `walletd/receipts/` | `0700` | Signed receipts: `<swap_id>.json` and `intent-<intent_id>.json` (`0600`) |
+| `walletd/zephyr/` | `0700` | The embedded Zephyr wallet: `wallet.json` (scanned outputs, history, transaction keys), `locks.json` (every lock built, written before it is relayed), `split/` (ephemeral split-address view and sweep wallets), all `0600` |
 
 An existing directory with group or other permission bits, owned by another user, or replaced by a symlink is refused, never repaired. A live socket at the path makes a second instance refuse to start; a stale one is replaced.
+
+On Windows the root is `%LOCALAPPDATA%\parnote` with the same subdirectories. Every private directory gets an owner-only DACL from the fixed system binary `C:\Windows\System32\icacls.exe` (inheritance removed, full control for the user SID inherited by every file inside, Everyone, Authenticated Users, Users, Administrators, SYSTEM and Creator Owner removed); a failure refuses to start. The keystore, `walletd.json`, receipts and the Zephyr wallet written there inherit it.
 
 ## Transport and peer checks
 
@@ -59,7 +62,9 @@ An existing directory with group or other permission bits, owned by another user
 | :--- | :--- | :--- |
 | Linux | `run/walletd.sock` | `SO_PEERCRED`: peer `uid` must equal walletd's effective `uid`; `pid` and `/proc/<pid>/exe` logged |
 | macOS | `run/walletd.sock` | `LOCAL_PEERCRED`: `uid` match; `LOCAL_PEERPID` logged |
-| Windows | `\\.\pipe\parnote-walletd-<user SID>` | Design in `src/transport/windows.rs` (DACL for the user SID only, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`); the server refuses to listen until the Win32 module lands with WP4 |
+| Windows | `\\.\pipe\parnote-walletd-<user SID>` | A security descriptor owned by the user SID with a protected DACL granting only that SID (`O:<sid>G:<sid>D:P(A;;GA;;;<sid>)`), enforced by the kernel when a client opens the pipe; `PIPE_REJECT_REMOTE_CLIENTS`; `FILE_FLAG_FIRST_PIPE_INSTANCE` (a squatter makes walletd refuse to start); client `pid` (`GetNamedPipeClientProcessId`) logged. The SID comes from `C:\Windows\System32\whoami.exe`, never from `PATH` |
+
+Process hardening at start: Linux `PR_SET_DUMPABLE 0` and `RLIMIT_CORE 0`; macOS `PT_DENY_ATTACH` and `RLIMIT_CORE 0`; Windows a protected process DACL without `PROCESS_VM_READ` (through `secmem-proc`, so walletd stays `forbid(unsafe_code)`). The Windows pipe server uses `interprocess` for the same reason; reading the client token's SID a second time would need unsafe FFI, so the kernel's DACL check is the peer check there.
 
 The executable path is an audit signal only. The security boundary is the out-of-band confirmation. At most 16 connections are served. A new connection at that limit closes the connection idle the longest (between frames and not subscribed); only when every connection is busy or subscribed does it get `E_CAPACITY` with `id` `0`. Once the first byte of a frame arrives, the rest of the header and the payload must follow within one `10 s` wall-clock deadline (not a per-read timeout), so a client dripping bytes cannot hold a connection.
 
@@ -195,8 +200,8 @@ confirm_code   = format("{:06}", u64_be(summary_digest[0..8]) mod 1000000)
 
 | Confirmer | Use |
 | :--- | :--- |
-| `tty` (default) | Prompts on `/dev/tty` (never stdin); up to three typed attempts; Enter, `n`, `no` or `deny` denies |
-| `hook` | Runs `--confirm-hook PATH confirm` (default: `parnote-walletd confirm`) per prompt, in a process group of its own |
+| `tty` (default) | Prompts on `/dev/tty` (never stdin); up to three typed attempts; Enter, `n`, `no` or `deny` denies. Not available on Windows |
+| `hook` | Runs `--confirm-hook PATH confirm` (default: `parnote-walletd confirm`) per prompt, in a process group of its own (Windows: `CREATE_NEW_PROCESS_GROUP`, the tree ended with `C:\Windows\System32\taskkill.exe /T /F`). The desktop confirmer on macOS and Windows |
 | `none` | Approves nothing; every intent is cancelled (`confirmer_unavailable`) |
 
 Hook protocol: walletd writes one line to the program's stdin:
@@ -219,6 +224,13 @@ or `{"verdict":"deny"}` or `{"verdict":"mismatch"}`. A non-zero exit, unparsable
 
 - `zenity`: a `--text-info` window with the exact summary lines, the fee lines and the `summary_digest` as plain text (read from stdin, so no markup is interpreted), then an `--entry` window for the code (its fixed label is Pango-escaped).
 - `kdialog`: one `--inputbox` with the same text and the code entry.
+
+### macOS and Windows desktop dialogs
+
+With `--confirmer hook`, `parnote-walletd confirm` shows the platform's native dialog (no display variable is needed in a desktop session):
+
+- macOS: `/usr/bin/osascript`, accepted only if root-owned and not group- or world-writable (the Linux check), runs a fixed AppleScript `display dialog` with a text entry, Approve and Deny buttons. The summary and the title are passed as `argv`, never as script text. `PATH=/usr/bin:/bin`.
+- Windows: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive` runs a fixed Windows Forms dialog (read-only summary, code entry, Approve, Deny) passed with `-EncodedCommand`; the summary and title reach it only through `PARNOTE_CONFIRM_TEXT` and `PARNOTE_CONFIRM_TITLE`. `PATH=C:\Windows\System32`.
 
 Neither shows the `confirm_code`: the user types the code Parnote Studio shows. The typed code is compared locally, up to three tries; only an exact match is `approve`, and the third mismatch is `mismatch` (the intent store, the authority, checks the code again in constant time). Cancel, an empty entry, `n`, `no` or `deny` denies. A dialog still open at the intent's deadline is killed (`timeout`). A dialog that cannot be started or exits abnormally falls back to the terminal prompt; with no terminal either the verdict is `unavailable`. The dialog only produces a verdict inside the hook child process: only `src/confirmer.rs` can create the `OobGesture`. Debug builds also honor `PARNOTE_WALLETD_TEST_DIALOG` (a fake dialog script for the integration tests); release builds do not contain that code.
 
@@ -271,7 +283,7 @@ walletd reads Node A and Node B `GET /get_info` and the mirror's `GET /health` t
 ```json
 {"observed_at_ms":1796350000000,"stale":false,
  "sol":{"address":"<base58>","lamports":"2500000000"},
- "zephyr":{"backend":"zephyr-wallet-rpc","ZPH":"7000000000000","ZSD":"0","ZRS":"0","ZYS":"0"},
+ "zephyr":{"backend":"embedded-zephyr-rs","ZPH":"7000000000000","ZSD":"0","ZRS":"0","ZYS":"0"},
  "errors":{"sol":null,"zephyr":null}}
 ```
 
@@ -317,8 +329,20 @@ The Zephyr side of a swap is one trait (`src/zephyr.rs`) in `parnote-sdk-core`'s
 
 | Backend | Use |
 | :--- | :--- |
-| `zephyr-wallet-rpc` | `parnote-sdk-core`'s hardened `Wallet2` per asset over the operator's `zephyr-wallet-rpc` (`zephyr_wallet_rpc`, loopback or onion) and a second loopback `zephyr-wallet-rpc` for ephemeral split wallets (`zephyr_ephemeral_wallet_rpc`); chain facts from Node A with Node B as the independent second daemon. Optional HTTP Digest login (`zephyr_wallet_rpc_login`, `--rpc-login`) |
+| `embedded-zephyr-rs` | The default whenever Node A and Node B are configured and `zephyr_wallet_rpc` is not: zephyr-rs (`zephyr-wallet`, `zephyr-crypto`, `zephyr-wallet-rpc`'s `WalletService`, pinned to commit `4c5143c`) inside walletd. Pure Rust, no C or C++ (`zephyr-pow` is never in the graph), no external binary |
+| `zephyr-wallet-rpc` | Optional, when `zephyr_wallet_rpc` is configured: `parnote-sdk-core`'s hardened `Wallet2` per asset over the operator's `zephyr-wallet-rpc` (`zephyr_wallet_rpc`, loopback or onion) and a second loopback `zephyr-wallet-rpc` for ephemeral split wallets (`zephyr_ephemeral_wallet_rpc`); chain facts from Node A with Node B as the independent second daemon. Optional HTTP Digest login (`zephyr_wallet_rpc_login`, `--rpc-login`) |
 | `mock` | Deterministic in-memory chain for tests |
+
+### Embedded pure-Rust wallet (`src/zephyr_embedded.rs`, `src/zephyr_daemon.rs`)
+
+- Keys: the Zephyr spend key is `Hs("parnote-walletd-zephyr-spend-v1" || seed)` of the keystore's 64-byte seed, the view key `Hs(spend)`. They are derived at unlock, live only in walletd memory (wiped on drop), are dropped when walletd locks, and never cross IPC or a log. While locked every wallet method answers `wallet_locked`. Addresses use the Zephyr standard prefix (`0x6241d18c0`), as `parnote-sdk-core` does.
+- Network: every daemon request goes through walletd's Tor gate (`http::HttpClient`, onion or Devnet HTTPS over Tor). Each method asks the gate first: Tor not `READY` is `E_TOR_DOWN` with no request made. zephyr-rs's own clear-net `DaemonClient` is never constructed; only its Epee types are reused.
+- Dual node: both nodes answer every chain fact (`DualDaemon`). Heights must be within `max_node_height_skew` with the same block at the lower top; every `get_blocks` batch is anchored by Node B's hash of its last block; ring members, hard fork, pricing records and transaction facts must match. A transaction known to one node only counts as pending; mined only when both agree on its height. Any disagreement is `E_NODES_DIVERGED`. The output distribution, supply and pricing history come from Node A (decoys and conversions only; walletd builds same-asset transfers).
+- Balances: `ZPH`, `ZSD`, `ZRS`, `ZYS`, the unspent total of account 0 after a refresh. The first scan starts at `zephyr_restore_height`.
+- Lock: `build_lock` refreshes, builds exactly one output of `amount` to the split address with `unlock_time` 0 (CLSAG and Bulletproofs+, change back to the wallet), verifies it locally (rings, signatures, range proofs, balance), records it in `locks.json`, and returns it unrelayed; `relay_lock` checks the blob's hash and relays it (idempotent). `own_outgoing` answers from `locks.json`, so a split address never gets a second lock.
+- Lock verdict: an ephemeral view-only wallet of `(S, v)` scans from `zeph_height_hint - 10`, plus the pool; each candidate's facts come from both nodes, and `parnote-sdk-core`'s Section 10.2 predicate (`lock::verdict`) decides.
+- Sweep: an ephemeral spend wallet of `(s, v)` scans from `restore_height - 10` and `sweep_all`s the asset to the destination; asked again, it reports the sweep it already relayed.
+- Limit: a lock relayed through `relay_lock` is not marked as a pending spend until mined, so a second lock built before then may select the same inputs; the daemons reject that transaction (fails closed).
 
 ## `OriginReceipt`
 
@@ -358,3 +382,4 @@ Every bound lives in the local policy file, never in a request. Unknown keys are
 | `zephyr_ephemeral_wallet_rpc` | `null` (loopback only; required with `zephyr_wallet_rpc`, a different process) |
 | `zephyr_wallet_rpc_login` | `null` (`user:password` for `--rpc-login` on both wallet RPCs) |
 | `swap_step_interval_s` | `10` (`2` to `120`) |
+| `zephyr_restore_height` | `0` (the embedded Zephyr wallet's first scan starts here; `0` scans from genesis) |

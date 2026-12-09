@@ -56,13 +56,14 @@ pub mod profile;
 pub mod proto;
 pub mod quote;
 pub mod receipt;
-#[cfg(unix)]
 pub mod server;
 pub mod telemetry;
 pub mod tor;
 pub mod transport;
 pub mod wal;
 pub mod zephyr;
+pub mod zephyr_daemon;
+pub mod zephyr_embedded;
 
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,9 @@
 //! runs ([`crate::gui_dialog`]).
 //!
 //! Every child is started in a process group of its own (`process_group(0)`
-//! on Unix), so the whole tree it spawns can be killed at once. Waiting is
+//! on Unix, `CREATE_NEW_PROCESS_GROUP` on Windows), so the whole tree it
+//! spawns can be killed at once (`SIGKILL` to the group on Unix, `taskkill
+//! /T /F` from `System32` on Windows). Waiting is
 //! bounded by a wall-clock deadline and never blocks on end of file:
 //!
 //! - the child's exit is polled with `try_wait`, never a blocking `wait`;
@@ -74,7 +76,17 @@ fn own_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-#[cfg(not(unix))]
+/// Windows: a process group of its own, and no console window (a desktop
+/// dialog still shows its own window).
+#[cfg(windows)]
+fn own_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn own_group(_cmd: &mut Command) {}
 
 /// Kills the process group `pgid` (the child's own) with `SIGKILL`.
@@ -89,7 +101,26 @@ pub fn kill_group(pgid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+/// The fixed system binary that ends a Windows process tree (never from
+/// `PATH`).
+#[cfg(windows)]
+pub const TASKKILL: &str = r"C:\Windows\System32\taskkill.exe";
+
+/// Kills the process `pid` and every process it started (`taskkill /T /F`).
+#[cfg(windows)]
+pub fn kill_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new(TASKKILL)
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn kill_group(_pgid: u32) {}
 
 fn reap(child: &mut Child) {
@@ -170,7 +201,10 @@ pub fn run(mut cmd: Command, input: Input<'_>, deadline: Instant, abort: &Atomic
                     line = line_rx.recv_timeout(wait).ok();
                 }
                 drop(close_tx);
-                // Whatever the child left in its group goes with it.
+                // Whatever the child left in its group goes with it (Unix: a
+                // process group id stays reserved while any member lives; a
+                // Windows pid may already be reused, so nothing is killed).
+                #[cfg(unix)]
                 kill_group(pgid);
                 let l = line.unwrap_or_default();
                 return ChildEnd::Exited { code: status.code(), line: l.trim_end_matches(['\n', '\r']).to_owned() };
