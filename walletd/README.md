@@ -196,7 +196,7 @@ confirm_code   = format("{:06}", u64_be(summary_digest[0..8]) mod 1000000)
 ## Out-of-band confirmation
 
 1. `swap.prepare` returns `confirm_code`; Parnote Studio shows it with the summary.
-2. walletd's confirmer shows the same summary and digest outside Studio, never the code, and the user types the code Studio shows. Only an exact match approves; three mismatches cancel the intent (`confirm_mismatch`, `E_CONFIRM_MISMATCH`).
+2. walletd's confirmer shows the same summary outside Studio, never the code nor the `summary_digest` (the code is a public function of the digest), and the user types the code Studio shows. Only an exact match approves; three mismatches cancel the intent (`confirm_mismatch`, `E_CONFIRM_MISMATCH`).
 3. Only the confirmer can move the intent to `confirmed`: `IntentStore::confirm` requires an `OobGesture`, a type only `src/confirmer.rs` can construct, so the IPC dispatcher cannot express the transition at all.
 4. An intent gets exactly one confirmation attempt. A wrong code (`confirm_mismatch`), a quote that expired meanwhile (`quote_stale`), Tor not `READY` (`tor_down`), a denial, a confirmer timeout or an unavailable confirmer cancels it. An intent unconfirmed after `120 s` (strictly more than `120000` ms after `created_at_ms`) is `expired`.
 
@@ -206,10 +206,10 @@ confirm_code   = format("{:06}", u64_be(summary_digest[0..8]) mod 1000000)
 | `hook` | Runs `--confirm-hook PATH confirm` (default: `parnote-walletd confirm`) per prompt, in a process group of its own (Windows: `CREATE_NEW_PROCESS_GROUP`, the tree ended with `C:\Windows\System32\taskkill.exe /T /F`). The desktop confirmer on macOS and Windows |
 | `none` | Approves nothing; every intent is cancelled (`confirmer_unavailable`) |
 
-Hook protocol (`v` `2`): walletd writes one line to the program's stdin. It never contains the `confirm_code`:
+Hook protocol (`v` `2`): walletd writes one line to the program's stdin. It never contains the `confirm_code` nor the `summary_digest` (`confirm_code` is derived from `summary_digest`, so either would let a hook approve on its first try); the human-readable `summary` carries what the user approves:
 
 ```json
-{"attempt":0,"expires_at_ms":1796350120000,"intent_id":"...","kind":"parnote-walletd-confirm-prompt","summary":{},"summary_digest":"...","v":2}
+{"attempt":0,"expires_at_ms":1796350120000,"intent_id":"...","kind":"parnote-walletd-confirm-prompt","summary":{},"v":2}
 ```
 
 and reads one line from its stdout, within the intent's remaining lifetime: what the user typed,
@@ -218,13 +218,13 @@ and reads one line from its stdout, within the intent's remaining lifetime: what
 {"verdict":"entered","code":"042917"}
 ```
 
-or `{"verdict":"deny"}`, `{"verdict":"timeout"}` or `{"verdict":"unavailable","reason":"..."}`. The program only collects input; walletd itself compares the entered code with the expected `confirm_code` in constant time. On a mismatch walletd runs the program again with `attempt` `1`, then `2` (the program should say the previous code did not match); the third mismatch cancels the intent (`confirm_mismatch`). All attempts share the intent's `120 s` lifetime. A hook therefore never learns the code and cannot approve on its own: a malicious or compromised hook can only guess, three times. A prompt that carries a `confirm_code` key, a version other than `2` or an `attempt` above `2` is refused by `parnote-walletd confirm`. The protocol `1` replies `approve` and `mismatch`, a non-zero exit, unparsable output or a timeout never approve (`hook_bad_output`, `hook_exit_status`, `timeout`). stdin stays open while the program runs: its end of file (a cancel, a timeout, walletd gone) tells the program to give up. The wait never blocks: walletd polls the exit with `try_wait`, reads one newline-terminated line of at most 4096 bytes (a background process that inherited stdout cannot hold it), and at the deadline or on `swap.cancel` closes stdin, gives the program `500 ms` to tidy up, then kills its process group with `SIGKILL`. The program's own dialogs are killed with no grace when its stdin closes, so they are always gone before walletd's grace ends: no dialog is left on screen.
+or `{"verdict":"deny"}`, `{"verdict":"timeout"}` or `{"verdict":"unavailable","reason":"..."}`. The program only collects input; walletd itself compares the entered code with the expected `confirm_code` in constant time. On a mismatch walletd runs the program again with `attempt` `1`, then `2` (the program should say the previous code did not match); the third mismatch cancels the intent (`confirm_mismatch`). All attempts share the intent's `120 s` lifetime. A hook therefore never learns the code and cannot approve on its own: a malicious or compromised hook can only guess, three times. A prompt that carries a `confirm_code` or `summary_digest` key, a version other than `2` or an `attempt` above `2` is refused by `parnote-walletd confirm`. The protocol `1` replies `approve` and `mismatch`, a non-zero exit, unparsable output or a timeout never approve (`hook_bad_output`, `hook_exit_status`, `timeout`). stdin stays open while the program runs: its end of file (a cancel, a timeout, walletd gone) tells the program to give up. The wait never blocks: walletd polls the exit with `try_wait`, reads one newline-terminated line of at most 4096 bytes (a background process that inherited stdout cannot hold it), and at the deadline or on `swap.cancel` closes stdin, gives the program `500 ms` to tidy up, then kills its process group with `SIGKILL`. The program's own dialogs are killed with no grace when its stdin closes, so they are always gone before walletd's grace ends: no dialog is left on screen.
 
 ### Linux desktop dialog
 
 `parnote-walletd confirm` shows a native dialog when `$DISPLAY` or `$WAYLAND_DISPLAY` is set. The dialog program is taken only from the fixed paths `/usr/bin/zenity`, then `/usr/bin/kdialog`, never from `$PATH`, and only if it is a regular executable owned by root (`uid 0`) that its group and others cannot write (`mode & 0o022 == 0`), in a directory with the same properties: a same-user fake `~/.local/bin/zenity` is never run. The dialog runs with `PATH=/usr/bin:/bin` in a process group of its own:
 
-- `zenity`: a `--text-info` window with the exact summary lines, the fee lines and the `summary_digest` as plain text (read from stdin, so no markup is interpreted), then an `--entry` window for the code (its fixed label is Pango-escaped).
+- `zenity`: a `--text-info` window with the exact summary lines and the fee lines (never the `summary_digest`) as plain text (read from stdin, so no markup is interpreted), then an `--entry` window for the code (its fixed label is Pango-escaped).
 - `kdialog`: one `--inputbox` with the same text and the code entry.
 
 ### macOS and Windows desktop dialogs

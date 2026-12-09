@@ -12,9 +12,9 @@
 //! `PATH=/usr/bin:/bin`, in a process group of its own, bounded by the
 //! intent's remaining lifetime ([`crate::child`]):
 //!
-//! - `zenity`: a `--text-info` window shows the exact summary lines and the
-//!   `summary_digest` as plain text (read from stdin, so no markup is ever
-//!   interpreted); then an `--entry` window asks for the code (its fixed
+//! - `zenity`: a `--text-info` window shows the exact summary and fee lines
+//!   as plain text (read from stdin, so no markup is ever interpreted; never
+//!   the `summary_digest`, from which the code derives); then an `--entry` window asks for the code (its fixed
 //!   label is Pango-escaped).
 //! - `kdialog`: one `--inputbox` with the same text and the code entry.
 //!
@@ -525,7 +525,6 @@ mod tests {
                 "taker_sol_debit_lamports": "1010000000",
                 "taker_sol_credit_lamports": "0",
             }),
-            summary_digest: "cd".repeat(32),
             attempt: 0,
             expires_at_ms: 1,
         }
@@ -611,7 +610,8 @@ mod tests {
         assert!(!s.contains("042917"), "the summary text never carries the confirm code");
         let k = kdialog_args(&s, 0);
         assert_eq!(&k[..3], &["--title", TITLE, "--inputbox"]);
-        assert!(k[3].contains(&"cd".repeat(32)) && k[3].contains("You lock 1010000000"));
+        assert!(k[3].contains("zephyr:ZPH") && k[3].contains("You lock 1010000000"));
+        assert!(!k[3].contains("summary_digest"));
         assert!(!k[3].contains("042917"));
         assert!(kdialog_args("<b>x</b>", 0)[3].starts_with("(b)x(/b)"));
     }
@@ -661,7 +661,8 @@ mod tests {
         );
         assert_eq!(run_dialog(&ok, &prompt(), w, &no), code("042917"));
         let shown = std::fs::read_to_string(&dump).unwrap();
-        assert!(shown.contains(&"cd".repeat(32)) && shown.contains("deployer fee 5000000 (50 bps)"));
+        assert!(shown.contains("zephyr:ZPH") && shown.contains("deployer fee 5000000 (50 bps)"));
+        assert!(!shown.contains("summary_digest"), "the dialog text never carries the digest");
         assert!(!shown.contains("042917"), "the dialog text never carries the confirm code");
 
         let cancel = fake(t.path(), "zcancel", z, "cat >/dev/null; exit 1");

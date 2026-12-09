@@ -459,7 +459,9 @@ pub fn check_quote(
     let stale = |reason: &str| WireError::new(ErrorCode::QuoteStale).with("reason", reason);
     // `raw` is `Value::Null` only for quotes built in-process by unit tests;
     // `parse_http_quote`, the only production constructor, always fills it.
-    if !q.raw.is_null() {
+    // The skip exists only in test builds: a non-test build verifies every
+    // quote, and a null `raw` fails `verify_signed_quote` there.
+    if !(cfg!(test) && q.raw.is_null()) {
         let cx = QuoteSigContext::for_network(policy.network).ok_or_else(|| stale("signed_quote_no_profile"))?;
         verify_signed_quote(&q.raw, &req.maker_key, &cx).map_err(stale)?;
     }

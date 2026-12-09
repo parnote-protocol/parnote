@@ -18,7 +18,9 @@
 //!   (`confirmer_unavailable`).
 //!
 //! No confirmer ever displays the `confirm_code`, and no hook program ever
-//! receives it (`Razzer R2 P4`): a [`HookPrompt`] has no code field, the hook
+//! receives it (`Razzer R2 P4`): a [`HookPrompt`] has no code field and no
+//! `summary_digest` either (the code is a public function of the digest,
+//! [`crate::intent::confirm_code`], so the digest would hand it over), the hook
 //! only returns what the user typed, and walletd itself compares each entry
 //! with the expected code in constant time ([`check_entries`]), at most
 //! [`CONFIRM_ATTEMPTS`] times within the intent's lifetime. A malicious or
@@ -85,12 +87,12 @@ impl ConfirmPrompt {
         }
     }
 
-    /// The hook-facing view of attempt `attempt`: everything but the code.
+    /// The hook-facing view of attempt `attempt`: the human-readable summary,
+    /// never the code nor the digest it derives from.
     pub fn hook_prompt(&self, attempt: u32) -> HookPrompt {
         HookPrompt {
             intent_id: self.intent_id.clone(),
             summary: self.summary.clone(),
-            summary_digest: self.summary_digest.clone(),
             attempt,
             expires_at_ms: self.expires_at_ms,
         }
@@ -99,21 +101,21 @@ impl ConfirmPrompt {
 
 /// Kind tag of the hook prompt line.
 pub const HOOK_PROMPT_KIND: &str = "parnote-walletd-confirm-prompt";
-/// Hook protocol version. `2` dropped `confirm_code` from the prompt and
-/// `approve` / `mismatch` from the reply (`Razzer R2 P4`).
+/// Hook protocol version. `2` dropped `confirm_code` and `summary_digest`
+/// from the prompt and `approve` / `mismatch` from the reply (`Razzer R2 P4`).
 pub const HOOK_PROTOCOL_V: u64 = 2;
 /// Entries walletd accepts for one intent before it cancels it with
 /// `confirm_mismatch`.
 pub const CONFIRM_ATTEMPTS: u32 = 3;
 
-/// The prompt line written to a hook program: the summary, the digest, the
-/// attempt number (`0`, then `1` and `2` after a mismatch) and the deadline.
-/// It has no `confirm_code` field, by construction.
+/// The prompt line written to a hook program: the summary, the attempt
+/// number (`0`, then `1` and `2` after a mismatch) and the deadline. It has
+/// no `confirm_code` and no `summary_digest` field, by construction: the code
+/// is `u64_be(digest[0..8]) mod 10^6`, so either would let a hook approve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HookPrompt {
     pub intent_id: String,
     pub summary: Value,
-    pub summary_digest: String,
     pub attempt: u32,
     pub expires_at_ms: u64,
 }
@@ -125,19 +127,19 @@ impl HookPrompt {
             "v": HOOK_PROTOCOL_V,
             "intent_id": self.intent_id,
             "summary": self.summary,
-            "summary_digest": self.summary_digest,
             "attempt": self.attempt,
             "expires_at_ms": self.expires_at_ms,
         })
     }
 
     /// Strict: the kind, version `2`, every field, an attempt below
-    /// [`CONFIRM_ATTEMPTS`], and no `confirm_code` key (a prompt carrying one
-    /// is refused rather than silently ignored).
+    /// [`CONFIRM_ATTEMPTS`], and no `confirm_code` or `summary_digest` key (a
+    /// prompt carrying either is refused rather than silently ignored).
     pub fn from_json(v: &Value) -> Option<Self> {
         if v.get("kind")?.as_str()? != HOOK_PROMPT_KIND
             || v.get("v")?.as_u64()? != HOOK_PROTOCOL_V
             || v.get("confirm_code").is_some()
+            || v.get("summary_digest").is_some()
         {
             return None;
         }
@@ -145,7 +147,6 @@ impl HookPrompt {
         Some(HookPrompt {
             intent_id: v.get("intent_id")?.as_str()?.to_owned(),
             summary: v.get("summary")?.clone(),
-            summary_digest: v.get("summary_digest")?.as_str()?.to_owned(),
             attempt,
             expires_at_ms: v.get("expires_at_ms")?.as_u64()?,
         })
@@ -313,9 +314,9 @@ pub fn fee_lines(summary: &Value) -> Vec<String> {
 }
 
 /// The text every confirmer shows: each summary key and value, sorted, then
-/// the fee lines and the `summary_digest`. Never the `confirm_code` (a
-/// [`HookPrompt`] has none): the user must read it in Parnote Studio and
-/// type it here.
+/// the fee lines. Never the `confirm_code` nor the `summary_digest` it is
+/// derived from (a [`HookPrompt`] has neither): the user must read the code
+/// in Parnote Studio and type it here.
 pub fn summary_text(p: &HookPrompt) -> String {
     use core::fmt::Write as _;
     let mut out = String::from("parnote-walletd: confirm a spend prepared by Parnote Studio\n");
@@ -333,7 +334,6 @@ pub fn summary_text(p: &HookPrompt) -> String {
     for l in fee_lines(&p.summary) {
         let _ = writeln!(out, "{l}");
     }
-    let _ = writeln!(out, "  {:<26} {}", "summary_digest", p.summary_digest);
     out
 }
 
@@ -773,10 +773,11 @@ mod tests {
     }
 
     #[test]
-    fn tty_dialog_shows_summary_and_digest_but_never_the_code() {
+    fn tty_dialog_shows_summary_but_never_the_code_or_digest() {
         let (v, out) = run(&["042917"]);
         assert_eq!(v, Verdict::Approve { code: "042917".into() });
-        assert!(out.contains("zephyr:ZPH") && out.contains(&"cd".repeat(32)));
+        assert!(out.contains("zephyr:ZPH"));
+        assert!(!out.contains(&"cd".repeat(32)) && !out.contains("summary_digest"), "{out}");
         assert!(!out.contains("042917"), "the prompt never displays the confirm code: {out}");
         assert!(!summary_text(&prompt().hook_prompt(0)).contains("042917"));
     }
@@ -849,12 +850,52 @@ mod tests {
         let mut leaky = p.hook_prompt(0).to_json();
         leaky["confirm_code"] = json!("042917");
         assert_eq!(HookPrompt::from_json(&leaky), None, "a prompt with a code is refused");
+        let mut digest = p.hook_prompt(0).to_json();
+        digest["summary_digest"] = json!(p.summary_digest);
+        assert_eq!(HookPrompt::from_json(&digest), None, "a prompt with the digest is refused");
         let mut v1 = p.hook_prompt(0).to_json();
         v1["v"] = json!(1);
         assert_eq!(HookPrompt::from_json(&v1), None);
         let mut a3 = p.hook_prompt(0).to_json();
         a3["attempt"] = json!(CONFIRM_ATTEMPTS);
         assert_eq!(HookPrompt::from_json(&a3), None);
+    }
+
+    /// `Razzer R2 P4`, closed completely: the code is a public function of
+    /// the digest, so neither the real `confirm_code` (derived with
+    /// [`crate::intent::confirm_code`] from a real summary digest) nor the
+    /// digest itself, in hex, appears in anything a hook receives or shows.
+    #[test]
+    fn hook_prompt_carries_neither_the_real_code_nor_its_digest() {
+        let summary = json!({
+            "pair": "zephyr:ZPH", "direction": "sol_to_zph", "amount_in": "1000000000",
+            "taker_role": "alice", "payout_lamports": "1000000000", "deployer_fee_bps": 50,
+            "deployer_fee_lamports": "5000000", "claim_stipend_lamports": "5000000",
+            "vault_required_lamports": "1010000000", "taker_sol_credit_lamports": "0",
+        });
+        let d = crate::intent::Summary::new(summary.clone()).digest().unwrap();
+        let code = crate::intent::confirm_code(&d);
+        let hex = parnote_sdk_core::hex::encode(&d);
+        let p = ConfirmPrompt {
+            intent_id: "ab".repeat(16),
+            summary,
+            summary_digest: hex.clone(),
+            confirm_code: code.clone(),
+            expires_at_ms: 1,
+        };
+        for a in 0..CONFIRM_ATTEMPTS {
+            let hp = p.hook_prompt(a);
+            let wire = hp.to_json().to_string();
+            for leak in [code.as_str(), hex.as_str(), &hex[..16], "confirm_code", "summary_digest"] {
+                assert!(!wire.contains(leak), "the hook prompt leaks {leak}: {wire}");
+            }
+            let text = summary_text(&hp);
+            assert!(!text.contains(&hex[..16]) && !text.contains("summary_digest"), "{text}");
+            assert!(text.contains("zephyr:ZPH") && text.contains("You lock 1010000000 lamports"), "{text}");
+        }
+        // The code still approves through walletd's own comparison.
+        let v = check_entries(&p, Duration::from_secs(5), &AtomicBool::new(false), |_, _| Entry::Code(code.clone()));
+        assert_eq!(v, Verdict::Approve { code });
     }
 
     #[test]
@@ -941,6 +982,7 @@ mod tests {
         let lines = std::fs::read_to_string(&log).unwrap();
         // Regression (Razzer R2 P4): no prompt handed to a hook carries the code.
         assert!(!lines.contains("042917") && !lines.contains("confirm_code"), "{lines}");
+        assert!(!lines.contains(&"cd".repeat(32)) && !lines.contains("summary_digest"), "{lines}");
         assert_eq!(lines.lines().count(), 4, "one run for `ok`, three for `wrong`: {lines}");
         for a in 0..3 {
             assert!(lines.contains(&format!("\"attempt\":{a}")), "{lines}");

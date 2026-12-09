@@ -137,9 +137,10 @@ fn real_hook_never_receives_the_code_and_walletd_checks_it() {
     };
     let (v, shown) = run("042917");
     assert_eq!(v, Verdict::Approve { code: "042917".into() });
-    assert!(shown.contains(&"cd".repeat(32)) && !shown.contains("042917"), "{shown}");
+    assert!(shown.contains("zephyr:ZPH") && !shown.contains("042917"), "{shown}");
+    assert!(!shown.contains(&"cd".repeat(32)) && !shown.contains("summary_digest"), "{shown}");
     let (v, shown) = run("111111");
     assert_eq!(v, Verdict::Mismatch);
     assert_eq!(shown.matches("entry").count(), 3, "three hook runs, one entry each: {shown}");
-    assert_eq!(shown.matches(&"cd".repeat(32)).count(), 1, "the summary window on attempt 0 only");
+    assert_eq!(shown.matches("zephyr:ZPH").count(), 1, "the summary window on attempt 0 only");
 }
