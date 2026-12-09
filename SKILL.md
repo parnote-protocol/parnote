@@ -37,7 +37,7 @@ All responses use `Content-Type: application/json`. Floating-point JSON numbers 
 | :--- | :--- | :--- |
 | `/announcement` | `GET` | Signed maker identity, supported assets, limits, and fee schedule. |
 | `/quote/indicative` | `GET` | Non-binding indicative bid/ask quote for price-bound construction. |
-| `/quote` | `POST` | Binding quote + PoW challenge (`quote_id == pow.nonce_hex`). |
+| `/quote` | `GET` | Binding quote + PoW challenge (`quote_id == pow.nonce_hex`). |
 | `/init` | `POST` | Submit PoW + signed swap terms; returns confirmed parameters. |
 
 ### Typed Error Envelope
