@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' https://oracle-api-dev.parnote.org https://oracle-api.parnote.org">
   <meta name="robots" content="noindex, nofollow">
-  <title>Parnote Oracle Transparency Dashboard</title>
+  <title>Parnote - Swap Price Oracle</title>
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#F6F3EC" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#121513" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="preload" href="fonts/ibm-plex-sans-latin-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/ibm-plex-sans-latin-600.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=9fdf4eab">
+  <link rel="stylesheet" href="styles.css?v=f1a2aec6">
   <script src="theme.js?v=f710e9c1"></script>
 </head>
 <body>
@@ -70,11 +70,11 @@
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
       <div class="wrap">
-        <p class="overline">Oracle · Transparency</p>
-        <h1 id="hero-title">Oracle Transparency.</h1>
+        <p class="overline">Parnote · On-Chain</p>
+        <h1 id="hero-title">Swap Price Oracle.</h1>
         <div class="hero-meta">
-          <div id="verify-badge" class="verify-badge">UNVERIFIED - run oracle-verify</div>
-          <p class="subtitle">Signed, integer-only, replay-verifiable bilateral swap price oracle (<code>parnote-oracle-v1</code>)</p>
+          <a id="verify-badge" class="verify-badge" href="#verify-section" title="This page does not check the snapshot signature or replay the chain. Click to jump to the local oracle-verify command below.">Browser preview - verify locally with oracle-verify</a>
+          <p class="subtitle">Public, signed price index for ZPH, ZSD, ZRS, and ZYS, derived solely from settled on-chain Parnote swaps (with USD via an external SOL/USD reference). Every snapshot is replay-verifiable against finalized Solana blocks.</p>
         </div>
         <div class="frame controls">
           <div class="field">
@@ -98,8 +98,13 @@
       </section>
 
       <section id="verify-section" class="card">
-        <h2>Independent CLI Verification (<code>oracle-verify</code>)</h2>
-        <p>Browser display is unverified. Always verify this snapshot locally against compiled-in pinned root keys and replay <code>[window_start_slot, finalized_slot]</code> across at least 2 independent finalized Solana RPCs:</p>
+        <h2>Verify Locally (<code>oracle-verify</code>)</h2>
+        <p>This page is a read-only browser preview and does not verify signatures or replay the chain. To verify this snapshot yourself:</p>
+        <ol>
+          <li>Build <code>oracle-verify</code> from <a href="https://github.com/parnote-protocol/parnote/tree/main/oracle/parnote-oracle-verify" rel="noopener">parnote/oracle/parnote-oracle-verify</a> (<code>cargo build --release</code>).</li>
+          <li>Place the pinned <code>oracle-adapters.json</code> in your working directory and replace the two example <code>--rpc</code> URLs below with two independent finalized Solana RPCs.</li>
+          <li>Run the command below to check the signature against compiled-in root keys and replay the full swap window:</li>
+        </ol>
         <pre id="verify-cmd" class="code-block">Loading...</pre>
         <button id="copy-cmd-btn" class="secondary" type="button">Copy CLI Command</button>
       </section>
@@ -113,6 +118,6 @@
     </div>
   </footer>
 
-  <script src="app.js?v=48023c0b"></script>
+  <script src="app.js?v=ccfeeef4"></script>
 </body>
 </html>

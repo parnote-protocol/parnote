@@ -37,16 +37,16 @@ use parnote_oracle_services::{
         build_snapshot_payload, combine_sol_usd,
     },
     api::{OracleApiServer, SnapshotStore},
-    collector::{CollectorCycleConfig, run_collector_cycle},
+    collector::{CollectorCycleConfig, ever_observed_from_prev_snapshot, run_collector_cycle},
     indexer::{
         BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, EscrowTxEvent, FinalizedTx,
         IndexedSwapTerms, IndexerRejectReason, TopLevelInstruction, encode_swap_terms_v3_minimal,
-        extract_transaction, index_window, index_window_with_assets,
+        extract_transaction, index_window, index_window_with_assets, zephyr_assets,
     },
     signer::{IsolatedOracleSigner, issue_delegation_certificate, read_delegated_key_file_strict},
 };
 use parnote_oracle_verify::{
-    memo::{ParsedPnq1Memo, SPL_MEMO_V2_PROGRAM_ID},
+    memo::{ParsedPnq1Memo, SPL_MEMO_V2_PROGRAM_ID, realized_price_e8, snap_ask, snap_bid},
     replay::{ReplayContext, RpcSignatureInfo, StandardSolanaRpc, replay_verify_snapshot},
     snapshot::{GENESIS_PREV_SNAPSHOT_SHA256, OracleEnv, VerificationPolicy, verify_snapshot_raw},
     solana_tx::{ESCROW_STATE_SEED, TERMS_TAG, find_program_address},
@@ -1971,7 +1971,17 @@ fn o07_o13_ui_csp_static_dev_banner_and_cli_injection_hardening() {
         !html.contains(r#"id="dev-banner" class="dev-banner" hidden"#),
         "DEV banner MUST be visible by default even on fetch error"
     );
-    assert!(html.contains("UNVERIFIED - run oracle-verify"));
+    assert!(html.contains("Browser preview - verify locally with oracle-verify"));
+    // Cache-busters are the first 8 hex digits of the SHA-256 of the referenced file
+    // (`Dockerfile.ui` re-derives the `app.js` one after pinning the Devnet root).
+    for name in ["app.js", "styles.css", "theme.js"] {
+        let digest = hex::encode(Sha256::digest(fs::read(ui_dir.join(name)).unwrap()));
+        assert!(
+            html.contains(&format!("{name}?v={}\"", &digest[..8])),
+            "index.html cache-buster for {name} MUST be {}",
+            &digest[..8]
+        );
+    }
 
     // 2. Static JS checks on executable code lines: never interpolates untrusted
     // del.root_pubkey, p.cluster_genesis_hash, or p.timestamp!
@@ -1987,6 +1997,19 @@ fn o07_o13_ui_csp_static_dev_banner_and_cli_injection_hardening() {
     assert!(!js_code.contains("robotsMeta"));
     assert!(js_code.contains("--now-utc \"$(date +%s)\""));
     assert!(js_code.contains("fmtUtc(p.timestamp)") && js_code.contains("fmtUtc(p.expires_at)"));
+    // CSP `script-src 'self'; style-src 'self'`: untrusted API JSON reaches the page only
+    // through textContent / title, never through markup, inline style or code evaluation.
+    for banned in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        ".style.",
+    ] {
+        assert!(!js_code.contains(banned), "app.js MUST NOT use {banned}");
+    }
+    assert!(js_code.contains("verifyBadge.textContent = \"Browser preview - verify locally with oracle-verify\""));
 
     // 3. Dynamic execution test via node if installed on PATH
     if let Ok(status) = Command::new("node").arg("--version").output()
@@ -2031,6 +2054,123 @@ assert.strictEqual(ui.fmtUtc("1796421571; EVIL"), "1796421571; EVIL");
 assert.strictEqual(ui.fmtUtc(-5), "-5");
 assert.strictEqual(ui.fmtUtc(1.5), "1.5");
 assert.strictEqual(ui.fmtUtc("999999999999999"), "999999999999999");
+
+// Exact e8 rendering: integer strings only, anything else is shown raw.
+assert.strictEqual(ui.fmtE8("72859193885"), "728.59193885");
+assert.strictEqual(ui.fmtE8("1"), "0.00000001");
+assert.strictEqual(ui.fmtE8(null), "No data");
+assert.strictEqual(ui.fmtE8(undefined, "No swaps"), "No swaps");
+assert.strictEqual(ui.fmtE8("12; EVIL"), "12; EVIL");
+assert.strictEqual(ui.fmtE8("18446744073709551615"), "184467440737.09551615");
+
+// Compact rendering: about 5 significant digits, >= 2 decimals, half-up, no float drift.
+for (const [e8, want] of [
+  ["72859193885", "728.59"],
+  ["5923000000", "59.23"],
+  ["8129000", "0.08129"],
+  ["8129499", "0.08129"],
+  ["8129500", "0.0813"],
+  ["100000000", "1.00"],
+  ["401230000", "4.0123"],
+  ["99996000", "1.00"],
+  ["1", "0.00000001"],
+  ["0", "0.00"],
+  ["1500000000000", "15,000.00"],
+  ["123456789012345", "1,234,567.89"],
+  ["18446744073709551615", "184,467,440,737.10"],
+]) {{
+  assert.strictEqual(ui.fmtCompactE8(e8), want, e8);
+}}
+for (const bad of [null, undefined, "", "1.5", "-1", "1e8", "12; EVIL", {{}}]) {{
+  assert.strictEqual(ui.fmtCompactE8(bad), null);
+}}
+assert.strictEqual(ui.exactE8Title("72859193885"), "exact 728.59193885 (72859193885 e8)");
+
+assert.strictEqual(ui.noPriceText("UNINITIALIZED"), "No swaps observed yet");
+assert.strictEqual(ui.noPriceText("STALE"), "No swaps in the last 24h");
+
+// Status notes: "only because of SOL/USD" is claimed only when no other cause applies.
+const degraded = {{ asset: "ZPH", status: "DEGRADED", eligible_swap_count: 9, memo_coverage_bps: 10000, sol_drift_since_last_swap: false, sol_drift_bps: 0 }};
+let notes = ui.statusNotes(degraded, {{ status: "DEGRADED" }});
+assert.strictEqual(notes.length, 1);
+assert(notes[0].includes("only because the external SOL/USD reference is DEGRADED"));
+notes = ui.statusNotes({{ ...degraded, memo_coverage_bps: 4000 }}, {{ status: "STALE" }});
+assert.strictEqual(notes.length, 2);
+assert(!notes.join(" ").includes("only because"));
+notes = ui.statusNotes({{ ...degraded, sol_drift_since_last_swap: true, sol_drift_bps: 450 }}, {{ status: "OK" }});
+assert.deepStrictEqual(notes, ["SOL/USD moved 450 bps since the last swap (limit 300)."]);
+assert.deepStrictEqual(ui.statusNotes({{ asset: "ZPH", status: "OK" }}, {{ status: "OK" }}), []);
+assert(ui.statusNotes({{ asset: "ZYS", status: "UNINITIALIZED" }}, null)[0].includes("No eligible ZYS swap"));
+assert(ui.statusNotes({{ asset: "ZSD", status: "STALE" }}, null)[0].includes("last 24h"));
+
+assert.strictEqual(
+  ui.solUsdSummary({{ status: "DEGRADED", price_e8: "5923000000", feeds_used: [{{ source: "coinbase" }}, {{ source: "kraken" }}] }}),
+  "$59.23 - DEGRADED (coinbase, kraken); OK needs 3 within 300 bps, including Pyth"
+);
+assert.strictEqual(
+  ui.solUsdSummary({{ status: "STALE", price_e8: null, feeds_used: [] }}),
+  "Unavailable - STALE: 0 fresh sources; OK needs 3 within 300 bps, including Pyth"
+);
+assert.strictEqual(ui.solUsdSummary(undefined), "Unavailable - STALE: 0 fresh sources; OK needs 3 within 300 bps, including Pyth");
+
+// Full render against a minimal DOM stub: four assets, two of them without any swap.
+// Nothing may render as "null", "undefined" or "NaN", and markup stays inert text.
+function node(tag) {{
+  return {{
+    tag, className: "", textContent: "", title: "", children: [],
+    appendChild(c) {{ this.children.push(c); return c; }},
+    replaceChildren(...cs) {{ this.children = cs; this.textContent = ""; }},
+  }};
+}}
+const byId = {{}};
+global.document = {{
+  createElement: node,
+  createTextNode: (t) => ({{ tag: 'text', textContent: String(t), children: [] }}),
+  getElementById: (id) => (byId[id] = byId[id] || node("div")),
+}};
+const priced = (asset, spot, usd, status) => ({{
+  asset, status, spot_sol_e8: spot, spot_usd_e8: usd, ma_24h_sol_e8: spot, ma_24h_usd_e8: usd,
+  eligible_swap_count: 3, bilateral_memo_swap_count: 3, memo_coverage_bps: 10000,
+  one_sided_memo_count: 0, cost_to_move_sol_lamports: "6000000000", sol_drift_bps: 0,
+  sol_drift_since_last_swap: false, adapter_divergence_bps: 0, spot_vs_ma_divergence_bps: 0,
+  sources: [{{ adapter_id: "a", status: "ACTIVE", deployer_fee_bps: 50, weight_applied_bps: 10000,
+    program_data_slot: 1, bilateral_memo_swaps: 3, eligible_swaps: 3, spot_sol_e8: spot, quarantine_reason: null }}],
+}});
+const empty = (asset, status) => ({{
+  ...priced(asset, null, null, status), eligible_swap_count: 0, bilateral_memo_swap_count: 0, memo_coverage_bps: 0,
+}});
+ui.renderSnapshot({{ payload: {{
+  env: "dev", sequence: 1744, timestamp: 1796421571, expires_at: 1796421811,
+  window_start_slot: 1, finalized_slot: 2, claims_root_sha256: "aa", registry_sha256: "bb", prev_snapshot_sha256: "cc",
+  sol_usd: {{ status: "DEGRADED", price_e8: "5923000000", pyth_cluster: "devnet", pyth_slot: null, pyth_price_e8: null,
+    feeds_used: [{{ source: "coinbase" }}, {{ source: "kraken" }}] }},
+  assets: [
+    priced("ZPH", "72859193885", "8129000", "DEGRADED"),
+    empty("ZRS", "UNINITIALIZED"),
+    {{ ...priced("ZSD", "401230000", null, "DEGRADED"), asset: "ZSD<img src=x>" }},
+    empty("ZYS", "STALE"),
+  ],
+}} }}, "https://oracle-api-dev.parnote.org");
+const texts = [];
+(function walk(n) {{ if (n.textContent) texts.push(n.textContent); if (n.title) texts.push(n.title); n.children.forEach(walk); }})(
+  {{ textContent: "", children: Object.values(byId) }}
+);
+const all = texts.join("\n");
+assert(!/\bnull\b|undefined|NaN/.test(all), all);
+for (const want of [
+  "728.59 ZPH per SOL", "exact 728.59193885", "exact 728.59193885 (72859193885 e8)",
+  "$0.08129 per ZPH", "exact $0.08129000",
+  "No swaps observed yet", "No swaps in the last 24h",
+  "USD value unavailable (no SOL/USD reference)",
+  "only because the external SOL/USD reference is DEGRADED",
+  "devnet / no fresh Pyth sample",
+  "Browser preview - verify locally with oracle-verify",
+]) {{
+  assert(all.includes(want), want + "\n" + all);
+}}
+// 24h MA is rendered for both units: the compact USD price appears for spot and for the MA.
+assert.strictEqual(all.split("$0.08129 per ZPH").length - 1, 2);
+assert.strictEqual(byId["verify-badge"].textContent, "Browser preview - verify locally with oracle-verify");
 "#,
             ui_dir.join("app.js").to_str().unwrap()
         );
@@ -2793,6 +2933,374 @@ fn t3_1_collector_closed_program_data_quarantines_and_pin_update_resets_clean_sl
         "stale clean slot from old pin must not leak into new pin's cutoff"
     );
     assert!(monitor.last_verified_clean_slot(&esc_pid).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// All four Zephyr assets (`ZPH`, `ZRS`, `ZSD`, `ZYS`) through the real collector
+/// pipeline and the independent 2-RPC replay:
+/// - assets with swaps are priced in `/SOL` and USD, cross-rated, and replay byte-for-byte
+///   with a default `ReplayContext` (the asset set comes from the signed payload);
+/// - assets without any swap ever are `UNINITIALIZED` with `null` prices, and become
+///   `STALE` only after a first swap has aged out of the 24h window;
+/// - a `ZPH`-only snapshot over the very same window (which holds a `ZSD` swap) still
+///   replays, so the wider collector default stays backward-compatible.
+#[test]
+fn zephyr_all_four_assets_priced_replayed_and_backward_compatible() {
+    let dir = temp_dir("zephyr_four_assets");
+    let esc_bytes = [0x71u8; 32];
+    let esc_pid = bs58::encode(esc_bytes).into_string();
+    let pd_bytes = [0x72u8; 32];
+    let alice = bs58::encode([0x51u8; 32]).into_string();
+    let bob = bs58::encode([0x52u8; 32]).into_string();
+    let elf = b"parnote-escrow-ed25519-four-assets-v3";
+    let adapters_file = CuratedAdaptersFile {
+        version: 1,
+        adapters: vec![CuratedAdapter {
+            adapter_id: "parnote-escrow-50bps".into(),
+            program_id: esc_pid.clone(),
+            deployer_fee_bps: 50,
+            upgrade_authority: None,
+            elf_sha256: hex::encode(Sha256::digest(elf)),
+            elf_len: elf.len(),
+            pinned_deploy_slot: 1_000,
+            tier: AdapterTier::Established,
+        }],
+    };
+
+    const F1: u64 = 210_000;
+    const F2: u64 = 510_000; // > 24h (216,000 slots) after both claims
+    let blockhashes = BTreeMap::from([
+        (
+            F1,
+            "FinalizedBlockhash1111111111111111111111111".to_string(),
+        ),
+        (
+            F2,
+            "FinalizedBlockhash2222222222222222222222222".to_string(),
+        ),
+    ]);
+    let (mut rpc1, mut rpc2) = g3_f15_rpcs(esc_bytes, pd_bytes, elf, 1_000, &blockhashes);
+
+    // One real bilateral swap (derived PDA, raw getTransaction JSON) per priced asset.
+    let payout = 2 * LAMPORTS_PER_SOL;
+    let mut sigs = Vec::new();
+    for (token, target, init_slot) in [
+        ("ZPH", 100_000_000_000_000u64, 200_000u64), // about 50 ZPH per SOL
+        ("ZSD", 8_000_000_000_000u64, 200_400u64),   // about 4 ZSD per SOL
+    ] {
+        let tag = format!("zephyr:{token}");
+        let terms_raw =
+            encode_swap_terms_v3_minimal(&tag, &alice, &bob, payout, 5_000_000, target, 1).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(TERMS_TAG);
+        hasher.update(esc_bytes);
+        hasher.update(terms_raw);
+        let terms_hash: [u8; 32] = hasher.finalize().into();
+        let (pda_bytes, _) =
+            find_program_address(&[ESCROW_STATE_SEED, &terms_hash], &esc_bytes).unwrap();
+        let state_pda = bs58::encode(pda_bytes).into_string();
+        let realized = realized_price_e8(target, payout, 12, 50).unwrap();
+        let memo = format!(
+            "PNQ1:{token}:{state_pda}:{}:{}",
+            snap_bid(realized).unwrap(),
+            snap_ask(realized).unwrap()
+        );
+        let mut init_data = vec![0x00u8];
+        init_data.extend_from_slice(&terms_raw);
+        let mut claim_data = vec![0x02u8];
+        claim_data.extend_from_slice(&[0x99u8; 32]);
+        let txs = [
+            (
+                "init",
+                init_slot,
+                make_raw_tx_json(
+                    init_slot,
+                    vec![&alice, &state_pda, &esc_pid],
+                    1,
+                    vec![(2, vec![0, 1], init_data)],
+                ),
+            ),
+            (
+                "sr",
+                init_slot + 50,
+                make_raw_tx_json(
+                    init_slot + 50,
+                    vec![&alice, &state_pda, &esc_pid, SPL_MEMO_V2_PROGRAM_ID],
+                    1,
+                    vec![
+                        (2, vec![1, 0], vec![0x01]),
+                        (3, vec![], memo.as_bytes().to_vec()),
+                    ],
+                ),
+            ),
+            (
+                "claim",
+                init_slot + 300,
+                make_raw_tx_json(
+                    init_slot + 300,
+                    vec![&bob, &state_pda, &esc_pid, SPL_MEMO_V2_PROGRAM_ID],
+                    1,
+                    vec![
+                        (2, vec![1, 0], claim_data),
+                        (3, vec![], memo.as_bytes().to_vec()),
+                    ],
+                ),
+            ),
+        ];
+        for (kind, slot, tx) in txs {
+            let signature = format!("sig-{token}-{kind}");
+            for rpc in [&mut rpc1, &mut rpc2] {
+                rpc.txs_by_sig.insert(signature.clone(), tx.clone());
+            }
+            sigs.push(RpcSignatureInfo {
+                signature,
+                slot,
+                err: None,
+            });
+        }
+    }
+    sigs.sort_by_key(|s| std::cmp::Reverse(s.slot)); // newest first, as the RPC returns them
+    for rpc in [&mut rpc1, &mut rpc2] {
+        rpc.sigs_by_addr.insert(esc_pid.clone(), sigs.clone());
+    }
+
+    let dev_root = SigningKey::from_bytes(&[0x11; 32]);
+    let prod_root = SigningKey::from_bytes(&[0x22; 32]);
+    let now = 1_800_000_000i64;
+    let policy = VerificationPolicy {
+        env: OracleEnv::Dev,
+        dev_root_pubkey_b58: bs58::encode(dev_root.verifying_key().to_bytes()).into_string(),
+        prod_root_pubkey_b58: bs58::encode(prod_root.verifying_key().to_bytes()).into_string(),
+        expected_cluster_genesis_hash: GENESIS.into(),
+    };
+    let new_signer = |name: &str| {
+        let del_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let del_pk = bs58::encode(del_sk.verifying_key().to_bytes()).into_string();
+        let cert = issue_delegation_certificate(
+            &dev_root,
+            &del_pk,
+            OracleEnv::Dev,
+            GENESIS,
+            "dev-four-assets-key",
+            now - 10_000,
+            now + 86_400,
+        )
+        .unwrap();
+        IsolatedOracleSigner::open_persistent(
+            del_sk,
+            cert,
+            OracleEnv::Dev,
+            GENESIS.into(),
+            dir.join(format!("{name}.signer.json")),
+            true,
+        )
+        .unwrap()
+    };
+
+    let avg_7d = BTreeMap::from([(esc_pid.clone(), 2 * LAMPORTS_PER_SOL)]);
+    let enabled = zephyr_assets();
+    let tracked: Vec<String> = enabled.iter().cloned().collect();
+    assert_eq!(tracked, ["ZPH", "ZRS", "ZSD", "ZYS"]);
+    let sol_usd_1 = sol_usd_3_feeds(15_000_000_000, now, F1 - 5);
+    let replay_ctx = ReplayContext {
+        sol_usd_at_last_swap_e8: sol_usd_1.sol_usd_at_last_swap_e8,
+        max_feed_age_s: Some(sol_usd_1.max_feed_age_s),
+        ..ReplayContext::default()
+    };
+
+    // Cycle 1: nothing observed before (genesis), swaps for ZPH and ZSD in the window.
+    let mut signer = new_signer("four");
+    let mut monitor = AdapterMonitor::open_persistent(dir.join("four.monitor.json")).unwrap();
+    let ever_1 = ever_observed_from_prev_snapshot(None, signer.prev_snapshot_sha256());
+    assert!(ever_1.is_empty());
+    let cfg1 = CollectorCycleConfig {
+        env: OracleEnv::Dev,
+        expected_genesis_hash: GENESIS,
+        window_start_slot: F1 - 10_000,
+        finalized_slot: F1,
+        timestamp: Some(now),
+        sign_now_utc: Some(now),
+        clock: None,
+        ttl_s: 240,
+        min_payout_lamports: 500_000_000,
+        adapters_file: &adapters_file,
+        avg_7d_daily_volume_lamports: &avg_7d,
+        tracked_assets: &tracked,
+        enabled_assets: &enabled,
+        ever_observed_assets: &ever_1,
+        sol_usd: &sol_usd_1,
+        sol_usd_source: None,
+    };
+    let out1 =
+        run_collector_cycle(&[&rpc1, &rpc2], &mut monitor, &mut signer, &cfg1, None).unwrap();
+    assert_eq!(out1.bilateral_claims_count, 2);
+    let p1 = &out1.signed_envelope["payload"];
+    let assets1 = p1["assets"].as_array().unwrap();
+    let names: Vec<&str> = assets1
+        .iter()
+        .map(|a| a["asset"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["ZPH", "ZRS", "ZSD", "ZYS"]);
+    const PRICE_KEYS: [&str; 4] = [
+        "spot_sol_e8",
+        "spot_usd_e8",
+        "ma_24h_sol_e8",
+        "ma_24h_usd_e8",
+    ];
+    let e8 = |a: &Value, k: &str| -> u64 { a[k].as_str().unwrap().parse().unwrap() };
+    for (i, lo, hi) in [(0usize, 49u64, 51u64), (2, 3, 5)] {
+        let a = &assets1[i];
+        assert_eq!(a["status"], json!("OK"), "{a}");
+        assert_eq!(a["bilateral_memo_swap_count"], json!(1));
+        for k in ["spot_sol_e8", "ma_24h_sol_e8"] {
+            let v = e8(a, k);
+            assert!(v > lo * 100_000_000 && v < hi * 100_000_000, "{k}={v}");
+        }
+        // USD per asset = floor(SOL/USD * 1e8 / asset-per-SOL), integer-only.
+        assert_eq!(
+            e8(a, "spot_usd_e8"),
+            asset_usd_e8(e8(a, "spot_sol_e8"), 15_000_000_000).unwrap()
+        );
+        assert_eq!(e8(a, "ma_24h_usd_e8"), e8(a, "spot_usd_e8"));
+    }
+    for i in [1usize, 3] {
+        let a = &assets1[i];
+        assert_eq!(a["status"], json!("UNINITIALIZED"), "{a}");
+        assert_eq!(a["eligible_swap_count"], json!(0));
+        assert_eq!(a["sources"].as_array().unwrap().len(), 1);
+        for k in PRICE_KEYS {
+            assert!(a[k].is_null(), "{k} MUST be null without swaps");
+        }
+    }
+    let cross = p1["cross_rates"].as_array().unwrap();
+    assert_eq!(cross.len(), 1);
+    assert_eq!(cross[0]["base"], json!("ZPH"));
+    assert_eq!(cross[0]["quote"], json!("ZSD"));
+    let expected_rate = (e8(&assets1[2], "spot_sol_e8") as u128 * 100_000_000
+        / e8(&assets1[0], "spot_sol_e8") as u128) as u64;
+    assert_eq!(cross[0]["rate_e8"], json!(expected_rate.to_string()));
+
+    let verified1 = verify_snapshot_raw(&out1.signed_json, &policy, None, now + 30).unwrap();
+    let report1 = replay_verify_snapshot(
+        &verified1,
+        &adapters_file,
+        &[&rpc1, &rpc2],
+        GENESIS,
+        &replay_ctx,
+    )
+    .expect("four-asset snapshot MUST replay with the default replay context");
+    assert!(report1.exact_payload_match);
+    assert_eq!(report1.claims_count, 2);
+
+    // Backward compatibility: a ZPH-only collector over the same window (it holds a
+    // ZSD swap) signs one asset and one claim, and still replays byte-for-byte.
+    let mut legacy_signer = new_signer("legacy");
+    let mut legacy_monitor =
+        AdapterMonitor::open_persistent(dir.join("legacy.monitor.json")).unwrap();
+    let zph_only = BTreeSet::from(["ZPH".to_string()]);
+    let zph_tracked = vec!["ZPH".to_string()];
+    let legacy_cfg = CollectorCycleConfig {
+        tracked_assets: &zph_tracked,
+        enabled_assets: &zph_only,
+        ever_observed_assets: &zph_only,
+        ..cfg1
+    };
+    let legacy = run_collector_cycle(
+        &[&rpc1, &rpc2],
+        &mut legacy_monitor,
+        &mut legacy_signer,
+        &legacy_cfg,
+        None,
+    )
+    .unwrap();
+    assert_eq!(legacy.bilateral_claims_count, 1);
+    let lp = &legacy.signed_envelope["payload"];
+    assert_eq!(lp["assets"].as_array().unwrap().len(), 1);
+    assert!(lp["cross_rates"].as_array().unwrap().is_empty());
+    // The ZPH entry is identical whether or not the other assets are tracked.
+    assert_eq!(lp["assets"][0], assets1[0]);
+    let legacy_verified =
+        verify_snapshot_raw(&legacy.signed_json, &policy, None, now + 30).unwrap();
+    let legacy_report = replay_verify_snapshot(
+        &legacy_verified,
+        &adapters_file,
+        &[&rpc1, &rpc2],
+        GENESIS,
+        &replay_ctx,
+    )
+    .expect("ZPH-only snapshot MUST keep replaying next to ZSD swaps");
+    assert_eq!(legacy_report.claims_count, 1);
+    // Negative control: forcing the wider asset set onto the ZPH-only snapshot
+    // changes the claims root, which is why the replay baseline stays ZPH-only.
+    let widened = ReplayContext {
+        enabled_assets: Some(enabled.clone()),
+        ..replay_ctx.clone()
+    };
+    let err = replay_verify_snapshot(
+        &legacy_verified,
+        &adapters_file,
+        &[&rpc1, &rpc2],
+        GENESIS,
+        &widened,
+    )
+    .expect_err("a widened asset set MUST NOT reproduce a ZPH-only claims root");
+    assert!(
+        err.contains("claims_root_sha256"),
+        "unexpected error: {err}"
+    );
+
+    // Cycle 2, more than 24h later with no new swap: the set carried forward from
+    // the hash-chained predecessor turns ZPH and ZSD STALE; ZRS and ZYS, never
+    // swapped, stay UNINITIALIZED. All prices are null and the snapshot replays.
+    let ever_2 =
+        ever_observed_from_prev_snapshot(Some(&out1.signed_json), signer.prev_snapshot_sha256());
+    assert_eq!(
+        ever_2,
+        BTreeSet::from(["ZPH".to_string(), "ZSD".to_string()])
+    );
+    let now2 = now + 120;
+    let sol_usd_2 = sol_usd_3_feeds(15_000_000_000, now2, F2 - 5);
+    let cfg2 = CollectorCycleConfig {
+        window_start_slot: F2 - 216_000,
+        finalized_slot: F2,
+        timestamp: Some(now2),
+        sign_now_utc: Some(now2),
+        ever_observed_assets: &ever_2,
+        sol_usd: &sol_usd_2,
+        ..cfg1
+    };
+    let out2 =
+        run_collector_cycle(&[&rpc1, &rpc2], &mut monitor, &mut signer, &cfg2, None).unwrap();
+    assert_eq!(out2.sequence, 2);
+    assert_eq!(out2.bilateral_claims_count, 0);
+    let p2 = &out2.signed_envelope["payload"];
+    let statuses: Vec<&str> = p2["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["STALE", "UNINITIALIZED", "STALE", "UNINITIALIZED"]
+    );
+    for a in p2["assets"].as_array().unwrap() {
+        for k in PRICE_KEYS {
+            assert!(a[k].is_null(), "{k} MUST be null without swaps in 24h");
+        }
+    }
+    assert!(p2["cross_rates"].as_array().unwrap().is_empty());
+    let verified2 = verify_snapshot_raw(&out2.signed_json, &policy, None, now2 + 30).unwrap();
+    let report2 = replay_verify_snapshot(
+        &verified2,
+        &adapters_file,
+        &[&rpc1, &rpc2],
+        GENESIS,
+        &replay_ctx,
+    )
+    .expect("zero-swap four-asset snapshot MUST replay");
+    assert!(report2.exact_payload_match);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -16,6 +16,7 @@ use std::{
 
 use base64::Engine as _;
 use parnote_oracle_verify::{
+    jcs::{canonical_json, parse_integer_json},
     replay::{
         DEFAULT_INIT_LOOKBACK_SLOTS, RpcSignatureInfo, StandardSolanaRpc,
         fetch_adapter_program_data_leg, fetch_adapter_transactions,
@@ -24,11 +25,12 @@ use parnote_oracle_verify::{
     solana_tx::host_key,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     adapters::{AdapterHealth, AdapterMonitor, CuratedAdaptersFile, atomic_write_0600_fsync},
     aggregator::{SnapshotBuildInput, SolUsdInput, build_snapshot_payload},
-    indexer::{FinalizedTx, index_window_with_assets},
+    indexer::{FinalizedTx, ZEPHYR_ASSETS, index_window_with_assets},
     rpc_auth::{RpcEndpoint, redact_url},
     signer::{IsolatedOracleSigner, current_utc_seconds},
 };
@@ -208,6 +210,69 @@ impl StandardSolanaRpc for LiveSolanaRpc {
             Ok(Some(res))
         }
     }
+}
+
+/// Memo assets that stay off unless explicitly enabled with `--enable-asset`
+/// (`ORACLE_AND_MEMO.md` Section 2, `O-15`).
+pub const RESERVED_ASSETS: [&str; 1] = ["XMR"];
+
+/// Validates one `--enable-asset` token: it must be a canonical memo asset of
+/// `ORACLE_AND_MEMO.md` Section 2. Anything else is a configuration error, never
+/// a silently tracked asset that no swap could ever price.
+pub fn validate_enable_asset(token: &str) -> Result<(), String> {
+    if ZEPHYR_ASSETS.contains(&token) || RESERVED_ASSETS.contains(&token) {
+        Ok(())
+    } else {
+        Err(format!(
+            "unknown asset '{token}' (expected one of ZPH, ZRS, ZSD, ZYS, XMR)"
+        ))
+    }
+}
+
+/// Assets with at least one eligible bilateral-memo swap ever observed, carried
+/// forward from the immediately preceding signed snapshot (`ORACLE_AND_MEMO.md`
+/// Section 9.5 item 6: `UNINITIALIZED` versus `STALE`).
+///
+/// `prev_envelope_raw` is the raw `snapshot_<sequence - 1>.json`. It is trusted
+/// only when `SHA256(JCS(payload))` equals `expected_prev_payload_sha256`, the
+/// hash the signer chains the next snapshot to, so a missing, unreadable or
+/// altered file yields the empty set. Every asset the predecessor lists with a
+/// status other than `UNINITIALIZED` is returned. `build_snapshot_payload` itself
+/// adds any asset with a bilateral swap in the current window, so an empty set
+/// only delays `STALE` (both statuses publish `null` prices) and never hides a
+/// price. Replay derives the same set from the signed statuses.
+pub fn ever_observed_from_prev_snapshot(
+    prev_envelope_raw: Option<&str>,
+    expected_prev_payload_sha256: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(raw) = prev_envelope_raw else {
+        return out;
+    };
+    let Ok(envelope) = parse_integer_json(raw) else {
+        return out;
+    };
+    let Some(payload) = envelope.get("payload") else {
+        return out;
+    };
+    let Ok(jcs) = canonical_json(payload) else {
+        return out;
+    };
+    if hex::encode(Sha256::digest(jcs.as_bytes())) != expected_prev_payload_sha256 {
+        return out;
+    }
+    if let Some(assets) = payload.get("assets").and_then(Value::as_array) {
+        for a in assets {
+            if let (Some(sym), Some(status)) = (
+                a.get("asset").and_then(Value::as_str),
+                a.get("status").and_then(Value::as_str),
+            ) && status != "UNINITIALIZED"
+            {
+                out.insert(sym.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Configuration for one end-to-end collector cycle (`O-02`, `M3-P1-03`).
@@ -432,6 +497,58 @@ pub fn run_collector_cycle(
         signed_json,
         bilateral_claims_count: indexed.bilateral_claims.len(),
     })
+}
+
+#[cfg(test)]
+mod asset_config_tests {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    use super::{ever_observed_from_prev_snapshot, validate_enable_asset};
+    use parnote_oracle_verify::jcs::canonical_json;
+
+    #[test]
+    fn enable_asset_accepts_only_canonical_memo_assets() {
+        for a in ["ZPH", "ZSD", "ZRS", "ZYS", "XMR"] {
+            assert!(validate_enable_asset(a).is_ok(), "{a}");
+        }
+        for bad in ["", "zph", "ZEPH", "BTC", "zephyr:ZSD", "ZSD ", "ZPH,ZSD"] {
+            assert!(validate_enable_asset(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ever_observed_is_carried_only_from_the_hash_chained_predecessor() {
+        let payload = json!({
+            "assets": [
+                { "asset": "ZPH", "status": "DEGRADED" },
+                { "asset": "ZRS", "status": "UNINITIALIZED" },
+                { "asset": "ZSD", "status": "STALE" },
+                { "asset": "ZYS", "status": "UNINITIALIZED" },
+            ],
+            "sequence": 7,
+        });
+        let sha = hex::encode(Sha256::digest(canonical_json(&payload).unwrap().as_bytes()));
+        let raw = serde_json::to_string_pretty(&json!({ "payload": payload })).unwrap();
+
+        let seen = ever_observed_from_prev_snapshot(Some(&raw), &sha);
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            vec!["ZPH".to_string(), "ZSD".to_string()]
+        );
+
+        // Missing file, wrong chain hash, tampered status, floats and garbage all
+        // yield the empty set (never a trusted status flip).
+        assert!(ever_observed_from_prev_snapshot(None, &sha).is_empty());
+        assert!(ever_observed_from_prev_snapshot(Some(&raw), &"00".repeat(32)).is_empty());
+        let tampered = raw.replace("UNINITIALIZED", "STALE");
+        assert!(ever_observed_from_prev_snapshot(Some(&tampered), &sha).is_empty());
+        assert!(
+            ever_observed_from_prev_snapshot(Some("{\"payload\":{\"x\":1.5}}"), &sha).is_empty()
+        );
+        assert!(ever_observed_from_prev_snapshot(Some("not json"), &sha).is_empty());
+        assert!(ever_observed_from_prev_snapshot(Some("{}"), &sha).is_empty());
+    }
 }
 
 #[cfg(test)]

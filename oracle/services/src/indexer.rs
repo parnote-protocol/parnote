@@ -7,7 +7,10 @@
 //! oracle pipeline and independent `oracle-verify replay` execute identical code.
 
 pub use parnote_oracle_verify::{
-    engine::{IndexedWindow, default_enabled_assets, index_window, index_window_with_assets},
+    engine::{
+        IndexedWindow, ZEPHYR_ASSETS, default_enabled_assets, index_window,
+        index_window_with_assets, zephyr_assets,
+    },
     solana_tx::{
         BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, DecodedSwapTermsV3, EscrowTxEvent,
         ExtractedTx, FinalizedTx, IndexedSwapTerms, IndexerRejectReason, MIN_CLAIM_DELAY_SLOTS,

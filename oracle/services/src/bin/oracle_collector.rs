@@ -16,7 +16,11 @@ use std::{
 use parnote_oracle_services::{
     adapters::{AdapterMonitor, CuratedAdaptersFile},
     aggregator::{SolUsdInput, SolUsdSample},
-    collector::{CollectorCycleConfig, LiveSolanaRpc, run_collector_cycle},
+    collector::{
+        CollectorCycleConfig, LiveSolanaRpc, ever_observed_from_prev_snapshot, run_collector_cycle,
+        validate_enable_asset,
+    },
+    indexer::zephyr_assets,
     rpc_auth::{RpcEndpoint, read_rpc_file},
     signer::{IsolatedOracleSigner, harden_signer_process, read_delegated_key_file_strict},
 };
@@ -136,7 +140,11 @@ fn print_usage() {
          --delegated-key-file <PATH> --delegation-cert-file <PATH> --signer-state <PATH> \
          --out-dir <PATH> (--rpc <URL> ... | --rpc-file <PATH>) [--sol-usd-file <PATH>] \
          [--window-slots <N>] [--ttl-s <180..300>] [--min-payout-lamports <N>] \
-         [--override-genesis <B58>] [--init-genesis]\n\
+         [--enable-asset <ASSET> ...] [--override-genesis <B58>] [--init-genesis]\n\
+         Tracked assets: ZPH, ZRS, ZSD and ZYS by default; --enable-asset XMR adds the reserved \
+         asset (repeating a default asset is a no-op, any other token is rejected). An asset with \
+         no eligible bilateral-memo swap ever observed is published as UNINITIALIZED with null \
+         prices, and as STALE once it had one but none in the 24h window.\n\
          --rpc-file <PATH>: one Solana RPC URL per line (blank and # comment lines skipped), read \
          in-process so keyed URLs never reach argv; added to any --rpc URLs. A URL may end with \
          #bearer=<token>: the fragment is never sent and the token travels only as an \
@@ -170,7 +178,7 @@ fn main() -> ExitCode {
     let mut min_payout_lamports: u64 = 500_000_000;
     let mut override_genesis: Option<String> = None;
     let mut allow_genesis_init = false;
-    let mut enabled_assets: BTreeSet<String> = BTreeSet::from(["ZPH".to_string()]);
+    let mut enabled_assets: BTreeSet<String> = zephyr_assets();
 
     let mut i = 1usize;
     while i < args.len() {
@@ -269,6 +277,10 @@ fn main() -> ExitCode {
             "--enable-asset" => {
                 match next_val("--enable-asset", i) {
                     Ok(v) => {
+                        if let Err(e) = validate_enable_asset(&v) {
+                            eprintln!("error: --enable-asset: {e}");
+                            return ExitCode::from(2);
+                        }
                         enabled_assets.insert(v);
                     }
                     Err(c) => return c,
@@ -480,6 +492,22 @@ fn main() -> ExitCode {
     };
 
     let tracked_assets: Vec<String> = enabled_assets.iter().cloned().collect();
+    // Section 9.5 item 6: an asset is `UNINITIALIZED` until its first eligible
+    // bilateral-memo swap. The "ever observed" set is carried forward from the
+    // hash-chained predecessor in `--out-dir` (untrusted unless its payload hash
+    // equals the signer's chain head); swaps in the current window are added by
+    // the aggregator itself.
+    let prev_snapshot_raw = signer
+        .next_sequence()
+        .checked_sub(1)
+        .filter(|&prev_seq| prev_seq >= 1)
+        .and_then(|prev_seq| {
+            fs::read_to_string(out_dir.join(format!("snapshot_{prev_seq}.json"))).ok()
+        });
+    let ever_observed_assets = ever_observed_from_prev_snapshot(
+        prev_snapshot_raw.as_deref(),
+        signer.prev_snapshot_sha256(),
+    );
     let rpc_refs: Vec<&dyn StandardSolanaRpc> = rpc_clients
         .iter()
         .map(|c| c as &dyn StandardSolanaRpc)
@@ -499,7 +527,7 @@ fn main() -> ExitCode {
         avg_7d_daily_volume_lamports: &avg_7d,
         tracked_assets: &tracked_assets,
         enabled_assets: &enabled_assets,
-        ever_observed_assets: &enabled_assets,
+        ever_observed_assets: &ever_observed_assets,
         sol_usd: &sol_usd,
         sol_usd_source: Some(&sol_usd_source),
     };

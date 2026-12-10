@@ -48,10 +48,26 @@ pub const MAX_PYTH_SLOT_AHEAD: u64 = 15;
 /// Minimum distinct fresh SOL/USD sources required for `"OK"` status (`O-09`).
 pub const MIN_DISTINCT_SOL_USD_SOURCES: usize = 3;
 
-/// Default enabled asset set (`O-15`: only `ZPH` enabled unless reserved assets
-/// `ZSD`, `ZRS`, `ZYS`, `XMR` are explicitly enabled in config).
+/// The four Zephyr memo assets of `ORACLE_AND_MEMO.md` Section 2, in the sorted
+/// order `build_snapshot_payload` emits them. `oracle-collector` tracks all four
+/// by default; `XMR` stays reserved behind explicit configuration.
+pub const ZEPHYR_ASSETS: [&str; 4] = ["ZPH", "ZRS", "ZSD", "ZYS"];
+
+/// Baseline enabled asset set of the pure indexer and of replay (`O-15`): only
+/// `ZPH`, plus whatever a caller or a signed snapshot explicitly lists.
+///
+/// This MUST stay `{"ZPH"}`. Replay enables exactly this set plus the assets in
+/// the signed `payload.assets`, so a snapshot signed by a `ZPH`-only collector
+/// keeps replaying byte-for-byte even when its window holds `ZSD`, `ZRS` or `ZYS`
+/// swaps (those were not in its `claims_root_sha256`). Widening this default
+/// would break replay of every such historical snapshot.
 pub fn default_enabled_assets() -> BTreeSet<String> {
     BTreeSet::from(["ZPH".to_string()])
+}
+
+/// All four Zephyr assets as an owned set (the `oracle-collector` default).
+pub fn zephyr_assets() -> BTreeSet<String> {
+    ZEPHYR_ASSETS.iter().map(|a| a.to_string()).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

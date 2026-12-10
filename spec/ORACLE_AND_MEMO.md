@@ -27,7 +27,7 @@ Memo asset tokens are distinct from `ADR-004` cross-wallet seed derivation `chai
 | `zephyr:ZYS` | `ZYS` | `12` | Enabled (Phase 3.5b) |
 | `monero:XMR` | `XMR` | `12` | Reserved |
 
-`zephyr:ZYS` (Zephyr yield share) is not among the Gate 0 reserved tags of `ESCROW_ED25519.md` Section 1; the escrow program is asset-agnostic, and the tag is added here with the same `12` decimals as every other Zephyr asset. The oracle indexer still counts only the assets enabled in its own configuration (default `ZPH`).
+`zephyr:ZYS` (Zephyr yield share) is not among the Gate 0 reserved tags of `ESCROW_ED25519.md` Section 1; the escrow program is asset-agnostic, and the tag is added here with the same `12` decimals as every other Zephyr asset. The oracle indexer still counts only the assets enabled in its own configuration: `oracle-collector` tracks the four Zephyr assets (`ZPH`, `ZRS`, `ZSD`, `ZYS`) by default and `XMR` only when explicitly enabled. Replay verification takes the asset set from the signed `payload.assets` (with `ZPH` always included), so a snapshot signed by a `ZPH`-only collector keeps replaying byte-for-byte.
 
 Parsers MUST validate `<ASSET>` matches `^[A-Z0-9]{1,8}$` and equals the exact mapped token for `SwapTermsV3.asset_chain_tag`.
 
@@ -394,7 +394,7 @@ claims_root_sha256 = hex(h)
      ```
      (when `ma_24h` is present; otherwise `raw_spot`).
 6. **Status State Machine:**
-   - `UNINITIALIZED`: `0` eligible bilateral-memo swaps ever observed (`spot = null`, `ma = null`).
+   - `UNINITIALIZED`: `0` eligible bilateral-memo swaps ever observed (`spot = null`, `ma = null`). The collector carries "ever observed" forward from the immediately preceding snapshot (trusted only when its `SHA256(JCS(payload))` equals the chain head `prev_snapshot_sha256`): every asset listed there with a status other than `UNINITIALIZED`, plus every asset with an eligible bilateral-memo swap in the current window.
    - `STALE`: no fresh eligible bilateral-memo swap within stale horizon (`> 24h` / `216_000` slots) (`spot = null`, `ma = null`).
    - `DIVERGENT`: `adapter_divergence_bps > 300` or `spot_vs_ma_divergence_bps > 500` or any active adapter newly quarantined.
    - `DEGRADED`: `memo_coverage_bps < 5_000` (with `>= 4` eligible swaps) or `sol_usd.status != "OK"` or `sol_drift_since_last_swap == true`.
