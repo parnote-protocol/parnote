@@ -1,0 +1,15 @@
+[package]
+name = "parnote-spec-ref-state-machine-pex"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Parnote PEX draft spec: pure-Rust reference state machines for parnote-bond and parnote-escrow-secp256k1 (zero external dependencies)"
+
+# Host-only crate, isolated from the chains/solana SBPF workspace and from the
+# frozen spec/ref-state-machine crate.
+[workspace]
+
+[dependencies]
+
+[dev-dependencies]
