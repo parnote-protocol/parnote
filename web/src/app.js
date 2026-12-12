@@ -1238,7 +1238,7 @@ function stopExportTimer() {
 
 function startExportTimer(timerId, onEnd) {
   stopExportTimer();
-  let left = 60;
+  let left = 600;
   $(timerId).textContent = `Hides automatically in ${left}s`;
   exportClearTimer = setInterval(() => {
     left -= 1;
