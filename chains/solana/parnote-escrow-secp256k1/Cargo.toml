@@ -1,0 +1,34 @@
+[package]
+name = "parnote-escrow-secp256k1"
+description = "Parnote SOL <-> secp256k1 Taproot Key-Handover atomic swap adapter (ESCROW_SECP256K1.md): Pinocchio SBPFv3 library, deployed --final"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+# Exactly one cluster feature MUST be selected (ESCROW_SECP256K1.md Section 2 item 3).
+devnet = ["parnote-cpi/devnet-test-id"]
+mainnet = []
+
+[dependencies]
+parnote-cpi = { workspace = true }
+pinocchio = { workspace = true, features = ["account-resize"] }
+# Safe wrapper over the sol_secp256k1_recover syscall (KS-SECP: PASS, deny.toml-clean).
+solana-secp256k1-recover = { workspace = true }
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-address = { workspace = true }
+
+[dev-dependencies]
+k256 = { workspace = true }
+parnote-spec-ref-state-machine-pex = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

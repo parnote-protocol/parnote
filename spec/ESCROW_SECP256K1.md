@@ -213,3 +213,5 @@ The v2.2 source leaves the following points open. The draft implementation resol
 | `SECP-D10` | Time bound of `cancel_mutual`. | None (`Open || Ready` only), since the design has no `t2`. |
 | `SECP-D11` | `flags` of the settled layout. | `VAULT_SETTLED` plus the `STIPEND_DISBURSED` bit kept from the full layout. |
 | `SECP-D12` | Settlement of a `Refunded` swap by the secretless fallback. | `counterparty_U = U_a`, `recovery_salt = bob_salt`, `revealed_secret = [0; 32]` (Bob uses the CLTV Tapleaf, already live). |
+| `SECP-D13` | `is_unpayable` for `bob_claim_auth` (`set_ready`) and `DEPLOYER_FEE_RECIPIENT` (`settle_*`). | The exact `parnote-escrow-ed25519` definition: executable, or owned by `Sysvar1111111111111111111111111111111111111` (unlike `parnote-bond`, whose own text says "non-System-owned", `BOND-D7`). |
+| `SECP-D14` | Disambiguation of the two `refund` forms. | By exact data length: `33` bytes is `refund(u_a)`, `1` byte is the secretless form; any other length is `InvalidInstructionData`. |

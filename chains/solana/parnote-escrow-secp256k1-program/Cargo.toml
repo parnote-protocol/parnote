@@ -1,0 +1,23 @@
+[package]
+name = "parnote-escrow-secp256k1-program"
+description = "Parnote parnote-escrow-secp256k1 deployable SBPFv3 program (Pinocchio entrypoint only; all logic is in the parnote-escrow-secp256k1 crate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+devnet = ["parnote-escrow-secp256k1/devnet"]
+mainnet = ["parnote-escrow-secp256k1/mainnet"]
+
+[dependencies]
+parnote-escrow-secp256k1 = { workspace = true }
+pinocchio = { workspace = true }
+
+[lints]
+workspace = true
