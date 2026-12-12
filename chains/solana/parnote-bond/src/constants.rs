@@ -26,7 +26,7 @@ pub const IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 7, 14];
 pub const MAX_IX_ACCOUNTS: usize = 14;
 
 /// Exact data length of `create_bond`.
-pub const CREATE_BOND_DATA_LEN: usize = 58;
+pub const CREATE_BOND_DATA_LEN: usize = 65;
 /// Exact data length of `update_descriptor`.
 pub const UPDATE_DESCRIPTOR_DATA_LEN: usize = 41;
 /// Exact data length of `fund_bond_from_pool` and `withdraw_to_pool`.
@@ -41,7 +41,7 @@ pub const VAULT_SEED: &[u8] = b"parnote-bond-vault-v1";
 /// `adapter_data_hash` domain tag (20 bytes, no NUL).
 pub const ADAPTER_HASH_TAG: &[u8; 20] = b"parnote-bond-fund-v1";
 /// `adapter_data_hash` preimage length.
-pub const ADAPTER_HASH_PREIMAGE_LEN: usize = 221;
+pub const ADAPTER_HASH_PREIMAGE_LEN: usize = 220;
 /// Per-bond seed salt length.
 pub const SALT_LEN: usize = 16;
 
@@ -60,10 +60,10 @@ pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 
 const _: () = {
     assert!(ADAPTER_HASH_TAG.len() == 20);
-    assert!(ADAPTER_HASH_PREIMAGE_LEN == 20 + 32 * 4 + 1 + 8 + 32 * 2);
+    assert!(ADAPTER_HASH_PREIMAGE_LEN == 20 + 32 * 4 + 8 + 32 * 2);
     assert!(BOND_STATE_LEN == 168);
     assert!(TRANSACT_FIELDS_LEN == 493);
-    assert!(CREATE_BOND_DATA_LEN == 1 + 1 + SALT_LEN + 32 + 8);
+    assert!(CREATE_BOND_DATA_LEN == 1 + 8 + SALT_LEN + 32 + 8);
     assert!(UPDATE_DESCRIPTOR_DATA_LEN == 1 + 32 + 8);
     let mut max = 0;
     let mut i = 0;

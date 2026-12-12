@@ -6,7 +6,7 @@
 //! ledger after the flows.
 
 use parnote_bond::{
-    cluster::{TIER_LAMPORTS, UNBONDING_DELAY_SLOTS},
+    cluster::{MIN_BOND_LAMPORTS, UNBONDING_DELAY_SLOTS},
     error::BondError,
     state::{
         BondState, BondStatus, FundRequest, WithdrawChecks, WithdrawLedger, WithdrawRoute, create_top_up,
@@ -45,7 +45,7 @@ fn same_fields(m: &r::Bond, s: &Option<BondState>) {
         Some(s) => {
             assert!(m.exists);
             assert_eq!(m.state as u8, s.state as u8);
-            assert_eq!(m.tier_id, s.tier_id);
+            assert_eq!(m.bonded_lamports, s.bonded_lamports);
             assert_eq!(m.cold_authority, s.cold_authority);
             assert_eq!(m.hot_pubkey, s.hot_pubkey);
             assert_eq!(m.onion_v3_pubkey, s.onion_v3_pubkey);
@@ -99,7 +99,7 @@ fn state_functions_match_the_reference_model() {
         let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let bps = [0u16, 5, 200][g.below(3) as usize];
         let params = r::Params {
-            cluster: r::Cluster { tier_lamports: TIER_LAMPORTS, unbonding_delay_slots: UNBONDING_DELAY_SLOTS },
+            cluster: r::Cluster { min_bond_lamports: MIN_BOND_LAMPORTS, unbonding_delay_slots: UNBONDING_DELAY_SLOTS },
             deployer_fee_bps: bps,
             rent_min_state: RENT_STATE,
         };
@@ -136,7 +136,16 @@ fn state_functions_match_the_reference_model() {
             let (got, want): (Result<(), u32>, Result<(), u32>) = match op {
                 0 => {
                     let a = r::CreateArgs {
-                        tier_id: [1u8, 2, 3, 1, 2, 3, 0, 4][g.below(8) as usize],
+                        bonded_lamports: [
+                            MIN_BOND_LAMPORTS,
+                            1_000_000_000,
+                            5_000_000_000,
+                            20 * MIN_BOND_LAMPORTS,
+                            0,
+                            MIN_BOND_LAMPORTS - 1,
+                            MIN_BOND_LAMPORTS + 1,
+                            75_000_000,
+                        ][g.below(8) as usize],
                         cold_authority: KEYS[[0usize, 0, 0, 1][g.below(4) as usize]],
                         hot_pubkey: KEYS[[1usize, 1, 2, 0][g.below(4) as usize]],
                         onion_v3_pubkey: [[9u8, 9, 9, 0][g.below(4) as usize]; 32],
@@ -147,7 +156,7 @@ fn state_functions_match_the_reference_model() {
                     let want = m.create(&params, a, &mut ml).map_err(rcode);
                     let got = (|| {
                         validate_create(
-                            a.tier_id,
+                            a.bonded_lamports,
                             &a.cold_authority,
                             &a.hot_pubkey,
                             &a.onion_v3_pubkey,
@@ -166,7 +175,7 @@ fn state_functions_match_the_reference_model() {
                         // The crate's rent top-up equals the lamports the model moved into bond_pda.
                         assert_eq!(ml.get(r::AccountId::BondPda), bond_before + create_top_up(RENT_STATE, bond_before));
                         s = Some(BondState::new_unfunded(
-                            a.tier_id,
+                            a.bonded_lamports,
                             255,
                             254,
                             &a.cold_authority,
@@ -179,11 +188,10 @@ fn state_functions_match_the_reference_model() {
                     (got, want)
                 }
                 1 => {
-                    let tier = m.tier_id.clamp(1, 3);
                     let w = r::PoolWithdrawal {
                         accepted: g.below(8) != 0,
                         public_in: if g.below(16) == 0 { 1 } else { 0 },
-                        public_out: TIER_LAMPORTS[tier as usize - 1] + [0, 0, 0, 0, 0, 1][g.below(6) as usize],
+                        public_out: m.bonded_lamports + [0, 0, 0, 0, 0, 1][g.below(6) as usize],
                         pool_fee: g.below(3) * 5_000,
                         flags: [0, 1, 2, 3, 0, 1, 4, 0x80][g.below(8) as usize],
                         fee_recipient: pick_wallet(&mut g),
@@ -258,7 +266,7 @@ fn state_functions_match_the_reference_model() {
                     (got, want)
                 }
                 _ => {
-                    let tier = TIER_LAMPORTS[m.tier_id.clamp(1, 3) as usize - 1];
+                    let tier = m.bonded_lamports;
                     let fee = r::deployer_fee(tier, bps);
                     let cold_ok = g.below(6) != 0;
                     let rent_rcpt = pick_wallet(&mut g);
@@ -352,7 +360,7 @@ fn state_functions_match_the_reference_model() {
             if let Some(st) = &s
                 && st.state != BondStatus::Unfunded
             {
-                assert!(ml.get(r::AccountId::VaultPda) >= st.tier_lamports());
+                assert!(ml.get(r::AccountId::VaultPda) >= st.bonded_lamports);
             }
         }
     }

@@ -26,7 +26,7 @@ use solana_instruction::{AccountMeta, Instruction};
 /// One decoded action.
 #[derive(Clone, Debug)]
 pub enum Act {
-    Create { tier: u8, hot: u8, onion_zero: bool, assets: u8 },
+    Create { amount: u8, hot: u8, onion_zero: bool, assets: u8 },
     Fund { proof: u8, caller_flags: u8, fee_rcpt: u8 },
     CloseUnfunded { hot_signs: bool, rent: u8 },
     Update { auth: u8, onion_zero: bool, assets: u8 },
@@ -69,7 +69,7 @@ pub fn decode(data: &[u8]) -> (FeeBuild, Vec<Act>) {
     while i < data.len() && acts.len() < 48 {
         let op = b(&mut i) % 10;
         acts.push(match op {
-            0 => Act::Create { tier: b(&mut i), hot: b(&mut i), onion_zero: b(&mut i) % 8 == 0, assets: b(&mut i) },
+            0 => Act::Create { amount: b(&mut i), hot: b(&mut i), onion_zero: b(&mut i) % 8 == 0, assets: b(&mut i) },
             1 => Act::Fund { proof: b(&mut i), caller_flags: b(&mut i), fee_rcpt: b(&mut i) },
             2 => Act::CloseUnfunded { hot_signs: b(&mut i) % 6 == 0, rent: b(&mut i) },
             3 => Act::Update { auth: b(&mut i), onion_zero: b(&mut i) % 8 == 0, assets: b(&mut i) },
@@ -100,7 +100,10 @@ pub fn decode(data: &[u8]) -> (FeeBuild, Vec<Act>) {
 
 const HOTS: [u8; 4] = [pseed::HOT, pseed::NEWHOT, pseed::HOT2, pseed::COLD];
 const FUND_PROOFS: [&str; 5] =
-    ["bfund_a", "bfund_a_bind", "bfund_a_t_hot_pubkey", "bfund_a_t_tier_lamports", "bfund_b"];
+    ["bfund_a", "bfund_a_bind", "bfund_a_t_hot_pubkey", "bfund_a_t_bonded_lamports", "bfund_b"];
+/// `create_bond` amounts: bond A's 1 SOL (the funding proofs bind it), other on-grid amounts, and off-grid ones.
+const AMOUNTS: [u64; 8] =
+    [1_000_000_000, 1_000_000_000, 1_000_000_000, 50_000_000, 2_000_000_000, 0, 49_999_999, 75_000_000];
 const DEP_PROOFS: [&str; 4] = ["bdep_a_0", "bdep_a_5", "bdep_a_200", "bdep_a_200_fee"];
 
 /// The engine: the runtime, the model and the address map.
@@ -215,7 +218,7 @@ impl Engine {
                 let m = &self.model;
                 assert!(m.exists, "{label}: chain bond exists, model has none");
                 assert_eq!(v.state, m.state as u8, "{label}: state");
-                assert_eq!(v.tier, m.tier_id, "{label}: tier");
+                assert_eq!(v.bonded, m.bonded_lamports, "{label}: bonded_lamports");
                 assert_eq!(v.cold.to_bytes(), m.cold_authority, "{label}: cold");
                 assert_eq!(v.hot.to_bytes(), m.hot_pubkey, "{label}: hot");
                 assert_eq!(v.onion, m.onion_v3_pubkey, "{label}: onion");
@@ -271,16 +274,16 @@ impl Engine {
         let a = bond_a();
         let cold_b = a.cold.to_bytes();
         match *act {
-            Act::Create { tier, hot, onion_zero, assets } => {
+            Act::Create { amount, hot, onion_zero, assets } => {
                 let spec = BondSpec {
-                    tier: [1u8, 1, 1, 2, 3, 0, 4][tier as usize % 7],
+                    bonded: AMOUNTS[amount as usize % AMOUNTS.len()],
                     hot: key(HOTS[hot as usize % HOTS.len()]),
                     onion: if onion_zero { [0; 32] } else { a.onion },
                     assets: [a.assets, 1, 0x7f, 0, 0x80][assets as usize % 5],
                     ..a
                 };
                 let args = r::CreateArgs {
-                    tier_id: spec.tier,
+                    bonded_lamports: spec.bonded,
                     cold_authority: cold_b,
                     hot_pubkey: spec.hot.to_bytes(),
                     onion_v3_pubkey: spec.onion,
@@ -303,9 +306,9 @@ impl Engine {
                 let rcpt = self.pool_fee_recipient(fee_rcpt);
                 let cpi_flags = (flags & 1) | 2;
                 let m = &self.model;
-                // Groth16 oracle: the proof binds exactly bond A at tier 1 with hot HOT, its flags and (bit 0) R.
+                // Groth16 oracle: the proof binds exactly bond A at 1 SOL with hot HOT, its flags and (bit 0) R.
                 let binds = m.exists
-                    && m.tier_id == 1
+                    && m.bonded_lamports == 1_000_000_000
                     && m.hot_pubkey == key(pseed::HOT).to_bytes()
                     && match name {
                         "bfund_a" => cpi_flags == 2,
@@ -507,13 +510,16 @@ impl Engine {
             && !w.fee_recipient.is_bond_pda()
             && w.flags & !r::FLAGS_DEFINED == 0
             && w.public_in == 0
-            && Some(w.public_out) == self.params.cluster.tier_lamports(m.tier_id)
+            && w.public_out == m.bonded_lamports
     }
 
     /// The deposit arguments pass the bond's checks (so a failure is the pool's).
     fn deposit_args_ok(&self, d: &r::PoolDeposit) -> bool {
         let m = &self.model;
-        let Some(tier) = self.params.cluster.tier_lamports(m.tier_id) else { return false };
+        if !m.exists {
+            return false;
+        }
+        let tier = m.bonded_lamports;
         let fee = r::deployer_fee(tier, self.params.deployer_fee_bps);
         d.flags & r::FLAG_HAS_ADAPTER_DATA_HASH == 0
             && d.flags & !r::FLAGS_DEFINED == 0

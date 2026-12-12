@@ -28,8 +28,8 @@ pub enum BondError {
     AccountAlreadyInitialized = 0x1008,
     /// The bond is not in a state that allows the instruction, or its layout is invalid (`BOND-D2`).
     InvalidState = 0x1009,
-    /// `tier_id` is not in `1..=3`.
-    InvalidTier = 0x100A,
+    /// `bonded_lamports < MIN_BOND_LAMPORTS` or not a multiple of `MIN_BOND_LAMPORTS`.
+    InvalidBondAmount = 0x100A,
     /// Authority mismatch, `cold == hot`, an invalid new hot key, or a wrong `deployer_fee_recipient` (`BOND-D1`).
     InvalidAuthority = 0x100B,
     /// `onion_v3_pubkey == 0`.

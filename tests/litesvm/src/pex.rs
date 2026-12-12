@@ -102,8 +102,8 @@ pub fn pex_proof(name: &str) -> &'static Proof {
 // parnote-bond
 // ===========================================================================
 
-/// Devnet tiers and delays (`BOND.md` Section 9).
-pub const TIER_LAMPORTS: [u64; 3] = [1_000_000_000, 5_000_000_000, 10_000_000_000];
+/// The bond floor and rounding step, and the devnet delay (`BOND.md` Section 9).
+pub const MIN_BOND_LAMPORTS: u64 = 50_000_000;
 pub const UNBONDING_DELAY_SLOTS: u64 = 600;
 pub const BOND_LEN: usize = 168;
 
@@ -119,7 +119,7 @@ pub mod berr {
     pub const INVALID_OWNER: u32 = 0x1007;
     pub const ACCOUNT_ALREADY_INITIALIZED: u32 = 0x1008;
     pub const INVALID_STATE: u32 = 0x1009;
-    pub const INVALID_TIER: u32 = 0x100A;
+    pub const INVALID_BOND_AMOUNT: u32 = 0x100A;
     pub const INVALID_AUTHORITY: u32 = 0x100B;
     pub const INVALID_ONION_PUBKEY: u32 = 0x100C;
     pub const INVALID_ASSETS_BITMASK: u32 = 0x100D;
@@ -133,7 +133,7 @@ pub mod berr {
 /// A bond's creation parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BondSpec {
-    pub tier: u8,
+    pub bonded: u64,
     pub cold: Address,
     pub hot: Address,
     pub salt: [u8; 16],
@@ -141,10 +141,10 @@ pub struct BondSpec {
     pub assets: u64,
 }
 
-/// Fixture bond A: tier 1, cold `COLD`, hot `HOT`.
+/// Fixture bond A: 1 SOL, cold `COLD`, hot `HOT`.
 pub fn bond_a() -> BondSpec {
     BondSpec {
-        tier: 1,
+        bonded: 1_000_000_000,
         cold: key(pseed::COLD),
         hot: key(pseed::HOT),
         salt: [0xa5; 16],
@@ -153,16 +153,21 @@ pub fn bond_a() -> BondSpec {
     }
 }
 
-/// Fixture bond B: tier 2, cold `COLD2`, hot `HOT2`.
+/// Fixture bond B: 5 SOL, cold `COLD2`, hot `HOT2`.
 pub fn bond_b() -> BondSpec {
     BondSpec {
-        tier: 2,
+        bonded: 5_000_000_000,
         cold: key(pseed::COLD2),
         hot: key(pseed::HOT2),
         salt: [0xb6; 16],
         onion: [0x0b; 32],
         assets: 0b001_1111,
     }
+}
+
+/// Fixture bond C: the 0.05 SOL floor, cold `COLD`, hot `HOT`, its own salt.
+pub fn bond_c() -> BondSpec {
+    BondSpec { bonded: MIN_BOND_LAMPORTS, salt: [0xc7; 16], ..bond_a() }
 }
 
 impl BondSpec {
@@ -178,10 +183,7 @@ impl BondSpec {
     pub fn vault(&self) -> Address {
         self.vault_bump().0
     }
-    pub fn tier_lamports(&self) -> u64 {
-        TIER_LAMPORTS[self.tier as usize - 1]
-    }
-    /// The 221-byte preimage with every component explicit (for tampering).
+    /// The 220-byte preimage with every component explicit (for tampering).
     #[allow(clippy::too_many_arguments)]
     pub fn preimage_of(
         tag: &[u8],
@@ -189,19 +191,17 @@ impl BondSpec {
         pool: &Address,
         bond: &Address,
         vault: &Address,
-        tier: u8,
-        tier_lamports: u64,
+        bonded: u64,
         cold: &Address,
         hot: &Address,
     ) -> Vec<u8> {
-        let mut p = Vec::with_capacity(221);
+        let mut p = Vec::with_capacity(220);
         p.extend_from_slice(tag);
         p.extend_from_slice(program.as_ref());
         p.extend_from_slice(pool.as_ref());
         p.extend_from_slice(bond.as_ref());
         p.extend_from_slice(vault.as_ref());
-        p.push(tier);
-        p.extend_from_slice(&tier_lamports.to_le_bytes());
+        p.extend_from_slice(&bonded.to_le_bytes());
         p.extend_from_slice(cold.as_ref());
         p.extend_from_slice(hot.as_ref());
         p
@@ -213,15 +213,14 @@ impl BondSpec {
             &pool_id(),
             &self.pda(),
             &self.vault(),
-            self.tier,
-            self.tier_lamports(),
+            self.bonded,
             &self.cold,
             &self.hot,
         )
     }
     pub fn adapter_hash(&self) -> [u8; 32] {
         let p = self.preimage();
-        assert_eq!(p.len(), 221);
+        assert_eq!(p.len(), 220);
         sha(&[&p])
     }
 }
@@ -231,7 +230,7 @@ impl BondSpec {
 pub struct BondView {
     pub version: u8,
     pub state: u8,
-    pub tier: u8,
+    pub bonded: u64,
     pub bond_bump: u8,
     pub vault_bump: u8,
     pub cold: Address,
@@ -248,25 +247,24 @@ pub struct BondView {
 impl BondView {
     pub fn parse(d: &[u8]) -> Self {
         assert_eq!(d.len(), BOND_LEN, "BondState is 168 bytes");
-        assert_eq!(&d[5..8], &[0; 3], "reserved0");
-        assert_eq!(&d[160..168], &[0; 8], "reserved1");
+        assert_eq!(&d[4..8], &[0; 4], "reserved0");
         let a = |o: usize| Address::new_from_array(d[o..o + 32].try_into().unwrap());
         let u = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
         BondView {
             version: d[0],
             state: d[1],
-            tier: d[2],
-            bond_bump: d[3],
-            vault_bump: d[4],
-            cold: a(8),
-            hot: a(40),
-            onion: d[72..104].try_into().unwrap(),
-            assets: u(104),
-            descriptor_rev: u(112),
-            funded_slot: u(120),
-            unlock_requested_slot: u(128),
-            salt: d[136..152].try_into().unwrap(),
-            descriptor_updated_slot: u(152),
+            bond_bump: d[2],
+            vault_bump: d[3],
+            bonded: u(8),
+            cold: a(16),
+            hot: a(48),
+            onion: d[80..112].try_into().unwrap(),
+            assets: u(112),
+            descriptor_rev: u(120),
+            funded_slot: u(128),
+            unlock_requested_slot: u(136),
+            descriptor_updated_slot: u(144),
+            salt: d[152..168].try_into().unwrap(),
         }
     }
 }
@@ -277,7 +275,8 @@ fn bix(data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
 
 /// `create_bond` (`0x00`).
 pub fn create_bond(fee_payer: &Address, b: &BondSpec) -> Instruction {
-    let mut d = vec![0x00, b.tier];
+    let mut d = vec![0x00];
+    d.extend_from_slice(&b.bonded.to_le_bytes());
     d.extend_from_slice(&b.salt);
     d.extend_from_slice(&b.onion);
     d.extend_from_slice(&b.assets.to_le_bytes());

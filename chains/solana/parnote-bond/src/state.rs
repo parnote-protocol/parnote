@@ -18,7 +18,7 @@
 //! | `Bond::withdraw` | [`BondState::withdraw_check`] then [`BondState::withdraw_flows`] |
 
 use crate::{
-    cluster::{UNBONDING_DELAY_SLOTS, tier_lamports},
+    cluster::{UNBONDING_DELAY_SLOTS, bond_amount_ok},
     constants::{ASSETS_DEFINED, MAX_DEPLOYER_FEE_BPS, SALT_LEN},
     error::BondError,
 };
@@ -48,10 +48,10 @@ impl BondStatus {
     }
 }
 
-/// `floor(tier_lamports * bps / 10_000)` (`BOND.md` Section 4), in `u128`.
+/// `floor(bonded_lamports * bps / 10_000)` (`BOND.md` Section 4), in `u128`.
 #[inline]
-pub const fn deployer_fee(tier_lamports: u64, bps: u16) -> u64 {
-    ((tier_lamports as u128 * bps as u128) / 10_000) as u64
+pub const fn deployer_fee(bonded_lamports: u64, bps: u16) -> u64 {
+    ((bonded_lamports as u128 * bps as u128) / 10_000) as u64
 }
 
 /// The `transact` flags of the `fund_bond_from_pool` CPI: the caller's bit 0
@@ -73,17 +73,17 @@ pub const fn check_assets(assets: u64) -> Result<(), BondError> {
     if assets == 0 || assets & !ASSETS_DEFINED != 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
 }
 
-/// Semantic checks of `create_bond` (`BOND.md` Section 7.1), in order: tier,
-/// `cold != hot`, onion, assets.
+/// Semantic checks of `create_bond` (`BOND.md` Section 7.1, `BOND-D9`), in
+/// order: bond amount (floor, rounding step), `cold != hot`, onion, assets.
 pub fn validate_create(
-    tier_id: u8,
+    bonded_lamports: u64,
     cold: &[u8; 32],
     hot: &[u8; 32],
     onion: &[u8; 32],
     assets: u64,
 ) -> Result<(), BondError> {
-    if tier_lamports(tier_id).is_none() {
-        return Err(BondError::InvalidTier);
+    if !bond_amount_ok(bonded_lamports) {
+        return Err(BondError::InvalidBondAmount);
     }
     if cold == hot {
         return Err(BondError::InvalidAuthority);
@@ -104,8 +104,8 @@ pub const fn create_top_up(rent_min_state: u64, bond_lamports: u64) -> u64 {
 pub struct BondState {
     /// `state`.
     pub state: BondStatus,
-    /// `tier_id` (`1..=3`).
-    pub tier_id: u8,
+    /// `bonded_lamports` (`>= MIN_BOND_LAMPORTS`, a multiple of it).
+    pub bonded_lamports: u64,
     /// Canonical bump of `bond_pda`.
     pub bond_bump: u8,
     /// Canonical bump of `vault_pda`.
@@ -139,7 +139,7 @@ pub struct FundRequest {
     pub flags: u8,
     /// `transact.public_in` (MUST be `0`).
     pub public_in: u64,
-    /// `transact.public_out` (MUST equal `tier_lamports`).
+    /// `transact.public_out` (MUST equal `bonded_lamports`).
     pub public_out: u64,
 }
 
@@ -157,7 +157,7 @@ pub enum WithdrawRoute {
         fee_recipient_is_bond_pda: bool,
         /// `transact.flags`.
         flags: u8,
-        /// `transact.public_in` (MUST be `tier_lamports - fee`).
+        /// `transact.public_in` (MUST be `bonded_lamports - fee`).
         public_in: u64,
         /// `transact.public_out` (MUST be `0`).
         public_out: u64,
@@ -210,7 +210,7 @@ impl BondState {
     /// The state written by `create_bond`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_unfunded(
-        tier_id: u8,
+        bonded_lamports: u64,
         bond_bump: u8,
         vault_bump: u8,
         cold_authority: &[u8; 32],
@@ -221,7 +221,7 @@ impl BondState {
     ) -> Self {
         BondState {
             state: BondStatus::Unfunded,
-            tier_id,
+            bonded_lamports,
             bond_bump,
             vault_bump,
             cold_authority: *cold_authority,
@@ -236,20 +236,14 @@ impl BondState {
         }
     }
 
-    /// `tier_lamports` of the stored tier (`tier_id` is `1..=3` in any decoded state).
-    #[inline]
-    pub fn tier_lamports(&self) -> u64 {
-        tier_lamports(self.tier_id).unwrap_or_default()
-    }
-
     /// The deployer fee of this bond at `bps`.
     #[inline]
     pub fn fee(&self, bps: u16) -> u64 {
-        deployer_fee(self.tier_lamports(), bps)
+        deployer_fee(self.bonded_lamports, bps)
     }
 
     /// `fund_bond_from_pool` before the CPI, in order: state, `fee_recipient`
-    /// alias, reserved flag bits, `public_in == 0`, `public_out == tier_lamports`.
+    /// alias, reserved flag bits, `public_in == 0`, `public_out == bonded_lamports`.
     pub fn fund_check(&self, req: &FundRequest) -> Result<(), BondError> {
         if self.state != BondStatus::Unfunded {
             return Err(BondError::InvalidState);
@@ -257,20 +251,20 @@ impl BondState {
         if req.fee_recipient_is_bond_pda {
             return Err(BondError::AliasedRecipient);
         }
-        if req.flags & !FLAGS_DEFINED != 0 || req.public_in != 0 || req.public_out != self.tier_lamports() {
+        if req.flags & !FLAGS_DEFINED != 0 || req.public_in != 0 || req.public_out != self.bonded_lamports {
             return Err(BondError::InvalidTransactArgs);
         }
         Ok(())
     }
 
     /// `fund_bond_from_pool` after the CPI: the vault grew by exactly
-    /// `tier_lamports` (`None` if it shrank), then `Unfunded -> Active`.
+    /// `bonded_lamports` (`None` if it shrank), then `Unfunded -> Active`.
     /// The status is re-checked (defence in depth).
     pub fn fund_finish(&mut self, vault_delta: Option<u64>, slot: u64) -> Result<(), BondError> {
         if self.state != BondStatus::Unfunded {
             return Err(BondError::InvalidState);
         }
-        if vault_delta != Some(self.tier_lamports()) {
+        if vault_delta != Some(self.bonded_lamports) {
             return Err(BondError::VaultBalanceMismatch);
         }
         self.state = BondStatus::Active;
@@ -393,15 +387,15 @@ impl BondState {
         if bps > MAX_DEPLOYER_FEE_BPS {
             return Err(BondError::ArithmeticOverflow);
         }
-        let tier = self.tier_lamports();
-        let fee = deployer_fee(tier, bps);
+        let bonded = self.bonded_lamports;
+        let fee = deployer_fee(bonded, bps);
         if fee > 0 && !c.deployer_fee_recipient_unpayable && !c.deployer_fee_recipient_writable {
             return Err(BondError::AccountNotWritable);
         }
         if let WithdrawRoute::ToPool { flags, public_in, public_out, .. } = c.route
             && (flags & FLAG_HAS_ADAPTER_DATA_HASH != 0
                 || flags & !FLAGS_DEFINED != 0
-                || public_in != tier - fee
+                || public_in != bonded - fee
                 || public_out != 0)
         {
             return Err(BondError::InvalidTransactArgs);

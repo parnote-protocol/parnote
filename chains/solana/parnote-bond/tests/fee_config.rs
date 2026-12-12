@@ -4,7 +4,7 @@
 //! 0, 5 and 200 bps builds and checks that 201 bps fails to compile.
 
 use parnote_bond::{
-    cluster::TIER_LAMPORTS,
+    cluster::MIN_BOND_LAMPORTS,
     config::{DEPLOYER_FEE_BPS, DEPLOYER_FEE_RECIPIENT, parse_bps, parse_key},
     constants::MAX_DEPLOYER_FEE_BPS,
     state::deployer_fee,
@@ -22,7 +22,7 @@ fn compiled_constants_match_build_environment() {
     if let Some(expect) = option_env!("PARNOTE_EXPECT_DEPLOYER_FEE_BPS") {
         assert_eq!(DEPLOYER_FEE_BPS, parse_bps(expect), "the build used an unexpected fee");
     }
-    for t in TIER_LAMPORTS {
+    for t in [MIN_BOND_LAMPORTS, 20 * MIN_BOND_LAMPORTS, 5_000 * MIN_BOND_LAMPORTS] {
         let fee = deployer_fee(t, DEPLOYER_FEE_BPS);
         assert_eq!(fee, t * DEPLOYER_FEE_BPS as u64 / 10_000);
         assert!(fee <= t / 50);

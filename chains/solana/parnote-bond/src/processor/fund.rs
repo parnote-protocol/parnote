@@ -71,8 +71,7 @@ pub fn fund_bond_from_pool(program_id: &Address, accounts: &mut [AccountView], d
         program_id.as_array(),
         bond.address().as_array(),
         vault.address().as_array(),
-        s.tier_id,
-        s.tier_lamports(),
+        s.bonded_lamports,
         &s.cold_authority,
         &s.hot_pubkey,
     );

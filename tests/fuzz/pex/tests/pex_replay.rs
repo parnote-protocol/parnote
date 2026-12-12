@@ -17,7 +17,7 @@ impl Rng {
 
 // Bond action encoders (see `pex_bond::decode`).
 fn create() -> Vec<u8> {
-    vec![0, 0, 0, 1, 0] // tier 1, HOT, onion, assets A
+    vec![0, 0, 0, 1, 0] // 1 SOL, HOT, onion, assets A
 }
 fn fund(proof: u8, flags: u8, rcpt: u8) -> Vec<u8> {
     vec![1, proof, flags, rcpt] // rcpt 1 = griefer, 4 = relayer

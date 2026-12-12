@@ -22,7 +22,7 @@ pub enum BondError {
     InvalidOwner = 0x1007,
     AccountAlreadyInitialized = 0x1008,
     InvalidState = 0x1009,
-    InvalidTier = 0x100A,
+    InvalidBondAmount = 0x100A,
     InvalidAuthority = 0x100B,
     InvalidOnionPubkey = 0x100C,
     InvalidAssetsBitmask = 0x100D,
@@ -58,30 +58,26 @@ pub const BOND_STATE_LEN: usize = 168;
 /// Cluster parameters (`BOND.md` Section 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cluster {
-    pub tier_lamports: [u64; 3],
+    /// `MIN_BOND_LAMPORTS`: the floor and the rounding step of `bonded_lamports`.
+    pub min_bond_lamports: u64,
     pub unbonding_delay_slots: u64,
 }
 
 /// The `devnet` cluster.
-pub const DEVNET: Cluster =
-    Cluster { tier_lamports: [1_000_000_000, 5_000_000_000, 10_000_000_000], unbonding_delay_slots: 600 };
+pub const DEVNET: Cluster = Cluster { min_bond_lamports: 50_000_000, unbonding_delay_slots: 600 };
 /// The `mainnet` cluster (TBD pre-audit).
-pub const MAINNET: Cluster =
-    Cluster { tier_lamports: [10_000_000_000, 50_000_000_000, 250_000_000_000], unbonding_delay_slots: 1_512_000 };
+pub const MAINNET: Cluster = Cluster { min_bond_lamports: 50_000_000, unbonding_delay_slots: 1_512_000 };
 
 impl Cluster {
-    /// `tier_lamports(tier_id)` for `tier_id in 1..=3`.
-    pub fn tier_lamports(&self, tier_id: u8) -> Option<u64> {
-        match tier_id {
-            1..=3 => Some(self.tier_lamports[tier_id as usize - 1]),
-            _ => None,
-        }
+    /// `bonded_lamports >= MIN_BOND_LAMPORTS && bonded_lamports % MIN_BOND_LAMPORTS == 0`.
+    pub fn bond_amount_ok(&self, bonded_lamports: u64) -> bool {
+        bonded_lamports >= self.min_bond_lamports && bonded_lamports.is_multiple_of(self.min_bond_lamports)
     }
 }
 
-/// `floor(tier_lamports * bps / 10_000)` (`BOND.md` Section 4).
-pub fn deployer_fee(tier_lamports: u64, bps: u16) -> u64 {
-    ((tier_lamports as u128 * bps as u128) / 10_000) as u64
+/// `floor(bonded_lamports * bps / 10_000)` (`BOND.md` Section 4).
+pub fn deployer_fee(bonded_lamports: u64, bps: u16) -> u64 {
+    ((bonded_lamports as u128 * bps as u128) / 10_000) as u64
 }
 
 /// Every account a bond instruction can move lamports between. Caller-chosen
@@ -168,7 +164,7 @@ pub struct Bond {
     /// `false` before `create_bond` and after a close.
     pub exists: bool,
     pub state: BondStatus,
-    pub tier_id: u8,
+    pub bonded_lamports: u64,
     pub cold_authority: [u8; 32],
     pub hot_pubkey: [u8; 32],
     pub onion_v3_pubkey: [u8; 32],
@@ -182,7 +178,7 @@ pub struct Bond {
 /// `create_bond` arguments after the account-level checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateArgs {
-    pub tier_id: u8,
+    pub bonded_lamports: u64,
     pub cold_authority: [u8; 32],
     pub hot_pubkey: [u8; 32],
     pub onion_v3_pubkey: [u8; 32],
@@ -247,7 +243,7 @@ impl Bond {
         Bond {
             exists: false,
             state: BondStatus::Unfunded,
-            tier_id: 0,
+            bonded_lamports: 0,
             cold_authority: [0; 32],
             hot_pubkey: [0; 32],
             onion_v3_pubkey: [0; 32],
@@ -259,15 +255,18 @@ impl Bond {
         }
     }
 
-    fn tier_lamports(&self, p: &Params) -> u64 {
-        p.cluster.tier_lamports(self.tier_id).expect("stored tier_id is in 1..=3")
-    }
-
-    /// `create_bond` (`BOND.md` Section 7.1). Check order: tier, `cold != hot`,
+    /// `create_bond` (`BOND.md` Section 7.1). Check order: bond amount, `cold != hot`,
     /// onion, assets, `fee_payer != bond_pda`, uninitialized `bond_pda`; then
     /// the rent top-up from `fee_payer`.
     pub fn create(&mut self, p: &Params, a: CreateArgs, l: &mut Ledger) -> Result<(), BondError> {
-        validate_create(a.tier_id, &a.cold_authority, &a.hot_pubkey, &a.onion_v3_pubkey, a.supported_assets_bitmask)?;
+        validate_create(
+            &p.cluster,
+            a.bonded_lamports,
+            &a.cold_authority,
+            &a.hot_pubkey,
+            &a.onion_v3_pubkey,
+            a.supported_assets_bitmask,
+        )?;
         if a.fee_payer == AccountId::BondPda {
             return Err(BondError::AliasedRecipient);
         }
@@ -285,7 +284,7 @@ impl Bond {
         *self = Bond {
             exists: true,
             state: BondStatus::Unfunded,
-            tier_id: a.tier_id,
+            bonded_lamports: a.bonded_lamports,
             cold_authority: a.cold_authority,
             hot_pubkey: a.hot_pubkey,
             onion_v3_pubkey: a.onion_v3_pubkey,
@@ -300,8 +299,8 @@ impl Bond {
 
     /// `fund_bond_from_pool` (`BOND.md` Section 7.2). Check order: state,
     /// `fee_recipient` aliasing, reserved flag bits, `public_in == 0`,
-    /// `public_out == tier_lamports`; then the CPI and the vault delta.
-    pub fn fund(&mut self, p: &Params, slot: u64, w: PoolWithdrawal, l: &mut Ledger) -> Result<(), BondError> {
+    /// `public_out == bonded_lamports`; then the CPI and the vault delta.
+    pub fn fund(&mut self, _p: &Params, slot: u64, w: PoolWithdrawal, l: &mut Ledger) -> Result<(), BondError> {
         if !self.exists {
             return Err(BondError::InvalidOwner);
         }
@@ -311,7 +310,7 @@ impl Bond {
         if w.fee_recipient.is_bond_pda() {
             return Err(BondError::AliasedRecipient);
         }
-        let tier = self.tier_lamports(p);
+        let tier = self.bonded_lamports;
         if w.flags & !FLAGS_DEFINED != 0 || w.public_in != 0 || w.public_out != tier {
             return Err(BondError::InvalidTransactArgs);
         }
@@ -482,7 +481,7 @@ impl Bond {
         }
         // The deployer fee recipient is a compile-time key; it can equal a bond PDA
         // only in a misconfigured build, which the aliasing rule still rejects.
-        let tier = self.tier_lamports(p);
+        let tier = self.bonded_lamports;
         let fee = deployer_fee(tier, p.deployer_fee_bps);
         if fee > 0 && !dfr.unpayable && !dfr.writable {
             return Err(BondError::AccountNotWritable);
@@ -525,16 +524,18 @@ impl Bond {
     }
 }
 
-/// Semantic checks of `create_bond` and of the descriptor fields.
+/// Semantic checks of `create_bond` (`BOND-D9` order): bond amount (floor,
+/// rounding step), `cold != hot`, onion, assets.
 pub fn validate_create(
-    tier_id: u8,
+    cluster: &Cluster,
+    bonded_lamports: u64,
     cold: &[u8; 32],
     hot: &[u8; 32],
     onion: &[u8; 32],
     assets: u64,
 ) -> Result<(), BondError> {
-    if !(1..=3).contains(&tier_id) {
-        return Err(BondError::InvalidTier);
+    if !cluster.bond_amount_ok(bonded_lamports) {
+        return Err(BondError::InvalidBondAmount);
     }
     if cold == hot {
         return Err(BondError::InvalidAuthority);
@@ -574,7 +575,7 @@ mod tests {
         b.create(
             &P,
             CreateArgs {
-                tier_id: 1,
+                bonded_lamports: 1_000_000_000,
                 cold_authority: COLD,
                 hot_pubkey: HOT,
                 onion_v3_pubkey: ONION,
@@ -694,7 +695,7 @@ mod tests {
         let mut b = Bond::absent();
         let mut l = Ledger::default().with(AccountId::FeePayer, 10_000_000_000);
         let ok = CreateArgs {
-            tier_id: 2,
+            bonded_lamports: 5_000_000_000,
             cold_authority: COLD,
             hot_pubkey: HOT,
             onion_v3_pubkey: ONION,
@@ -702,9 +703,14 @@ mod tests {
             fee_payer: AccountId::FeePayer,
         };
         assert_eq!(
-            b.create(&P, CreateArgs { tier_id: 4, hot_pubkey: COLD, ..ok }, &mut l),
-            Err(BondError::InvalidTier)
+            b.create(&P, CreateArgs { bonded_lamports: 49_999_999, hot_pubkey: COLD, ..ok }, &mut l),
+            Err(BondError::InvalidBondAmount)
         );
+        assert_eq!(
+            b.create(&P, CreateArgs { bonded_lamports: 75_000_000, ..ok }, &mut l),
+            Err(BondError::InvalidBondAmount)
+        );
+        assert_eq!(b.create(&P, CreateArgs { bonded_lamports: 0, ..ok }, &mut l), Err(BondError::InvalidBondAmount));
         assert_eq!(
             b.create(&P, CreateArgs { hot_pubkey: COLD, onion_v3_pubkey: [0; 32], ..ok }, &mut l),
             Err(BondError::InvalidAuthority)

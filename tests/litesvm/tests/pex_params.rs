@@ -9,7 +9,7 @@
 
 use parnote_litesvm_tests::{
     consts::{FeeBuild, pool_id},
-    pex::{self, BondSpec, bond_a, bond_b, bond_id, secp_swap},
+    pex::{self, BondSpec, bond_a, bond_b, bond_c, bond_id, secp_swap},
     to_hex,
 };
 use serde_json::{Value, json};
@@ -23,36 +23,35 @@ fn flip(a: &Address) -> Address {
 }
 
 fn bond_json(b: &BondSpec) -> Value {
+    #[allow(clippy::too_many_arguments)]
     let base = |tag: &[u8],
                 prog: &Address,
                 pool: &Address,
                 bond: &Address,
                 vault: &Address,
-                tier: u8,
-                tl: u64,
+                amount: u64,
                 cold: &Address,
                 hot: &Address| {
-        to_hex(&Sha256::digest(BondSpec::preimage_of(tag, prog, pool, bond, vault, tier, tl, cold, hot)))
+        to_hex(&Sha256::digest(BondSpec::preimage_of(tag, prog, pool, bond, vault, amount, cold, hot)))
     };
-    let (pid, pool, bond, vault, tier, tl, cold, hot) =
-        (bond_id(), pool_id(), b.pda(), b.vault(), b.tier, b.tier_lamports(), b.cold, b.hot);
+    let (pid, pool, bond, vault, amount, cold, hot) =
+        (bond_id(), pool_id(), b.pda(), b.vault(), b.bonded, b.cold, b.hot);
     json!({
         "bond_pda_hex": to_hex(bond.as_ref()),
         "vault_pda_hex": to_hex(vault.as_ref()),
-        "tier_lamports": tl.to_string(),
+        "bonded_lamports": amount.to_string(),
         "adapter_data_hash_hex": to_hex(&b.adapter_hash()),
         "tampered": {
-            "tag": base(b"parnote-bond-fund-v2", &pid, &pool, &bond, &vault, tier, tl, &cold, &hot),
-            "program_id": base(b"parnote-bond-fund-v1", &flip(&pid), &pool, &bond, &vault, tier, tl, &cold, &hot),
-            "pool_program_id": base(b"parnote-bond-fund-v1", &pid, &flip(&pool), &bond, &vault, tier, tl, &cold, &hot),
-            "bond_pda": base(b"parnote-bond-fund-v1", &pid, &pool, &flip(&bond), &vault, tier, tl, &cold, &hot),
-            "vault_pda": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &flip(&vault), tier, tl, &cold, &hot),
-            "tier_id": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, tier + 1, tl, &cold, &hot),
-            "tier_lamports": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, tier, tl + 1, &cold, &hot),
-            "cold_authority": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, tier, tl, &flip(&cold), &hot),
-            "hot_pubkey": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, tier, tl, &cold, &flip(&hot)),
+            "tag": base(b"parnote-bond-fund-v2", &pid, &pool, &bond, &vault, amount, &cold, &hot),
+            "program_id": base(b"parnote-bond-fund-v1", &flip(&pid), &pool, &bond, &vault, amount, &cold, &hot),
+            "pool_program_id": base(b"parnote-bond-fund-v1", &pid, &flip(&pool), &bond, &vault, amount, &cold, &hot),
+            "bond_pda": base(b"parnote-bond-fund-v1", &pid, &pool, &flip(&bond), &vault, amount, &cold, &hot),
+            "vault_pda": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &flip(&vault), amount, &cold, &hot),
+            "bonded_lamports": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, amount + pex::MIN_BOND_LAMPORTS, &cold, &hot),
+            "cold_authority": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, amount, &flip(&cold), &hot),
+            "hot_pubkey": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, amount, &cold, &flip(&hot)),
         },
-        "fee": {"0": "0", "5": (tl * 5 / 10_000).to_string(), "200": (tl * 200 / 10_000).to_string()},
+        "fee": {"0": "0", "5": (amount * 5 / 10_000).to_string(), "200": (amount * 200 / 10_000).to_string()},
     })
 }
 
@@ -77,6 +76,7 @@ fn params() -> Value {
         "secp_program_id_hex": to_hex(pex::secp_id().as_ref()),
         "bond_a": bond_json(&bond_a()),
         "bond_b": bond_json(&bond_b()),
+        "bond_c": bond_json(&bond_c()),
         "secp_swaps": swaps,
     })
 }

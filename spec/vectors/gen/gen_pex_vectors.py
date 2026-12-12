@@ -265,6 +265,8 @@ def label32(s):
 
 PLACEHOLDER_POOL_ID = b"parnote-pool-UNSET-PHASE5-DEPLOY"
 RENT_MIN_0 = 890_880
+# rent_min(0) of the KS1 mainnet-parity runtime (SIMD-0194 and SIMD-0437-2).
+RENT_MIN_0_MAINNET_PARITY = 650_240
 SYSTEM_ID = b"\x00" * 32
 
 # ---------------------------------------------------------------- self-checks
@@ -295,35 +297,33 @@ def self_check():
 
 def bond_vectors():
     program_id = label32("parnote-pex-vector-bond-program-id-v1")
-    tiers = {"devnet": [1_000_000_000, 5_000_000_000, 10_000_000_000], "mainnet": [10_000_000_000, 50_000_000_000, 250_000_000_000]}
+    MIN = 50_000_000
     cases = []
-    for i, (cluster, tier_id) in enumerate([("devnet", 1), ("devnet", 3), ("mainnet", 2)]):
+    for i, bonded in enumerate([MIN, 1_000_000_000, 123 * MIN]):
         cold = label32(f"parnote-pex-vector-cold-{i}")
         hot = label32(f"parnote-pex-vector-hot-{i}")
         salt = label32(f"parnote-pex-vector-salt-{i}")[:16]
         bond_pda, bond_bump = find_program_address([b"parnote-bond-v1", cold, salt], program_id)
         vault_pda, vault_bump = find_program_address([b"parnote-bond-vault-v1", bond_pda], program_id)
-        tier_lamports = tiers[cluster][tier_id - 1]
         pre = (
-            b"parnote-bond-fund-v1" + program_id + PLACEHOLDER_POOL_ID + bond_pda + vault_pda + bytes([tier_id])
-            + tier_lamports.to_bytes(8, "little") + cold + hot
+            b"parnote-bond-fund-v1" + program_id + PLACEHOLDER_POOL_ID + bond_pda + vault_pda
+            + bonded.to_bytes(8, "little") + cold + hot
         )
-        assert len(pre) == 221
+        assert len(pre) == 220
         onion = label32(f"parnote-pex-vector-onion-{i}")
         assets = [0b0000001, 0b1100000, 0b1111111][i]
         state = (
-            bytes([1, 1, tier_id, bond_bump, vault_bump, 0, 0, 0]) + cold + hot + onion + assets.to_bytes(8, "little")
-            + (3).to_bytes(8, "little") + (1_000 + i).to_bytes(8, "little") + (0).to_bytes(8, "little") + salt
-            + (1_000 + i).to_bytes(8, "little") + b"\x00" * 8
+            bytes([1, 1, bond_bump, vault_bump, 0, 0, 0, 0]) + bonded.to_bytes(8, "little") + cold + hot + onion
+            + assets.to_bytes(8, "little") + (3).to_bytes(8, "little") + (1_000 + i).to_bytes(8, "little")
+            + (0).to_bytes(8, "little") + (1_000 + i).to_bytes(8, "little") + salt
         )
         assert len(state) == 168
-        create_ix = bytes([0x00, tier_id]) + salt + onion + assets.to_bytes(8, "little")
-        assert len(create_ix) == 58
+        create_ix = bytes([0x00]) + bonded.to_bytes(8, "little") + salt + onion + assets.to_bytes(8, "little")
+        assert len(create_ix) == 65
         update_ix = bytes([0x03]) + onion + assets.to_bytes(8, "little")
         assert len(update_ix) == 41
         cases.append({
-            "name": f"bond_{i}_{cluster}_tier{tier_id}",
-            "cluster": cluster,
+            "name": f"bond_{i}_{bonded}",
             "program_id_hex": program_id.hex(),
             "pool_program_id_hex": PLACEHOLDER_POOL_ID.hex(),
             "cold_authority_hex": cold.hex(),
@@ -333,8 +333,7 @@ def bond_vectors():
             "bond_bump": bond_bump,
             "vault_pda_hex": vault_pda.hex(),
             "vault_bump": vault_bump,
-            "tier_id": tier_id,
-            "tier_lamports": tier_lamports,
+            "bonded_lamports": bonded,
             "adapter_hash_preimage_hex": pre.hex(),
             "adapter_data_hash_hex": sha256(pre).hex(),
             "onion_v3_pubkey_hex": onion.hex(),
@@ -345,19 +344,20 @@ def bond_vectors():
             "update_descriptor_ix_hex": update_ix.hex(),
         })
     fees = []
-    for cluster, ts in tiers.items():
-        for tier_id, t in enumerate(ts, 1):
-            for bps in (0, 1, 5, 50, 200):
-                fee = t * bps // 10_000
-                fees.append({
-                    "cluster": cluster, "tier_id": tier_id, "tier_lamports": t, "bps": bps, "fee": fee,
-                    "public_in_to_pool": t - fee,
-                    "fee_payable_to_unfunded_0_data_recipient": fee > 0 and fee >= RENT_MIN_0,
-                })
+    for bonded in (MIN, 2 * MIN, 1_000_000_000, 5_000_000_000, 10_000_000_000, 250_000_000_000, 123 * MIN):
+        for bps in (0, 1, 5, 50, 200):
+            fee = bonded * bps // 10_000
+            fees.append({
+                "bonded_lamports": bonded, "bps": bps, "fee": fee, "public_in_to_pool": bonded - fee,
+                "fee_payable_to_unfunded_0_data_recipient": fee > 0 and fee >= RENT_MIN_0_MAINNET_PARITY,
+            })
     flags = [{"caller_flags": f, "accepted": (f & ~0x03) == 0, "cpi_flags": ((f & 0x01) | 0x02) if (f & ~0x03) == 0 else None} for f in range(8)]
     negatives = [
-        {"name": "tier_0", "tier_id": 0, "error": "InvalidTier"},
-        {"name": "tier_4", "tier_id": 4, "error": "InvalidTier"},
+        {"name": "bonded_zero", "bonded_lamports": 0, "error": "InvalidBondAmount"},
+        {"name": "bonded_below_min", "bonded_lamports": MIN - 1, "error": "InvalidBondAmount"},
+        {"name": "bonded_not_multiple_plus_1", "bonded_lamports": MIN + 1, "error": "InvalidBondAmount"},
+        {"name": "bonded_not_multiple_1_5x", "bonded_lamports": MIN * 3 // 2, "error": "InvalidBondAmount"},
+        {"name": "bonded_not_multiple_u64_max", "bonded_lamports": 2**64 - 1, "error": "InvalidBondAmount"},
         {"name": "cold_eq_hot", "error": "InvalidAuthority"},
         {"name": "onion_zero", "error": "InvalidOnionPubkey"},
         {"name": "assets_zero", "supported_assets_bitmask": 0, "error": "InvalidAssetsBitmask"},
@@ -366,17 +366,18 @@ def bond_vectors():
     ]
     return {
         "description": "Phase 5 PEX draft vectors for spec/BOND.md (generated by vectors/gen/gen_pex_vectors.py; independent Python provenance)",
-        "spec": "BOND.md v2.2 draft",
+        "spec": "BOND.md v2.2 draft (flexible bond sizing)",
         "constants": {
-            "BOND_STATE_LEN": 168, "ADAPTER_HASH_PREIMAGE_LEN": 221, "ADAPTER_HASH_TAG": "parnote-bond-fund-v1",
-            "BOND_SEED": "parnote-bond-v1", "VAULT_SEED": "parnote-bond-vault-v1",
+            "BOND_STATE_LEN": 168, "ADAPTER_HASH_PREIMAGE_LEN": 220, "ADAPTER_HASH_TAG": "parnote-bond-fund-v1",
+            "CREATE_BOND_DATA_LEN": 65, "BOND_SEED": "parnote-bond-v1", "VAULT_SEED": "parnote-bond-vault-v1",
             "IX_ACCOUNTS": [5, 11, 5, 2, 3, 2, 2, 7, 14], "MAX_IX_ACCOUNTS": 14, "ENTRYPOINT_MAX_ACCOUNTS": 15,
-            "MAX_DEPLOYER_FEE_BPS": 200, "ASSETS_DEFINED_MASK": 0x7F, "RENT_MIN_0_MAINNET_PARITY": RENT_MIN_0,
-            "devnet": {"tier_lamports": tiers["devnet"], "ACTIVATION_DELAY_SLOTS": 150, "UNBONDING_DELAY_SLOTS": 600},
-            "mainnet": {"tier_lamports": tiers["mainnet"], "ACTIVATION_DELAY_SLOTS": 216_000, "UNBONDING_DELAY_SLOTS": 1_512_000},
+            "MIN_BOND_LAMPORTS": MIN, "MAX_DEPLOYER_FEE_BPS": 200, "ASSETS_DEFINED_MASK": 0x7F,
+            "RENT_MIN_0_MAINNET_PARITY": RENT_MIN_0_MAINNET_PARITY,
+            "devnet": {"ACTIVATION_DELAY_SLOTS": 150, "UNBONDING_DELAY_SLOTS": 600},
+            "mainnet": {"ACTIVATION_DELAY_SLOTS": 216_000, "UNBONDING_DELAY_SLOTS": 1_512_000},
             "errors": {n: 0x1000 + i for i, n in enumerate([
                 "InvalidInstructionData", "WrongAccountCount", "MissingSigner", "AccountNotWritable", "InvalidSystemProgram",
-                "InvalidPoolProgram", "InvalidPda", "InvalidOwner", "AccountAlreadyInitialized", "InvalidState", "InvalidTier",
+                "InvalidPoolProgram", "InvalidPda", "InvalidOwner", "AccountAlreadyInitialized", "InvalidState", "InvalidBondAmount",
                 "InvalidAuthority", "InvalidOnionPubkey", "InvalidAssetsBitmask", "AliasedRecipient", "InvalidTransactArgs",
                 "VaultBalanceMismatch", "UnbondingNotElapsed", "ArithmeticOverflow"])},
         },

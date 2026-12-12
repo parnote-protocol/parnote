@@ -9,7 +9,7 @@
 //! | 3 | `bond_pda` | writable; uninitialized System-owned |
 //! | 4 | System program | |
 //!
-//! Data (58 B): `[0x00, tier_id, salt(16), onion_v3_pubkey(32), supported_assets_bitmask(8 LE)]`.
+//! Data (65 B): `[0x00, bonded_lamports(8 LE), salt(16), onion_v3_pubkey(32), supported_assets_bitmask(8 LE)]`.
 
 use pinocchio::{AccountView, Address, ProgramResult, cpi::Signer};
 
@@ -46,15 +46,15 @@ pub fn create_bond(program_id: &Address, accounts: &mut [AccountView], data: &[u
     require_writable(bond)?;
     require_system_program(system_program)?;
 
-    let tier_id = data[1];
-    let salt: [u8; SALT_LEN] = arr(data, 2);
-    let onion: [u8; 32] = arr(data, 18);
-    let assets = u64::from_le_bytes(arr(data, 50));
+    let bonded_lamports = u64::from_le_bytes(arr(data, 1));
+    let salt: [u8; SALT_LEN] = arr(data, 9);
+    let onion: [u8; 32] = arr(data, 25);
+    let assets = u64::from_le_bytes(arr(data, 57));
     let cold_key = *cold.address().as_array();
     let hot_key = *hot.address().as_array();
 
-    // Semantic checks in the reference order: tier, cold != hot, onion, assets, alias, uninitialized.
-    validate_create(tier_id, &cold_key, &hot_key, &onion, assets)?;
+    // Semantic checks in the reference order: amount, cold != hot, onion, assets, alias, uninitialized.
+    validate_create(bonded_lamports, &cold_key, &hot_key, &onion, assets)?;
     if fee_payer.address() == bond.address() {
         return Err(BondError::AliasedRecipient.into());
     }
@@ -80,6 +80,6 @@ pub fn create_bond(program_id: &Address, accounts: &mut [AccountView], data: &[u
     system::allocate(bond, BOND_STATE_LEN as u64, Signer::from(&seeds))?;
     system::assign(bond, program_id, Signer::from(&seeds))?;
 
-    let s = BondState::new_unfunded(tier_id, bond_bump, vault_bump, &cold_key, &hot_key, &onion, assets, &salt);
+    let s = BondState::new_unfunded(bonded_lamports, bond_bump, vault_bump, &cold_key, &hot_key, &onion, assets, &salt);
     store_bond(bond, &s)
 }

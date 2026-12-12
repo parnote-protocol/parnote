@@ -5,7 +5,7 @@
 
 use parnote_litesvm_tests::{
     consts::{FeeBuild, LAMPORTS_PER_SOL, SYSTEM, key, pool_id, seed, test_fee_recipient},
-    pex::{self, BondSpec, BondView, berr, bond_a, bond_b, pex_proof, pseed},
+    pex::{self, BondSpec, BondView, MIN_BOND_LAMPORTS, berr, bond_a, bond_b, bond_c, pex_proof, pseed},
     pool::{self, Keys},
     svm::{Env, cu_limit_ix, cu_price_ix},
 };
@@ -52,7 +52,7 @@ fn lifecycle_withdraw_public_on_every_build() {
         assert_eq!(env.lamports(&a.pda()), rent168(&env), "{b:?}: exact rent top-up");
         assert_eq!(payer0 - env.lamports(&key(seed::PAYER)), rent168(&env) - 1);
         let v = bond_view(&env, &a);
-        assert_eq!((v.version, v.state, v.tier, v.descriptor_rev, v.funded_slot), (1, 0, 1, 1, 0));
+        assert_eq!((v.version, v.state, v.bonded, v.descriptor_rev, v.funded_slot), (1, 0, a.bonded, 1, 0));
         let cu = {
             let p = pex_proof("bfund_a");
             env.send(&[pex::fund_bond(&key(seed::PAYER), &a, p, p.flags, &key(seed::RELAYER))]).expect("fund").cu
@@ -62,7 +62,7 @@ fn lifecycle_withdraw_public_on_every_build() {
         assert_eq!(v.state, 1, "Active");
         assert_eq!(v.funded_slot, env.slot());
         assert_eq!(v.descriptor_updated_slot, env.slot());
-        assert_eq!(env.lamports(&a.vault()), a.tier_lamports() + 7);
+        assert_eq!(env.lamports(&a.vault()), a.bonded + 7);
         // Hot key updates the descriptor while Active.
         env.send(&[pex::update_descriptor(&a.hot, &a, &[0x0c; 32], 0b100_0000)]).expect("update by hot");
         assert_eq!(bond_view(&env, &a).descriptor_rev, 2);
@@ -70,7 +70,7 @@ fn lifecycle_withdraw_public_on_every_build() {
         env.send(&[pex::unlock(&a.cold, &a, true)]).expect("request_unlock");
         let exit = key(pseed::EXIT);
         let rent = key(pseed::RENT);
-        let fee = b.fee(a.tier_lamports());
+        let fee = b.fee(a.bonded);
         let fee_w = fee > 0;
         env.expect_custom(
             &[pex::withdraw_public(&a, &exit, &rent, &dfr(b), fee_w)],
@@ -88,17 +88,17 @@ fn lifecycle_withdraw_public_on_every_build() {
         let dfr0 = env.lamports(&dfr(b));
         env.send(&[pex::withdraw_public(&a, &exit, &rent, &dfr(b), fee_w)])
             .unwrap_or_else(|f| panic!("{b:?}: withdraw_public {:?} {}", f.err, f.logs.join("\n")));
-        // 5 bps on Tier 1 = 500,000 < rent_min(0): the unfunded 0-lamport recipient is skipped.
+        // 5 bps on 1 SOL = 500,000 < rent_min(0): the unfunded 0-lamport recipient is skipped.
         let fee_paid = fee > 0 && dfr0 + fee >= env.rent0;
         let paid = if fee_paid { fee } else { 0 };
         assert_eq!(env.lamports(&dfr(b)) - dfr0, paid, "{b:?}: deployer fee");
-        assert_eq!(env.lamports(&exit), a.tier_lamports() + 7 - paid, "{b:?}: exit gets tier + dust - fee");
+        assert_eq!(env.lamports(&exit), a.bonded + 7 - paid, "{b:?}: exit gets bonded + dust - fee");
         assert_eq!(env.lamports(&rent), bond_rent, "{b:?}: rent recipient gets the bond rent");
         assert_eq!(env.lamports(&a.vault()), 0, "zero-dust vault");
         assert_eq!(env.lamports(&a.pda()), 0, "bond closed");
         assert!(env.data(&a.pda()).is_empty());
         if b == FeeBuild::Bps5 {
-            assert!(!fee_paid, "5 bps Tier 1 fee must be skipped for an unfunded recipient");
+            assert!(!fee_paid, "the 5 bps fee on 1 SOL must be skipped for an unfunded recipient");
             assert_eq!(env.lamports(&dfr(b)), 0);
         }
         println!("{b:?}: lifecycle OK, fund {cu} CU, fee paid {paid}");
@@ -115,7 +115,7 @@ fn withdraw_to_pool_on_every_build() {
         env.send(&[pex::unlock(&a.cold, &a, true)]).expect("request_unlock");
         advance_slots(&mut env, pex::UNBONDING_DELAY_SLOTS);
         let p = pex_proof(&format!("bdep_a_{}", b.bps()));
-        let fee = b.fee(a.tier_lamports());
+        let fee = b.fee(a.bonded);
         let rent = key(pseed::RENT);
         let (pv0, rent0, dfr0) = (env.lamports(&pool::pool_vault()), env.lamports(&rent), env.lamports(&dfr(b)));
         let bond_rent = env.lamports(&a.pda());
@@ -140,7 +140,7 @@ fn withdraw_to_pool_on_every_build() {
         assert!(s.cu <= CU_CEILING, "{b:?}: withdraw_to_pool {} CU", s.cu);
         let fee_paid = fee > 0 && dfr0 + fee >= env.rent0;
         let unpaid = if fee_paid { 0 } else { fee };
-        assert_eq!(env.lamports(&pool::pool_vault()) - pv0, a.tier_lamports() - fee, "{b:?}: public_in = tier - fee");
+        assert_eq!(env.lamports(&pool::pool_vault()) - pv0, a.bonded - fee, "{b:?}: public_in = bonded - fee");
         assert_eq!(env.lamports(&rent) - rent0, bond_rent + 3 + unpaid, "{b:?}: rent + dust + unpaid fee");
         assert_eq!(env.lamports(&dfr(b)) - dfr0, if fee_paid { fee } else { 0 });
         assert_eq!((env.lamports(&a.vault()), env.lamports(&a.pda())), (0, 0));
@@ -165,7 +165,7 @@ fn instruction_ripping_is_rejected() {
     assert!(env.send(&[pool::transact(p, &env.root_history(), &k)]).is_err(), "ripped fund must fail");
     // A top-level deposit from the bond vault: depositor = vault_pda must sign.
     let d = pex_proof("bdep_a_0");
-    env.set_lamports(&a.vault(), a.tier_lamports());
+    env.set_lamports(&a.vault(), a.bonded);
     let k = Keys { depositor: a.vault(), depositor_signs: false, ..Keys::payer_only(key(seed::PAYER)) };
     assert!(env.send(&[pool::transact(d, &env.root_history(), &k)]).is_err(), "ripped deposit must fail");
     env.set_lamports(&a.vault(), 0);
@@ -178,14 +178,14 @@ fn adapter_data_hash_binds_every_field() {
     let mut env = pex::env(FeeBuild::Bps200);
     let a = bond_a();
     create(&mut env, &a);
+    // Every field of the 220-byte preimage.
     let fields = [
         "tag",
         "program_id",
         "pool_program_id",
         "bond_pda",
         "vault_pda",
-        "tier_id",
-        "tier_lamports",
+        "bonded_lamports",
         "cold_authority",
         "hot_pubkey",
     ];
@@ -292,29 +292,58 @@ fn create_guards_and_over_funded_pda() {
     // Over-funded PDA: no top-up from the fee payer.
     env.set_lamports(&a.pda(), 10 * LAMPORTS_PER_SOL);
     let payer0 = env.lamports(&key(seed::PAYER));
-    a.tier = 4;
-    env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::INVALID_TIER, "tier 4");
-    a.tier = 1;
-    let same = BondSpec { hot: a.cold, ..a };
-    env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &same)], berr::INVALID_AUTHORITY, "cold == hot");
-    env.expect_custom(
-        &[pex::create_bond(&key(seed::PAYER), &BondSpec { onion: [0; 32], ..a })],
-        berr::INVALID_ONION_PUBKEY,
-        "onion",
-    );
-    env.expect_custom(
-        &[pex::create_bond(&key(seed::PAYER), &BondSpec { assets: 0, ..a })],
-        berr::INVALID_ASSETS_BITMASK,
-        "assets",
-    );
+    // bonded_lamports below the 0.05 SOL floor or off its grid.
+    for amount in [0, MIN_BOND_LAMPORTS - 1, MIN_BOND_LAMPORTS + 1, 75_000_000, 1_000_000_001] {
+        a.bonded = amount;
+        env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::INVALID_BOND_AMOUNT, "off-grid amount");
+    }
+    a.bonded = 1_000_000_000;
     create(&mut env, &a);
     assert_eq!(env.lamports(&key(seed::PAYER)), payer0, "over-funded PDA: zero top-up");
     assert_eq!(env.lamports(&a.pda()), 10 * LAMPORTS_PER_SOL);
     env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::ACCOUNT_ALREADY_INITIALIZED, "twice");
-    // Tier 2 bond B funds 5 SOL.
+    // Bond B funds 5 SOL; bond C funds exactly the 0.05 SOL floor. A new slot
+    // first: parnote-pool replaces the RootHistory head on same-slot root
+    // updates, which would overwrite the prefix root (index 6) that bfund_c uses.
+    advance_slots(&mut env, 1);
     let bb = bond_b();
     create_and_fund(&mut env, &bb, "bfund_b");
     assert_eq!(env.lamports(&bb.vault()), 5 * LAMPORTS_PER_SOL);
+    let c = bond_c();
+    create_and_fund(&mut env, &c, "bfund_c");
+    assert_eq!(env.lamports(&c.vault()), MIN_BOND_LAMPORTS);
+    assert_eq!(bond_view(&env, &c).bonded, MIN_BOND_LAMPORTS);
+}
+
+/// 5 bps with an unfunded 0-lamport deployer fee recipient: the fee on both
+/// 0.05 SOL (25,000) and 1 SOL (500,000) is below `rent_min(0)`, so it is
+/// skipped and swept to the exit recipient; the recipient stays at 0 lamports.
+#[test]
+fn five_bps_unfunded_fee_recipient_at_0_05_sol_and_1_sol() {
+    let b = FeeBuild::Bps5;
+    for (spec, proof) in [(bond_c(), "bfund_c"), (bond_a(), "bfund_a")] {
+        let mut env = pex::env(b);
+        let dfr = b.deployer_fee_recipient();
+        assert_eq!(env.lamports(&dfr), 0, "the recipient has no account");
+        create_and_fund(&mut env, &spec, proof);
+        env.send(&[pex::unlock(&spec.cold, &spec, true)]).expect("request_unlock");
+        advance_slots(&mut env, pex::UNBONDING_DELAY_SLOTS);
+        let fee = b.fee(spec.bonded);
+        assert!(fee > 0 && fee < env.rent0, "{fee} must be a positive sub-rent fee");
+        let exit = key(pseed::EXIT);
+        // Payable (System-owned, no account) with fee > 0: the recipient must be writable.
+        env.expect_custom(
+            &[pex::withdraw_public(&spec, &exit, &key(pseed::RENT), &dfr, false)],
+            berr::ACCOUNT_NOT_WRITABLE,
+            "read-only",
+        );
+        env.send(&[pex::withdraw_public(&spec, &exit, &key(pseed::RENT), &dfr, true)])
+            .unwrap_or_else(|f| panic!("{:?}\n{}", f.err, f.logs.join("\n")));
+        assert_eq!(env.lamports(&dfr), 0, "sub-rent fee skipped");
+        assert_eq!(env.lamports(&exit), spec.bonded, "the unpaid fee is swept to the exit recipient");
+        assert_eq!(env.lamports(&spec.vault()), 0);
+        println!("5 bps at {} lamports: fee {fee} skipped, exit received {}", spec.bonded, spec.bonded);
+    }
 }
 
 #[test]

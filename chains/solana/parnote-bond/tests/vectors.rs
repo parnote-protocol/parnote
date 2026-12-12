@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `spec/vectors/bond_v1_vectors.json` (independent Python provenance) against
-//! this crate: PDAs, the 221-byte adapter preimage and hash, the 168-byte
+//! this crate: PDAs, the 220-byte adapter preimage and hash, the 168-byte
 //! layout, the fee table, the CPI flag mapping, and the create rejections.
 
 use parnote_bond::{
     adapter, cluster,
-    constants::{ADAPTER_HASH_PREIMAGE_LEN, BOND_SEED, BOND_STATE_LEN, IX_ACCOUNTS, MAX_IX_ACCOUNTS, VAULT_SEED},
+    constants::{
+        ADAPTER_HASH_PREIMAGE_LEN, BOND_SEED, BOND_STATE_LEN, CREATE_BOND_DATA_LEN, IX_ACCOUNTS, MAX_IX_ACCOUNTS,
+        VAULT_SEED,
+    },
     error::BondError,
     layout,
     state::{BondStatus, deployer_fee, fund_cpi_flags, validate_create},
@@ -36,8 +39,8 @@ fn constants_match() {
     assert_eq!(c["ENTRYPOINT_MAX_ACCOUNTS"], MAX_IX_ACCOUNTS + 1);
     let ix: Vec<usize> = c["IX_ACCOUNTS"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
     assert_eq!(ix, IX_ACCOUNTS);
-    let dev: Vec<u64> = c["devnet"]["tier_lamports"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
-    assert_eq!(dev, cluster::TIER_LAMPORTS);
+    assert_eq!(c["MIN_BOND_LAMPORTS"], cluster::MIN_BOND_LAMPORTS);
+    assert_eq!(c["CREATE_BOND_DATA_LEN"], CREATE_BOND_DATA_LEN);
     assert_eq!(c["devnet"]["UNBONDING_DELAY_SLOTS"], cluster::UNBONDING_DELAY_SLOTS);
     assert_eq!(c["devnet"]["ACTIVATION_DELAY_SLOTS"], cluster::ACTIVATION_DELAY_SLOTS);
     for (name, code) in c["errors"].as_object().unwrap() {
@@ -52,7 +55,7 @@ fn constants_match() {
             "InvalidOwner" => BondError::InvalidOwner,
             "AccountAlreadyInitialized" => BondError::AccountAlreadyInitialized,
             "InvalidState" => BondError::InvalidState,
-            "InvalidTier" => BondError::InvalidTier,
+            "InvalidBondAmount" => BondError::InvalidBondAmount,
             "InvalidAuthority" => BondError::InvalidAuthority,
             "InvalidOnionPubkey" => BondError::InvalidOnionPubkey,
             "InvalidAssetsBitmask" => BondError::InvalidAssetsBitmask,
@@ -85,42 +88,37 @@ fn pdas_adapter_hash_and_layout_match() {
         // Stored-bump derivation (the post-init path) reproduces both PDAs.
         assert_eq!(Address::derive_address(&[BOND_SEED, &cold, &salt], Some(bond_bump), &program_id), bond_pda);
         assert_eq!(Address::derive_address(&[VAULT_SEED, bond_pda.as_ref()], Some(vault_bump), &program_id), vault_pda);
-        let tier_id = b["tier_id"].as_u64().unwrap() as u8;
-        let tier_lamports = b["tier_lamports"].as_u64().unwrap();
+        let bonded = b["bonded_lamports"].as_u64().unwrap();
+        assert!(cluster::bond_amount_ok(bonded));
         let pre = adapter::preimage(
             program_id.as_array(),
             &h32(&b["pool_program_id_hex"]),
             bond_pda.as_array(),
             vault_pda.as_array(),
-            tier_id,
-            tier_lamports,
+            bonded,
             &cold,
             &hot,
         );
         assert_eq!(pre.to_vec(), hex(b["adapter_hash_preimage_hex"].as_str().unwrap()), "{name}");
         assert_eq!(parnote_cpi::hash::sha256v(&[&pre]), h32(&b["adapter_data_hash_hex"]), "{name}");
-        if b["cluster"] == "devnet" {
-            // The devnet build's runtime hash binds parnote_cpi::POOL_PROGRAM_ID (the placeholder here).
-            assert_eq!(parnote_cpi::POOL_PROGRAM_ID.as_array(), &h32(&b["pool_program_id_hex"]));
-            assert_eq!(
-                adapter::adapter_data_hash(
-                    program_id.as_array(),
-                    bond_pda.as_array(),
-                    vault_pda.as_array(),
-                    tier_id,
-                    tier_lamports,
-                    &cold,
-                    &hot
-                ),
-                h32(&b["adapter_data_hash_hex"])
-            );
-            assert_eq!(cluster::tier_lamports(tier_id), Some(tier_lamports));
-        }
+        // The devnet build's runtime hash binds parnote_cpi::POOL_PROGRAM_ID (the placeholder here).
+        assert_eq!(parnote_cpi::POOL_PROGRAM_ID.as_array(), &h32(&b["pool_program_id_hex"]));
+        assert_eq!(
+            adapter::adapter_data_hash(
+                program_id.as_array(),
+                bond_pda.as_array(),
+                vault_pda.as_array(),
+                bonded,
+                &cold,
+                &hot
+            ),
+            h32(&b["adapter_data_hash_hex"])
+        );
         let raw = hex(b["bond_state_active_hex"].as_str().unwrap());
         let s = layout::decode(&raw).expect(name);
         let f = &b["bond_state_active_fields"];
         assert_eq!(s.state, BondStatus::Active);
-        assert_eq!(s.tier_id, tier_id);
+        assert_eq!(s.bonded_lamports, bonded);
         assert_eq!((s.bond_bump, s.vault_bump), (bond_bump, vault_bump));
         assert_eq!((s.cold_authority, s.hot_pubkey, s.salt), (cold, hot, salt));
         assert_eq!(s.onion_v3_pubkey, h32(&b["onion_v3_pubkey_hex"]));
@@ -133,17 +131,24 @@ fn pdas_adapter_hash_and_layout_match() {
         assert!(layout::encode(&s, &mut back));
         assert_eq!(back, raw, "{name}: encode(decode(x)) == x");
         // Strict decoding: every corruption of a fixed field is rejected.
-        for (at, val) in [(0usize, 2u8), (1, 3), (2, 0), (2, 4), (5, 1), (6, 1), (7, 1), (160, 1), (167, 1)] {
+        for (at, val) in [(0usize, 2u8), (1, 3), (4, 1), (5, 1), (6, 1), (7, 1)] {
             let mut bad = raw.clone();
             bad[at] = val;
             assert!(layout::decode(&bad).is_none(), "{name}: byte {at} = {val} accepted");
         }
+        // bonded_lamports off the 0.05 SOL grid, or below the floor, is rejected.
+        for amount in [0u64, cluster::MIN_BOND_LAMPORTS - 1, bonded + 1, bonded - 1] {
+            let mut bad = raw.clone();
+            bad[8..16].copy_from_slice(&amount.to_le_bytes());
+            assert!(layout::decode(&bad).is_none(), "{name}: bonded_lamports {amount} accepted");
+        }
         assert!(layout::decode(&raw[..167]).is_none());
         // Instruction encodings.
         let create = hex(b["create_bond_ix_hex"].as_str().unwrap());
-        assert_eq!(create.len(), 58);
-        assert_eq!((create[0], create[1]), (0x00, tier_id));
-        assert_eq!(&create[2..18], &salt);
+        assert_eq!(create.len(), CREATE_BOND_DATA_LEN);
+        assert_eq!(create[0], 0x00);
+        assert_eq!(u64::from_le_bytes(create[1..9].try_into().unwrap()), bonded);
+        assert_eq!(&create[9..25], &salt);
         let upd = hex(b["update_descriptor_ix_hex"].as_str().unwrap());
         assert_eq!((upd.len(), upd[0]), (41, 0x03));
     }
@@ -153,7 +158,7 @@ fn pdas_adapter_hash_and_layout_match() {
 fn fee_table_and_flags_match() {
     let v = vectors();
     for f in v["deployer_fee"].as_array().unwrap() {
-        let t = f["tier_lamports"].as_u64().unwrap();
+        let t = f["bonded_lamports"].as_u64().unwrap();
         let bps = f["bps"].as_u64().unwrap() as u16;
         let fee = deployer_fee(t, bps);
         assert_eq!(fee, f["fee"].as_u64().unwrap());
@@ -173,7 +178,7 @@ fn create_negatives_match() {
     let v = vectors();
     let (cold, hot, onion) = ([1u8; 32], [2u8; 32], [3u8; 32]);
     for n in v["create_negative"].as_array().unwrap() {
-        let tier = n["tier_id"].as_u64().map_or(1, |x| x as u8);
+        let bonded = n["bonded_lamports"].as_u64().unwrap_or(cluster::MIN_BOND_LAMPORTS);
         let assets = n["supported_assets_bitmask"].as_u64().unwrap_or(1);
         let name = n["name"].as_str().unwrap();
         let (h, o) = match name {
@@ -181,7 +186,7 @@ fn create_negatives_match() {
             "onion_zero" => (hot, [0u8; 32]),
             _ => (hot, onion),
         };
-        let err = validate_create(tier, &cold, &h, &o, assets).unwrap_err();
+        let err = validate_create(bonded, &cold, &h, &o, assets).unwrap_err();
         assert_eq!(format!("{err:?}"), n["error"].as_str().unwrap(), "{name}");
     }
 }

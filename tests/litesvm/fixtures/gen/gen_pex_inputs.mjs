@@ -138,23 +138,26 @@ function deposit(name, kind, note, nonces, o) {
 const A = PEX.bond_a;
 const B = PEX.bond_b;
 const vaultA = hex(A.vault_pda_hex);
-const tierA = BigInt(A.tier_lamports);
-withdraw("bfund_a", "bond-fund", "fund_bond_from_pool bond A: public_out = tier 1, adapter_data_hash bound", 1,
-  { flags: 2, recipient: vaultA, adapterDataHash: hex(A.adapter_data_hash_hex), publicOut: tierA });
+const bondedA = BigInt(A.bonded_lamports);
+const C = PEX.bond_c;
+withdraw("bfund_a", "bond-fund", "fund_bond_from_pool bond A: public_out = bonded_lamports (1 SOL), adapter_data_hash bound", 1,
+  { flags: 2, recipient: vaultA, adapterDataHash: hex(A.adapter_data_hash_hex), publicOut: bondedA });
 withdraw("bfund_a_bind", "bond-fund", "fund_bond_from_pool bond A with a 5,000 relayer fee bound to R (flags 0x03)", 2,
-  { flags: 3, recipient: vaultA, feeRecipient: R, adapterDataHash: hex(A.adapter_data_hash_hex), publicOut: tierA, fee: 5_000n });
+  { flags: 3, recipient: vaultA, feeRecipient: R, adapterDataHash: hex(A.adapter_data_hash_hex), publicOut: bondedA, fee: 5_000n });
 for (const [field, h] of Object.entries(A.tampered)) {
   withdraw(`bfund_a_t_${field}`, "bond-fund-tampered", `fund_bond_from_pool bond A with an adapter_data_hash over a tampered ${field}`, 1,
-    { flags: 2, recipient: vaultA, adapterDataHash: hex(h), publicOut: tierA });
+    { flags: 2, recipient: vaultA, adapterDataHash: hex(h), publicOut: bondedA });
 }
-withdraw("bfund_b", "bond-fund", "fund_bond_from_pool bond B: public_out = tier 2 (5 SOL, zero change)", 4,
-  { flags: 2, recipient: hex(B.vault_pda_hex), adapterDataHash: hex(B.adapter_data_hash_hex), publicOut: BigInt(B.tier_lamports) });
+withdraw("bfund_b", "bond-fund", "fund_bond_from_pool bond B: public_out = 5 SOL (zero change)", 4,
+  { flags: 2, recipient: hex(B.vault_pda_hex), adapterDataHash: hex(B.adapter_data_hash_hex), publicOut: BigInt(B.bonded_lamports) });
+withdraw("bfund_c", "bond-fund", "fund_bond_from_pool bond C: public_out = the 0.05 SOL floor", 6,
+  { flags: 2, recipient: hex(C.vault_pda_hex), adapterDataHash: hex(C.adapter_data_hash_hex), publicOut: BigInt(C.bonded_lamports) });
 for (const bps of ["0", "5", "200"]) {
-  deposit(`bdep_a_${bps}`, "bond-deposit", `withdraw_to_pool bond A at ${bps} bps: public_in = tier - fee from vault_pda`, [0x700n, 0x701n],
-    { depositor: vaultA, publicIn: tierA - BigInt(A.fee[bps]) });
+  deposit(`bdep_a_${bps}`, "bond-deposit", `withdraw_to_pool bond A at ${bps} bps: public_in = bonded_lamports - fee from vault_pda`, [0x700n, 0x701n],
+    { depositor: vaultA, publicIn: bondedA - BigInt(A.fee[bps]) });
 }
 deposit("bdep_a_200_fee", "bond-deposit", "withdraw_to_pool bond A at 200 bps with an open 5,000 pool relayer fee", [0x700n, 0x701n],
-  { depositor: vaultA, publicIn: tierA - BigInt(A.fee["200"]), fee: 5_000n });
+  { depositor: vaultA, publicIn: bondedA - BigInt(A.fee["200"]), fee: 5_000n });
 
 // ---------------------------------------------------------------------------
 // parnote-escrow-secp256k1.

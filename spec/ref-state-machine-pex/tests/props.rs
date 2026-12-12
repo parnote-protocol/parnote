@@ -49,7 +49,8 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
                 0 => b.create(
                     &p,
                     CreateArgs {
-                        tier_id: r.below(5) as u8,
+                        bonded_lamports: [50_000_000u64, 1_000_000_000, 5_000_000_000, 49_999_999, 75_000_000, 0]
+                            [r.below(6) as usize],
                         cold_authority: cold,
                         hot_pubkey: [2 + r.below(2) as u8; 32],
                         onion_v3_pubkey: [r.below(2) as u8; 32],
@@ -59,8 +60,7 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
                     &mut l,
                 ),
                 1 => {
-                    let tier = b.tier_id.clamp(1, 3);
-                    let out = p.cluster.tier_lamports(tier).unwrap() + if r.below(6) == 0 { 1 } else { 0 };
+                    let out = b.bonded_lamports + if r.below(6) == 0 { 1 } else { 0 };
                     b.fund(
                         &p,
                         slot,
@@ -85,7 +85,7 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
                 5 => b.request_unlock(slot, r.below(6) != 0),
                 6 => b.cancel_unlock(slot, r.below(6) != 0),
                 7 | 8 => {
-                    let tier = p.cluster.tier_lamports(b.tier_id.clamp(1, 3)).unwrap();
+                    let tier = b.bonded_lamports;
                     let fee = bond::deployer_fee(tier, bps);
                     let route = if r.coin() {
                         WithdrawRoute::Public { exit_recipient: pick(&mut r) }
@@ -128,8 +128,7 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
             }
             assert_eq!(l.total(), total, "lamport conservation");
             if b.exists && b.state != BondStatus::Unfunded {
-                let tier = p.cluster.tier_lamports(b.tier_id).unwrap();
-                assert!(l.get(AccountId::VaultPda) >= tier, "vault floor while Active or Unlocking");
+                assert!(l.get(AccountId::VaultPda) >= b.bonded_lamports, "vault floor while Active or Unlocking");
             }
             if b.exists {
                 assert!(b.descriptor_rev >= 1);
