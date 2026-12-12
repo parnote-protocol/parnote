@@ -1,0 +1,72 @@
+[package]
+name = "parnote-fuzz-pex"
+description = "Parnote Phase 5 PEX stateful differential fuzzers: parnote-bond and parnote-escrow-secp256k1 SBPFv3 ELFs in LiteSVM versus spec/ref-state-machine-pex"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Separate workspace (see ../Cargo.toml); the lock starts from ../../litesvm/Cargo.lock.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bond_differential"
+path = "fuzz_targets/bond_differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secp_differential"
+path = "fuzz_targets/secp_differential.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+parnote-litesvm-tests = { path = "../../litesvm" }
+parnote-spec-ref-state-machine-pex = { path = "../../../spec/ref-state-machine-pex" }
+k256 = { version = "=0.13.4", features = ["arithmetic"] }
+solana-address = "~2.7.0"
+solana-instruction = "~3.5.0"
+
+[profile.release]
+debug = 1
+overflow-checks = true
+debug-assertions = true
+
+[profile.test]
+opt-level = 3
+overflow-checks = true
+
+[profile.release.package."*"]
+debug-assertions = false
+overflow-checks = false
+
+[profile.test.package."*"]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.parnote-litesvm-tests]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.parnote-spec-ref-state-machine-pex]
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.parnote-litesvm-tests]
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.parnote-spec-ref-state-machine-pex]
+debug-assertions = true
+overflow-checks = true
