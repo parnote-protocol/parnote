@@ -1,0 +1,23 @@
+[package]
+name = "parnote-bond-program"
+description = "Parnote parnote-bond deployable SBPFv3 program (Pinocchio entrypoint only; all logic is in the parnote-bond crate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+devnet = ["parnote-bond/devnet"]
+mainnet = ["parnote-bond/mainnet"]
+
+[dependencies]
+parnote-bond = { workspace = true }
+pinocchio = { workspace = true }
+
+[lints]
+workspace = true

@@ -500,6 +500,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "parnote-bond"
+version = "3.0.0"
+dependencies = [
+ "parnote-cpi",
+ "parnote-spec-ref-state-machine-pex",
+ "pinocchio",
+ "serde_json",
+ "solana-address",
+]
+
+[[package]]
+name = "parnote-bond-program"
+version = "3.0.0"
+dependencies = [
+ "parnote-bond",
+ "pinocchio",
+]
+
+[[package]]
 name = "parnote-cpi"
 version = "3.0.0"
 dependencies = [
@@ -556,6 +575,10 @@ dependencies = [
 [[package]]
 name = "parnote-spec-ref-state-machine"
 version = "3.0.0"
+
+[[package]]
+name = "parnote-spec-ref-state-machine-pex"
+version = "0.1.0"
 
 [[package]]
 name = "paste"

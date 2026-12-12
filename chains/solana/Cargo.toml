@@ -12,6 +12,8 @@ members = [
     "parnote-pool/program",
     "parnote-escrow-ed25519",
     "parnote-escrow-ed25519/program",
+    "parnote-bond",
+    "parnote-bond-program",
 ]
 
 [workspace.package]
@@ -28,6 +30,7 @@ solana-sha256-hasher = { version = "=3.1.0", features = ["sha2"] }
 parnote-cpi = { path = "parnote-cpi" }
 parnote-pool = { path = "parnote-pool" }
 parnote-escrow-ed25519 = { path = "parnote-escrow-ed25519" }
+parnote-bond = { path = "parnote-bond" }
 # curve25519 syscalls on SBPF; the validator's curve25519-dalek implementation on host.
 solana-curve25519 = "=4.0.1"
 
@@ -43,6 +46,7 @@ serde_json = "1.0.154"
 sha3 = "=0.10.8"
 curve25519-dalek = "=4.1.3"
 parnote-spec-ref-state-machine = { path = "../../spec/ref-state-machine" }
+parnote-spec-ref-state-machine-pex = { path = "../../spec/ref-state-machine-pex" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

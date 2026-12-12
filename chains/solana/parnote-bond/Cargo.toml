@@ -1,0 +1,31 @@
+[package]
+name = "parnote-bond"
+description = "Parnote maker capital bond adapter (BOND.md): Pinocchio SBPFv3 library, deployed --final"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+# Exactly one cluster feature MUST be selected (BOND.md Section 3).
+devnet = ["parnote-cpi/devnet-test-id"]
+mainnet = []
+
+[dependencies]
+parnote-cpi = { workspace = true }
+pinocchio = { workspace = true }
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-address = { workspace = true }
+
+[dev-dependencies]
+parnote-spec-ref-state-machine-pex = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
