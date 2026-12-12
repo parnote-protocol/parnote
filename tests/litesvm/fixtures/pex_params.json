@@ -1,0 +1,67 @@
+{
+  "bond_a": {
+    "adapter_data_hash_hex": "db25e26c4276346f1e82d423d246892902b677257f087598e86465492b0a7dbe",
+    "bond_pda_hex": "6b928bbeccfd2ac663b9b161e51ca8d5532644b00fcfd2d8ff9ef06ff84a9a0b",
+    "fee": {
+      "0": "0",
+      "200": "20000000",
+      "5": "500000"
+    },
+    "tampered": {
+      "bond_pda": "cf648c612f49a3ceca4d3ea9be4879d7fae3143775c22da868a0d495b5cb7786",
+      "cold_authority": "ee6e959635dac0cf9ad0e8a60c754dbad90907a38f407be5df327f86d7010ef0",
+      "hot_pubkey": "d21e289dfd45ea503f1e0a58b5712f6d3e3ba68a3c6b3b9b6c3b841fb4d58218",
+      "pool_program_id": "269ae805e76da30a0072c81902a77e01781458a89b4fb14193617d0924b9128f",
+      "program_id": "2e8ade178d2e4f1df8333a8eec09f9aa40edbe40ddf88e0171bcb5fee1eb95c6",
+      "tag": "b3f27411ad97f811d48af5018fecbb38cc19717e35701c36610afb1ffeaec197",
+      "tier_id": "53b241e2689d89480babda1a9ddcc1b6ad72dd0974e832d20e956f1480a4d470",
+      "tier_lamports": "f19f8a2822a2c48d6d3e529bfa04de8bd43007e34ba9b97091ca2da9d48dcebf",
+      "vault_pda": "f58eeddc7209b247fcb709611e326858a28bbcab520c1f312e053bcbc31fee24"
+    },
+    "tier_lamports": "1000000000",
+    "vault_pda_hex": "434342e33b3e25f624d8414d0f9bf70bbf910a1023b0a69a3b065e4a4ba55087"
+  },
+  "bond_b": {
+    "adapter_data_hash_hex": "7ad047d97a8f6b5224c48905b11364c4c37cf968fdc477aeb42727ddf091ad6b",
+    "bond_pda_hex": "e4df6aa97744e3d257fd40326ae701a2850c350c9b5568db491c60c37f407562",
+    "fee": {
+      "0": "0",
+      "200": "100000000",
+      "5": "2500000"
+    },
+    "tampered": {
+      "bond_pda": "bfc36fffc257364341a30d57073061c357da94323190b2b53dcf220bb365eb52",
+      "cold_authority": "b8547f09ad4b60a6b0bb98d0fe735d42f904f174c7cfd675a5c5cd3f14da90d3",
+      "hot_pubkey": "65a6fdae727c03ce3fc2a0b4c3206ad32366bc39e69b80a846e50ea632faa7f6",
+      "pool_program_id": "a2a8d406115980f66742dcb3019579616fc7e45774e8c6910f93a3e1abb39731",
+      "program_id": "16050c1cbaac1c675000cff18d22b573ed62fe20c0106976b2b6dd40244e52b8",
+      "tag": "052ee74c4c331d8ed3fe59fb0701a7c4f0f6ca31b161dee43456889726d8f26a",
+      "tier_id": "83b06175c3336fd2fd7bd5be876e6d18382f11abc58a545f3de4f6e04fa359ad",
+      "tier_lamports": "ad2eb00115a1d088fd96f14abf5ac576a0aef7e6beefe2836f474250690fbb23",
+      "vault_pda": "27db4c440f68a7fc803d2e2adfb3fa9aa3480723ab006cb045783ff27110ca0e"
+    },
+    "tier_lamports": "5000000000",
+    "vault_pda_hex": "3c60ad7ba4095926dbce4d796b5d61aa60bcb3b7b09f5afe2040d80c7c9b17ff"
+  },
+  "bond_program_id_hex": "bf405c273a798baf0d3abdd623ae10c0dea2c06f4dc32d37192bea32f042d2dc",
+  "description": "Phase 5 PEX LiteSVM proof fixture parameters (tests/pex_params.rs)",
+  "secp_program_id_hex": "957c3b72e48b86a149c95b293d95699a66288916c23e89df2a097b5073e087f6",
+  "secp_swaps": [
+    {
+      "fee_200bps": "30000000",
+      "fee_5bps": "750000",
+      "payout": "1500000000",
+      "stipend": "0",
+      "terms_hash_hex": "009766343b81a4d30c53f26c2481937aaab1a594467159831d74330abd345325",
+      "vault_hex": "71a62a622efd59690c4f436159c17f351ade42ef167603c6edc9017099f53a1e"
+    },
+    {
+      "fee_200bps": "20000000",
+      "fee_5bps": "500000",
+      "payout": "1000000000",
+      "stipend": "650240",
+      "terms_hash_hex": "1eb555924642b6b498758b1b4e677b3248a3c13105818ee9efafd4d1f7bf9963",
+      "vault_hex": "80242eb74504ea4ea84fb1eee5de9bfdd70ec9ac866c52178652efd03e7ef793"
+    }
+  ]
+}

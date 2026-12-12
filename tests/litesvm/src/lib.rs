@@ -19,6 +19,8 @@
 //!   the 400-byte and 216-byte `EscrowState` layouts.
 //! - [`curve`]: Ed25519 helpers (`escrow_point_check`, `H_s`, Section 9 keys).
 //! - [`wire`]: Tx v0 with the frozen address lookup table and exact sizes.
+//! - [`pex`]: Phase 5 PEX `parnote-bond` and `parnote-escrow-secp256k1` builders,
+//!   layouts and Taproot reconstruction (draft specs).
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +28,7 @@ pub mod codes;
 pub mod consts;
 pub mod curve;
 pub mod escrow;
+pub mod pex;
 pub mod pool;
 pub mod svm;
 pub mod wire;
