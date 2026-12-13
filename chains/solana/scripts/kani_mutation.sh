@@ -67,7 +67,7 @@ MUTANTS=(
     "M01|${POOL}|kani_bn254_scalar_and_packing_bijection|parnote-pool/src/state.rs|if !all_canonical(&publics) {|if false \&\& !all_canonical(\&publics) {|Groth16 reached with a public input >= r|drop the canonical < r check (step 6)"
     "M02|${POOL}|kani_aliasing_flags_and_adapter_signer|parnote-pool/src/state.rs|if withdraw && input.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0 && !keys.recipient_is_signer {|if false \&\& withdraw {|keys.recipient_is_signer|drop the 0x02 recipient signer rule"
     "M03|${ESCROW}|kani_escrow_disjoint_windows_and_monotonicity|parnote-escrow-ed25519/src/state.rs|self.status == Status::Ready && now < self.t_claim_deadline|self.status == Status::Ready \&\& now <= self.t_claim_deadline|!st.can_claim(tcd)|allow claim at now == t_claim_deadline"
-    "M04|${ESCROW}|kani_escrow_disjoint_windows_and_monotonicity|parnote-escrow-ed25519/src/constants.rs|pub const MIN_REFUND_WINDOW_S: i64 = 7_200;|pub const MIN_REFUND_WINDOW_S: i64 = 7_199;|+ 7_200 <= st.t2|lower MIN_REFUND_WINDOW to 7,199 s"
+    "M04|${ESCROW}|kani_escrow_disjoint_windows_and_monotonicity|parnote-escrow-ed25519/src/constants.rs|pub const MIN_REFUND_WINDOW_S: i64 = 86_400;|pub const MIN_REFUND_WINDOW_S: i64 = 86_399;|+ 86_400 <= st.t2|lower MIN_REFUND_WINDOW to 86,399 s"
     "M05|${ESCROW}|kani_ed25519_scalar_and_canonical_point_checks|parnote-escrow-ed25519/src/curve.rs|if !encoding_is_canonical(p) \|\| eq32(p, &IDENTITY) {|if !encoding_is_canonical(p) {|p != spec_identity()|remove P != O"
     "M06|${ESCROW}|kani_ed25519_scalar_and_canonical_point_checks|parnote-escrow-ed25519/src/curve.rs|y_is_canonical(p) && !is_negative_zero(p)|y_is_canonical(p)|!spec_negative_zero(\&p)|remove the -0 rule"
     "M07|${ESCROW}|kani_ed25519_scalar_and_canonical_point_checks|parnote-escrow-ed25519/src/state.rs|terms.s_a == g.neg(&terms.s_b) \|\| sum_is_identity {|terms.s_a == g.neg(\&terms.s_b) \|\| (sum_is_identity \&\& false) {|q != spec_identity()|remove S_a + S_b != O"
@@ -96,6 +96,8 @@ MUTANTS=(
     "M30|${ESCROW}|kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep|parnote-escrow-ed25519/src/state.rs|        self.stipend_disbursed = disburse;|        self.stipend_disbursed = true;|stipend_disbursed must match disburse predicate|set stipend_disbursed = true even when stipend was not disbursed"
     "M31|${ESCROW}|kani_escrow_disjoint_windows_and_monotonicity|parnote-escrow-ed25519/src/state.rs|            && !bob_unpayable|            \&\& true|stipend must not be disbursed to unpayable bob_claim_auth|disburse claim_stipend to unpayable bob_claim_auth"
     "M32|${POOL}|kani_tvl_ramp_unix_timestamp|parnote-pool/src/state.rs|!state.reserved_is_zero()|!true|PoolState header must reject invalid kind, version, or non-zero reserved bytes|accept PoolState with non-zero reserved padding bytes"
+    "M33|${ESCROW}|kani_escrow_post_restart_anti_deadlock_and_safety|parnote-escrow-ed25519/src/constants.rs|pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 216_000;|pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 215_999;|punish must be blocked during restart grace|shorten post-restart punish grace by 1 slot"
+    "M34|${ESCROW}|kani_escrow_post_restart_anti_deadlock_and_safety|parnote-escrow-ed25519/src/state.rs|(self.status == Status::Ready && self.t_claim_deadline <= now)|(self.status == Status::Ready \&\& self.t_claim_deadline <= now \&\& now < self.t2)|refund must remain enabled during post-restart grace|re-introduce now < t2 upper bound on Ready refund"
 )
 
 # Captured first: `grep -q` closing the pipe early would fail it under pipefail.
@@ -109,7 +111,7 @@ fi
 # resolves ../../spec/ref-state-machine as a path dependency).
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX}"' EXIT
-tar -C ../.. --exclude=target -cf - chains/solana spec/ref-state-machine | tar -C "${SANDBOX}" -xf -
+tar -C ../.. --exclude=target -cf - chains/solana spec/ref-state-machine spec/ref-state-machine-pex | tar -C "${SANDBOX}" -xf -
 COPY="${SANDBOX}/chains/solana"
 
 # Replaces exactly one occurrence of a fragment (fails on zero or several).

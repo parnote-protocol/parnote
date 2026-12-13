@@ -87,6 +87,8 @@ pub enum EscrowError {
     VaultBalanceMismatch,
     /// The build's `DEPLOYER_FEE_BPS` exceeds `200` (unreachable: also rejected at compile time).
     FeeBpsOutOfRange,
+    /// `punish` rejected because the post-restart grace delay (`RESTART_PUNISH_GRACE_SLOTS`) is active.
+    RestartGraceActive,
 }
 
 impl From<EscrowError> for ProgramError {

@@ -15,6 +15,7 @@
 #     8. kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep
 #     9. kani_ed25519_scalar_and_canonical_point_checks
 #    10. kani_escrow_state_layouts_and_shrink
+#    11. kani_escrow_post_restart_anti_deadlock_and_safety
 #
 # Each harness passes only if:
 #   - cargo kani exits 0 and reports `VERIFICATION:- SUCCESSFUL`;
@@ -58,7 +59,16 @@ HARNESSES=(
     "parnote-escrow-ed25519 devnet-test-id kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep"
     "parnote-escrow-ed25519 devnet-test-id kani_ed25519_scalar_and_canonical_point_checks"
     "parnote-escrow-ed25519 devnet-test-id kani_escrow_state_layouts_and_shrink"
+    "parnote-escrow-ed25519 devnet-test-id kani_escrow_post_restart_anti_deadlock_and_safety"
 )
+
+MEM_MAX="${KANI_MEM_MAX:-16G}"
+TIME_MAX="${KANI_TIME_MAX:-600s}"
+if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -q true >/dev/null 2>&1; then
+    GUARD=(systemd-run --user --scope -q -p "MemoryMax=${MEM_MAX}" -p MemorySwapMax=0 timeout "${TIME_MAX}")
+else
+    GUARD=(bash -c 'ulimit -v 16777216; exec timeout "$0" "$@"' "${TIME_MAX}")
+fi
 
 # Captured first: `grep -q` closing the pipe early would fail it under pipefail.
 found="$(cargo kani --version 2>&1 || true)"
@@ -186,7 +196,7 @@ for entry in "${HARNESSES[@]}"; do
     log="${LOGS}/${name}.log"
     printf '\n== %s (%s)\n' "${name}" "${pkg}"
     set +e
-    measure "${log}" cargo kani -p "${pkg}" --features "${feat}" \
+    measure "${log}" "${GUARD[@]}" cargo kani -p "${pkg}" --features "${feat}" \
         --harness "kani_proofs::${name}" --exact -Z stubbing
     rc=$?
     set -e

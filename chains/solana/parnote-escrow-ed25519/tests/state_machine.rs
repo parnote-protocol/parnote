@@ -14,7 +14,10 @@ use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, scalar::Scalar};
 use parnote_escrow_ed25519::{
     EscrowError,
     config::{parse_bps, parse_key},
-    constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN, MIN_REFUND_WINDOW_S, RETENTION_S, SYSVAR_OWNER_ID},
+    constants::{
+        ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN, LAST_RESTART_SLOT_SYSVAR_ID, MIN_REFUND_WINDOW_S,
+        RESTART_PUNISH_GRACE_SLOTS, RETENTION_S, SYSVAR_OWNER_ID,
+    },
     curve::{
         BASEPOINT, Ed25519Group, IDENTITY, L_LE, L_MINUS_1_LE, P_LE, P_MINUS_1_LE, SyscallCurve, is_negative_zero,
         negate_encoding, scalar_is_canonical, y_is_canonical,
@@ -201,8 +204,8 @@ fn drive(e: &mut EscrowState, terminal: Status, via_ready: bool, vault: &mut u64
         (Status::Claimed, true) => e.claim(cached(), T0 + 200, &scalar(13)).unwrap(),
         (Status::Refunded, false) => e.refund(cached(), T0, &scalar(11)).unwrap(),
         (Status::Refunded, true) => e.refund(cached(), tcd, &scalar(11)).unwrap(),
-        (Status::Punished, _) => e.punish(e.t2).unwrap(),
-        (Status::Cancelled, _) => e.cancel_mutual(e.t2 - 1).unwrap(),
+        (Status::Punished, _) => e.punish(e.t2, 0, 0).unwrap(),
+        (Status::Cancelled, _) => e.cancel_mutual().unwrap(),
         other => panic!("unsupported path {other:?}"),
     }
 }
@@ -464,7 +467,7 @@ fn windows_disjoint_for_all_reachable_states() {
         // The Ready refund window is never shorter than MIN_REFUND_WINDOW (E-3).
         assert!(t.t2 - ready.t_claim_deadline >= MIN_REFUND_WINDOW_S);
         let (lo, hi) = ready.sdk_refund_window_ready();
-        assert!(hi - lo >= 6_240);
+        assert!(hi - lo >= 85_440);
         let mut nows = vec![i64::MIN, i64::MAX, 0, rng.next() as i64];
         for p in [t.t0, t.t_ready_deadline, t.t2, ready.t_claim_deadline] {
             for d in -2..=2 {
@@ -474,17 +477,17 @@ fn windows_disjoint_for_all_reachable_states() {
         for now in nows {
             for s in [unfunded, open, ready] {
                 assert!(!(s.can_claim(now) && s.can_refund(now)));
-                assert!(!(s.can_refund(now) && s.can_punish(now)));
-                assert!(!(s.can_claim(now) && s.can_punish(now)));
-                assert!(!(s.can_cancel(now) && s.can_punish(now)));
+                assert!(!(s.can_claim(now) && s.can_punish(now, 0, 0)));
                 assert!(!(s.can_fund(now) && s.can_close_unfunded(now)));
             }
             assert!(!open.can_claim(now));
             assert!(!unfunded.can_set_ready(now) && !unfunded.can_claim(now) && !unfunded.can_refund(now));
-            assert!(!unfunded.can_punish(now) && !unfunded.can_cancel(now) && !unfunded.can_settle());
-            // Liveness: Open and Ready each have an honest non-punish exit before t2.
-            assert!(open.can_refund(t.t0) || open.can_cancel(t.t2 - 1));
-            assert!(ready.can_refund(ready.t_claim_deadline) && ready.t_claim_deadline < t.t2);
+            assert!(!unfunded.can_punish(now, 0, 0) && !unfunded.can_cancel() && !unfunded.can_settle());
+            // Liveness: Open and Ready each have an honest non-punish exit before and at/after t2.
+            assert!(open.can_refund(t.t0) && open.can_refund(t.t2) && open.can_cancel());
+            assert!(
+                ready.can_refund(ready.t_claim_deadline) && ready.can_refund(t.t2) && ready.t_claim_deadline < t.t2
+            );
         }
     }
 }
@@ -499,8 +502,8 @@ fn terminal_states_absorbing_and_scalar_write_once() {
         assert_eq!(e.set_ready(now, 0, RENT, false), Err(EscrowError::WrongStatus));
         assert_eq!(e.claim(&G, now, &scalar(13)), Err(EscrowError::WrongStatus));
         assert_eq!(e.refund(&G, now, &scalar(11)), Err(EscrowError::WrongStatus));
-        assert_eq!(e.punish(now), Err(EscrowError::WrongStatus));
-        assert_eq!(e.cancel_mutual(now), Err(EscrowError::WrongStatus));
+        assert_eq!(e.punish(now, 0, 0), Err(EscrowError::WrongStatus));
+        assert_eq!(e.cancel_mutual(), Err(EscrowError::WrongStatus));
         assert_eq!(e, snap);
     }
     // A failed reveal writes nothing: s = 0 (mul(0, G) = O succeeds in the syscall), s = l, wrong s.
@@ -705,6 +708,11 @@ fn config_parsers() {
         solana_address::Address::new_from_array(expected_bytes)
     );
     assert_eq!(SYSVAR_OWNER_ID, parse_key("06a7d5171875f729c73d93408f216120067ed88c76e08c287fc1946000000000"));
+    assert_eq!(
+        LAST_RESTART_SLOT_SYSVAR_ID,
+        parse_key("06a7d5171906dde1cd3f947dcab4c8f4f4f51bad0f9813b800d289471fc00000")
+    );
+    assert_eq!(RESTART_PUNISH_GRACE_SLOTS, 216_000);
 }
 
 #[test]

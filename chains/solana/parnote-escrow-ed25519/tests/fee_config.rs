@@ -95,7 +95,7 @@ fn claimed_settlement_at_compiled_fee() {
         target_amount: 1,
         t0,
         t_ready_deadline: t0 + 3_600,
-        t2: t0 + 3_600 + 1_800 + 7_200,
+        t2: t0 + 3_600 + 1_800 + 86_400,
         claim_window: 1_800,
         target_min_conf: 30,
     };

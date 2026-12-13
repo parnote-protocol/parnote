@@ -31,7 +31,9 @@
 //! before the corresponding function here is called.
 
 use crate::{
-    constants::{MAX_DEPLOYER_FEE_BPS, MIN_CLAIM_WINDOW_S, MIN_REFUND_WINDOW_S, RETENTION_S},
+    constants::{
+        MAX_DEPLOYER_FEE_BPS, MIN_CLAIM_WINDOW_S, MIN_REFUND_WINDOW_S, RESTART_PUNISH_GRACE_SLOTS, RETENTION_S,
+    },
     curve::Ed25519Group,
     error::EscrowError,
     terms::SwapTerms,
@@ -217,7 +219,7 @@ pub struct SettleChecks {
     pub fee_payer_is_escrow_pda: bool,
     /// `DEPLOYER_FEE_RECIPIENT` was passed writable.
     pub deployer_fee_recipient_writable: bool,
-    /// `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || owner == Sysvar111...`).
+    /// `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || !owned_by(SYSTEM)`).
     pub deployer_fee_recipient_unpayable: bool,
     /// The chosen route.
     pub route: SettleRoute,
@@ -235,7 +237,7 @@ pub trait SettleLedger {
     fn pay_winner(&mut self, amount: u64) -> Result<(), Self::Error>;
     /// Live lamports of `DEPLOYER_FEE_RECIPIENT` (read after step 1).
     fn deployer_fee_recipient_lamports(&self) -> u64;
-    /// `true` iff `DEPLOYER_FEE_RECIPIENT` is unpayable (executable or sysvar-owned).
+    /// `true` iff `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || !owned_by(SYSTEM)`).
     fn deployer_fee_recipient_unpayable(&self) -> bool {
         false
     }
@@ -375,20 +377,24 @@ impl EscrowState {
         self.status == Status::Ready && now < self.t_claim_deadline
     }
 
-    /// `refund`: `(Open && t0 <= now < t2) || (Ready && t_claim_deadline <= now < t2)`.
+    /// `refund`: `(Open && t0 <= now) || (Ready && t_claim_deadline <= now)`.
+    /// No `now < t2` upper bound: Alice may still refund until `punish` actually lands.
     pub fn can_refund(&self, now: i64) -> bool {
-        (self.status == Status::Open && self.t0 <= now && now < self.t2)
-            || (self.status == Status::Ready && self.t_claim_deadline <= now && now < self.t2)
+        (self.status == Status::Open && self.t0 <= now)
+            || (self.status == Status::Ready && self.t_claim_deadline <= now)
     }
 
-    /// `punish`: `Open` or `Ready`, and `now >= t2`.
-    pub fn can_punish(&self, now: i64) -> bool {
-        self.status.is_live() && now >= self.t2
+    /// `punish`: `Open` or `Ready`, `now >= t2`, and either `last_restart_slot == 0`
+    /// or `slot >= last_restart_slot.saturating_add(RESTART_PUNISH_GRACE_SLOTS)`.
+    pub fn can_punish(&self, now: i64, slot: u64, last_restart_slot: u64) -> bool {
+        self.status.is_live()
+            && now >= self.t2
+            && (last_restart_slot == 0 || slot >= last_restart_slot.saturating_add(RESTART_PUNISH_GRACE_SLOTS))
     }
 
-    /// `cancel_mutual`: `Open` or `Ready`, and `now < t2`.
-    pub fn can_cancel(&self, now: i64) -> bool {
-        self.status.is_live() && now < self.t2
+    /// `cancel_mutual`: `Open` or `Ready` (no `now < t2` upper bound).
+    pub fn can_cancel(&self) -> bool {
+        self.status.is_live()
     }
 
     /// Settlement: terminal and not yet settled.
@@ -570,19 +576,25 @@ impl EscrowState {
         Ok(())
     }
 
-    /// `punish`: `Open|Ready -> Punished` at `now >= t2`.
-    pub fn punish(&mut self, now: i64) -> Result<(), EscrowError> {
-        if !self.can_punish(now) {
-            return Err(if self.status.is_live() { EscrowError::WindowClosed } else { EscrowError::WrongStatus });
+    /// `punish`: `Open|Ready -> Punished` at `now >= t2` after any post-restart grace delay.
+    pub fn punish(&mut self, now: i64, slot: u64, last_restart_slot: u64) -> Result<(), EscrowError> {
+        if !self.status.is_live() {
+            return Err(EscrowError::WrongStatus);
+        }
+        if now < self.t2 {
+            return Err(EscrowError::WindowClosed);
+        }
+        if last_restart_slot != 0 && slot < last_restart_slot.saturating_add(RESTART_PUNISH_GRACE_SLOTS) {
+            return Err(EscrowError::RestartGraceActive);
         }
         self.status = Status::Punished;
         Ok(())
     }
 
-    /// `cancel_mutual`: `Open|Ready -> Cancelled` at `now < t2` (no secret revealed).
-    pub fn cancel_mutual(&mut self, now: i64) -> Result<(), EscrowError> {
-        if !self.can_cancel(now) {
-            return Err(if self.status.is_live() { EscrowError::WindowClosed } else { EscrowError::WrongStatus });
+    /// `cancel_mutual`: `Open|Ready -> Cancelled` (no secret revealed, no `now < t2` cutoff).
+    pub fn cancel_mutual(&mut self) -> Result<(), EscrowError> {
+        if !self.can_cancel() {
+            return Err(EscrowError::WrongStatus);
         }
         self.status = Status::Cancelled;
         Ok(())

@@ -547,8 +547,8 @@ fn open_swap_guards_vectors() {
     }
     // Checked arithmetic: no overflow anywhere near i64::MAX.
     assert!(!window_guards(0, 1, i64::MAX, u32::MAX, i64::MAX));
-    assert!(window_guards(i64::MIN, i64::MIN + 1, i64::MAX - 8_400, 1_200, i64::MAX));
-    assert!(!window_guards(i64::MIN, i64::MIN + 1, i64::MAX - 8_399, 1_200, i64::MAX));
+    assert!(window_guards(i64::MIN, i64::MIN + 1, i64::MAX - 87_600, 1_200, i64::MAX));
+    assert!(!window_guards(i64::MIN, i64::MIN + 1, i64::MAX - 87_599, 1_200, i64::MAX));
 }
 
 #[test]

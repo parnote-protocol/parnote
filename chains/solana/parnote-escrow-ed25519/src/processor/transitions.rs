@@ -17,8 +17,8 @@ use pinocchio::{AccountView, Address, ProgramResult, cpi::Signer};
 
 use super::{
     accounts::{
-        check_vault, is_unpayable, load_full, now, rent_min, require_auth, require_key, require_system_program,
-        require_writable, store_full, vault_seeds,
+        check_vault, clock, is_unpayable_bob, last_restart_slot, load_full, now, rent_min, require_auth, require_key,
+        require_system_program, require_writable, store_full, vault_seeds,
     },
     system,
 };
@@ -42,7 +42,7 @@ pub fn set_ready(program_id: &Address, accounts: &mut [AccountView], data: &[u8]
     let mut escrow = load_full(program_id, state, EscrowError::WrongStatus)?;
     require_auth(alice, &escrow.alice_refund_auth)?;
     require_key(bob, &escrow.bob_claim_auth)?;
-    let bob_unpayable = is_unpayable(bob);
+    let bob_unpayable = is_unpayable_bob(bob);
     if escrow.claim_stipend > 0 && !bob_unpayable && !bob.is_writable() {
         return Err(EscrowError::AccountNotWritable.into());
     }
@@ -93,7 +93,7 @@ pub fn reveal(program_id: &Address, accounts: &mut [AccountView], data: &[u8], w
     store_full(state, &escrow)
 }
 
-/// `punish`: `Open|Ready -> Punished` at `now >= t2`, signed by `bob_claim_auth`.
+/// `punish`: `Open|Ready -> Punished` at `now >= t2` after any post-restart grace delay, signed by `bob_claim_auth`.
 #[inline(never)]
 pub fn punish(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     no_data(data)?;
@@ -103,11 +103,13 @@ pub fn punish(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
     require_writable(state)?;
     let mut escrow = load_full(program_id, state, EscrowError::WrongStatus)?;
     require_auth(bob, &escrow.bob_claim_auth)?;
-    escrow.punish(now()?)?;
+    let clk = clock()?;
+    let lrs = last_restart_slot()?;
+    escrow.punish(clk.unix_timestamp, clk.slot, lrs)?;
     store_full(state, &escrow)
 }
 
-/// `cancel_mutual`: `Open|Ready -> Cancelled` at `now < t2`, co-signed by both auths.
+/// `cancel_mutual`: `Open|Ready -> Cancelled` (no `now < t2` cutoff), co-signed by both auths.
 #[inline(never)]
 pub fn cancel_mutual(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     no_data(data)?;
@@ -118,6 +120,6 @@ pub fn cancel_mutual(program_id: &Address, accounts: &mut [AccountView], data: &
     let mut escrow = load_full(program_id, state, EscrowError::WrongStatus)?;
     require_auth(alice, &escrow.alice_refund_auth)?;
     require_auth(bob, &escrow.bob_claim_auth)?;
-    escrow.cancel_mutual(now()?)?;
+    escrow.cancel_mutual()?;
     store_full(state, &escrow)
 }

@@ -6,12 +6,12 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::Seed,
     error::ProgramError,
-    sysvars::{Sysvar, clock::Clock, rent::Rent},
+    sysvars::{Sysvar, clock::Clock, get_sysvar, rent::Rent},
 };
 
 use super::system;
 use crate::{
-    constants::{ESCROW_STATE_SEED, ESCROW_VAULT_SEED, SYSVAR_OWNER_ID},
+    constants::{ESCROW_STATE_SEED, ESCROW_VAULT_SEED, LAST_RESTART_SLOT_SYSVAR_ID, SYSVAR_OWNER_ID},
     error::EscrowError,
     layout::{LayoutKind, decode_full, decode_settled, encode_full, layout_kind},
     state::{EscrowState, SettledState},
@@ -19,6 +19,8 @@ use crate::{
 
 /// Sysvar owner address (`Sysvar1111111111111111111111111111111111111`).
 pub const SYSVAR_OWNER: Address = Address::new_from_array(SYSVAR_OWNER_ID);
+/// `LastRestartSlot` sysvar address (`SysvarLastRestartS1ot1111111111111111111111`).
+pub const LAST_RESTART_SLOT_SYSVAR: Address = Address::new_from_array(LAST_RESTART_SLOT_SYSVAR_ID);
 
 /// An `EscrowState` account of this program.
 pub enum Loaded {
@@ -141,17 +143,39 @@ pub fn is_escrow_pda(account: &AccountView, vault: &AccountView, state: &Account
     account.address() == vault.address() || account.address() == state.address()
 }
 
-/// `true` iff Solana's `AccountLoader` forbids marking `acc` writable
+/// `true` iff Solana's `AccountLoader` forbids marking `bob_claim_auth` writable
 /// (executable accounts and accounts owned by the Sysvar program).
 #[inline]
-pub fn is_unpayable(acc: &AccountView) -> bool {
+pub fn is_unpayable_bob(acc: &AccountView) -> bool {
     acc.executable() || acc.owned_by(&SYSVAR_OWNER)
+}
+
+/// `true` iff `DEPLOYER_FEE_RECIPIENT` is unpayable (`BOND-D7` unified predicate):
+/// executable or not owned by the System program. Applied strictly to
+/// `deployer_fee_recipient`, never to winner payouts.
+#[inline]
+pub fn is_unpayable_fee_recipient(acc: &AccountView) -> bool {
+    acc.executable() || !acc.owned_by(&system::SYSTEM_PROGRAM)
+}
+
+/// `Clock` sysvar.
+#[inline]
+pub fn clock() -> Result<Clock, ProgramError> {
+    Clock::get()
 }
 
 /// `Clock::unix_timestamp`.
 #[inline]
 pub fn now() -> Result<i64, ProgramError> {
     Ok(Clock::get()?.unix_timestamp)
+}
+
+/// `LastRestartSlot::last_restart_slot` via `sol_get_sysvar` (SIMD-0047 / SIMD-0127).
+#[inline]
+pub fn last_restart_slot() -> Result<u64, ProgramError> {
+    let mut buf = [0u8; 8];
+    get_sysvar(&mut buf, &LAST_RESTART_SLOT_SYSVAR, 0)?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// `Rent::minimum_balance(len)`.

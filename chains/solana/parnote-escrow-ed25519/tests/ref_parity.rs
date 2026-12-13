@@ -183,8 +183,8 @@ enum Op {
     SetReady { now: i64, bob_rent_min: u64, bob_unpayable: bool },
     Claim { now: i64, s: u64 },
     Refund { now: i64, s: u64 },
-    Punish { now: i64 },
-    Cancel { now: i64 },
+    Punish { now: i64, slot: u64, last_restart_slot: u64 },
+    Cancel,
     Settle { now: i64, how: r::Settlement, acc: r::SettleAccounts, dfr_rent_min: u64 },
     Close { now: i64, both_signed: bool },
     Donate { amount: u64 },
@@ -288,15 +288,15 @@ impl World {
                 self.ours = Ours::Full(s);
                 Ok(())
             }
-            Op::Punish { now } => {
+            Op::Punish { now, slot, last_restart_slot } => {
                 let mut s = self.ours_full(EscrowError::WrongStatus)?;
-                s.punish(now)?;
+                s.punish(now, slot, last_restart_slot)?;
                 self.ours = Ours::Full(s);
                 Ok(())
             }
-            Op::Cancel { now } => {
+            Op::Cancel => {
                 let mut s = self.ours_full(EscrowError::WrongStatus)?;
-                s.cancel_mutual(now)?;
+                s.cancel_mutual()?;
                 self.ours = Ours::Full(s);
                 Ok(())
             }
@@ -391,8 +391,8 @@ impl World {
                     }
                     Op::Claim { now, s } => e.claim(&g, now, s),
                     Op::Refund { now, s } => e.refund(&g, now, s),
-                    Op::Punish { now } => e.punish(now),
-                    Op::Cancel { now } => e.cancel_mutual(now),
+                    Op::Punish { now, slot, last_restart_slot } => e.punish(now, slot, last_restart_slot),
+                    Op::Cancel => e.cancel_mutual(),
                     Op::Settle { now, how, acc, dfr_rent_min } => e.settle(now, how, acc, dfr_rent_min, l),
                     Op::Close { now, both_signed } => e.close(now, both_signed, l),
                     Op::Create { .. } | Op::Donate { .. } => unreachable!(),
@@ -452,6 +452,9 @@ impl World {
                 // On-chain `open_swap_public` rejects non-Unfunded or Settled states with
                 // `StateAlreadyExists`; the reference model uses `WrongStatus`.
                 stats.gone += 1;
+            }
+            (Err(EscrowError::RestartGraceActive), Err(Some(r::EscrowError::RestartGraceActive))) if !closed_before => {
+                stats.restart_grace_err += 1;
             }
             (Err(a), Err(Some(b))) if !closed_before => {
                 assert_eq!(format!("{a:?}"), format!("{b:?}"), "error variant differs on {op:?}");
@@ -550,12 +553,14 @@ fn compare_full(s: &EscrowState, e: &E) {
             times.push(p.saturating_add(d));
         }
     }
+    assert_eq!(s.can_cancel(), e.can_cancel(), "can_cancel");
     for now in times {
         assert_eq!(s.can_set_ready(now), e.can_set_ready(now), "can_set_ready({now})");
         assert_eq!(s.can_claim(now), e.can_claim(now), "can_claim({now})");
         assert_eq!(s.can_refund(now), e.can_refund(now), "can_refund({now})");
-        assert_eq!(s.can_punish(now), e.can_punish(now), "can_punish({now})");
-        assert_eq!(s.can_cancel(now), e.can_cancel(now), "can_cancel({now})");
+        for (slot, lrs) in [(0, 0), (1_000, 0), (1_000, 1_000), (216_999, 1_000), (217_000, 1_000)] {
+            assert_eq!(s.can_punish(now, slot, lrs), e.can_punish(now, slot, lrs), "can_punish({now}, {slot}, {lrs})");
+        }
         assert_eq!(s.can_fund(now), e.can_fund(now), "can_fund({now})");
         assert_eq!(s.can_close_unfunded(now), e.can_close_unfunded(now), "can_close_unfunded({now})");
     }
@@ -576,6 +581,7 @@ struct Stats {
     unpayable_bob_ready_ok: u64,
     unpayable_dfr_settle_ok: u64,
     ro_dfr_non_claimed_ok: u64,
+    restart_grace_err: u64,
 }
 
 fn gen_world(rng: &mut Rng) -> World {
@@ -586,7 +592,10 @@ fn gen_world(rng: &mut Rng) -> World {
     let t0 = open_ts + pick!(rng, [1i64, 1 + rng.below(400_000) as i64]);
     let trd = t0 + pick!(rng, [0i64, rng.below(400_000) as i64]);
     let cw = pick!(rng, [1_200u32, 1_200 + rng.below(400_000) as u32]);
-    let mut t2 = trd + cw as i64 + 7_200 + pick!(rng, [0i64, rng.below(120) as i64, rng.below(3_000_000) as i64]);
+    let mut t2 = trd
+        + cw as i64
+        + r::MIN_REFUND_WINDOW_S
+        + pick!(rng, [0i64, rng.below(120) as i64, rng.below(3_000_000) as i64]);
     let (mut t0m, mut trdm, mut cwm) = (t0, trd, cw);
     match rng.below(12) {
         0 => t0m = open_ts,
@@ -757,8 +766,23 @@ fn gen_op(rng: &mut Rng, w: &World) -> Op {
         },
         5 => Op::Claim { now, s: scalar(rng, w.sb) },
         6 => Op::Refund { now, s: scalar(rng, w.sa) },
-        7 => Op::Punish { now },
-        8 => Op::Cancel { now },
+        7 => {
+            let lrs = pick!(rng, [0u64, 0, 10_000, u64::MAX - 10]);
+            let slot = match lrs {
+                0 => rng.below(500_000),
+                _ => pick!(
+                    rng,
+                    [
+                        lrs,
+                        lrs.saturating_add(r::RESTART_PUNISH_GRACE_SLOTS - 1),
+                        lrs.saturating_add(r::RESTART_PUNISH_GRACE_SLOTS),
+                        u64::MAX
+                    ]
+                ),
+            };
+            Op::Punish { now, slot, last_restart_slot: lrs }
+        }
+        8 => Op::Cancel,
         9 | 10 => {
             let how = if rng.chance(1, 2) {
                 r::Settlement::Public { destination: gen_acct(rng) }
@@ -824,6 +848,7 @@ fn differential_random_sequences() {
     assert!(stats.unpayable_bob_ready_ok > 0, "unpayable bob set_ready never exercised");
     assert!(stats.unpayable_dfr_settle_ok > 0, "unpayable DFR settle never exercised");
     assert!(stats.ro_dfr_non_claimed_ok > 0, "read-only DFR non-Claimed settle never exercised");
+    assert!(stats.restart_grace_err > 0, "RestartGraceActive never exercised");
 }
 
 /// Opening with `bps > 200` is a compile-time error on chain; the pure layer
@@ -860,6 +885,7 @@ fn constants_match_reference() {
     use parnote_escrow_ed25519::constants as c;
     assert_eq!(c::MIN_CLAIM_WINDOW_S, r::MIN_CLAIM_WINDOW_S);
     assert_eq!(c::MIN_REFUND_WINDOW_S, r::MIN_REFUND_WINDOW_S);
+    assert_eq!(c::RESTART_PUNISH_GRACE_SLOTS, r::RESTART_PUNISH_GRACE_SLOTS);
     assert_eq!(c::RETENTION_S, r::RETENTION_S);
     assert_eq!(c::MAX_DEPLOYER_FEE_BPS, r::MAX_DEPLOYER_FEE_BPS);
     assert_eq!(parnote_escrow_ed25519::state::SDK_REFUND_CUTOFF_S, r::SDK_REFUND_CUTOFF_S);

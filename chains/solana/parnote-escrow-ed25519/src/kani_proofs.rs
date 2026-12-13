@@ -18,7 +18,7 @@
 //! | [`SettleLedger`] (harness 8) | a balance per account identity; aliased accounts share one balance; each move panics if its source and destination alias, conserves its two balances and is logged | the System `Transfer`s and the `settle_to_pool` deposit of Section 7.4 |
 //! | `state::deployer_fee` (harness 8) | stubbed: any `u64` | settlement properties hold for every stored fee; the formula is covered by the host vectors (its 128-bit division is out of reach for CBMC, Phase 2.3 report) |
 //!
-//! Spec values (`1_200`, `7_200`, `6_240`, `2_592_000`, `200`, `l`, `p`) are
+//! Spec values (`1_200`, `86_400`, `85_440`, `216_000`, `2_592_000`, `200`, `l`, `p`) are
 //! literals here, so a mutation of a production constant cannot silently
 //! change an assertion.
 //!
@@ -337,20 +337,22 @@ fn assert_fund_finish_rejects(st: &EscrowState) {
 fn assert_window_guards(st: &EscrowState) {
     assert!(st.open_ts < st.t0 && st.t0 <= st.t_ready_deadline);
     assert!(st.claim_window as i64 >= 1_200);
-    assert!(st.t_ready_deadline as i128 + st.claim_window as i128 + 7_200 <= st.t2 as i128);
+    assert!(st.t_ready_deadline as i128 + st.claim_window as i128 + 86_400 <= st.t2 as i128);
 }
 
 /// Every transition from a terminal state rejects and leaves the state unchanged (E-2).
 fn assert_absorbing(st: &EscrowState, g: &ModelGroup) {
     assert!(st.status.is_terminal());
     let now: i64 = kani::any();
+    let slot: u64 = kani::any();
+    let lrs: u64 = kani::any();
     let s: [u8; 32] = kani::any();
     let mut c = *st;
     assert!(c.set_ready(now, kani::any(), kani::any(), kani::any()).is_err() && c == *st);
     assert!(c.claim(g, now, &s).is_err() && c == *st);
     assert!(c.refund(g, now, &s).is_err() && c == *st);
-    assert!(c.punish(now).is_err() && c == *st);
-    assert!(c.cancel_mutual(now).is_err() && c == *st);
+    assert!(c.punish(now, slot, lrs).is_err() && c == *st);
+    assert!(c.cancel_mutual().is_err() && c == *st);
     assert!(fund_ix(&mut c, now, &any_fund_request(), kani::any()).is_err() && c == *st);
     assert!(c.fund_unfunded_public_check(now) == Err(EscrowError::StateAlreadyExists));
     assert!(c.close_unfunded_check(now).is_err());
@@ -361,17 +363,19 @@ fn assert_absorbing(st: &EscrowState, g: &ModelGroup) {
 // Harness 7: disjoint windows and monotonicity
 // ---------------------------------------------------------------------------
 
-/// E-1, E-2, E-3: for every `now: i64`, no swap edge in `Unfunded`, `fund`
-/// and `close_unfunded` exclusive, `claim` unreachable in `Open`,
-/// `!(can_claim && can_refund)`, `!(can_refund && can_punish)`,
-/// `!(can_claim && can_punish)`, `!(can_cancel && can_punish)`; the `Ready`
-/// refund window is `>= 7_200 s` and non-empty, the SDK refund signing window
-/// `>= 6_240 s`, the claim window `>= 1_200 s`; every predicate is monotone in
-/// time; terminal states are absorbing and `revealed_scalar` is write-once;
-/// a reveal is accepted only for a canonical scalar with `s * G == S_x`, and
-/// `refund` only inside its window; `fund_finish` alone never leaves a
-/// non-`Unfunded` status (O-1). Also proves the division-free cases of
-/// `deployer_fee` (P1-3 companion of `tests/deployer_fee_exhaustive.rs`).
+/// E-1, E-2, E-3: for every `now: i64`, `slot: u64`, `last_restart_slot: u64`,
+/// no swap edge in `Unfunded`, `fund` and `close_unfunded` exclusive, `claim`
+/// unreachable in `Open`, `!(can_claim && can_refund)`,
+/// `!(can_claim && can_punish)`; `can_refund` and `can_cancel` have no `t2`
+/// upper bound (they intentionally overlap `can_punish` once `punish` is live);
+/// the `Ready` refund window is `>= 86_400 s` and non-empty, the SDK refund
+/// signing window `>= 85_440 s`, the claim window `>= 1_200 s`; every predicate
+/// is monotone in time/slot; terminal states are absorbing and `revealed_scalar`
+/// is write-once; a reveal is accepted only for a canonical scalar with
+/// `s * G == S_x`, and `refund` only from its lower bound onward; `fund_finish`
+/// alone never leaves a non-`Unfunded` status (O-1). Also proves the
+/// division-free cases of `deployer_fee` (P1-3 companion of
+/// `tests/deployer_fee_exhaustive.rs`).
 #[kani::proof]
 #[kani::unwind(34)]
 fn kani_escrow_disjoint_windows_and_monotonicity() {
@@ -389,11 +393,14 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
     assert_window_guards(&st);
     let now: i64 = kani::any();
     let later: i64 = kani::any();
+    let slot: u64 = kani::any();
+    let later_slot: u64 = kani::any();
+    let lrs: u64 = kani::any();
 
     // Unfunded.
     assert_eq!(st.status, Status::Unfunded);
     assert!(!st.can_set_ready(now) && !st.can_claim(now) && !st.can_refund(now));
-    assert!(!st.can_punish(now) && !st.can_cancel(now) && !st.can_settle());
+    assert!(!st.can_punish(now, slot, lrs) && !st.can_cancel() && !st.can_settle());
     assert!(st.can_fund(now) != st.can_close_unfunded(now));
     let fp = st.fund_unfunded_public_check(now);
     assert_eq!(fp.is_ok(), now < st.t0);
@@ -430,13 +437,15 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
     assert_eq!(st.fund_unfunded_public_check(now), Err(EscrowError::StateAlreadyExists));
     assert_fund_finish_rejects(&st);
     assert!(!st.can_claim(now));
-    assert!(!(st.can_refund(now) && st.can_punish(now)));
-    assert!(!(st.can_cancel(now) && st.can_punish(now)));
-    assert!(st.can_refund(st.t0) && !st.can_punish(st.t0));
+    assert!(st.can_cancel());
+    assert!(st.can_refund(st.t0) && !st.can_punish(st.t0, slot, lrs));
     if now <= later {
-        assert!(!st.can_punish(now) || st.can_punish(later));
+        assert!(!st.can_refund(now) || st.can_refund(later));
+        assert!(!st.can_punish(now, slot, lrs) || st.can_punish(later, slot, lrs));
         assert!(!st.can_set_ready(later) || st.can_set_ready(now));
-        assert!(!st.can_cancel(later) || st.can_cancel(now));
+    }
+    if slot <= later_slot {
+        assert!(!st.can_punish(now, slot, lrs) || st.can_punish(now, later_slot, lrs));
     }
 
     if kani::any() {
@@ -461,31 +470,36 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
         assert_fund_finish_rejects(&st);
         let tcd = st.t_claim_deadline;
         assert!(tcd as i128 - ready_ts as i128 >= 1_200);
-        assert!(st.t2 as i128 - tcd as i128 >= 7_200);
+        assert!(st.t2 as i128 - tcd as i128 >= 86_400);
         let (start, end) = st.sdk_refund_window_ready();
-        assert!(end as i128 - start as i128 >= 6_240);
-        assert!(st.can_refund(tcd) && !st.can_claim(tcd) && !st.can_punish(tcd));
+        assert!(end as i128 - start as i128 >= 85_440);
+        assert!(st.can_refund(tcd) && !st.can_claim(tcd) && !st.can_punish(tcd, slot, lrs));
         assert!(st.can_claim(tcd - 1));
+        assert!(st.can_cancel());
         assert!(!(st.can_claim(now) && st.can_refund(now)));
-        assert!(!(st.can_refund(now) && st.can_punish(now)));
-        assert!(!(st.can_claim(now) && st.can_punish(now)));
-        assert!(!(st.can_cancel(now) && st.can_punish(now)));
+        assert!(!(st.can_claim(now) && st.can_punish(now, slot, lrs)));
         assert!(!st.can_set_ready(now));
         if now <= later {
             assert!(!st.can_claim(later) || st.can_claim(now));
-            assert!(!st.can_punish(now) || st.can_punish(later));
+            assert!(!st.can_refund(now) || st.can_refund(later));
+            assert!(!st.can_punish(now, slot, lrs) || st.can_punish(later, slot, lrs));
+        }
+        if slot <= later_slot {
+            assert!(!st.can_punish(now, slot, lrs) || st.can_punish(now, later_slot, lrs));
         }
     }
 
     // A terminal transition from Open or Ready.
     let t: i64 = kani::any();
+    let t_slot: u64 = kani::any();
+    let t_lrs: u64 = kani::any();
     let s: [u8; 32] = kani::any();
     let live = st;
     let r = match kani::any::<u8>() % 4 {
         0 => st.claim(&g, t, &s),
         1 => st.refund(&g, t, &s),
-        2 => st.punish(t),
-        _ => st.cancel_mutual(t),
+        2 => st.punish(t, t_slot, t_lrs),
+        _ => st.cancel_mutual(),
     };
     // Assumption `terminal`: the transition succeeded.
     kani::assume(r.is_ok());
@@ -498,9 +512,8 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
             assert!(spec_scalar_ok(&s) && g.mul_base(&s) == Some(live.s_b));
         }
         Status::Refunded => {
-            assert!(t < live.t2);
             assert_eq!(st.revealed_scalar, s);
-            // P1-1: canonical, bound to the stored S_a, inside the refund window.
+            // P1-1: canonical, bound to the stored S_a, at or after the refund lower bound.
             assert!(spec_scalar_ok(&s) && g.mul_base(&s) == Some(live.s_a));
             assert!(
                 (live.status == Status::Open && t >= live.t0)
@@ -509,10 +522,10 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
         }
         Status::Punished => {
             assert!(t >= live.t2);
+            assert!(t_lrs == 0 || t_slot >= t_lrs.saturating_add(216_000));
             assert_eq!(st.revealed_scalar, live.revealed_scalar);
         }
         Status::Cancelled => {
-            assert!(t < live.t2);
             assert_eq!(st.revealed_scalar, live.revealed_scalar);
         }
         _ => panic!("non-terminal status after a terminal transition"),
@@ -520,6 +533,11 @@ fn kani_escrow_disjoint_windows_and_monotonicity() {
     assert_absorbing(&st, &g);
     kani::cover!(st.status == Status::Claimed, "claim reachable");
     kani::cover!(st.status == Status::Refunded && live.status == Status::Ready, "refund from Ready reachable");
+    kani::cover!(
+        st.status == Status::Refunded && live.status == Status::Ready && t >= live.t2,
+        "refund from Ready at or after t2 reachable"
+    );
+    kani::cover!(st.status == Status::Punished && t_lrs > 0, "punish after post-restart grace delay reachable");
     kani::cover!(
         funded_via_public_over_unfunded && st.status == Status::Claimed,
         "front-run Unfunded state recovered via open_swap_public and claimed"
@@ -694,18 +712,17 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     assert_fund_finish_rejects(&st);
     vault = add_dust(vault);
 
-    // E-4 honest exits before t2 from Open: refund from t0, cancel any time before t2.
+    // E-4 honest exits before t2 from Open: refund from t0, cancel any time.
     let honest = |st: &EscrowState, at: i64| {
-        assert!(at < st.t2 && st.can_refund(at) && !st.can_claim(at) && !st.can_punish(at));
+        let slot: u64 = kani::any();
+        let lrs: u64 = kani::any();
+        assert!(at < st.t2 && st.can_refund(at) && !st.can_claim(at) && !st.can_punish(at, slot, lrs));
         let mut c = *st;
         // Alice holds her secret s_a (`g.wit_sa`, with s_a * G == S_a).
         assert!(c.refund(&g, at, &g.wit_sa).is_ok());
         assert_eq!(c.status, Status::Refunded);
-        let now: i64 = kani::any();
         let mut c = *st;
-        if now < st.t2 {
-            assert!(c.cancel_mutual(now).is_ok());
-        }
+        assert!(c.cancel_mutual().is_ok());
     };
     honest(&st, st.t0);
 
@@ -743,12 +760,14 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
 
     // Terminal.
     let t: i64 = kani::any();
+    let t_slot: u64 = kani::any();
+    let t_lrs: u64 = kani::any();
     let s: [u8; 32] = kani::any();
     let r = match kani::any::<u8>() % 4 {
         0 => st.claim(&g, t, &s),
         1 => st.refund(&g, t, &s),
-        2 => st.punish(t),
-        _ => st.cancel_mutual(t),
+        2 => st.punish(t, t_slot, t_lrs),
+        _ => st.cancel_mutual(),
     };
     // Assumption `terminal`: the transition succeeded.
     kani::assume(r.is_ok());
@@ -1160,4 +1179,83 @@ fn kani_escrow_state_layouts_and_shrink() {
     // A 400-byte buffer is never a settled layout and vice versa.
     assert_eq!(decode_settled(&full), None);
     assert_eq!(decode_full(&settled), None);
+}
+
+// ---------------------------------------------------------------------------
+// Harness 11: post-restart anti-deadlock & safety
+// ---------------------------------------------------------------------------
+
+/// Post-restart anti-deadlock & safety: for all valid live states (`Open` or
+/// `Ready`) with `now >= t2` and `last_restart_slot > 0 && slot < last_restart_slot.saturating_add(216_000)`:
+/// - `punish` is blocked (`!can_punish`, returns `RestartGraceActive`),
+/// - `claim` is blocked (`!can_claim`),
+/// - `refund(s_a)` is enabled (`can_refund` holds and `refund` with `wit_sa` succeeds),
+/// - `cancel_mutual` is enabled (`can_cancel` holds and `cancel_mutual` succeeds).
+/// Eventual liveness: once `slot >= last_restart_slot + 216_000` (assuming
+/// `last_restart_slot <= u64::MAX - 216_000`), `can_punish` holds and `punish`
+/// succeeds. Also verifies `last_restart_slot == 0` bypasses the grace delay.
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_escrow_post_restart_anti_deadlock_and_safety() {
+    let g = ModelGroup::new();
+    let rent: u64 = kani::any();
+    let (mut st, _plan, _terms, _open_ts) = open(&g, rent);
+    g.bind(&st);
+    st.mark_open();
+
+    if kani::any() {
+        let ready_ts: i64 = kani::any();
+        let r = st.set_ready(ready_ts, kani::any(), kani::any(), kani::any());
+        kani::assume(r.is_ok());
+    }
+    assert!(st.status.is_live());
+
+    let now: i64 = kani::any();
+    kani::assume(now >= st.t2);
+
+    // 1. Inside the post-restart grace window (unconditional over all last_restart_slot > 0).
+    let lrs: u64 = kani::any();
+    let slot: u64 = kani::any();
+    if lrs > 0 && slot < lrs.saturating_add(216_000) {
+        assert!(!st.can_punish(now, slot, lrs), "punish must be blocked during restart grace");
+        assert!(!st.can_claim(now), "claim must never be enabled at now >= t2");
+        assert!(st.can_refund(now), "refund must remain enabled during post-restart grace");
+        assert!(st.can_cancel(), "cancel_mutual must remain enabled during post-restart grace");
+
+        let mut c_punish = st;
+        assert_eq!(c_punish.punish(now, slot, lrs), Err(EscrowError::RestartGraceActive));
+        assert_eq!(c_punish, st);
+
+        let mut c_refund = st;
+        assert!(c_refund.refund(&g, now, &g.wit_sa).is_ok());
+        assert_eq!(c_refund.status, Status::Refunded);
+
+        let mut c_cancel = st;
+        assert!(c_cancel.cancel_mutual().is_ok());
+        assert_eq!(c_cancel.status, Status::Cancelled);
+    }
+
+    // 2. Fresh validator (`last_restart_slot == 0`) bypasses grace delay immediately.
+    assert!(st.can_punish(now, slot, 0));
+    let mut c_fresh = st;
+    assert!(c_fresh.punish(now, slot, 0).is_ok());
+    assert_eq!(c_fresh.status, Status::Punished);
+
+    // 3. Eventual liveness after the 216_000-slot grace expires.
+    let lrs_live: u64 = kani::any();
+    kani::assume(lrs_live > 0 && lrs_live <= u64::MAX - 216_000);
+    let slot_after = lrs_live + 216_000;
+    assert!(st.can_punish(now, slot_after, lrs_live));
+    let mut c_after = st;
+    assert!(c_after.punish(now, slot_after, lrs_live).is_ok());
+    assert_eq!(c_after.status, Status::Punished);
+
+    kani::cover!(
+        st.status == Status::Open && lrs > 0 && slot < lrs.saturating_add(216_000),
+        "Open post-restart grace anti-deadlock covered"
+    );
+    kani::cover!(
+        st.status == Status::Ready && lrs > 0 && slot < lrs.saturating_add(216_000),
+        "Ready post-restart grace anti-deadlock covered"
+    );
 }

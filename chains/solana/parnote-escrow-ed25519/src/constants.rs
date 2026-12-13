@@ -48,8 +48,11 @@ pub const MAX_IX_ACCOUNTS: usize = 13;
 
 /// Minimum `claim_window` (`1_200` s).
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
-/// Minimum `Ready` refund window after the latest possible `t_claim_deadline` (`7_200` s).
-pub const MIN_REFUND_WINDOW_S: i64 = 7_200;
+/// Minimum `Ready` refund window after the latest possible `t_claim_deadline` (`86_400` s, 24 h).
+pub const MIN_REFUND_WINDOW_S: i64 = 86_400;
+/// Post-restart slot grace delay before `punish` can execute (`216_000` slots, ~24 h at 400 ms/slot).
+/// Identical on Devnet and Mainnet; fresh validators have `last_restart_slot == 0` (no delay).
+pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 216_000;
 /// Retention of the settled layout before permissionless `close_settled_state` (30 days).
 pub const RETENTION_S: i64 = 2_592_000;
 /// Upper bound of the compile-time `DEPLOYER_FEE_BPS` (ADR-003, `2.00%`).
@@ -90,6 +93,9 @@ pub const STATE_FLAGS_DEFINED: u8 = FLAG_STIPEND_DISBURSED | FLAG_VAULT_SETTLED;
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 /// The Sysvar owner program ID (`Sysvar1111111111111111111111111111111111111`).
 pub const SYSVAR_OWNER_ID: [u8; 32] = crate::config::parse_key("Sysvar1111111111111111111111111111111111111");
+/// The `LastRestartSlot` sysvar ID (`SysvarLastRestartS1ot1111111111111111111111`, SIMD-0047).
+pub const LAST_RESTART_SLOT_SYSVAR_ID: [u8; 32] =
+    crate::config::parse_key("SysvarLastRestartS1ot1111111111111111111111");
 
 const _: () = {
     assert!(TERMS_TAG.len() == 16);
