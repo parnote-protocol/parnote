@@ -69,5 +69,5 @@ All responses use `Content-Type: application/json`. Floating-point JSON numbers 
 - **Zephyr RPC (Leg A / Leg B):** `https://zph-dev.parnote.org` and `https://zph-dev-b.parnote.org`
 - **Directory:** `https://directory-dev.parnote.org`
 - **Mirror:** `https://mirror-dev.parnote.org`
-- **Faucet:** the Pip bot in the Parnote Discord (`/faucet sol`, `/faucet zeph`, `/sol-devpack`, `/zephyr-devpack`). The web faucet `https://faucet.parnote.org` retires on 2026-12-12 18:00 UTC.
+- **Faucet:** the Pip bot in the Parnote Discord (`/faucet sol`, `/faucet zeph`, `/sol-devpack`, `/zephyr-devpack`) is the sole Devnet faucet. The former web faucet is retired.
 - **Canonical Specs:** See [`spec/`](./spec/) (`ESCROW_ED25519.md`, `POOL.md`, `MAKER_API.md`, `MIRROR_AND_REGISTRY.md`).

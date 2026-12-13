@@ -50,7 +50,6 @@
           <li><a href="https://parnote.org/">Home</a></li>
           <li><a href="https://parnote.org/docs/">Docs</a></li>
           <li><a href="https://wallet-dev.parnote.org/" aria-current="page">Wallet</a></li>
-          <li><a href="https://faucet.parnote.org/">Faucet</a></li>
           <li><a href="https://oracle-dev.parnote.org/">Oracle</a></li>
           <li><a href="https://explorer-dev.parnote.org/">Explorer</a></li>
           <li><a href="https://github.com/parnote-protocol" rel="noopener">GitHub</a></li>
@@ -199,7 +198,6 @@
         <div class="tabs" role="tablist" aria-label="Wallet sections">
           <button id="tab-wallet" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-wallet" data-tab="wallet">Wallet</button>
           <button id="tab-swap" class="tab" type="button" role="tab" aria-selected="false" aria-controls="swap" data-tab="swap" tabindex="-1">Swap</button>
-          <button id="tab-faucet" class="tab" type="button" role="tab" aria-selected="false" aria-controls="faucet" data-tab="faucet" tabindex="-1">Faucet</button>
           <button id="tab-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">Settings</button>
         </div>
 
@@ -412,38 +410,6 @@
               <p class="note">Negotiated outcome: <strong id="memo-outcome">not negotiated yet</strong></p>
             </details>
           </div>
-        </section>
-
-        <section id="faucet" class="tab-panel" role="tabpanel" aria-labelledby="tab-faucet" hidden>
-          <form id="faucet-sol-form" class="frame" novalidate>
-            <h3>Devnet SOL</h3>
-            <p class="note">Free, valueless Devnet SOL from <code>faucet.parnote.org</code>. A short proof of work runs in the wallet Worker first.</p>
-            <label for="faucet-addr">Solana address</label>
-            <input id="faucet-addr" type="text" autocomplete="off" spellcheck="false" placeholder="Base58 Solana address">
-            <div class="row-actions">
-              <button id="faucet-use-mine" class="ghost" type="button">Use my address</button>
-              <button id="faucet-sol" type="submit" data-busy="Solving proof of work...">Request Devnet SOL</button>
-            </div>
-          </form>
-          <div class="frame">
-            <h3>Devnet ZPH</h3>
-            <p class="note">Needs an address from an external Devnet Zephyr wallet until this wallet supports Zephyr.</p>
-            <form id="faucet-zph-form" novalidate>
-              <label for="faucet-zaddr">Zephyr address</label>
-              <input id="faucet-zaddr" type="text" autocomplete="off" spellcheck="false" placeholder="ZEPHYR...">
-              <div class="row-actions">
-                <button id="faucet-zph" class="ghost" type="submit" data-busy="Solving proof of work...">Request Devnet ZPH</button>
-              </div>
-            </form>
-            <form id="faucet-redeem-form" novalidate>
-              <label for="faucet-code">Starter Pack redeem code</label>
-              <input id="faucet-code" type="text" autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="PF-ZPH-XXXX-XXXX">
-              <div class="row-actions">
-                <button id="faucet-redeem" class="ghost" type="submit" data-busy="Solving proof of work...">Redeem Starter Pack</button>
-              </div>
-            </form>
-          </div>
-          <p id="faucet-out" class="form-msg faucet-out" role="status" aria-live="polite"></p>
         </section>
 
         <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>

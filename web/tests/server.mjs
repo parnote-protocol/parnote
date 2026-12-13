@@ -8,9 +8,8 @@
 // - :8412 serves dist-e2e/ (the `e2e-local` build) with the same headers,
 //   except that the Worker's connect-src additionally lists the loopback
 //   service origins below (the only test deviation from production).
-// - :8413 serves CORS-enabled mock services: the faucet API (real HMAC
-//   proof-of-work check, SOL via the local validator's requestAirdrop), a
-//   maker quote, and two JSON-RPC legs in front of the local validator
+// - :8413 serves CORS-enabled mock services: a maker quote, and two
+//   JSON-RPC legs in front of the local validator
 //   (`127.0.0.1` and `localhost`: distinct host keys) whose leg B can be
 //   switched to `410 Gone` to emulate a revoked soak token.
 // - :8413 also forwards the live swap suite's routes (`/maker/quote`,
@@ -29,7 +28,6 @@
 //   proof that the Worker's same-origin requests carry the exact `Origin`
 //   under `Referrer-Policy: no-referrer`.
 
-import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { extname, join, normalize } from "node:path";
@@ -120,9 +118,6 @@ function staticServer(port, dir, extraConnect, otherDir) {
 
 // ---------------------------------------------------------------- services -
 
-const POW_KEY = randomBytes(32);
-const POW_BITS = 12;
-const used = new Set();
 const legs = { a: "live", b: "live" };
 
 function json(res, status, obj, extra = {}) {
@@ -140,46 +135,6 @@ async function body(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
   return Buffer.concat(chunks);
-}
-
-function rpc(method, params) {
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
-    const r = httpRequest(VALIDATOR, { method: "POST", headers: { "content-type": "application/json" } }, (res) => {
-      const parts = [];
-      res.on("data", (d) => parts.push(d));
-      res.on("end", () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(parts).toString()));
-        } catch (e) {
-          reject(e);
-        }
-      });
-    });
-    r.on("error", reject);
-    r.end(data);
-  });
-}
-
-function powCheck(nonce, solution) {
-  const m = /^(\d+)\.([0-9a-f]{16})\.([0-9a-f]{16})$/.exec(String(nonce || ""));
-  if (!m) return "bad nonce";
-  const mac = createHmac("sha256", POW_KEY).update(`${m[1]}.${m[2]}`).digest("hex").slice(0, 16);
-  if (mac !== m[3]) return "nonce not issued here";
-  if (Number(m[1]) < Date.now() / 1000) return "nonce expired";
-  if (used.has(nonce)) return "nonce already used";
-  const d = createHash("sha256").update(`${nonce}${solution}`).digest();
-  let z = 0;
-  for (const b of d) {
-    if (b === 0) z += 8;
-    else {
-      z += Math.clz32(b) - 24;
-      break;
-    }
-  }
-  if (z < POW_BITS) return "proof of work does not meet the difficulty";
-  used.add(nonce);
-  return null;
 }
 
 const services = createServer(async (req, res) => {
@@ -227,35 +182,6 @@ const services = createServer(async (req, res) => {
       // A leg that answers only after 20 s (the lock-aborts-requests test).
       const t = setTimeout(() => json(res, 200, { jsonrpc: "2.0", id: 1, result: { blockHeight: 1 } }), 20_000);
       req.on("close", () => clearTimeout(t));
-    } else if (p === "/faucet/api/info") {
-      json(res, 200, { ok: true, pow: { difficulty_bits: POW_BITS }, network: "localnet-test" });
-    } else if (p === "/faucet/api/challenge") {
-      const exp = Math.floor(Date.now() / 1000) + 300;
-      const rnd = randomBytes(8).toString("hex");
-      const mac = createHmac("sha256", POW_KEY).update(`${exp}.${rnd}`).digest("hex").slice(0, 16);
-      json(res, 200, { nonce: `${exp}.${rnd}.${mac}`, difficulty_bits: POW_BITS, expires_unix: exp });
-    } else if (p === "/faucet/api/drip/sol" && req.method === "POST") {
-      const b = JSON.parse((await body(req)).toString() || "{}");
-      const err = powCheck(b.pow_nonce, b.pow_solution);
-      if (err) {
-        json(res, 400, { ok: false, error: err });
-        return;
-      }
-      const r = await rpc("requestAirdrop", [b.solana_address, 2_000_000_000]);
-      if (r.error) json(res, 502, { ok: false, error: r.error.message });
-      else json(res, 200, { ok: true, signature: r.result, message: "2 SOL sent (local validator airdrop)" });
-    } else if (p === "/faucet/api/redeem/zephyr" && req.method === "POST") {
-      const b = JSON.parse((await body(req)).toString() || "{}");
-      const err = powCheck(b.pow_nonce, b.pow_solution);
-      if (err) {
-        json(res, 400, { ok: false, error: err });
-        return;
-      }
-      if (!/^PF-ZPH-[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(String(b.code || ""))) {
-        json(res, 400, { ok: false, error: "invalid redeem code (expected PF-ZPH-XXXX-XXXX)" });
-        return;
-      }
-      json(res, 200, { ok: true, message: "Starter Pack queued (mock)", zephyr_address: b.zephyr_address });
     } else if (p === "/maker/quote/indicative") {
       const asset = url.searchParams.get("asset") || "zephyr:ZPH";
       // Shared with the test maker's binding quote (tests/prices.mjs).

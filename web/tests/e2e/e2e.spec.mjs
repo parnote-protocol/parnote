@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // End-to-end flow of the `e2e-local` build against a local validator that
-// runs the pinned Devnet pool and escrow ELFs (tests/localnet.mjs): faucet
-// (real proof of work), Wallet Standard funding (sign only, the SDK
-// broadcasts), shield, private transfer, unshield (real Groth16 proofs in
+// runs the pinned Devnet pool and escrow ELFs (tests/localnet.mjs): direct
+// validator funding (the Devnet faucet is Pip in Discord, outside the
+// wallet), Wallet Standard funding (sign only, the SDK broadcasts), shield, private transfer, unshield (real Groth16 proofs in
 // the Worker), endpoint changes that rebuild the router, fail closed on a
 // leg revoked mid-session (410, no manual re-check), local wipe and
 // seed-only recovery, and the swap planning UX. One fresh wallet per browser.
@@ -14,8 +14,6 @@ import { b58encode, rpc } from "../localnet.mjs";
 
 const ENABLED = process.env.PARNOTE_E2E_LOCALNET === "1";
 const SOL = 1_000_000_000;
-// A well-formed Devnet Zephyr address for the mock faucet (never a real wallet).
-const ZEPHYR_TEST_ADDRESS = `ZEPHYR${"2".repeat(95)}`;
 
 function freshAddress() {
   const { publicKey } = generateKeyPairSync("ed25519");
@@ -72,7 +70,7 @@ async function sentSignature(page, label) {
   return m[1];
 }
 
-test("Devnet flow on the local validator: faucet, fund, shield, private transfer, unshield, fail closed, recovery", async ({ page }) => {
+test("Devnet flow on the local validator: airdrop, fund, shield, private transfer, unshield, fail closed, recovery", async ({ page }) => {
   test.skip(!ENABLED, "start tests/localnet.mjs and set PARNOTE_E2E_LOCALNET=1");
   test.setTimeout(900_000);
   await injectWallet(page, "ok");
@@ -88,18 +86,15 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
   });
   const mainAddress = (await page.locator("#w-address").textContent()).trim();
 
-  await test.step("faucet: proof of work in the Worker, SOL drip", async () => {
-    await tab(page, "faucet");
-    // Pre-filled with the wallet's own address.
-    await expect(page.locator("#faucet-addr")).toHaveValue(mainAddress);
-    // (The 12-bit test proof of work finishes too fast to observe the busy label reliably.)
-    await page.click("#faucet-sol");
-    await expect(page.locator("#faucet-out")).toContainText("2 SOL sent", { timeout: 120_000 });
-    await expect(page.locator("#faucet-sol")).toBeEnabled();
-    // The page refreshes the public balance itself after the drip.
-    await tab(page, "wallet");
-    await expect(page.locator("#b-public")).toHaveText(/^2(\.\d+)? SOL/, { timeout: 60_000 });
+  await test.step("fund the wallet's own address with a direct local validator airdrop", async () => {
+    // The wallet has no faucet: on Devnet, test SOL comes from Pip in Discord.
+    await expect(page.locator("#tab-faucet")).toHaveCount(0);
+    const air = await rpc("requestAirdrop", [mainAddress, 2 * SOL]);
+    await expect.poll(async () => (await rpc("getSignatureStatuses", [[air]])).value[0]?.confirmationStatus, { timeout: 90_000 }).toBe("finalized");
     await expect.poll(async () => Number((await call(page, "balances")).public_lamports), { timeout: 120_000, intervals: [2000] }).toBeGreaterThanOrEqual(2 * SOL);
+    await tab(page, "wallet");
+    await page.click("#refresh-btn");
+    await expect(page.locator("#b-public")).toHaveText(/^2(\.\d+)? SOL/, { timeout: 60_000 });
   });
 
   await test.step("fund from the connected wallet: sign only, the SDK broadcasts", async () => {
@@ -305,14 +300,6 @@ test("Devnet flow on the local validator: faucet, fund, shield, private transfer
     await expect(page.locator("#swap-btn")).toBeDisabled();
     await expect(page.locator("#swap-blockers")).not.toContainText("no browser swap session");
     await expect(page.locator("#swap-blockers")).toContainText("Devnet per-swap cap");
-  });
-
-  await test.step("Starter Pack redeem code (proof of work in the Worker)", async () => {
-    await tab(page, "faucet");
-    await page.fill("#faucet-code", "pf-zph-ab12-cd34");
-    await page.fill("#faucet-zaddr", ZEPHYR_TEST_ADDRESS);
-    await page.click("#faucet-redeem");
-    await expect(page.locator("#faucet-out")).toContainText("Starter Pack queued", { timeout: 120_000 });
   });
 
   await test.step("wipe local storage, restore from the phrase alone, recover the shielded balance", async () => {
