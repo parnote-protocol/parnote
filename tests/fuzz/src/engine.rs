@@ -47,6 +47,7 @@ use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_instruction_error::InstructionError;
+use solana_last_restart_slot::LastRestartSlot;
 use solana_message::Message;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
@@ -283,6 +284,8 @@ pub struct Model {
     /// Account metas of the other instruction of a [`Action::Batch2`] (privileges
     /// are merged across the transaction); empty otherwise.
     pub extra: Vec<AccountMeta>,
+    /// The live `LastRestartSlot` sysvar (`punish` grace, `ESCROW_ED25519.md` 6.2).
+    pub last_restart_slot: u64,
 }
 
 /// The actors that can sign (test keypairs).
@@ -1721,7 +1724,7 @@ impl Model {
             Ok(e) => e,
             Err(code) => return Plan::fail(label, vec![ix], code),
         };
-        let r = if punish { e2.punish(self.now, self.slot, 0) } else { e2.cancel_mutual() };
+        let r = if punish { e2.punish(self.now, self.slot, self.last_restart_slot) } else { e2.cancel_mutual() };
         match r {
             Err(err) => Plan::fail(label, vec![ix], escrow_code(err)),
             Ok(()) => {
@@ -1786,9 +1789,11 @@ impl Model {
     fn settle_accounts(&self, fee_payer: Address, dfr_writable: bool, roles: &mut Roles) -> re::SettleAccounts {
         let fp = roles.param(fee_payer);
         // `DEPLOYER_FEE_RECIPIENT` is the System program (executable, hence unpayable) exactly
-        // at 0 bps, and otherwise the system-owned test recipient.
+        // at 0 bps, and otherwise the system-owned test recipient; it is never an escrow
+        // PDA (any other account in its slot fails `WrongDeployerFeeRecipient` first).
         re::SettleAccounts {
             fee_payer: fp,
+            deployer_fee_recipient_is_escrow_pda: false,
             deployer_fee_recipient_writable: dfr_writable && self.build.bps() > 0,
             deployer_fee_recipient_unpayable: self.build.bps() == 0,
         }
@@ -2263,6 +2268,7 @@ fn initial_model(env: &Env) -> Model {
         slots: [0, 1, 2, 3, 4],
         customs: 0,
         extra: Vec::new(),
+        last_restart_slot: 0,
     };
     let mut plain: Vec<Address> = ACTORS.iter().map(|s| key(*s)).collect();
     plain.push(key(FRESH));
@@ -2293,7 +2299,7 @@ impl Engine {
     fn new_fresh(build: FeeBuild) -> Engine {
         let env = Env::fresh(build, Opts::fuzz());
         let model = initial_model(&env);
-        let e = Engine { svm: env.svm, model, trace: Vec::new(), cfg: Config { build: 0, fresh: true } };
+        let e = Engine { svm: env.svm, model, trace: Vec::new(), cfg: Config { build: 0, fresh: true, restart: 0 } };
         e.check("snapshot");
         e
     }
@@ -2322,6 +2328,17 @@ impl Engine {
         }
         e.trace.clear();
         e
+    }
+
+    /// Applies a [`Config::restart`] regime to a fresh snapshot copy: regimes
+    /// `1..=3` first move the slot past `RESTART_PUNISH_GRACE_SLOTS` so every
+    /// `last_restart_slot` below is non-zero and reachable.
+    fn apply_restart(&mut self, regime: u8) {
+        let (slot, lrs) = restart_regime(regime, self.model.slot);
+        self.model.slot = slot;
+        self.model.last_restart_slot = lrs;
+        self.svm.set_sysvar(&LastRestartSlot { last_restart_slot: lrs });
+        self.sync_clock();
     }
 
     fn sync_clock(&mut self) {
@@ -2595,6 +2612,27 @@ thread_local! {
     static SNAPSHOTS: RefCell<BTreeMap<(FeeBuild, bool), Engine>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+/// `(start slot, last_restart_slot)` of a [`Config::restart`] regime from the
+/// snapshot slot: `0` keeps both (`last_restart_slot == 0`, no grace); `1`
+/// restarts at the start slot (grace active for every reachable slot); `2`
+/// puts the grace boundary `RESTART_GRACE_BOUNDARY_SLOTS` slots into the run
+/// (grace active, then elapsed); `3` restarts long before the run (elapsed).
+pub fn restart_regime(regime: u8, slot: u64) -> (u64, u64) {
+    let grace = re::RESTART_PUNISH_GRACE_SLOTS;
+    let base = slot + RESTART_SLOT_OFFSET;
+    match regime & 3 {
+        0 => (slot, 0),
+        1 => (base, base),
+        2 => (base, base + RESTART_GRACE_BOUNDARY_SLOTS - grace),
+        _ => (base, base - grace - 10_000),
+    }
+}
+
+/// Slot jump of the restart regimes (past `RESTART_PUNISH_GRACE_SLOTS`).
+const RESTART_SLOT_OFFSET: u64 = 1_000_000;
+/// Slots into the run at which regime `2` leaves the restart grace.
+pub const RESTART_GRACE_BOUNDARY_SLOTS: u64 = 6;
+
 /// The engine snapshot for a configuration (built once per thread).
 pub fn snapshot(cfg: Config) -> Engine {
     let build = [FeeBuild::Bps0, FeeBuild::Bps5, FeeBuild::Bps200][cfg.build as usize % 3];
@@ -2605,6 +2643,9 @@ pub fn snapshot(cfg: Config) -> Engine {
             .or_insert_with(|| if cfg.fresh { Engine::new_fresh(build) } else { Engine::new_prefixed(build) });
         let mut e = e.clone();
         e.cfg = cfg;
+        if cfg.restart != 0 {
+            e.apply_restart(cfg.restart);
+        }
         e
     })
 }

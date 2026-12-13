@@ -49,14 +49,19 @@ pub struct Config {
     pub build: u8,
     /// Start before `initialize` (otherwise after the canonical prefix).
     pub fresh: bool,
+    /// `LastRestartSlot` regime (bits 3 and 4, see `engine::restart_regime`):
+    /// `0` no restart (`last_restart_slot == 0`), `1` grace active for the
+    /// whole run, `2` grace elapses a few slots into the run, `3` grace
+    /// long elapsed (non-zero, old restart).
+    pub restart: u8,
 }
 
 impl Config {
     pub fn decode(b: u8) -> Self {
-        Config { build: [0, 1, 2, 0][(b & 3) as usize], fresh: b & 4 != 0 }
+        Config { build: [0, 1, 2, 0][(b & 3) as usize], fresh: b & 4 != 0, restart: (b >> 3) & 3 }
     }
     pub fn encode(self) -> u8 {
-        self.build | ((self.fresh as u8) << 2)
+        self.build | ((self.fresh as u8) << 2) | ((self.restart & 3) << 3)
     }
 }
 

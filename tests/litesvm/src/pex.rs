@@ -122,6 +122,7 @@ pub mod berr {
     pub const INVALID_BOND_AMOUNT: u32 = 0x100A;
     pub const INVALID_AUTHORITY: u32 = 0x100B;
     pub const INVALID_ONION_PUBKEY: u32 = 0x100C;
+    /// Reserved: never returned since v2.3 (`assets == 0` is the soft-pause).
     pub const INVALID_ASSETS_BITMASK: u32 = 0x100D;
     pub const ALIASED_RECIPIENT: u32 = 0x100E;
     pub const INVALID_TRANSACT_ARGS: u32 = 0x100F;
@@ -449,7 +450,6 @@ pub mod serr {
     pub const INVALID_ESCROW_STATE: u32 = 0x701D;
     pub const WRONG_AUTHORITY: u32 = 0x701F;
     pub const STATE_ALREADY_EXISTS: u32 = 0x7023;
-    pub const RESTART_DETECTED: u32 = 0x7026;
 }
 
 /// A secp256k1 scalar from 32 big-endian bytes (reduced mod `N`).
@@ -778,14 +778,13 @@ pub struct SecpFullView {
     pub deployer_fee: u64,
     pub t_claim_deadline: i64,
     pub settled_at: i64,
-    pub ready_slot: u64,
 }
 
 impl SecpFullView {
     pub fn parse(d: &[u8]) -> Self {
         assert_eq!(d.len(), SECP_FULL_LEN);
         assert_eq!((d[0], d[1]), (1, 1), "version 1, kind Full");
-        assert_eq!(&d[416..448], &[0u8; 32], "reserved");
+        assert_eq!(&d[408..448], &[0u8; 40], "reserved (v2.2 layout: no ready_slot)");
         let i = |o: usize| i64::from_le_bytes(d[o..o + 8].try_into().unwrap());
         SecpFullView {
             status: d[2],
@@ -795,7 +794,6 @@ impl SecpFullView {
             deployer_fee: u64::from_le_bytes(d[280..288].try_into().unwrap()),
             t_claim_deadline: i(328),
             settled_at: i(344),
-            ready_slot: u64::from_le_bytes(d[408..416].try_into().unwrap()),
         }
     }
 }

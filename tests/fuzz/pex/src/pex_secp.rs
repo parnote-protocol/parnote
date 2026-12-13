@@ -331,13 +331,12 @@ impl Engine {
             Act::SetReady { bob_writable } => {
                 let ix = pex::secp_set_ready(&t, bob_writable);
                 let stipend_needs_w = t.stipend > 0;
-                let slot = self.env.slot();
                 self.apply(&label, ix, |m, l| {
                     // The processor's writability rule precedes the transition (bob payable here).
                     if m.exists && !m.settled && stipend_needs_w && !bob_writable {
                         return Err(Some(pex::serr::ACCOUNT_NOT_WRITABLE));
                     }
-                    m.set_ready(now, slot, false, rent0, l).map(|_| ()).map_err(code)
+                    m.set_ready(now, false, rent0, l).map(|_| ()).map_err(code)
                 });
             }
             Act::Claim { secret, raw } => {
@@ -346,8 +345,7 @@ impl Engine {
                 rnd[31] = raw[1];
                 let u = [self.swap.u_b, self.swap.u_b, self.swap.u_a, [0; 32], hex32(N_HEX), [0xff; 32], rnd]
                     [secret as usize % 7];
-                let lrs = self.env.svm.get_sysvar::<solana_last_restart_slot::LastRestartSlot>().last_restart_slot;
-                self.apply(&label, pex::secp_claim(&t, &u), |m, _| m.claim(&K256, now, lrs, &u).map_err(code));
+                self.apply(&label, pex::secp_claim(&t, &u), |m, _| m.claim(&K256, now, &u).map_err(code));
             }
             Act::Refund { secret } => {
                 let ua = self.swap.u_a;
@@ -377,6 +375,7 @@ impl Engine {
                 let ix = pex::secp_settle_public(&t, &winner, &self.addr(d), &dfr, dfr_w, &key(seed::FEE_PAYER));
                 let acc = r::SettleAccounts {
                     fee_payer: r::Acct::FeePayer,
+                    deployer_fee_recipient_is_escrow_pda: false,
                     deployer_fee_recipient_writable: dfr_w,
                     deployer_fee_recipient_unpayable: unpayable,
                 };
@@ -406,6 +405,7 @@ impl Engine {
                 };
                 let acc = r::SettleAccounts {
                     fee_payer: r::Acct::FeePayer,
+                    deployer_fee_recipient_is_escrow_pda: false,
                     deployer_fee_recipient_writable: dfr_w,
                     deployer_fee_recipient_unpayable: unpayable,
                 };
@@ -447,6 +447,14 @@ impl Engine {
                 let target = base + (delta as i64 % 5) - 2;
                 if target > 0 {
                     self.env.warp(target);
+                }
+                // `edge & 0x80`: a cluster restart (non-zero `LastRestartSlot`).
+                // The program has no restart gate, so the model ignores it and
+                // every later `claim` must still match the reference exactly.
+                if edge & 0x80 != 0 {
+                    let slot = self.env.slot();
+                    let lrs = [slot, slot.saturating_sub(1), 1, u64::MAX / 4][delta as usize % 4];
+                    self.env.svm.set_sysvar(&solana_last_restart_slot::LastRestartSlot { last_restart_slot: lrs });
                 }
             }
             Act::Donate { target, amount } => {

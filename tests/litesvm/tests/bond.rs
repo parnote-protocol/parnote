@@ -265,7 +265,10 @@ fn account_and_authority_guards() {
         "griefer",
     );
     env.expect_custom(&[pex::update_descriptor(&a.cold, &a, &[0; 32], 1)], berr::INVALID_ONION_PUBKEY, "zero onion");
-    env.expect_custom(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 0)], berr::INVALID_ASSETS_BITMASK, "zero assets");
+    // `assets == 0` is the discovery soft-pause (BOND-D11): accepted, state unchanged.
+    env.send(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 0)]).expect("zero assets (soft-pause) accepted");
+    let v = bond_view(&env, &a);
+    assert_eq!((v.state, v.assets, v.funded_slot), (0, 0, 0));
     // Forward-compatible high bits (7..=63) are accepted on chain.
     env.send(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 1u64 << 7)]).expect("bit 7 accepted");
     assert_eq!(bond_view(&env, &a).assets, 1u64 << 7);
@@ -303,8 +306,6 @@ fn create_guards_and_over_funded_pda() {
         env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::INVALID_BOND_AMOUNT, "off-grid amount");
     }
     a.bonded = 1_000_000_000;
-    a.assets = 0;
-    env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::INVALID_ASSETS_BITMASK, "zero assets");
     a.assets = (1u64 << 63) | (1u64 << 7) | 1;
     create(&mut env, &a);
     assert_eq!(bond_view(&env, &a).assets, (1u64 << 63) | (1u64 << 7) | 1);
@@ -352,6 +353,76 @@ fn five_bps_unfunded_fee_recipient_at_0_05_sol_and_1_sol() {
         assert_eq!(env.lamports(&exit), spec.bonded, "the unpaid fee is swept to the exit recipient");
         assert_eq!(env.lamports(&spec.vault()), 0);
         println!("5 bps at {} lamports: fee {fee} skipped, exit received {}", spec.bonded, spec.bonded);
+    }
+}
+
+/// `supported_assets_bitmask == 0` is the discovery soft-pause (`BOND-D11`):
+/// `create_bond(0) -> fund -> update_descriptor(non-zero) -> update_descriptor(0)
+/// -> request_unlock -> withdraw_public`, with `state` and `funded_slot` kept
+/// across every `0 <-> non-zero` update and the bond SOL locked throughout.
+#[test]
+fn assets_zero_soft_pause_lifecycle_keeps_funded_slot() {
+    for b in FeeBuild::ALL {
+        let mut env = pex::env(b);
+        let a = BondSpec { assets: 0, ..bond_a() };
+        create(&mut env, &a);
+        let v = bond_view(&env, &a);
+        assert_eq!((v.state, v.assets, v.descriptor_rev, v.funded_slot), (0, 0, 1, 0), "{b:?}: Unfunded, paused");
+        // Unfunded soft-paused bonds accept descriptor updates (0 -> 0).
+        env.send(&[pex::update_descriptor(&a.hot, &a, &a.onion, 0)]).expect("update Unfunded 0 -> 0");
+        let p = pex_proof("bfund_a");
+        env.send(&[pex::fund_bond(&key(seed::PAYER), &a, p, p.flags, &key(seed::RELAYER))]).expect("fund");
+        let v = bond_view(&env, &a);
+        let funded = v.funded_slot;
+        assert_eq!((v.state, v.assets), (1, 0), "{b:?}: Active while soft-paused");
+        assert_eq!(funded, env.slot());
+        assert_eq!(env.lamports(&a.vault()), a.bonded);
+
+        // 0 -> non-zero (hot key): resumes discovery, keeps state and funded_slot.
+        advance_slots(&mut env, 3);
+        env.send(&[pex::update_descriptor(&a.hot, &a, &[0x0d; 32], 0b110_0000)]).expect("resume");
+        let v = bond_view(&env, &a);
+        assert_eq!((v.state, v.assets, v.funded_slot, v.descriptor_rev), (1, 0b110_0000, funded, 3), "{b:?}");
+        assert_eq!(v.descriptor_updated_slot, env.slot());
+
+        // non-zero -> 0 (cold key): pauses again, keeps state and funded_slot.
+        advance_slots(&mut env, 5);
+        env.send(&[pex::update_descriptor(&a.cold, &a, &[0x0d; 32], 0)]).expect("pause");
+        let v = bond_view(&env, &a);
+        assert_eq!((v.state, v.assets, v.funded_slot, v.descriptor_rev), (1, 0, funded, 4), "{b:?}");
+        assert_eq!(v.unlock_requested_slot, 0);
+
+        // The paused bond stays locked: no withdrawal before request_unlock.
+        let exit = key(pseed::EXIT);
+        let rent = key(pseed::RENT);
+        let fee = b.fee(a.bonded);
+        env.expect_custom(
+            &[pex::withdraw_public(&a, &exit, &rent, &dfr(b), fee > 0)],
+            berr::INVALID_STATE,
+            "withdraw while Active and soft-paused",
+        );
+        assert_eq!(env.lamports(&a.vault()), a.bonded);
+
+        // request_unlock -> UNBONDING_DELAY_SLOTS -> withdraw_public.
+        env.send(&[pex::unlock(&a.cold, &a, true)]).expect("request_unlock");
+        let v = bond_view(&env, &a);
+        assert_eq!((v.state, v.assets, v.funded_slot, v.unlock_requested_slot), (2, 0, funded, env.slot()));
+        advance_slots(&mut env, pex::UNBONDING_DELAY_SLOTS - 1);
+        env.expect_custom(
+            &[pex::withdraw_public(&a, &exit, &rent, &dfr(b), fee > 0)],
+            berr::UNBONDING_NOT_ELAPSED,
+            "slot - 1",
+        );
+        advance_slots(&mut env, 1);
+        let dfr0 = env.lamports(&dfr(b));
+        env.send(&[pex::withdraw_public(&a, &exit, &rent, &dfr(b), fee > 0)])
+            .unwrap_or_else(|f| panic!("{b:?}: withdraw_public {:?} {}", f.err, f.logs.join("\n")));
+        let paid = env.lamports(&dfr(b)) - dfr0;
+        assert!(paid == 0 || paid == fee, "{b:?}: fee {paid}");
+        assert_eq!(env.lamports(&exit), a.bonded - paid, "{b:?}: exit gets bonded - fee");
+        assert_eq!(env.lamports(&a.vault()), 0, "zero-dust vault");
+        assert_eq!(env.lamports(&a.pda()), 0, "bond closed");
+        println!("{b:?}: assets == 0 soft-pause lifecycle OK (funded_slot {funded} kept)");
     }
 }
 

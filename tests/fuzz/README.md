@@ -14,7 +14,7 @@ After every action the engine asserts exact parity of:
 
 ## Actions
 
-An input is a configuration byte (fee build `0`, `5` or `200 bps`; start before `initialize` or after the canonical prefix) followed by up to 64 actions ([`src/input.rs`](src/input.rs); the format is total, every byte string decodes). Every transaction action ends with a two-byte processor-guard fault (see [Processor-Guard Faults](#processor-guard-faults)):
+An input is a configuration byte (fee build `0`, `5` or `200 bps`; start before `initialize` or after the canonical prefix; one of four `LastRestartSlot` regimes in bits 3 and 4: no restart, `punish` grace active for the whole run, grace elapsing six slots into the run, or a long-elapsed non-zero restart) followed by up to 64 actions ([`src/input.rs`](src/input.rs); the format is total, every byte string decodes). Every transaction action ends with a two-byte processor-guard fault (see [Processor-Guard Faults](#processor-guard-faults)):
 
 | Action | Notes |
 | :--- | :--- |

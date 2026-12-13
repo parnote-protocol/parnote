@@ -90,6 +90,9 @@ pub fn secp_seeds() -> Vec<Vec<u8>> {
         v.push(vec![build, 0, 0, 10, 3, 2, 4, 3, 6, 2, 1]);
         // open_public, cancel, settle to Alice; create twice; close_unfunded after t0
         v.push(vec![build, 0, 0, 5, 6, 1, 0, 0, 1, 9, 10, 0, 3, 9]);
+        // open_public, warp t0, set_ready, cluster restart (LastRestartSlot = slot,
+        // then = 1) with a lagged Clock, claim(u_b) still succeeds, settle to Bob
+        v.push(vec![build, 0, 0, 10, 0, 2, 2, 1, 10, 0x83, 4, 10, 0x83, 6, 3, 0, 0, 0, 6, 0, 1]);
     }
     v
 }

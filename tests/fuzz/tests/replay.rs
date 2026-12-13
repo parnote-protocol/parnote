@@ -104,8 +104,8 @@ const R2_REPRO: [u8; 14] = [0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x07
 pub fn seeds() -> Vec<(String, Vec<u8>)> {
     let mut out = vec![("r2-key-menu-repro".to_string(), R2_REPRO.to_vec())];
     for build in 0..3u8 {
-        let pre = Config { build, fresh: false };
-        let fresh = Config { build, fresh: true };
+        let pre = Config { build, fresh: false, restart: 0 };
+        let fresh = Config { build, fresh: true, restart: 0 };
         let mut add =
             |name: &str, cfg: Config, acts: Vec<A>| out.push((format!("b{build}-{name}"), encode(cfg, &acts)));
         // SW0: create -> fund -> Ready -> Claimed -> settle_to_pool -> co-signed close.
@@ -509,8 +509,51 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                 A::SettlePublic { slot: 4, dest: 7, fee_payer: F, dfr_writable: 1, fault: NF },
             ],
         );
+        // LastRestartSlot regimes (non-zero last_restart_slot, grace active and
+        // elapsed): punish past t2 is rejected while the grace is active, Open
+        // and Ready refunds and cancel_mutual past t2 are never blocked, and
+        // regime 2 crosses the grace boundary after a few slots.
+        for restart in 0..4u8 {
+            let cfg = Config { build, fresh: false, restart };
+            let mut acts = vec![
+                A::Open { slot: 0, payer: P, fault: NF },
+                A::Open { slot: 1, payer: P, fault: NF },
+                A::Open { slot: 2, payer: P, fault: NF },
+                warp(10),
+                A::SetReady { slot: 1, fault: NF },
+                warp(16),
+                A::Punish { slot: 2, fault: NF },
+                A::Punish { slot: 1, fault: NF },
+                A::Refund { slot: 1, scalar: S_A, raw: [0; 32], fault: NF },
+            ];
+            for _ in 0..8 {
+                acts.push(A::Warp { sel: 0, raw: 0 });
+                acts.push(A::Punish { slot: 2, fault: NF });
+            }
+            acts.extend([
+                A::Cancel { slot: 0, fault: NF },
+                A::Punish { slot: 0, fault: NF },
+                A::SettlePublic { slot: 2, dest: 0, fee_payer: F, dfr_writable: 1, fault: NF },
+                A::SettlePublic { slot: 1, dest: 0, fee_payer: F, dfr_writable: 1, fault: NF },
+            ]);
+            out.push((format!("b{build}-restart{restart}-punish-grace"), encode(cfg, &acts)));
+        }
     }
     out
+}
+
+/// Every seed under every `LastRestartSlot` regime (Config bits 3 and 4):
+/// non-zero `last_restart_slot` values with the grace active and elapsed.
+#[test]
+fn seed_sequences_agree_under_restart_regimes() {
+    for (name, data) in seeds() {
+        for restart in 1..4u8 {
+            let mut d = data.clone();
+            d[0] = (d[0] & !0x18) | (restart << 3);
+            let n = run(&d);
+            println!("{name} (restart regime {restart}): {n} actions, parity OK");
+        }
+    }
 }
 
 #[test]
@@ -531,7 +574,7 @@ fn transact_planner_totality_sweep() {
     let start = std::time::Instant::now();
     let mut plans = 0;
     for (fresh, proof) in [(false, pi("wd4")), (true, pi("dep_a"))] {
-        let cfg = Config { build: 0, fresh };
+        let cfg = Config { build: 0, fresh, restart: 0 };
         for mutation in 0..16u8 {
             for fault in 0..14u8 {
                 for arg in 0..6u8 {
@@ -681,7 +724,7 @@ fn timing_probe() {
     use std::time::Instant;
     // PARNOTE_FUZZ_SIGNED=1 signs every transaction (the pre-Gate-2-remediation behaviour).
     parnote_fuzz::engine::set_signed_sends(std::env::var("PARNOTE_FUZZ_SIGNED").is_ok_and(|v| v == "1"));
-    let cfg = Config { build: 0, fresh: false };
+    let cfg = Config { build: 0, fresh: false, restart: 0 };
     run(&encode(cfg, &[]));
     let n = 300;
     let t = Instant::now();

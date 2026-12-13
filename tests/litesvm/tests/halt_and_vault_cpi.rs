@@ -7,8 +7,9 @@
 //!    `bob_claim_auth == recipient`) drive the full swap lifecycle against BOTH
 //!    `parnote-escrow-secp256k1` and `parnote-escrow-ed25519`.
 //! 2. Live `LastRestartSlot` (`sol_get_sysvar`, SIMD-0047 / SIMD-0127) &
-//!    clock-jump regression tests on BOTH `parnote-escrow-ed25519` and
-//!    `parnote-escrow-secp256k1`.
+//!    clock-jump regression tests on `parnote-escrow-ed25519` (restart and
+//!    non-restart paths past `t2`), and the absence of any restart gate on
+//!    `parnote-escrow-secp256k1` `claim` (a rolled-back claim stays re-claimable).
 //! 3. Unified `BOND-D7` `is_unpayable(deployer_fee_recipient)` check for a
 //!    non-System-owned (program-owned, non-executable, non-Sysvar) fee recipient
 //!    on BOTH `parnote-escrow-ed25519` and `parnote-escrow-secp256k1`.
@@ -83,9 +84,7 @@ fn wrap_cpi(inner: Instruction, pda_signers: &[(u8, u8)]) -> Instruction {
 
 fn env_with_mock_vault(build: FeeBuild) -> Env {
     let mut env = pex::env(build);
-    env.svm
-        .add_program(mock_vault_id(), &read_elf(&mock_vault_elf_path()))
-        .expect("load mock-vault-program ELF");
+    env.svm.add_program(mock_vault_id(), &read_elf(&mock_vault_elf_path())).expect("load mock-vault-program ELF");
     let (alice_v, _) = mock_vault_pda(b'A');
     let (bob_v, _) = mock_vault_pda(b'B');
     env.set_lamports(&alice_v, 100 * LAMPORTS_PER_SOL);
@@ -108,10 +107,7 @@ fn set_clock_slot_and_time(env: &mut Env, slot: u64, unix_timestamp: i64) {
 fn last_restart_slot_sysvar_id_matches_solana_sdk() {
     let parsed: Address = "SysvarLastRestartS1ot1111111111111111111111".parse().unwrap();
     assert_eq!(parsed, solana_last_restart_slot::sysvar::ID);
-    assert_eq!(
-        parsed.to_bytes(),
-        hex32("06a7d5171906dde1cd3f947dcab4c8f4f4f51bad0f9813b800d289471fc00000")
-    );
+    assert_eq!(parsed.to_bytes(), hex32("06a7d5171906dde1cd3f947dcab4c8f4f4f51bad0f9813b800d289471fc00000"));
 }
 
 // ===========================================================================
@@ -139,25 +135,19 @@ fn mock_vault_cpi_full_lifecycle_secp256k1() {
     assert_eq!(SecpFullView::parse(&env.data(&t.state())).status, SECP_OPEN);
 
     env.warp(t.t0 + 1);
-    env.send(&[wrap_cpi(pex::secp_set_ready(t, false), &[(b'A', alice_bump)])])
-        .expect("CPI set_ready");
+    env.send(&[wrap_cpi(pex::secp_set_ready(t, false), &[(b'A', alice_bump)])]).expect("CPI set_ready");
     let fv = SecpFullView::parse(&env.data(&t.state()));
     assert_eq!(fv.status, SECP_READY);
-    assert_eq!(fv.ready_slot, env.slot());
 
     env.warp(t.t0 + 2);
-    env.send(&[wrap_cpi(pex::secp_claim(t, &s_claim.u_b), &[(b'B', bob_bump)])])
-        .expect("CPI claim");
+    env.send(&[wrap_cpi(pex::secp_claim(t, &s_claim.u_b), &[(b'B', bob_bump)])]).expect("CPI claim");
     assert_eq!(SecpFullView::parse(&env.data(&t.state())).status, SECP_CLAIMED);
 
     let bob_before = env.lamports(&bob_v);
     let dfr_before = env.lamports(&dfr);
     // recipient == winner_auth == bob_vault, fee_payer == bob_vault!
-    env.send(&[wrap_cpi(
-        pex::secp_settle_public(t, &bob_v, &bob_v, &dfr, true, &bob_v),
-        &[(b'B', bob_bump)],
-    )])
-    .expect("CPI settle_public (recipient == bob_claim_auth == fee_payer == bob_vault)");
+    env.send(&[wrap_cpi(pex::secp_settle_public(t, &bob_v, &bob_v, &dfr, true, &bob_v), &[(b'B', bob_bump)])])
+        .expect("CPI settle_public (recipient == bob_claim_auth == fee_payer == bob_vault)");
     assert_eq!(env.lamports(&t.vault()), 0);
     assert_eq!(env.lamports(&bob_v) - bob_before, t.payout);
     assert_eq!(env.lamports(&dfr) - dfr_before, t.fee(FeeBuild::Bps5));
@@ -165,11 +155,8 @@ fn mock_vault_cpi_full_lifecycle_secp256k1() {
 
     let alice_before = env.lamports(&alice_v);
     let state_rent = env.lamports(&t.state());
-    env.send(&[wrap_cpi(
-        pex::secp_close_settled(t, true, true),
-        &[(b'A', alice_bump), (b'B', bob_bump)],
-    )])
-    .expect("CPI early co-signed close_settled_state");
+    env.send(&[wrap_cpi(pex::secp_close_settled(t, true, true), &[(b'A', alice_bump), (b'B', bob_bump)])])
+        .expect("CPI early co-signed close_settled_state");
     assert_eq!(env.lamports(&t.state()), 0);
     assert_eq!(env.lamports(&alice_v) - alice_before, state_rent);
 
@@ -191,22 +178,17 @@ fn mock_vault_cpi_full_lifecycle_secp256k1() {
     let tcd = SecpFullView::parse(&env.data(&t.state())).t_claim_deadline;
 
     env.warp(tcd);
-    env.send(&[wrap_cpi(pex::secp_refund(t, Some(&s_ref.u_a)), &[(b'A', alice_bump)])])
-        .expect("CPI refund");
+    env.send(&[wrap_cpi(pex::secp_refund(t, Some(&s_ref.u_a)), &[(b'A', alice_bump)])]).expect("CPI refund");
     assert_eq!(SecpFullView::parse(&env.data(&t.state())).status, SECP_REFUNDED);
 
     let alice_before = env.lamports(&alice_v);
-    env.send(&[wrap_cpi(
-        pex::secp_settle_public(t, &alice_v, &alice_v, &dfr, false, &alice_v),
-        &[(b'A', alice_bump)],
-    )])
-    .expect("CPI settle_public refund (recipient == alice_refund_auth == fee_payer == alice_vault)");
+    env.send(&[wrap_cpi(pex::secp_settle_public(t, &alice_v, &alice_v, &dfr, false, &alice_v), &[(b'A', alice_bump)])])
+        .expect("CPI settle_public refund (recipient == alice_refund_auth == fee_payer == alice_vault)");
     assert_eq!(env.lamports(&t.vault()), 0);
     assert_eq!(env.lamports(&alice_v) - alice_before, t.payout + t.fee(FeeBuild::Bps5));
     let settled_at = SecpSettledView::parse(&env.data(&t.state())).settled_at;
     env.warp(settled_at + pex::RETENTION_S);
-    env.send(&[pex::secp_close_settled(t, false, false)])
-        .expect("permissionless close_settled_state after retention");
+    env.send(&[pex::secp_close_settled(t, false, false)]).expect("permissionless close_settled_state after retention");
     assert_eq!(env.lamports(&t.state()), 0);
 
     // --- Path C: open_swap_public -> cancel_mutual (co-signed by both vault PDAs) -> settle_public -> close ---
@@ -219,19 +201,12 @@ fn mock_vault_cpi_full_lifecycle_secp256k1() {
     env.set_time(NOW0 + 10);
     env.send(&[wrap_cpi(pex::secp_open_public(&alice_v, t), &[(b'A', alice_bump)])])
         .expect("CPI open_swap_public cancel path");
-    env.send(&[wrap_cpi(pex::secp_cancel(t), &[(b'A', alice_bump), (b'B', bob_bump)])])
-        .expect("CPI cancel_mutual");
+    env.send(&[wrap_cpi(pex::secp_cancel(t), &[(b'A', alice_bump), (b'B', bob_bump)])]).expect("CPI cancel_mutual");
     assert_eq!(SecpFullView::parse(&env.data(&t.state())).status, SECP_CANCELLED);
-    env.send(&[wrap_cpi(
-        pex::secp_settle_public(t, &alice_v, &alice_v, &dfr, false, &alice_v),
-        &[(b'A', alice_bump)],
-    )])
-    .expect("CPI settle_public cancelled");
-    env.send(&[wrap_cpi(
-        pex::secp_close_settled(t, true, true),
-        &[(b'A', alice_bump), (b'B', bob_bump)],
-    )])
-    .expect("CPI close cancelled");
+    env.send(&[wrap_cpi(pex::secp_settle_public(t, &alice_v, &alice_v, &dfr, false, &alice_v), &[(b'A', alice_bump)])])
+        .expect("CPI settle_public cancelled");
+    env.send(&[wrap_cpi(pex::secp_close_settled(t, true, true), &[(b'A', alice_bump), (b'B', bob_bump)])])
+        .expect("CPI close cancelled");
     assert_eq!(env.lamports(&t.state()), 0);
 }
 
@@ -261,13 +236,11 @@ fn mock_vault_cpi_full_lifecycle_ed25519() {
     assert_eq!(env.data(&t.state())[2], escrow::OPEN);
 
     env.warp(t.t0 + 1);
-    env.send(&[wrap_cpi(escrow::set_ready(&t), &[(b'A', alice_bump)])])
-        .expect("ed25519 CPI set_ready");
+    env.send(&[wrap_cpi(escrow::set_ready(&t), &[(b'A', alice_bump)])]).expect("ed25519 CPI set_ready");
     assert_eq!(env.data(&t.state())[2], escrow::READY);
 
     env.warp(t.t0 + 2);
-    env.send(&[wrap_cpi(escrow::claim(&t, &sb), &[(b'B', bob_bump)])])
-        .expect("ed25519 CPI claim");
+    env.send(&[wrap_cpi(escrow::claim(&t, &sb), &[(b'B', bob_bump)])]).expect("ed25519 CPI claim");
     assert_eq!(env.data(&t.state())[2], escrow::CLAIMED);
 
     let bob_before = env.lamports(&bob_v);
@@ -284,11 +257,8 @@ fn mock_vault_cpi_full_lifecycle_ed25519() {
 
     let alice_before = env.lamports(&alice_v);
     let state_rent = env.lamports(&t.state());
-    env.send(&[wrap_cpi(
-        escrow::close_settled(&t, true),
-        &[(b'A', alice_bump), (b'B', bob_bump)],
-    )])
-    .expect("ed25519 CPI early co-signed close_settled_state");
+    env.send(&[wrap_cpi(escrow::close_settled(&t, true), &[(b'A', alice_bump), (b'B', bob_bump)])])
+        .expect("ed25519 CPI early co-signed close_settled_state");
     assert_eq!(env.lamports(&t.state()), 0);
     assert_eq!(env.lamports(&alice_v) - alice_before, state_rent);
 
@@ -303,14 +273,12 @@ fn mock_vault_cpi_full_lifecycle_ed25519() {
         .expect("ed25519 CPI open refund path");
     env.warp(t.t0 + 1);
     let bob_before_st = env.lamports(&bob_v);
-    env.send(&[wrap_cpi(escrow::set_ready(&t), &[(b'A', alice_bump)])])
-        .expect("ed25519 CPI set_ready with stipend");
+    env.send(&[wrap_cpi(escrow::set_ready(&t), &[(b'A', alice_bump)])]).expect("ed25519 CPI set_ready with stipend");
     assert_eq!(env.lamports(&bob_v) - bob_before_st, t.stipend);
     let tcd = escrow::i64_at(&env.data(&t.state()), 336);
 
     env.warp(tcd);
-    env.send(&[wrap_cpi(escrow::refund(&t, &sa), &[(b'A', alice_bump)])])
-        .expect("ed25519 CPI refund");
+    env.send(&[wrap_cpi(escrow::refund(&t, &sa), &[(b'A', alice_bump)])]).expect("ed25519 CPI refund");
     env.send(&[wrap_cpi(
         escrow::settle_public(&t, &alice_v, &alice_v, &alice_v, AccountMeta::new_readonly(dfr, false)),
         &[(b'A', alice_bump)],
@@ -337,11 +305,8 @@ fn mock_vault_cpi_full_lifecycle_ed25519() {
         &[(b'A', alice_bump)],
     )])
     .expect("ed25519 CPI settle_public cancel");
-    env.send(&[wrap_cpi(
-        escrow::close_settled(&t, true),
-        &[(b'A', alice_bump), (b'B', bob_bump)],
-    )])
-    .expect("ed25519 CPI close cancel");
+    env.send(&[wrap_cpi(escrow::close_settled(&t, true), &[(b'A', alice_bump), (b'B', bob_bump)])])
+        .expect("ed25519 CPI close cancel");
     assert_eq!(env.lamports(&t.state()), 0);
 
     // --- Path D: open_swap_public -> punish -> settle_public -> close ---
@@ -354,8 +319,7 @@ fn mock_vault_cpi_full_lifecycle_ed25519() {
     env.send(&[wrap_cpi(escrow::open_public(&alice_v, &t), &[(b'A', alice_bump)])])
         .expect("ed25519 CPI open punish path");
     env.warp(t.t2);
-    env.send(&[wrap_cpi(escrow::punish(&t), &[(b'B', bob_bump)])])
-        .expect("ed25519 CPI punish");
+    env.send(&[wrap_cpi(escrow::punish(&t), &[(b'B', bob_bump)])]).expect("ed25519 CPI punish");
     let bob_before = env.lamports(&bob_v);
     env.send(&[wrap_cpi(
         escrow::settle_public(&t, &bob_v, &bob_v, &bob_v, AccountMeta::new_readonly(dfr, false)),
@@ -363,11 +327,8 @@ fn mock_vault_cpi_full_lifecycle_ed25519() {
     )])
     .expect("ed25519 CPI settle_public punish");
     assert_eq!(env.lamports(&bob_v) - bob_before, t.payout + FeeBuild::Bps5.fee(t.payout));
-    env.send(&[wrap_cpi(
-        escrow::close_settled(&t, true),
-        &[(b'A', alice_bump), (b'B', bob_bump)],
-    )])
-    .expect("ed25519 CPI close punish");
+    env.send(&[wrap_cpi(escrow::close_settled(&t, true), &[(b'A', alice_bump), (b'B', bob_bump)])])
+        .expect("ed25519 CPI close punish");
     assert_eq!(env.lamports(&t.state()), 0);
 }
 
@@ -425,14 +386,60 @@ fn ed25519_last_restart_slot_grace_and_post_t2_refund_cancel() {
 }
 
 // ===========================================================================
-// 5. LastRestartSlot Live Syscall & Clock-Jump Regression: secp256k1
+// 4b. Non-Restart (`last_restart_slot == 0`) Paths Past t2: ed25519
 // ===========================================================================
 
 #[test]
-fn secp256k1_last_restart_slot_blocks_claim_after_restart_and_allows_refund() {
+fn ed25519_no_restart_open_punish_open_refund_and_ready_refund_past_t2() {
+    let mut env = pex::env(FeeBuild::Bps5);
+    let sa = hex32(S_A_SECRET);
+    env.svm.set_sysvar(&LastRestartSlot { last_restart_slot: 0 });
+    // Swaps 0 and 1 stay Open; swaps 2 and 3 move to Ready at t0 + 1.
+    let mut swaps = Vec::new();
+    for i in 0u8..4 {
+        let mut t = fixture_swap(0);
+        t.alice_salt = [0xA0 + i; 16];
+        env.set_time(NOW0 + 10);
+        env.send(&[escrow::open_public(&key(seed::PAYER), &t)]).expect("open");
+        swaps.push(t);
+    }
+    env.warp(swaps[2].t0 + 1);
+    env.send(&[escrow::set_ready(&swaps[2])]).expect("set_ready");
+    env.send(&[escrow::set_ready(&swaps[3])]).expect("set_ready");
+    let tcd = escrow::i64_at(&env.data(&swaps[2].state()), 336);
+    assert!(tcd < swaps[2].t2, "the claim window closes before t2");
+
+    // Open -> Punished at t2 (no restart: no grace, at a low slot).
+    set_clock_slot_and_time(&mut env, 100, swaps[0].t2);
+    env.send(&[escrow::punish(&swaps[0])]).expect("Open -> Punished at t2 without a restart");
+    assert_eq!(env.data(&swaps[0].state())[2], escrow::PUNISHED);
+
+    // Open -> Refunded past t2 (refund has no t2 upper bound).
+    set_clock_slot_and_time(&mut env, 101, swaps[1].t2 + 3_600);
+    env.send(&[escrow::refund(&swaps[1], &sa)]).expect("Open -> Refunded past t2 without a restart");
+    assert_eq!(env.data(&swaps[1].state())[2], escrow::REFUNDED);
+
+    // Ready -> Refunded(s_a) exactly 1 second past t2; claim stays closed.
+    set_clock_slot_and_time(&mut env, 102, swaps[2].t2 + 1);
+    env.expect_custom(&[escrow::claim(&swaps[2], &hex32(S_B_SECRET))], ee::WINDOW_CLOSED, "claim past t2");
+    env.send(&[escrow::refund(&swaps[2], &sa)]).expect("Ready -> Refunded(s_a) 1 s past t2 without a restart");
+    assert_eq!(env.data(&swaps[2].state())[2], escrow::REFUNDED);
+    // The documented overlap past t2 (ESCROW_ED25519.md 6.3): punish is also live from Ready.
+    env.send(&[escrow::punish(&swaps[3])]).expect("Ready -> Punished 1 s past t2 without a restart");
+    assert_eq!(env.data(&swaps[3].state())[2], escrow::PUNISHED);
+}
+
+// ===========================================================================
+// 5. No Restart Gate on secp256k1 `claim` (a rolled-back claim stays re-claimable)
+// ===========================================================================
+
+#[test]
+fn secp256k1_claim_is_never_blocked_by_a_cluster_restart() {
     let mut env = pex::env(FeeBuild::Bps5);
 
-    // Swap 0: set_ready at ready_slot, then cluster restart (last_restart_slot > ready_slot) with lagged Clock < tcd.
+    // Swap 0: set_ready at slot 42_000; a cluster restart at a later slot rolls
+    // back Bob's unfinalized claim(u_b) (Alice may already have seen u_b). Bob's
+    // re-claim MUST succeed while the (lagged) Clock is below t_claim_deadline.
     let mut s0 = secp_swap(0);
     s0.terms.alice_salt = [0xF1; 16];
     let t0 = &s0.terms;
@@ -442,31 +449,43 @@ fn secp256k1_last_restart_slot_blocks_claim_after_restart_and_allows_refund() {
     set_clock_slot_and_time(&mut env, ready_slot, t0.t0 + 1);
     env.send(&[pex::secp_set_ready(t0, false)]).expect("set_ready s0");
     let fv0 = SecpFullView::parse(&env.data(&t0.state()));
-    assert_eq!(fv0.ready_slot, ready_slot);
-
-    // Cluster restarts at ready_slot + 1 while Clock is lagged < t_claim_deadline.
+    assert_eq!(fv0.status, SECP_READY);
     env.svm.set_sysvar(&LastRestartSlot { last_restart_slot: ready_slot + 1 });
     set_clock_slot_and_time(&mut env, ready_slot + 2, fv0.t_claim_deadline - 100);
-    env.expect_custom(&[pex::secp_claim(t0, &s0.u_b)], serr::RESTART_DETECTED, "claim rejected after restart");
+    env.send(&[pex::secp_claim(t0, &s0.u_b)]).expect("re-claim after a cluster restart succeeds");
+    let fv = SecpFullView::parse(&env.data(&t0.state()));
+    assert_eq!((fv.status, fv.revealed_secret), (SECP_CLAIMED, s0.u_b));
 
-    // Once Clock reaches t_claim_deadline, Alice's refund(u_a) succeeds cleanly.
-    set_clock_slot_and_time(&mut env, ready_slot + 3, fv0.t_claim_deadline);
-    env.send(&[pex::secp_refund(t0, Some(&s0.u_a))]).expect("refund(u_a) succeeds after restart");
-    assert_eq!(SecpFullView::parse(&env.data(&t0.state())).status, SECP_REFUNDED);
-
-    // Swap 1: last_restart_slot == ready_slot (restart happened BEFORE or AT set_ready): claim SUCCEEDS!
+    // Swap 1: after a second restart (slot R), at t_claim_deadline only
+    // Alice's refund(u_a) is possible.
+    const R: u64 = 9_000_000;
     let mut s1 = secp_swap(0);
     s1.terms.alice_salt = [0xF2; 16];
     let t1 = &s1.terms;
-    set_clock_slot_and_time(&mut env, ready_slot + 10, NOW0 + 10);
+    set_clock_slot_and_time(&mut env, R + 10, NOW0 + 10);
     env.send(&[pex::secp_open_public(&key(seed::PAYER), t1)]).expect("open s1");
-    let ready_slot_1 = ready_slot + 20;
-    env.svm.set_sysvar(&LastRestartSlot { last_restart_slot: ready_slot_1 });
-    set_clock_slot_and_time(&mut env, ready_slot_1, t1.t0 + 1);
+    set_clock_slot_and_time(&mut env, R + 11, t1.t0 + 1);
     env.send(&[pex::secp_set_ready(t1, false)]).expect("set_ready s1");
-    set_clock_slot_and_time(&mut env, ready_slot_1 + 1, t1.t0 + 2);
-    env.send(&[pex::secp_claim(t1, &s1.u_b)]).expect("claim succeeds when last_restart_slot <= ready_slot");
-    assert_eq!(SecpFullView::parse(&env.data(&t1.state())).status, SECP_CLAIMED);
+    let fv1 = SecpFullView::parse(&env.data(&t1.state()));
+    env.svm.set_sysvar(&LastRestartSlot { last_restart_slot: R + 12 });
+    set_clock_slot_and_time(&mut env, R + 13, fv1.t_claim_deadline);
+    env.expect_custom(&[pex::secp_claim(t1, &s1.u_b)], serr::WINDOW_CLOSED, "claim at t_claim_deadline");
+    env.send(&[pex::secp_refund(t1, Some(&s1.u_a))]).expect("refund(u_a) at t_claim_deadline");
+    assert_eq!(SecpFullView::parse(&env.data(&t1.state())).status, SECP_REFUNDED);
+
+    // Swap 2: re-claim at t_claim_deadline - 1 after a restart.
+    let mut s2 = secp_swap(0);
+    s2.terms.alice_salt = [0xF3; 16];
+    let t2 = &s2.terms;
+    set_clock_slot_and_time(&mut env, R + 20, NOW0 + 10);
+    env.send(&[pex::secp_open_public(&key(seed::PAYER), t2)]).expect("open s2");
+    set_clock_slot_and_time(&mut env, R + 21, t2.t0 + 1);
+    env.send(&[pex::secp_set_ready(t2, false)]).expect("set_ready s2");
+    let fv2 = SecpFullView::parse(&env.data(&t2.state()));
+    env.svm.set_sysvar(&LastRestartSlot { last_restart_slot: R + 22 });
+    set_clock_slot_and_time(&mut env, R + 23, fv2.t_claim_deadline - 1);
+    env.send(&[pex::secp_claim(t2, &s2.u_b)]).expect("claim at t_claim_deadline - 1 after a restart");
+    assert_eq!(SecpFullView::parse(&env.data(&t2.state())).status, SECP_CLAIMED);
 }
 
 // ===========================================================================
@@ -510,7 +529,7 @@ fn bond_d7_non_system_owned_fee_recipient_skipped_on_both_escrows() {
         &key(seed::FEE_PAYER),
         AccountMeta::new_readonly(dfr, false),
     )])
-        .expect("ed25519 Claimed settles with read-only non-System-owned DFR (BOND-D7)");
+    .expect("ed25519 Claimed settles with read-only non-System-owned DFR (BOND-D7)");
     assert_eq!(env.lamports(&dfr), dfr0, "program-owned DFR untouched");
     assert_eq!(env.lamports(&key(seed::FEE_PAYER)) - fp0, FeeBuild::Bps5.fee(te.payout));
     assert_eq!(env.lamports(&te.vault()), 0);
