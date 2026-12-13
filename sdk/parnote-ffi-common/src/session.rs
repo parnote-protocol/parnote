@@ -518,7 +518,7 @@ impl CommonSwapSession {
         let device_utc = inner.clock.checked_device_utc()?;
         let monotonic_ms = inner.clock.checked_monotonic_ms()?;
 
-        let (quorum_height, quorum_obs, landed, bob_unpayable, dfr_unpayable) =
+        let (quorum_height, quorum_obs, landed, bob_unpayable, dfr_unpayable, last_restart_slot) =
             inner.router.exec_high(move |router, _, _| {
                 let (qh, qobs) = match block_on(router.observe_escrow(&state_addr, &escrow_prog)) {
                     Ok((h, v)) => {
@@ -545,22 +545,26 @@ impl CommonSwapSession {
                 } else {
                     block_on(router.quorum_landed(&in_flight_sigs)).unwrap_or_default()
                 };
-                // Track 1 T1.5: query unpayable status (`executable || owner == SYSVAR_OWNER`)
-                // for `bob_claim_auth` and `deployer_fee_recipient` via quorum batch read
-                // when the escrow is Open or Terminal (unsettled).
                 let need_unpayable = matches!(
                     qobs.as_ref().and_then(|q| q.state.as_ref()),
                     Some(s) if s.status() == Status::Open || (s.status().is_terminal() && !s.vault_settled())
                 );
                 let (bob_unp, dfr_unp) = if need_unpayable {
-                    match block_on(router.quorum_accounts_unpayable(&[bob_claim_auth, dfr_addr])) {
-                        Ok(flags) if flags.len() == 2 => (flags[0], flags[1]),
-                        _ => (false, false),
-                    }
+                    let bob_u = match block_on(router.quorum_accounts_unpayable(&[bob_claim_auth])) {
+                        Ok(flags) if flags.len() == 1 => flags[0],
+                        _ => false,
+                    };
+                    let dfr_u = block_on(router.quorum_fee_recipient_unpayable(&dfr_addr)).unwrap_or(false);
+                    (bob_u, dfr_u)
                 } else {
                     (false, false)
                 };
-                Ok((qh, qobs, landed, bob_unp, dfr_unp))
+                let need_lrs = matches!(
+                    qobs.as_ref().and_then(|q| q.state.as_ref()),
+                    Some(s) if matches!(s.status(), Status::Open | Status::Ready)
+                );
+                let last_restart_slot = if need_lrs { block_on(router.quorum_last_restart_slot()).ok() } else { None };
+                Ok((qh, qobs, landed, bob_unp, dfr_unp, last_restart_slot))
             })?;
         inner.last_deployer_fee_recipient_unpayable = dfr_unpayable;
 
@@ -573,6 +577,7 @@ impl CommonSwapSession {
             target,
             bob_claim_auth_unpayable: bob_unpayable,
             deployer_fee_recipient_unpayable: dfr_unpayable,
+            last_restart_slot,
         })
     }
 
@@ -691,7 +696,10 @@ impl CommonSwapSession {
             .map_err(CommonError::from)?;
 
         inner.router.exec_high(move |router, _, _| {
-            if prefer_private {
+            if kind == EscrowIxKind::Claim {
+                // `claim` strictly submits with `maxRetries: 0` and `skipPreflight: false`.
+                let _ = block_on(router.broadcast_claim(&wire));
+            } else if prefer_private {
                 let _ = block_on(router.send_private_first(&tx));
             } else {
                 let _ = block_on(router.broadcast_all(&wire));
@@ -870,11 +878,16 @@ impl CommonSwapSession {
 
         match &action {
             Action::Wait(_) | Action::NeedsUser(_) | Action::Done(_) => {}
-            Action::Rebroadcast { txs, .. } => {
+            Action::Rebroadcast { kind, txs } => {
+                let is_claim = *kind == EscrowIxKind::Claim;
                 let txs_owned = txs.clone();
                 inner.router.exec_high(move |router, _, _| {
                     for wire in txs_owned {
-                        let _ = block_on(router.broadcast_all(&wire));
+                        if is_claim {
+                            let _ = block_on(router.broadcast_claim(&wire));
+                        } else {
+                            let _ = block_on(router.broadcast_all(&wire));
+                        }
                     }
                     Ok(())
                 })?;

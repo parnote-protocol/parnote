@@ -193,7 +193,7 @@ impl World {
             target_amount: 7_000_000_000_000,
             t0,
             t_ready_deadline: trd,
-            t2: trd + cw as i64 + 7_200 + 1_800,
+            t2: trd + cw as i64 + 86_400 + 1_800,
             claim_window: cw,
             target_min_conf: 15,
         };
@@ -960,20 +960,19 @@ fn post_secret_broadcast_unlanded_retries_until_t2() {
     let until = w.terms.t2 - 300;
     w.chain.drop_until.push((EscrowIxKind::Refund, until));
     let mut crashed = false;
-    let mut retries = 0;
     while (w.alice.outcome.is_none() || w.bob.outcome.is_none()) && w.chain.now < w.terms.t2 + 6 * 3_600 {
         w.step(Role::Alice);
-        let recs = durable_records(w.alice.session.as_ref().unwrap(), w.wal_key_a, w.swap_id());
-        if !crashed && recs.contains(&WalRecord::SecretBroadcast { kind: SecretKind::Refund }) {
+        if !crashed && w.alice.session.as_ref().unwrap().wal_state().secret == Some(SecretKind::Refund) {
             w.restart(Role::Alice, Fault::AfterSync);
             // R2-N-I-01: actually skew Alice's device clock far off after restart; retries must not be vetoed.
             w.alice.device_skew_s = 10_000;
             crashed = true;
         }
-        retries = recs.iter().filter(|r| matches!(r, WalRecord::TxSigned { kind: EscrowIxKind::Refund, .. })).count();
         w.step(Role::Bob);
         w.tick();
     }
+    let recs = durable_records(w.alice.session.as_ref().unwrap(), w.wal_key_a, w.swap_id());
+    let retries = recs.iter().filter(|r| matches!(r, WalRecord::TxSigned { kind: EscrowIxKind::Refund, .. })).count();
     let v = w.verdict().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(v, (Outcome::AliceGotSol, Outcome::BobSweptBack));
     assert!(retries >= 3, "refund was re-signed after unlanded broadcasts ({retries})");
@@ -1147,16 +1146,18 @@ fn cancel_cosign_writes_local_aborted_first_and_blocks_the_lock() {
     // A message with someone else's blockhash is refused.
     let other_bh = Message::compile_legacy(&payer, std::slice::from_ref(&cancel), [2; 32]).unwrap();
     assert!(s.authorize_cancel(&cosign(&other_bh, &[1; 32], &c), false, &mut rng).is_err());
-    // A skewed quorum clock vetoes the co-sign (item 2).
+    // An RPC clock spread > 120 s vetoes the co-sign, whereas pure local device
+    // clock skew MUST NOT block cancel_mutual (defensive exit).
     let good = Message::compile_legacy(
         &payer,
         &[parnote_sdk_core::solana::compute_budget::set_compute_unit_limit(5_000), cancel],
         [1; 32],
     )
     .unwrap();
-    let skewed = CosignRequest { device_utc: START + 500, ..cosign(&good, &[1; 32], &c) };
-    assert!(s.authorize_cancel(&skewed, false, &mut rng).is_err(), "clock veto");
-    s.authorize_cancel(&cosign(&good, &[1; 32], &c), false, &mut rng).unwrap();
+    let bad_spread = Clocks { now_lo: START, now_hi: START + 500 };
+    assert!(s.authorize_cancel(&cosign(&good, &[1; 32], &bad_spread), false, &mut rng).is_err(), "RPC spread veto");
+    let skewed_device = CosignRequest { device_utc: START + 500, ..cosign(&good, &[1; 32], &c) };
+    s.authorize_cancel(&skewed_device, false, &mut rng).unwrap();
     assert!(s.wal_state().local_aborted);
     let obs = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
     assert!(!matches!(s.decide(&obs, &mut rng).unwrap(), Action::Lock), "never lock after LOCAL_ABORTED");
@@ -1372,10 +1373,13 @@ fn secret_retries_overlap_and_never_wait_on_in_flight() {
     let mut fees_healthy = Vec::new();
     let mut fees_outage = Vec::new();
     for i in 0..12u64 {
+        let outage = i % 2 == 1;
+        if !outage {
+            w.chain.height += 20;
+        }
         let mut o = w.observe(&w.bob);
         o.monotonic_ms = i * 10_000;
         // A lying endpoint: no quorum at all half of the time.
-        let outage = i % 2 == 1;
         if outage {
             o.quorum = None;
             o.quorum_height = None;
@@ -1667,14 +1671,13 @@ fn secret_resigns_succeed_after_prolonged_quorum_outage() {
     );
 }
 
-/// Razzer R2 P1: once `SECRET_BROADCAST(claim)` is durable, Bob never signs a
-/// fresh `claim(s_b)` inside `[tcd - 120, tcd)`: a blockhash signed there could
-/// land at or after `tcd`, fail, and still publish `s_b` on-chain. Bytes signed
-/// before the cutoff are only rebroadcast. The quorum-outage fallback (device
-/// clock plus `SDK_CLOCK_SKEW_MAX`) fails closed the same way.
+/// Clock-halt hardened claim cutoff: once `SECRET_BROADCAST(claim)` is durable,
+/// Bob never signs OR rebroadcasts `claim(s_b)` once either the quorum clock OR
+/// local wall clock reaches `tcd - 600` (`SDK_CLAIM_CUTOFF`), and aborts cleanly
+/// when Solana slot stops advancing for > 30 s (`SDK_CLAIM_SLOT_STALL_MS`).
 #[test]
 fn claim_resign_cutoff_never_signs_inside_final_window() {
-    use parnote_sdk_core::consts::{SDK_CLAIM_RETRY_CUTOFF, SDK_CLOCK_SKEW_MAX};
+    use parnote_sdk_core::consts::{SDK_CLAIM_CUTOFF, SDK_CLOCK_SKEW_MAX};
     let mut w = World::new(Scenario::Happy);
     w.chain.status = Some(Status::Ready);
     let tcd = START + 1_800;
@@ -1691,7 +1694,8 @@ fn claim_resign_cutoff_never_signs_inside_final_window() {
         s.prepare(&Action::Lock, &payer, &mut rng).unwrap();
         s.mark_lock_sent("lock-0", &mut rng).unwrap();
     }
-    let at = |w: &World, now: i64, mono: u64| {
+    let at = |w: &mut World, now: i64, mono: u64| {
+        w.chain.height += 20;
         let mut o = w.observe(&w.bob);
         o.quorum.as_mut().unwrap().clocks = Clocks { now_lo: now - 5, now_hi: now };
         o.device_utc = now;
@@ -1716,37 +1720,43 @@ fn claim_resign_cutoff_never_signs_inside_final_window() {
         tx.sign(&[&auth]).unwrap();
         s.mark_signed(EscrowIxKind::Claim, &tx.signature(), height + 150, &tx.serialize(), rng).unwrap();
     };
-    let h = w.chain.height;
     // Initial claim (records SECRET_BROADCAST(claim)).
-    let o = at(&w, START, 0);
+    let o = at(&mut w, START, 0);
+    let h = w.chain.height;
     let s = w.bob.session.as_mut().unwrap();
     assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
     sign(s, &mut rng, h);
-    // (a) A re-sign one second before the cutoff is still allowed.
-    let o = at(&w, tcd - SDK_CLAIM_RETRY_CUTOFF - 1, 30_000);
+    // (a) A re-sign one second before the 600 s cutoff is still allowed once the 30 s cadence elapses.
+    let o = at(&mut w, tcd - SDK_CLAIM_CUTOFF - 1, 30_000);
+    let h = w.chain.height;
     let s = w.bob.session.as_mut().unwrap();
     assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
     sign(s, &mut rng, h);
-    // (b) Inside [tcd - 120, tcd): the re-sign cadence has elapsed, yet only
-    // the identical pre-cutoff bytes are rebroadcast.
-    for (i, now) in [tcd - SDK_CLAIM_RETRY_CUTOFF, tcd - 90, tcd - 1].into_iter().enumerate() {
-        let o = at(&w, now, 60_000 + 30_000 * i as u64);
+    // (b) Inside [tcd - 600, tcd): NEITHER fresh signing NOR rebroadcasting is allowed!
+    for (i, now) in [tcd - SDK_CLAIM_CUTOFF, tcd - 120, tcd - 1].into_iter().enumerate() {
+        let o = at(&mut w, now, 60_000 + 10_000 * i as u64);
         let s = w.bob.session.as_mut().unwrap();
-        match s.decide(&o, &mut rng).unwrap() {
-            Action::Rebroadcast { kind: EscrowIxKind::Claim, txs } => assert_eq!(txs.len(), 2),
-            other => panic!("tcd - {}: expected rebroadcast only, got {other:?}", tcd - now),
-        }
+        assert!(
+            matches!(s.decide(&o, &mut rng).unwrap(), Action::Wait(_)),
+            "must stop claim resend at tcd - {}",
+            tcd - now
+        );
         assert!(s.prepare(&Action::Escrow(EscrowIxKind::Claim), &payer, &mut rng).is_err());
     }
-    // Once now_lo reaches tcd nothing is sent any more.
-    let o = at(&w, tcd + 5, 200_000);
+    // (c) Lagged RPC clock (< tcd - 600) with local wall clock >= tcd - 600 also aborts!
+    let mut o = at(&mut w, tcd - SDK_CLAIM_CUTOFF - 300, 90_000);
+    o.device_utc = tcd - SDK_CLAIM_CUTOFF;
     let s = w.bob.session.as_mut().unwrap();
-    assert!(matches!(s.decide(&o, &mut rng).unwrap(), Action::Wait(_)));
-    // (c) Quorum outage: the device clock must clear the cutoff by the full skew margin.
-    let o = outage(&w, tcd - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX, 230_000);
+    assert!(matches!(s.decide(&o, &mut rng).unwrap(), Action::Wait(_)), "local wall clock must abort claim resend");
+    // (d) Quorum outage: fresh re-sign requires device_utc < tcd - 600 - 120; inside
+    //     [tcd - 720, tcd - 600) only pre-cutoff bytes are rebroadcast; at >= tcd - 600 all sends stop.
+    let o = outage(&w, tcd - SDK_CLAIM_CUTOFF - SDK_CLOCK_SKEW_MAX, 100_000);
     let s = w.bob.session.as_mut().unwrap();
     assert!(matches!(s.decide(&o, &mut rng).unwrap(), Action::Rebroadcast { kind: EscrowIxKind::Claim, .. }));
-    let o = outage(&w, tcd - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX - 1, 230_000);
+    let o = outage(&w, tcd - SDK_CLAIM_CUTOFF, 102_000);
+    let s = w.bob.session.as_mut().unwrap();
+    assert!(matches!(s.decide(&o, &mut rng).unwrap(), Action::Wait(_)));
+    let o = outage(&w, tcd - SDK_CLAIM_CUTOFF - SDK_CLOCK_SKEW_MAX - 1, 105_000);
     let s = w.bob.session.as_mut().unwrap();
     assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
     assert_eq!(s.wal_state().in_flight.iter().filter(|f| f.kind == EscrowIxKind::Claim).count(), 2);
@@ -2474,4 +2484,163 @@ fn o_f9_rolled_back_bob_waits_on_pending_lock_without_intent_never_double_locks(
     assert_eq!(rolled.decide(&o, &mut rng).unwrap(), Action::Wait("waiting for Ready"));
     assert!(rolled.is_recovered());
     assert_eq!(rolled.wal_state().lock_tx.as_deref(), Some("tx-bob-real-lock"));
+}
+
+/// v2.3 clock-halt hardening:
+/// 1. `claim` resend aborts when Solana slot stalls for > 30 s.
+/// 2. `SDK_CLOCK_SKEW_MAX > 120 s` blocks new risk entry (`set_ready`, `lock`)
+///    but NEVER blocks `refund`, `Claimed` sweeping, or `claim` polling.
+/// 3. Post-restart `LastRestartSlot` extends Alice's auto-refund window past
+///    `t2` and delays Bob's `punish` until `last_restart_slot + 216_000`.
+#[test]
+fn v23_clock_halt_slot_stall_skew_split_and_post_restart_grace() {
+    use parnote_sdk_core::consts::{RESTART_PUNISH_GRACE_SLOTS, SDK_CLAIM_SLOT_STALL_MS};
+    let mut w = World::new(Scenario::Happy);
+    let mut rng = TestRng::new("v23-clock-halt");
+
+    // 1. Local clock skew (> 120 s) blocks new risk entry: Bob Lock and Alice SetReady.
+    {
+        let mut o = obs_at(&w, &w.bob, Some(EscrowState::Full(open_full(&w))), START, 0);
+        o.target.as_mut().unwrap().tip = w.terms.zeph_height_hint;
+        o.device_utc = START + 500;
+        let a = w.bob.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+        assert!(matches!(a, Action::Wait(_)), "skewed device clock must block Bob Lock, got {a:?}");
+    }
+    {
+        let mut o = obs_at(&w, &w.alice, Some(EscrowState::Full(open_full(&w))), w.terms.t0 + 1, 0);
+        o.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+            tx_hash: "tx-lock".into(),
+            output_key: "out-key".into(),
+            amount: w.terms.target_amount,
+        };
+        o.device_utc = w.terms.t0 + 500;
+        let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+        assert!(matches!(a, Action::Wait(_)), "skewed device clock must block Alice SetReady, got {a:?}");
+    }
+
+    // 2. Local clock skew (> 120 s) NEVER blocks defensive exits: Alice Refund and Claimed Sweep!
+    {
+        let mut ready = open_full(&w);
+        ready.status = Status::Ready;
+        let tcd = w.terms.t0 + w.terms.claim_window as i64;
+        ready.t_claim_deadline = tcd;
+        // Start Alice's local Ready monotonic timer, then advance past claim_window + 120 s.
+        let o_start = obs_at(&w, &w.alice, Some(EscrowState::Full(ready.clone())), w.terms.t0 + 10, 0);
+        let _ = w.alice.session.as_mut().unwrap().decide(&o_start, &mut rng).unwrap();
+        let ready_mono = (w.terms.claim_window as u64 + 200) * 1_000;
+        let mut o = obs_at(&w, &w.alice, Some(EscrowState::Full(ready)), tcd + 70, ready_mono);
+        o.device_utc = tcd + 1_500;
+        let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+        assert_eq!(a, Action::Escrow(EscrowIxKind::Refund), "skewed device clock must NOT block Alice Refund");
+    }
+    {
+        let mut claimed = open_full(&w);
+        claimed.status = Status::Claimed;
+        let sb_priv = parnote_sdk_core::crypto::ed25519::SwapScalars::derive(
+            parnote_sdk_core::crypto::ed25519::SwapRole::Bob,
+            &w.bob.root.swap_seed().0,
+            &w.dep.program_id.0,
+            &w.terms.bob_salt,
+        )
+        .unwrap()
+        .s
+        .to_bytes();
+        claimed.revealed_scalar = sb_priv;
+        let mut o = obs_at(&w, &w.alice, Some(EscrowState::Full(claimed)), w.terms.t0 + 20, 2_000);
+        o.target.as_mut().unwrap().lock = LockVerdict::Confirmed {
+            tx_hash: "tx-lock".into(),
+            output_key: "out-key".into(),
+            amount: w.terms.target_amount,
+        };
+        o.device_utc = w.terms.t0 + 5_000;
+        let _ = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+        o.device_utc += 10_000;
+        let a = w.alice.session.as_mut().unwrap().decide(&o, &mut rng).unwrap();
+        assert_eq!(a, Action::Sweep, "skewed device clock must NOT block Alice Claimed Sweep");
+    }
+
+    // 3. Slot stall (> 30 s) aborts Bob's claim resend loop cleanly!
+    {
+        let mut w2 = World::new(Scenario::Happy);
+        w2.chain.status = Some(Status::Ready);
+        w2.chain.tcd = START + 1_800;
+        let auth = w2.bob.root.bob_claim_auth(0);
+        let payer = parnote_sdk_core::keys::address(&auth);
+        let mut o0 = w2.observe(&w2.bob);
+        o0.quorum.as_mut().unwrap().state = Some(EscrowState::Full(open_full(&w2)));
+        o0.target.as_mut().unwrap().tip = w2.terms.zeph_height_hint;
+        {
+            let s = w2.bob.session.as_mut().unwrap();
+            assert_eq!(s.decide(&o0, &mut rng).unwrap(), Action::Lock);
+            s.prepare(&Action::Lock, &payer, &mut rng).unwrap();
+            s.mark_lock_sent("lock-0", &mut rng).unwrap();
+        }
+
+        // First claim at mono=0 records height progress.
+        let mut o1 = w2.observe(&w2.bob);
+        o1.monotonic_ms = 0;
+        {
+            let s = w2.bob.session.as_mut().unwrap();
+            assert_eq!(s.decide(&o1, &mut rng).unwrap(), Action::Escrow(EscrowIxKind::Claim));
+            let Prepared::Escrow { ixs, .. } =
+                s.prepare(&Action::Escrow(EscrowIxKind::Claim), &payer, &mut rng).unwrap()
+            else {
+                unreachable!()
+            };
+            let mut tx = Transaction::unsigned(Message::compile_legacy(&payer, &ixs, [9; 32]).unwrap());
+            tx.sign(&[&auth]).unwrap();
+            s.mark_signed(EscrowIxKind::Claim, &tx.signature(), w2.chain.height + 150, &tx.serialize(), &mut rng)
+                .unwrap();
+        }
+
+        // Same height after > 30 s monotonic -> slot stall aborts claim resend!
+        let mut o2 = w2.observe(&w2.bob);
+        o2.monotonic_ms = SDK_CLAIM_SLOT_STALL_MS + 1;
+        assert!(
+            matches!(w2.bob.session.as_mut().unwrap().decide(&o2, &mut rng).unwrap(), Action::Wait(_)),
+            "slot stall > 30 s must abort claim resend loop"
+        );
+    }
+
+    // 4. Post-restart grace: Alice refunds past t2 while grace active; Bob waits to punish until grace elapses.
+    {
+        let mut w3 = World::new(Scenario::Happy);
+        let mut ready = open_full(&w3);
+        ready.status = Status::Ready;
+        ready.t_claim_deadline = w3.terms.t0 + w3.terms.claim_window as i64;
+        let restart_slot = 500_000u64;
+        let qh = |s: u64| Some(QuorumHeight { min_block_height: s, max_block_height: s, max_slot: s });
+        // Prime Alice's Ready monotonic timer before the post-restart clock jump.
+        let mut oa0 = obs_at(&w3, &w3.alice, Some(EscrowState::Full(ready.clone())), w3.terms.t0 + 10, 0);
+        oa0.quorum.as_mut().unwrap().min_slot = restart_slot;
+        oa0.quorum_height = qh(restart_slot);
+        let _ = w3.alice.session.as_mut().unwrap().decide(&oa0, &mut rng).unwrap();
+        let ready_mono = (w3.terms.claim_window as u64 + 200) * 1_000;
+        let mut oa = obs_at(&w3, &w3.alice, Some(EscrowState::Full(ready.clone())), w3.terms.t2 + 10_000, ready_mono);
+        oa.quorum.as_mut().unwrap().min_slot = restart_slot + 1_000;
+        oa.quorum_height = qh(restart_slot + 1_000);
+        oa.last_restart_slot = Some(restart_slot);
+        assert_eq!(
+            w3.alice.session.as_mut().unwrap().decide(&oa, &mut rng).unwrap(),
+            Action::Escrow(EscrowIxKind::Refund),
+            "Alice must auto-refund past t2 during post-restart punish grace"
+        );
+
+        let mut ob = obs_at(&w3, &w3.bob, Some(EscrowState::Full(ready.clone())), w3.terms.t2 + 10_000, 1_000);
+        ob.quorum.as_mut().unwrap().min_slot = restart_slot + RESTART_PUNISH_GRACE_SLOTS - 1;
+        ob.quorum_height = qh(restart_slot + RESTART_PUNISH_GRACE_SLOTS - 1);
+        ob.last_restart_slot = Some(restart_slot);
+        assert!(
+            matches!(w3.bob.session.as_mut().unwrap().decide(&ob, &mut rng).unwrap(), Action::Wait(_)),
+            "Bob must wait to punish while post-restart grace is active"
+        );
+
+        ob.quorum.as_mut().unwrap().min_slot = restart_slot + RESTART_PUNISH_GRACE_SLOTS;
+        ob.quorum_height = qh(restart_slot + RESTART_PUNISH_GRACE_SLOTS);
+        assert_eq!(
+            w3.bob.session.as_mut().unwrap().decide(&ob, &mut rng).unwrap(),
+            Action::Escrow(EscrowIxKind::Punish),
+            "Bob may punish once post-restart grace elapses"
+        );
+    }
 }

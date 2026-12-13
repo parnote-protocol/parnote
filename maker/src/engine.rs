@@ -34,8 +34,9 @@ use parnote_ffi_common::{
 };
 use parnote_sdk_core::{
     consts::{
-        MIN_REFUND_WINDOW, READY_DEADLINE_MIN_S, READY_DEADLINE_SECS_PER_CONF,
-        SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_MAX_AGE, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB,
+        MIN_REFUND_WINDOW, POLICY_T2_MAKER_ALICE_S, POLICY_T2_TAKER_ALICE_S, READY_DEADLINE_MIN_S,
+        READY_DEADLINE_SECS_PER_CONF, SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_MAX_AGE, SDK_T0_FLOOR,
+        SDK_T0_FLOOR_MAKER_BOB,
     },
     escrow::{
         SwapTerms, deployer_fee,
@@ -890,7 +891,11 @@ pub struct MakerDaemon {
 }
 
 impl MakerDaemon {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        clippy::type_complexity
+    )]
     pub fn new(
         cfg: MakerConfig,
         root: &WalletRoot,
@@ -1156,7 +1161,11 @@ impl MakerDaemon {
     /// Standalone recovery builder that performs all WAL/RPC I/O completely
     /// OUTSIDE `MakerState`'s mutex (`Carbon S3 H-5`), returning either the
     /// resumed/recovered `ActiveSwapEntry` or an error plus optional WAL rollback alert.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        clippy::type_complexity
+    )]
     fn build_replacement_entry_unlocked(
         client: &CommonClient,
         data_dir: &Path,
@@ -2178,7 +2187,12 @@ impl MakerDaemon {
             let ready_span =
                 (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S);
             let cw = SDK_CLAIM_WINDOW_FLOOR;
-            let t2_offset = t0_offset + ready_span + cw as i64 + MIN_REFUND_WINDOW;
+            let min_t2_offset = t0_offset + ready_span + cw as i64 + MIN_REFUND_WINDOW;
+            let policy_t2_offset = match direction {
+                SwapDirection::ZphToSol => POLICY_T2_MAKER_ALICE_S,
+                SwapDirection::SolToZph => POLICY_T2_TAKER_ALICE_S,
+            };
+            let t2_offset = policy_t2_offset.max(min_t2_offset);
 
             // Adaptive PoW difficulty (`Carbon S3 M-1`, `NA-03`) + Tor base floor (`Fable S3 H1`).
             let pend_pct = g.pending.len().saturating_mul(100)
@@ -2529,10 +2543,15 @@ impl MakerDaemon {
             (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S) + 60;
         let t_ready_deadline = t0.saturating_add(ready_span);
         let claim_window = SDK_CLAIM_WINDOW_FLOOR;
-        let t2 = t_ready_deadline
+        let min_t2 = t_ready_deadline
             .saturating_add(claim_window as i64)
             .saturating_add(MIN_REFUND_WINDOW)
             .saturating_add(60);
+        let policy_t2 = clock_hi.saturating_add(match maker_role {
+            CommonRole::Alice => POLICY_T2_MAKER_ALICE_S,
+            CommonRole::Bob => POLICY_T2_TAKER_ALICE_S,
+        });
+        let t2 = policy_t2.max(min_t2);
 
         // 6. Allocate key index via audited KeyAllocatorManager (recycled on expiry/abandonment)
         let key_index = g.client.allocate_swap_key_index(maker_role)?;
@@ -2883,7 +2902,11 @@ impl MakerDaemon {
     /// On typed `CommonError::Wal` rollback detection, emits `CRITICAL WalRollback`
     /// and attempts `CommonClient::recover_swap_session` keeping the swap in
     /// `active` in recovered-party mode so `refund`/`claim` retry/sweep continue.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        clippy::type_complexity
+    )]
     pub fn resume_swap_from_wal(
         &self,
         swap_id_hex: String,

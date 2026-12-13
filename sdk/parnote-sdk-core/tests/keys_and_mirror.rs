@@ -391,7 +391,7 @@ fn floor_terms(now: i64) -> SwapTerms {
         target_amount: 1,
         t0: now + 900,
         t_ready_deadline: now + 900 + 7_200,
-        t2: now + 900 + 7_200 + 1_800 + 7_200,
+        t2: now + 900 + 7_200 + 1_800 + 86_400,
         claim_window: 1_800,
         target_min_conf: 30,
     }

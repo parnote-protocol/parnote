@@ -58,7 +58,17 @@ pub mod domain {
 // ---------------------------------------------------------------------------
 
 pub const MIN_CLAIM_WINDOW: i64 = 1_200;
-pub const MIN_REFUND_WINDOW: i64 = 7_200;
+pub const MIN_REFUND_WINDOW: i64 = 86_400;
+/// Post-restart slot grace delay before `punish` can execute (`216_000` slots, ~24 h).
+pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 216_000;
+/// Safety slot margin before the post-restart punish grace expires (~15 min at 400 ms/slot).
+pub const SDK_PUNISH_GRACE_SLOT_MARGIN: u64 = 2_250;
+/// Abort local `claim` resend loops if Solana slot progression stalls for more than 30 s.
+pub const SDK_CLAIM_SLOT_STALL_MS: u64 = 30_000;
+/// Direction-aware `t2` policy default when Maker = Alice (`ZphToSol`): 72 hours.
+pub const POLICY_T2_MAKER_ALICE_S: i64 = 259_200;
+/// Direction-aware `t2` policy default when Taker = Alice (`SolToZph`): 7 days.
+pub const POLICY_T2_TAKER_ALICE_S: i64 = 604_800;
 pub const RETENTION: i64 = 2_592_000;
 pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 pub const ESCROW_STATE_FULL_LEN: usize = 400;

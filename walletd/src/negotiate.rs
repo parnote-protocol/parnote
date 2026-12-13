@@ -174,9 +174,15 @@ pub fn check_quote(raw: &Value, summary: &Value, now_utc: u64, cx: &crate::quote
     }
     let t0_offset_s = uint(raw.get("t0_offset_s"), "t0_offset_s")?;
     let t2_offset_s = uint(raw.get("t2_offset_s"), "t2_offset_s")?;
+    let min_t2_offset_s = parnote_sdk_core::swap::rules::min_t2_offset_for_policy(
+        role == "bob",
+        i64::try_from(t0_offset_s).unwrap_or(i64::MAX),
+        u32::try_from(min_conf).unwrap_or(u32::MAX),
+        u32::try_from(claim_window).unwrap_or(u32::MAX),
+    ) as u64;
     if t0_offset_s != sum_u64(summary, "t0_offset_s")
         || t2_offset_s != sum_u64(summary, "t2_offset_s")
-        || t2_offset_s <= t0_offset_s.saturating_add(claim_window)
+        || t2_offset_s < min_t2_offset_s
         || t2_offset_s > 30 * 24 * 3600
     {
         return Err(tok("quote_timelocks_differ_from_confirmed_summary"));
@@ -261,7 +267,11 @@ pub fn check_timelocks(t: &CommonSwapTerms, q: &CheckedQuote, now_utc: i64) -> R
     if !within(t.t2, off(q.t2_offset_s)) {
         return Err(tok("terms_t2_outside_confirmed_offset"));
     }
-    if t.t2 <= t.t_ready_deadline.saturating_add(i64::from(t.claim_window)) {
+    if t.t2
+        < t.t_ready_deadline
+            .saturating_add(i64::from(t.claim_window))
+            .saturating_add(parnote_sdk_core::consts::MIN_REFUND_WINDOW)
+    {
         return Err(tok("terms_windows_not_disjoint"));
     }
     Ok(())
@@ -502,7 +512,7 @@ pub(crate) mod tests {
             "payout_lamports": "1000000000", "target_amount": "49786400422025",
             "claim_stipend_lamports": "5000000", "deployer_fee_lamports": "5000000",
             "deployer_fee_bps": 50, "target_min_conf": 10, "claim_window_s": 1800,
-            "firm_quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": 14400,
+            "firm_quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": 604800,
             "amount_in": "1000000000", "quoted_out": "49786400422025", "min_out": "49000000000000",
             "max_slippage_bps": 100,
         })
@@ -516,7 +526,7 @@ pub(crate) mod tests {
             "expires_at": 1_796_350_120u64, "include_oracle_memo_default": true, "maker_key": MAKER,
             "payout_amount": "1000000000",
             "pow_challenge": {"expires_at": 1_796_350_120u64, "maker_key": MAKER, "nonce_hex": NONCE, "pow_bits": 8},
-            "quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": 14400,
+            "quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": 604800,
             "target_amount": "49786400422025", "target_min_conf": 10
         });
         crate::quote::sign_test_quote(&mut r, &crate::quote::test_maker_sk());
@@ -635,7 +645,7 @@ pub(crate) mod tests {
             target_amount: 49_786_400_422_025,
             t0,
             t_ready_deadline: t_ready,
-            t2: t_ready + 1800 + 7200 + 60,
+            t2: t_ready + 1800 + 604_800 + 60,
             claim_window: 1800,
             target_min_conf: 10,
         }
@@ -669,7 +679,7 @@ pub(crate) mod tests {
     fn honest_terms_pass_and_timelock_tampering_is_refused() {
         // Offsets as the maker quotes them for these terms: t0 = 3600,
         // t2 = 3600 + 3600 (ready span) + 1800 + 7200.
-        let q = quote_with_offsets(3600, 3600 + 3600 + 1800 + 7200);
+        let q = quote_with_offsets(3600, 3600 + 3600 + 1800 + 604_800);
         let a = check_init(&init_answer(&terms()), &q, &offer(), NOW).unwrap();
         assert_eq!(a.terms.t2, terms().t2);
         // Each timelock pushed past the slack (locking funds longer than
@@ -706,7 +716,7 @@ pub(crate) mod tests {
 
     #[test]
     fn slippage_above_the_confirmed_bound_is_refused() {
-        let q = quote_with_offsets(3600, 3600 + 3600 + 1800 + 7200);
+        let q = quote_with_offsets(3600, 3600 + 3600 + 1800 + 604_800);
         // 1 bps short: within max_slippage_bps (100), but the exact-equality
         // check still refuses it.
         let mut t = terms();

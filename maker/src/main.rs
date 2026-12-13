@@ -1246,6 +1246,7 @@ fn main() -> ExitCode {
 
     // Wire NEW-3 sponsorship (`ArkGroth16Verifier` + cached RootHistory/rent/blockhash + persistent
     // nullifier RPC checker + Jito, `R2-M2-P1-02`, `Fable S3 M2, L5`, `SVC-D-02`).
+    #[allow(clippy::type_complexity)]
     let mut sponsor_ctx_refresh: Option<(
         Arc<Mutex<Option<SponsorChainContext>>>,
         Vec<String>,

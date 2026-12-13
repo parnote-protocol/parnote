@@ -430,6 +430,45 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         Ok(out)
     }
 
+    /// Quorum-verified `LastRestartSlot::last_restart_slot` (`SysvarLastRestartS1ot...`,
+    /// 8-byte LE `u64`, SIMD-0047) across `>= 2` distinct operators and hosts.
+    pub async fn quorum_last_restart_slot(&self) -> Result<u64> {
+        let legs = self.quorum_accounts(&[well_known::sysvar_last_restart_slot()]).await?;
+        let mut items: Vec<(u64, i128, &QuorumLeg)> = Vec::new();
+        for l in &legs {
+            if let Ok(Some((data, _, _))) = decode_account(&l.result["value"][0])
+                && data.len() >= 8
+            {
+                let slot = u64::from_le_bytes(data[..8].try_into().expect("8"));
+                items.push((slot, 0, l));
+            }
+        }
+        let (slot, _) = largest_agreeing(&items, 0)?;
+        Ok(slot)
+    }
+
+    /// Quorum-verified unpayable flag for `DEPLOYER_FEE_RECIPIENT` (`BOND-D7`:
+    /// `executable || owner != SYSTEM_PROGRAM_ID`).
+    pub async fn quorum_fee_recipient_unpayable(&self, dfr: &Pubkey) -> Result<bool> {
+        let legs = self.quorum_accounts(&[*dfr]).await?;
+        let mut items: Vec<(bool, i128, &QuorumLeg)> = Vec::new();
+        for l in &legs {
+            let Some(vals) = l.result.get("value").and_then(Value::as_array) else { continue };
+            let Some(v) = vals.first() else { continue };
+            if v.is_null() {
+                items.push((false, 0, l));
+            } else if let Some(owner_str) = v.get("owner").and_then(Value::as_str)
+                && let Ok(owner) = Pubkey::from_base58(owner_str)
+            {
+                let executable = v.get("executable").and_then(Value::as_bool).unwrap_or(false);
+                let unpayable = executable || owner != well_known::SYSTEM_PROGRAM;
+                items.push((unpayable, 0, l));
+            }
+        }
+        let (unpayable, _) = largest_agreeing(&items, 0)?;
+        Ok(unpayable)
+    }
+
     /// Quorum-verified unpayable flags (`executable || owner == SYSVAR_OWNER`)
     /// for `keys` via [`Self::quorum_accounts`] (Track 1 `ESCROW_ED25519.md`
     /// Sections 5.4, 6.5, 7.1-7.3).

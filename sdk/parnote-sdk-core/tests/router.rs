@@ -1627,3 +1627,49 @@ fn cooperative_sliced_tail_sync_completes_backlog_larger_than_slice_with_same_fi
     // Calling step_tail_sync after Done must return Refused.
     assert!(matches!(block_on(r.step_tail_sync(&mut state, 2)), Err(parnote_sdk_core::Error::Refused(_))));
 }
+
+/// v2.3 clock-halt hardening: `broadcast_claim` MUST set `maxRetries: 0` and
+/// `skipPreflight: false` so RPC nodes never silently retry a `claim` tx across
+/// a Solana halt and leak `s_b`/`u_b` after `t_claim_deadline`.
+#[test]
+fn broadcast_claim_uses_max_retries_zero_and_preflight_enabled() {
+    let m = Mock::new();
+    let captured = std::rc::Rc::new(RefCell::new(Vec::<Value>::new()));
+    let payer = Pubkey([7u8; 32]);
+    let msg = parnote_sdk_core::solana::Message::compile_legacy(
+        &payer,
+        &[parnote_sdk_core::solana::compute_budget::set_compute_unit_limit(5_000)],
+        [1u8; 32],
+    )
+    .unwrap();
+    let tx = parnote_sdk_core::solana::Transaction::unsigned(msg);
+    let wire = tx.serialize();
+    let expected_sig = "1".repeat(64);
+    for url in ["https://a.example", "https://b.example"] {
+        let cap = captured.clone();
+        let sig_str = expected_sig.clone();
+        m.on(url, move |method, params| {
+            assert_eq!(method, "sendTransaction");
+            cap.borrow_mut().push(params.clone());
+            ok(json!(sig_str))
+        });
+    }
+    let r = router(
+        &m,
+        ManualClock::new(1_900_000_000),
+        vec![
+            ep("https://a.example", "op_a", &["quorum", "bulk"], 50),
+            ep("https://b.example", "op_b", &["quorum", "bulk"], 50),
+        ],
+    );
+    let b = block_on(r.broadcast_claim(&wire)).unwrap();
+    assert_eq!(b.acks.len(), 2);
+    let seen = captured.borrow();
+    assert_eq!(seen.len(), 2, "claim must fan out to all endpoints");
+    for p in seen.iter() {
+        let cfg = &p[1];
+        assert_eq!(cfg["encoding"], json!("base64"));
+        assert_eq!(cfg["skipPreflight"], json!(false));
+        assert_eq!(cfg["maxRetries"], json!(0));
+    }
+}

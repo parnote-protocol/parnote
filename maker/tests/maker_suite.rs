@@ -397,12 +397,10 @@ impl SimRpc {
                         *bytes = shrink_full_to_settled(bytes, now);
                     }
                 }
-                Some(EscrowIxKind::CloseSettledState) => {
-                    if !st.drop_close_settled {
-                        let state_pk = dec.static_keys[ix.accounts[0] as usize];
-                        st.accounts.remove(&state_pk);
-                        st.balances.insert(state_pk, 0);
-                    }
+                Some(EscrowIxKind::CloseSettledState) if !st.drop_close_settled => {
+                    let state_pk = dec.static_keys[ix.accounts[0] as usize];
+                    st.accounts.remove(&state_pk);
+                    st.balances.insert(state_pk, 0);
                 }
                 _ => {}
             }
@@ -7696,6 +7694,7 @@ fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
     .serialize();
     let swap_id_arr: [u8; 32] = hex::decode(&init.swap_id_hex).unwrap().try_into().unwrap();
     let alice_sk = env.taker_root.alice_refund_auth(0);
+    #[allow(clippy::result_large_err)]
     let send_cosign = |ts: i64, seq: u64| {
         let pre = cosign_auth_preimage(&swap_id_arr, &msg_bytes, ts, seq);
         let sig = alice_sk.sign(&pre);
@@ -8424,4 +8423,74 @@ fn reaudit_o_f8_pending_recovery_never_parks() {
     now += 61;
     assert_eq!(d2.retry_pending_recoveries(now), 1);
     assert_eq!(d2.pending_recovery_count(), 0);
+}
+
+/// v2.3 clock-halt hardening: firm quotes and negotiated SwapTerms enforce the
+/// direction-aware policy `t2` floors (72 h Maker=Alice for `zph_to_sol`, 7 d
+/// Taker=Alice for `sol_to_zph`), never falling back to the bare 24 h floor.
+#[test]
+fn v23_quote_and_terms_enforce_direction_aware_t2_policy() {
+    use parnote_sdk_core::consts::{
+        MIN_REFUND_WINDOW, POLICY_T2_MAKER_ALICE_S, POLICY_T2_TAKER_ALICE_S,
+    };
+    let _serial = serial_test();
+    let env = setup_env(50, true);
+    let d = reaudit_daemon(&env, "v23-t2-policy");
+    let now = env.clock.now_utc();
+
+    let q_taker_alice = d
+        .handle_quote(
+            "sol_to_zph",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            now,
+        )
+        .unwrap();
+    assert!(
+        q_taker_alice.t2_offset_s >= POLICY_T2_TAKER_ALICE_S,
+        "sol_to_zph (Taker=Alice) quote t2_offset_s {} must be >= 7 d ({})",
+        q_taker_alice.t2_offset_s,
+        POLICY_T2_TAKER_ALICE_S
+    );
+
+    let q_maker_alice = d
+        .handle_quote(
+            "zph_to_sol",
+            "zephyr:ZPH",
+            Some(LAMPORTS_PER_SOL),
+            None,
+            now,
+        )
+        .unwrap();
+    assert!(
+        q_maker_alice.t2_offset_s >= POLICY_T2_MAKER_ALICE_S,
+        "zph_to_sol (Maker=Alice) quote t2_offset_s {} must be >= 72 h ({})",
+        q_maker_alice.t2_offset_s,
+        POLICY_T2_MAKER_ALICE_S
+    );
+    assert!(
+        q_taker_alice.t2_offset_s > q_maker_alice.t2_offset_s,
+        "Taker=Alice t2 ({}) must exceed Maker=Alice t2 ({})",
+        q_taker_alice.t2_offset_s,
+        q_maker_alice.t2_offset_s
+    );
+
+    let (_, terms_taker_alice) = reaudit_init_confirm(&env, &d, "sol_to_zph", 0);
+    assert!(terms_taker_alice.t2 >= now + POLICY_T2_TAKER_ALICE_S);
+    assert!(
+        terms_taker_alice.t2
+            >= terms_taker_alice.t_ready_deadline
+                + terms_taker_alice.claim_window as i64
+                + MIN_REFUND_WINDOW
+    );
+
+    let (_, terms_maker_alice) = reaudit_init_confirm(&env, &d, "zph_to_sol", 1);
+    assert!(terms_maker_alice.t2 >= now + POLICY_T2_MAKER_ALICE_S);
+    assert!(
+        terms_maker_alice.t2
+            >= terms_maker_alice.t_ready_deadline
+                + terms_maker_alice.claim_window as i64
+                + MIN_REFUND_WINDOW
+    );
 }

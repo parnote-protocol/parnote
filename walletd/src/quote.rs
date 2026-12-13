@@ -508,11 +508,18 @@ pub fn check_quote(
             .with("claim_window_s", q.claim_window_s)
             .with("min", policy.min_claim_window_s));
     }
-    if q.t2_offset_s <= q.t0_offset_s.saturating_add(q.claim_window_s) {
-        return Err(deadline("windows_not_disjoint")
+    let min_t2_offset_s = parnote_sdk_core::swap::rules::min_t2_offset_for_policy(
+        q.direction == Direction::ZphToSol,
+        i64::try_from(q.t0_offset_s).unwrap_or(i64::MAX),
+        u32::try_from(q.target_min_conf).unwrap_or(u32::MAX),
+        u32::try_from(q.claim_window_s).unwrap_or(u32::MAX),
+    ) as u64;
+    if q.t2_offset_s < min_t2_offset_s {
+        return Err(deadline("t2_below_policy_minimum")
             .with("t0_offset_s", q.t0_offset_s)
             .with("claim_window_s", q.claim_window_s)
-            .with("t2_offset_s", q.t2_offset_s));
+            .with("t2_offset_s", q.t2_offset_s)
+            .with("min_t2_offset_s", min_t2_offset_s));
     }
     Ok(())
 }
@@ -574,7 +581,7 @@ pub(crate) fn sample_quote(now_ms: u64) -> FirmQuote {
         expires_at: now_ms / 1000 + 60,
         t0_offset_s: 3_600,
         claim_window_s: 1_800,
-        t2_offset_s: 14_400,
+        t2_offset_s: 604_800,
         deployer_fee_bps: 50,
         deployer_fee_lamports: 5_000_000,
         claim_stipend_lamports: 5_000_000,
@@ -615,7 +622,7 @@ mod tests {
             "expires_at": expires_at, "include_oracle_memo_default": true,
             "maker_key": "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4", "payout_amount": "1000000000",
             "price_e8": "4966224481", "quote_id": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
-            "t0_offset_s": 3600, "t2_offset_s": 14400, "target_amount": "49786400422025", "target_min_conf": 10
+            "t0_offset_s": 3600, "t2_offset_s": 604800, "target_amount": "49786400422025", "target_min_conf": 10
         })
         .to_string()
     }
@@ -631,7 +638,7 @@ mod tests {
         let q = parse_http_quote(&http(200, &quote_body(1_796_350_120))).unwrap();
         assert_eq!(q.amount_in(), 1_000_000_000);
         assert_eq!(q.amount_out(), 49_786_400_422_025);
-        assert_eq!(q.t2_offset_s, 14_400);
+        assert_eq!(q.t2_offset_s, 604_800);
     }
 
     #[test]
@@ -737,7 +744,23 @@ mod tests {
         assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "claim_window_too_short");
         let mut q = good.clone();
         q.t2_offset_s = q.t0_offset_s + q.claim_window_s;
-        assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "windows_not_disjoint");
+        assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "t2_below_policy_minimum");
+        // Bare-floor quote below the direction-aware policy minimum (7 d for Taker=Alice,
+        // 72 h for Maker=Alice) is refused!
+        let mut q = good.clone();
+        q.t2_offset_s = q.t0_offset_s + q.claim_window_s + parnote_sdk_core::consts::MIN_REFUND_WINDOW as u64;
+        assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "t2_below_policy_minimum");
+        let mut q_maker_alice = good.clone();
+        q_maker_alice.direction = Direction::ZphToSol;
+        let r_maker_alice =
+            QuoteRequest { direction: Direction::ZphToSol, amount_in: q_maker_alice.target_amount, ..r.clone() };
+        q_maker_alice.t2_offset_s = 259_199;
+        assert_eq!(
+            check_quote(&r_maker_alice, 1, &q_maker_alice, NOW, &p).unwrap_err().detail["reason"],
+            "t2_below_policy_minimum"
+        );
+        q_maker_alice.t2_offset_s = 259_200;
+        assert!(check_quote(&r_maker_alice, 1, &q_maker_alice, NOW, &p).is_ok());
     }
 
     #[test]

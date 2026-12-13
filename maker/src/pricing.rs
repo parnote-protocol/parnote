@@ -1141,14 +1141,18 @@ pub fn build_signed_announcement(
     let alice_t0 = SDK_T0_FLOOR as u32;
     let bob_t0 = SDK_T0_FLOOR_MAKER_BOB as u32;
     let cw = SDK_CLAIM_WINDOW_FLOOR;
-    let alice_t2 = alice_t0
-        .saturating_add(ready_span)
-        .saturating_add(cw)
-        .saturating_add(7_200);
-    let bob_t2 = bob_t0
-        .saturating_add(ready_span)
-        .saturating_add(cw)
-        .saturating_add(7_200);
+    let alice_t2 = (parnote_sdk_core::consts::POLICY_T2_MAKER_ALICE_S as u32).max(
+        alice_t0
+            .saturating_add(ready_span)
+            .saturating_add(cw)
+            .saturating_add(parnote_sdk_core::consts::MIN_REFUND_WINDOW as u32),
+    );
+    let bob_t2 = (parnote_sdk_core::consts::POLICY_T2_TAKER_ALICE_S as u32).max(
+        bob_t0
+            .saturating_add(ready_span)
+            .saturating_add(cw)
+            .saturating_add(parnote_sdk_core::consts::MIN_REFUND_WINDOW as u32),
+    );
 
     let ann = MakerAnnouncement {
         maker_key,
@@ -1668,5 +1672,26 @@ mod p35b_tests {
             parse_and_verify_reference_doc(&doc, "zephyr:ZSD", Some(&pk), now, 300).unwrap();
         assert_eq!(parsed.mid_price_e8, 6_163_750_004);
         assert_eq!(parsed.reserve_ratio_bps, Some(52_000));
+    }
+
+    /// v2.3 clock-halt hardening: maker announcements must advertise the
+    /// direction-aware policy floors (72 h Maker=Alice, 7 d Taker=Alice),
+    /// never the bare on-chain 24 h refund floor.
+    #[test]
+    fn v23_announcement_enforces_direction_aware_t2_policy() {
+        let c = cfg();
+        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let (ann, _) = build_signed_announcement(&c, &sk, 1, 1_796_350_000, 3_600).unwrap();
+        let alice_t2 = ann.timelock_profiles[0].3;
+        let bob_t2 = ann.timelock_profiles[1].3;
+        assert!(
+            alice_t2 as i64 >= parnote_sdk_core::consts::POLICY_T2_MAKER_ALICE_S,
+            "alice_t2_offset_s ({alice_t2}) must be >= 72 h"
+        );
+        assert!(
+            bob_t2 as i64 >= parnote_sdk_core::consts::POLICY_T2_TAKER_ALICE_S,
+            "bob_t2_offset_s ({bob_t2}) must be >= 7 d"
+        );
+        assert!(bob_t2 > alice_t2);
     }
 }

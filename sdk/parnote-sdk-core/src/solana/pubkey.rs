@@ -115,6 +115,11 @@ pub mod well_known {
         Pubkey::from_base58("SysvarC1ock11111111111111111111111111111111").expect("static")
     }
 
+    /// `SysvarLastRestartS1ot1111111111111111111111` (SIMD-0047).
+    pub fn sysvar_last_restart_slot() -> Pubkey {
+        Pubkey::from_base58("SysvarLastRestartS1ot1111111111111111111111").expect("static")
+    }
+
     /// `AddressLookupTab1e1111111111111111111111111`.
     pub fn address_lookup_table() -> Pubkey {
         Pubkey::from_base58("AddressLookupTab1e1111111111111111111111111").expect("static")

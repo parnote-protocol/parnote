@@ -175,9 +175,10 @@ fn program_pins_parse_final_programs() {
     if let Ok(so) = std::fs::read(&real) {
         assert_eq!(so.last(), Some(&0u8), "real SBF ELF ends in zero bytes");
         let p = parse_program_data(&program_data(&so, 4_096, 0), so.len() as u32).unwrap();
+        assert_eq!(p.elf_sha256, <[u8; 32]>::from(Sha256::digest(&so)), "real SBF ELF hash matches file bytes");
         assert_eq!(
             parnote_sdk_core::hex::encode(&p.elf_sha256),
-            "b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97"
+            "ac4a73c429f0a5a34fc9cc1ee5bce8846e783f7c76de79abdb8d69828ecd5c73"
         );
     }
     assert!(parnote_sdk_core::pins::Pins::mainnet().is_err(), "unpinned mainnet fails closed");

@@ -125,9 +125,10 @@ pub struct Observation {
     /// `true` iff `bob_claim_auth` is executable or owned by `SYSVAR_OWNER`
     /// (Track 1 `ESCROW_ED25519.md` Section 5.4 / 6.5).
     pub bob_claim_auth_unpayable: bool,
-    /// `true` iff `deployer_fee_recipient` is executable or owned by `SYSVAR_OWNER`
-    /// (Track 1 `ESCROW_ED25519.md` Section 5.4 / 7.1-7.3).
+    /// `true` iff `deployer_fee_recipient` is executable or not System-owned (`BOND-D7`).
     pub deployer_fee_recipient_unpayable: bool,
+    /// Quorum-verified `LastRestartSlot::last_restart_slot` (`None` if not queried/unavailable).
+    pub last_restart_slot: Option<u64>,
 }
 
 /// Final outcome for this party.
@@ -367,6 +368,8 @@ pub struct SwapSession<W: WalStorage> {
     /// Consecutive `decide` cycles observing target-chain unavailability / anomaly
     /// while waiting on a lock (`Fable S2 L-6`).
     target_anomaly_cycles: u32,
+    /// Last observed Solana slot progression `(slot, monotonic_ms)` for 30 s stall detection.
+    last_slot_progress: Option<(u64, u64)>,
     destination: String,
     settle_destination: Pubkey,
 }
@@ -958,6 +961,7 @@ impl<W: WalStorage> SwapSession<W> {
             last_bob_claim_auth_unpayable: false,
             last_deployer_fee_recipient_unpayable: false,
             target_anomaly_cycles: 0,
+            last_slot_progress: None,
             destination: p.destination.clone(),
             settle_destination: p.settle_destination,
         }
@@ -1225,6 +1229,17 @@ impl<W: WalStorage> SwapSession<W> {
         self.last_clocks = obs.quorum.as_ref().map(|q| q.clocks);
         self.last_bob_claim_auth_unpayable = obs.bob_claim_auth_unpayable;
         self.last_deployer_fee_recipient_unpayable = obs.deployer_fee_recipient_unpayable;
+        if let Some(slot) = obs.quorum.as_ref().map(|q| q.min_slot).filter(|&s| s > 0) {
+            match self.last_slot_progress {
+                Some((prev_slot, _)) if slot > prev_slot => {
+                    self.last_slot_progress = Some((slot, obs.monotonic_ms));
+                }
+                None => {
+                    self.last_slot_progress = Some((slot, obs.monotonic_ms));
+                }
+                _ => {}
+            }
+        }
         self.resolve_in_flight(obs, rng)?;
         let a = self.decide_inner(obs, rng)?;
         if matches!(a, Action::Escrow(_) | Action::Lock | Action::RelayLock | Action::Sweep) {
@@ -1373,10 +1388,21 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
+    fn slot_stalled(&self, monotonic_ms: u64) -> bool {
+        self.last_slot_progress
+            .is_some_and(|(_, since_ms)| monotonic_ms.saturating_sub(since_ms) > SDK_CLAIM_SLOT_STALL_MS)
+    }
+
     fn retry_without_quorum(&self, obs: &Observation) -> Action {
         match self.st.secret {
-            Some(SecretKind::Refund) => self.refund_retry(None, obs),
+            Some(SecretKind::Refund) => self.refund_retry(None, None, obs),
             Some(SecretKind::Claim) => {
+                if self.slot_stalled(obs.monotonic_ms) {
+                    return Action::Wait("claim resend aborted: Solana slot progression stalled > 30s");
+                }
+                if self.last_t_claim_deadline.is_none_or(|tcd| !rules::claim_wall_clock_ok(obs.device_utc, tcd)) {
+                    return Action::Wait("claim resend aborted: local_wall_utc >= t_claim_deadline - 600");
+                }
                 let ok = rules::claim_retry_allowed(None, obs.device_utc, self.last_t_claim_deadline);
                 self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms, ok)
             }
@@ -1522,10 +1548,11 @@ impl<W: WalStorage> SwapSession<W> {
     fn decide_open<R: RngCore + CryptoRng>(&mut self, q: &QuorumObs, obs: &Observation, rng: &mut R) -> Result<Action> {
         let c = q.clocks;
         let sane = rules::clock_sane(&c, obs.device_utc);
+        let spread_ok = rules::rpc_clock_spread_ok(&c);
         match self.role {
             Role::Alice => {
                 if self.st.secret == Some(SecretKind::Refund) {
-                    return Ok(self.refund_retry(Some(&c), obs));
+                    return Ok(self.refund_retry(Some(&c), Some(q.min_slot), obs));
                 }
                 if self.in_flight_of(EscrowIxKind::SetReady) {
                     return Ok(Action::Wait("set_ready in flight"));
@@ -1553,15 +1580,18 @@ impl<W: WalStorage> SwapSession<W> {
                     return Ok(Action::Escrow(EscrowIxKind::SetReady));
                 }
                 let visible = Self::lock_maybe_visible(obs);
-                if rules::initial_refund_from_open_allowed(
+                if rules::initial_refund_from_open_allowed_with_restart(
                     &c,
                     self.terms.t0,
                     self.terms.t_ready_deadline,
                     self.terms.t2,
                     visible,
+                    Some(q.min_slot),
+                    obs.last_restart_slot,
                 ) {
-                    if !sane {
-                        return Ok(Action::Wait("clock veto on initial refund"));
+                    // Active-swap recovery/exit: NEVER block refund on local wall-clock skew (> 120s).
+                    if !spread_ok {
+                        return Ok(Action::Wait("rpc clock spread veto on initial refund"));
                     }
                     if self.other_kind_in_flight(EscrowIxKind::Refund) {
                         return Ok(Action::Wait("another escrow transaction in flight"));
@@ -1581,7 +1611,7 @@ impl<W: WalStorage> SwapSession<W> {
                 Ok(Action::Wait("waiting for the lock or the refund window"))
             }
             Role::Bob => {
-                if c.now_lo >= self.terms.t2 {
+                if rules::punish_enabled(c.now_lo, self.terms.t2, q.min_slot, obs.last_restart_slot) {
                     return Ok(self.punish_or_wait());
                 }
                 // Items 6 and 10 at lock time (shared by both `Action::Lock` and `Action::RelayLock`):
@@ -1631,14 +1661,22 @@ impl<W: WalStorage> SwapSession<W> {
     ) -> Result<Action> {
         let c = q.clocks;
         let sane = rules::clock_sane(&c, obs.device_utc);
+        let spread_ok = rules::rpc_clock_spread_ok(&c);
         match self.role {
             Role::Alice => {
                 if self.st.secret == Some(SecretKind::Refund) {
-                    return Ok(self.refund_retry(Some(&c), obs));
+                    return Ok(self.refund_retry(Some(&c), Some(q.min_slot), obs));
                 }
                 let start = *self.ready_timer_ms.get_or_insert(obs.monotonic_ms);
                 let elapsed = obs.monotonic_ms.saturating_sub(start);
-                if rules::remaining_timer_needs_user(&c, self.terms.claim_window, self.terms.t2, elapsed) {
+                if rules::remaining_timer_needs_user_with_restart(
+                    &c,
+                    self.terms.claim_window,
+                    self.terms.t2,
+                    elapsed,
+                    Some(q.min_slot),
+                    obs.last_restart_slot,
+                ) {
                     self.needs_user = true;
                 }
                 let confirmed = self.st.user_confirmed.contains(&UserConfirmation::RefundFromReadyWithoutFullTimer);
@@ -1646,13 +1684,28 @@ impl<W: WalStorage> SwapSession<W> {
                     return Ok(Action::NeedsUser("the fresh refund timer cannot finish before t2 - 900"));
                 }
                 let window = if self.needs_user {
-                    rules::refund_from_ready_window(&c, tcd, self.terms.t2)
+                    rules::refund_from_ready_window_with_restart(
+                        &c,
+                        tcd,
+                        self.terms.t2,
+                        Some(q.min_slot),
+                        obs.last_restart_slot,
+                    )
                 } else {
-                    rules::initial_refund_from_ready_allowed(&c, tcd, self.terms.t2, self.terms.claim_window, elapsed)
+                    rules::initial_refund_from_ready_allowed_with_restart(
+                        &c,
+                        tcd,
+                        self.terms.t2,
+                        self.terms.claim_window,
+                        elapsed,
+                        Some(q.min_slot),
+                        obs.last_restart_slot,
+                    )
                 };
                 if window {
-                    if !sane {
-                        return Ok(Action::Wait("clock veto on initial refund"));
+                    // Active-swap recovery/exit: NEVER block refund on local wall-clock skew (> 120s).
+                    if !spread_ok {
+                        return Ok(Action::Wait("rpc clock spread veto on initial refund"));
                     }
                     if self.other_kind_in_flight(EscrowIxKind::Refund) {
                         return Ok(Action::Wait("set_ready still in flight"));
@@ -1663,20 +1716,31 @@ impl<W: WalStorage> SwapSession<W> {
             }
             Role::Bob => {
                 if self.st.secret == Some(SecretKind::Claim) {
+                    if self.slot_stalled(obs.monotonic_ms) {
+                        return Ok(Action::Wait("claim resend aborted: Solana slot progression stalled > 30s"));
+                    }
+                    if !rules::claim_wall_clock_ok(obs.device_utc, tcd) {
+                        return Ok(self.punish_or_wait_at(c.now_lo, q.min_slot, obs.last_restart_slot));
+                    }
                     if rules::claim_rebroadcast_allowed(Some(c.now_lo), tcd) {
                         let ok = rules::claim_retry_allowed(Some(c.now_hi), obs.device_utc, Some(tcd));
                         return Ok(self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms, ok));
                     }
-                    return Ok(self.punish_or_wait_at(c.now_lo));
+                    return Ok(self.punish_or_wait_at(c.now_lo, q.min_slot, obs.last_restart_slot));
                 }
-                if c.now_lo >= self.terms.t2 {
+                if rules::punish_enabled(c.now_lo, self.terms.t2, q.min_slot, obs.last_restart_slot) {
                     return Ok(self.punish_or_wait());
                 }
                 // In `Ready`, never actively relay an unrelayed lock; only reconcile.
                 if let Some(a) = self.intent_without_sent(obs, false, rng)? {
                     return Ok(a);
                 }
-                if rules::initial_claim_allowed(&c, tcd) && sane && !self.other_kind_in_flight(EscrowIxKind::Claim) {
+                if rules::initial_claim_allowed(&c, tcd)
+                    && rules::claim_wall_clock_ok(obs.device_utc, tcd)
+                    && !self.slot_stalled(obs.monotonic_ms)
+                    && sane
+                    && !self.other_kind_in_flight(EscrowIxKind::Claim)
+                {
                     if !self.st.recovered && self.st.lock_tx.is_none() {
                         return Ok(Action::Wait("Bob claims only after his own lock was sent"));
                     }
@@ -1692,11 +1756,22 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
-    fn refund_retry(&self, clocks: Option<&Clocks>, obs: &Observation) -> Action {
-        if !rules::refund_rebroadcast_allowed(clocks.map(|c| c.now_lo), self.terms.t2) {
+    fn refund_retry(&self, clocks: Option<&Clocks>, current_slot: Option<u64>, obs: &Observation) -> Action {
+        if !rules::refund_rebroadcast_allowed_with_restart(
+            clocks.map(|c| c.now_lo),
+            self.terms.t2,
+            current_slot,
+            obs.last_restart_slot,
+        ) {
             return Action::Wait("refund window over");
         }
-        let ok = rules::refund_retry_allowed(clocks.map(|c| c.now_hi), obs.device_utc, self.terms.t2);
+        let ok = rules::refund_retry_allowed_with_restart(
+            clocks.map(|c| c.now_hi),
+            obs.device_utc,
+            self.terms.t2,
+            current_slot,
+            obs.last_restart_slot,
+        );
         self.secret_step(EscrowIxKind::Refund, obs.monotonic_ms, ok)
     }
 
@@ -1708,8 +1783,12 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
-    fn punish_or_wait_at(&self, now_lo: i64) -> Action {
-        if now_lo >= self.terms.t2 { self.punish_or_wait() } else { Action::Wait("waiting for refund or t2") }
+    fn punish_or_wait_at(&self, now_lo: i64, current_slot: u64, last_restart_slot: Option<u64>) -> Action {
+        if rules::punish_enabled(now_lo, self.terms.t2, current_slot, last_restart_slot) {
+            self.punish_or_wait()
+        } else {
+            Action::Wait("waiting for refund or t2")
+        }
     }
 
     fn decide_terminal<R: RngCore + CryptoRng>(&mut self, t: Status, obs: &Observation, rng: &mut R) -> Result<Action> {
@@ -2216,7 +2295,8 @@ impl<W: WalStorage> SwapSession<W> {
         lock_provably_dead: bool,
         rng: &mut R,
     ) -> Result<()> {
-        if !rules::clock_sane(req.clocks, req.device_utc) {
+        // Active-swap recovery/exit: NEVER block cancel_mutual on local wall-clock skew (> 120s).
+        if !rules::rpc_clock_spread_ok(req.clocks) {
             return Err(err!(Refused, "clock veto on cancel_mutual"));
         }
         let own = self.auth();

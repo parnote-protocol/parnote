@@ -39,6 +39,14 @@ fn send_params(wire: &[u8]) -> Value {
     json!([base64_encode(wire), {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}])
 }
 
+/// RPC submission parameters for `claim(s_b)` / `claim(u_b)`:
+/// strictly `maxRetries: 0` and `skipPreflight: false` so an RPC node never
+/// buffers/replays a pre-halt `claim` inside the 150-block `BlockhashQueue`
+/// after a cluster restart.
+pub(crate) fn send_params_claim(wire: &[u8]) -> Value {
+    json!([base64_encode(wire), {"encoding": "base64", "skipPreflight": false, "maxRetries": 0}])
+}
+
 fn sig_matches(v: &Value, sig: &[u8; 64]) -> bool {
     v.as_str().and_then(|s| bs58::decode(s).into_vec().ok()).is_some_and(|b| b.as_slice() == sig)
 }
@@ -390,6 +398,23 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
             }
         }
         Err(last)
+    }
+
+    /// Fans one signed `claim(s_b)` / `claim(u_b)` transaction out to every
+    /// reachable safety-route endpoint with `maxRetries: 0` and
+    /// `skipPreflight: false`.
+    pub async fn broadcast_claim(&self, wire: &[u8]) -> Result<Broadcast> {
+        let d = decode_transaction(wire)?;
+        let sig = *d.signatures.first().ok_or_else(|| err!(Encoding, "unsigned transaction"))?;
+        let mut b = Broadcast { acks: Vec::new(), mismatched: Vec::new(), failed: Vec::new() };
+        for (url, r) in self.call_all(Route::Safety, "sendTransaction", send_params_claim(wire)).await {
+            match r {
+                Ok(v) if sig_matches(&v, &sig) => b.acks.push(url),
+                Ok(_) => b.mismatched.push(url),
+                Err(_) => b.failed.push(url),
+            }
+        }
+        Ok(b)
     }
 
     /// Fans one signed transaction out to every reachable safety-route
