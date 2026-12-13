@@ -11,10 +11,9 @@
 //
 // The Worker is single-threaded. Jobs run one at a time in two priority
 // lanes (lib/jobs.js): user operations (shield, transfer, unshield, swap
-// steps) always run before cooperative wallet-sync slices and faucet
-// proof-of-work chunks. The inactivity auto-lock is itself a queued job,
-// never a timer callback beside a job, and background work never holds it
-// off. A lock request aborts every in-flight asynchronous request at once.
+// steps) always run before cooperative wallet-sync slices. The inactivity
+// auto-lock is itself a queued job, never a timer callback beside a job, and
+// background work never holds it off. A lock request aborts every in-flight asynchronous request at once.
 //
 // Swaps (W-2) run here too: `parnote-sdk-wasm`'s swap session steps the
 // shared mobile engine (Solana side inside each step), and this Worker runs
@@ -196,7 +195,7 @@ self.onmessage = (ev) => {
     return;
   }
   // A lock request cancels in-flight asynchronous requests (probes, balance
-  // reads, oracle, maker, faucet) at once; the lock itself still runs as a
+  // reads, oracle, maker) at once; the lock itself still runs as a
   // queued job, right after the job in progress.
   if (op === "lock") abortNetwork();
   const handler = Object.prototype.hasOwnProperty.call(HANDLERS, op) ? HANDLERS[op] : null;
@@ -2625,66 +2624,6 @@ const HANDLERS = {
     return zephyrView();
   },
 
-  async "faucet-info"(msg) {
-    const base = serviceBase("faucet", msg.api);
-    const r = await fetch(`${base}/api/info`, { credentials: "omit", cache: "no-store", signal: netSignal() });
-    if (!r.ok) throw new Error(`FAUCET: ${r.status}`);
-    return r.json();
-  },
-
-  // Detached: the challenge, every proof-of-work chunk and the final request
-  // are separate queued jobs (the chunks low priority, not user activity),
-  // so a queued auto-lock and user operations run between them. Keyless: no
-  // secret is touched. A lock aborts the flow. The redeem code is sent only
-  // in the request body and never posted back or logged.
-  "faucet-drip": Object.assign(
-    async (msg) => {
-      requireWriter();
-      const epoch = state.lockEpoch;
-      const signal = netSignal();
-      const alive = () => {
-        if (state.lockEpoch !== epoch || signal.aborted) throw new Error("ABORTED: the wallet was locked; the faucet request was cancelled");
-      };
-      const base = serviceBase("faucet", msg.api);
-      const kind = msg.kind === "redeem" || msg.kind === "zph" ? msg.kind : "sol";
-      const target = await step(() => {
-        if (kind !== "sol") return null;
-        const a = String(msg.address || "").trim() || (state.wallet ? state.wallet.solanaAddress() : "");
-        if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)) throw new Error("FAUCET: enter a Solana address (or press Use my address)");
-        return a;
-      }, "high");
-      const ch = await step(async () => {
-        alive();
-        const r = await fetch(`${base}/api/challenge`, { credentials: "omit", cache: "no-store", signal });
-        if (!r.ok) throw new Error(`FAUCET: challenge ${r.status}`);
-        return r.json();
-      }, "high");
-      const solution = await solvePow(ch.nonce, ch.difficulty_bits, alive);
-      return step(async () => {
-        alive();
-        const pow = { pow_nonce: ch.nonce, pow_solution: solution };
-        const body =
-          kind === "redeem"
-            ? { code: msg.code, zephyr_address: msg.zephyr_address, ...pow }
-            : kind === "zph"
-              ? { zephyr_address: msg.zephyr_address, ...pow }
-              : { solana_address: target, ...pow };
-        const path = kind === "redeem" ? "/api/redeem/zephyr" : kind === "zph" ? "/api/drip/zph" : "/api/drip/sol";
-        const r = await fetch(`${base}${path}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          credentials: "omit",
-          body: JSON.stringify(body),
-          signal,
-        });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(`FAUCET: ${j.error || r.status}`);
-        return { ...j, pow_bits: ch.difficulty_bits };
-      }, "high");
-    },
-    { detached: true },
-  ),
-
   // Network connection on unlock (and the Connect button): the same pin
   // verification `connect()` and background sync. Not user activity (it
   // never stretches the auto-lock); a lock aborts its requests and drops the
@@ -2948,22 +2887,6 @@ function defaultEndpoints() {
     rps_cap: l.rps_cap,
     bearer_token: null,
   }));
-}
-
-/** Keyless proof of work in chunks, each its own low-priority queued job
- *  (not user activity): user operations and the queued auto-lock run
- *  between chunks. `alive()` throws once the flow was cancelled. */
-async function solvePow(nonce, bits, alive = () => {}) {
-  const chunk = 50000;
-  for (let start = 0; start <= 1e9; start += chunk) {
-    const s = await step(() => {
-      alive();
-      return sdk.solvePow(nonce, bits, start, chunk);
-    }, "low");
-    if (s !== undefined && s !== null) return s;
-    post("progress", { what: "pow", message: `proof of work: ${start + chunk} hashes` });
-  }
-  throw new Error("FAUCET: proof of work exceeded its budget");
 }
 
 async function status() {

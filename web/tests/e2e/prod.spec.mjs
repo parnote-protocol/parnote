@@ -22,7 +22,6 @@ const NAV = [
   ["Home", "https://parnote.org/"],
   ["Docs", "https://parnote.org/docs/"],
   ["Wallet", "https://wallet-dev.parnote.org/"],
-  ["Faucet", "https://faucet.parnote.org/"],
   ["Oracle", "https://oracle-dev.parnote.org/"],
   ["Explorer", "https://explorer-dev.parnote.org/"],
   ["GitHub", "https://github.com/parnote-protocol"],
@@ -511,9 +510,8 @@ test("auto-lock choice persists across reloads; lock messages read naturally", a
   expect((await call(page, "set-autolock", { seconds: 5 })).text).toBe("5 seconds");
   await expect.poll(async () => page.locator("#status-line").textContent(), { timeout: 20000 }).toBe("Wallet locked: 5 seconds of inactivity.");
   // Every session field is cleared on lock.
-  for (const id of ["export-pass", "xfer-to", "unshield-to", "faucet-addr", "faucet-zaddr", "faucet-code", "ep-url"]) expect(await page.inputValue(`#${id}`)).toBe("");
+  for (const id of ["export-pass", "xfer-to", "unshield-to", "ep-url"]) expect(await page.inputValue(`#${id}`)).toBe("");
   await expect(page.locator("#tx-log li")).toHaveCount(0);
-  await expect(page.locator("#faucet-out")).toHaveText("");
 });
 
 test("stale wallet data never bleeds across lock and wallet switches", async ({ page }) => {
@@ -1020,7 +1018,7 @@ test("wallet file: a wallet derived from a Solana wallet offers no phrase and no
 
 // ------------------------------------------------ consumer UX (Checkpoint 2)
 
-test("app shell: compact tabs, quorum pill opens Settings, Faucet tab sends no request until a click", async ({ page, context }) => {
+test("app shell: compact tabs, no Faucet tab, quorum pill opens Settings, switching tabs sends no request", async ({ page, context }) => {
   const requests = [];
   context.on("request", (r) => requests.push(r.url()));
   await booted(page);
@@ -1029,9 +1027,13 @@ test("app shell: compact tabs, quorum pill opens Settings, Faucet tab sends no r
   await createViaUi(page);
   await expect(page.locator("#lock-btn")).toBeVisible();
   const address = (await page.locator("#w-address").textContent()).trim();
-  // The balance card and the four tabs; nothing copied on open.
+  // The balance card and the three tabs; nothing copied on open. The retired
+  // web faucet has no tab, panel or link (Pip in Discord is the Devnet faucet).
   await expect(page.locator("#b-shielded")).toBeVisible();
-  for (const t of ["wallet", "swap", "faucet", "settings"]) await expect(page.locator(`#tab-${t}`)).toBeVisible();
+  await expect(page.locator(".tabs .tab")).toHaveText(["Wallet", "Swap", "Settings"]);
+  for (const t of ["wallet", "swap", "settings"]) await expect(page.locator(`#tab-${t}`)).toBeVisible();
+  for (const id of ["tab-faucet", "faucet", "faucet-addr", "faucet-out"]) await expect(page.locator(`#${id}`)).toHaveCount(0);
+  await expect(page.locator('a[href*="faucet"]')).toHaveCount(0);
   await page.click("#receive-btn");
   await expect(page.locator("#receive-panel")).toBeVisible();
   await expect(page.locator("#receive-panel button")).toHaveCount(3);
@@ -1051,24 +1053,14 @@ test("app shell: compact tabs, quorum pill opens Settings, Faucet tab sends no r
   await page.click("#pill-quorum");
   await expect(page.locator("#network")).toBeVisible();
   await expect(page.locator("#tab-settings")).toHaveAttribute("aria-selected", "true");
-  // Opening the Faucet tab and filling the address send nothing.
+  // Switching back to the Wallet tab and its Receive panel sends nothing.
   await page.waitForTimeout(1500);
   const blockedBefore = context.blockedHosts.length;
   const n = requests.length;
-  await tab(page, "faucet");
-  // Pre-filled with this wallet's own public address; Use my address resets it.
-  await expect(page.locator("#faucet-addr")).toHaveValue(address);
-  await page.fill("#faucet-addr", "");
-  await page.click("#faucet-use-mine");
-  await expect(page.locator("#faucet-addr")).toHaveValue(address);
-  // Local checks before any proof of work or request.
-  await page.fill("#faucet-zaddr", "ZEPHYR3test");
-  await page.click("#faucet-zph");
-  await expect(page.locator("#faucet-out")).toHaveAttribute("data-code", "ADDRESS");
-  await page.fill("#faucet-code", "pf-zph-1");
-  await page.click("#faucet-redeem");
-  await expect(page.locator("#faucet-out")).toHaveAttribute("data-code", "CODE");
-  await expect(page.locator("#faucet-zph")).toBeEnabled();
+  await tab(page, "wallet");
+  await expect(page.locator("#w-address")).toHaveText(address);
+  await page.click("#receive-btn");
+  await page.click("#receive-btn");
   await page.waitForTimeout(1500);
   expect(requests.slice(n)).toEqual([]);
   expect(context.blockedHosts.length).toBe(blockedBefore);
@@ -1078,7 +1070,7 @@ test("app shell: compact tabs, quorum pill opens Settings, Faucet tab sends no r
 
 // ---------------------------------------- UX overhaul (header, assets, a11y)
 
-test("uniform Devnet header: lockup, badge, seven-link nav with Wallet active, theme and Lock; no overflow from 320 to 1280 px", async ({ page }) => {
+test("uniform Devnet header: lockup, badge, six-link nav with Wallet active, theme and Lock; no overflow from 320 to 1280 px", async ({ page }) => {
   await booted(page);
   await expect(page.locator(".brand")).toHaveAttribute("href", "https://parnote.org/");
   await expect(page.locator(".brand")).toHaveAttribute("aria-label", "Parnote, home");
@@ -1088,7 +1080,7 @@ test("uniform Devnet header: lockup, badge, seven-link nav with Wallet active, t
   for (const [i, [, href]] of NAV.entries()) await expect(nav.nth(i)).toHaveAttribute("href", href);
   await expect(nav.nth(2)).toHaveAttribute("aria-current", "page");
   expect(await page.locator('nav.nav a[aria-current="page"]').count()).toBe(1);
-  await expect(nav.nth(6)).toHaveAttribute("rel", "noopener");
+  await expect(nav.nth(5)).toHaveAttribute("rel", "noopener");
   await expect(page.locator(".header-actions .theme-toggle")).toBeVisible();
   // The four technical pills live in Settings, Security, not at the top.
   await expect(page.locator("#pill-integrity")).toBeHidden();
@@ -1099,7 +1091,7 @@ test("uniform Devnet header: lockup, badge, seven-link nav with Wallet active, t
     await page.emulateMedia({ colorScheme: theme });
     for (const width of [320, 360, 414, 768, 1024, 1280]) {
       await page.setViewportSize({ width, height: 800 });
-      for (const t of ["wallet", "swap", "faucet", "settings"]) {
+      for (const t of ["wallet", "swap", "settings"]) {
         await tab(page, t);
         const m = await page.evaluate(() => ({
           over: document.documentElement.scrollWidth - document.documentElement.clientWidth,

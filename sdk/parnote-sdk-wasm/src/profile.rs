@@ -61,7 +61,6 @@ pub mod endpoints {
     pub const DIRECTORY: &str = "https://directory-dev.parnote.org/parnote-registry.json";
     pub const ORACLE_API: &str = "https://oracle-api-dev.parnote.org";
     pub const MAKER_API: &str = "https://maker-api-dev.parnote.org";
-    pub const FAUCET: &str = "https://faucet.parnote.org";
     pub const ZEPHYR_RPC: &str = "https://zph-dev.parnote.org";
     /// The Parnote Solana gateway legs (Bearer token delivered in a header).
     pub const SOL_GATEWAY_A: &str = "https://sol-dev.parnote.org/a";
@@ -154,7 +153,6 @@ pub fn profile_json() -> Value {
             "directory": endpoints::DIRECTORY,
             "oracle_api": endpoints::ORACLE_API,
             "maker_api": endpoints::MAKER_API,
-            "faucet": endpoints::FAUCET,
             "zephyr_rpc": endpoints::ZEPHYR_RPC,
             "sol_gateway_a": endpoints::SOL_GATEWAY_A,
             "sol_gateway_b": endpoints::SOL_GATEWAY_B,

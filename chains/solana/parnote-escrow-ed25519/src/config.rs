@@ -48,15 +48,12 @@ pub const DEPLOYER_FEE_BPS: u16 = match option_env!("PARNOTE_DEPLOYER_FEE_BPS") 
 };
 
 /// The compile-time `DEPLOYER_FEE_RECIPIENT`.
-const DEFAULT_DEVNET_RC2_RECIPIENT: [u8; 32] = if cfg!(any(
-    feature = "devnet-rc2-fee50",
-    feature = "devnet-rc2-fee100",
-    feature = "devnet-rc2-fee10"
-)) {
-    parse_key("AEUEzpf4jVWny16Jhxn8KJKqAtcAWDAoHxkyeJyjJBVc")
-} else {
-    [0u8; 32]
-};
+const DEFAULT_DEVNET_RC2_RECIPIENT: [u8; 32] =
+    if cfg!(any(feature = "devnet-rc2-fee50", feature = "devnet-rc2-fee100", feature = "devnet-rc2-fee10")) {
+        parse_key("AEUEzpf4jVWny16Jhxn8KJKqAtcAWDAoHxkyeJyjJBVc")
+    } else {
+        [0u8; 32]
+    };
 
 pub const DEPLOYER_FEE_RECIPIENT: Address =
     Address::new_from_array(match option_env!("PARNOTE_DEPLOYER_FEE_RECIPIENT") {

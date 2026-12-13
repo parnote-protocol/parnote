@@ -56,7 +56,7 @@ export async function callErr(page, op, args = {}) {
 export const PASSWORD = "correct horse battery staple";
 
 // Navigation of the tabbed layout (selectors and navigation only).
-/** Opens an unlocked-app tab: wallet, swap, faucet or settings. */
+/** Opens an unlocked-app tab: wallet, swap or settings. */
 export async function tab(page, name) {
   await page.click(`#tab-${name}`);
 }

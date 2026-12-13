@@ -551,9 +551,7 @@ fn carbon_s2_h03_ureq_transport_blocks_private_and_redirects() {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf);
-            let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(resp.as_bytes());
         }
     });

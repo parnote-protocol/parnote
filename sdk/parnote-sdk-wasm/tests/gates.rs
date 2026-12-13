@@ -7,7 +7,7 @@
 //! - single-RPC fail closed (quorum gate and the shared client's pin quorum);
 //! - `ADR-005` memo default, bilateral negotiation and snapshot verification;
 //! - adversarial Zephyr lock rejection (`unlock_time != 0`, non-ZPH asset);
-//! - the Wallet Standard funding message, faucet proof of work, vault.
+//! - the Wallet Standard funding message, vault.
 
 use std::sync::{
     Arc,
@@ -765,16 +765,6 @@ fn funding_message_is_a_plain_transfer_and_signature_is_checked() {
     assert!(pure::attach_funding_signature(&from, &to, 5_000_000, &bh, &bad).is_err());
     assert!(pure::funding_message(&from, &from, 1, &bh).is_err());
     assert!(pure::funding_message(&from, &to, 0, &bh).is_err());
-}
-
-#[test]
-fn faucet_pow_meets_difficulty() {
-    let s = pure::solve_pow("1796437905.abcdef.0123456789abcdef", 12, 0, 5_000_000).unwrap();
-    let d = sha2::Sha256::digest(format!("1796437905.abcdef.0123456789abcdef{s}").as_bytes());
-    let zeros =
-        d.iter().take_while(|b| **b == 0).count() * 8 + d.iter().find(|b| **b != 0).unwrap().leading_zeros() as usize;
-    assert!(zeros >= 12);
-    assert!(pure::solve_pow("x", 64, 0, 10).is_none());
 }
 
 #[test]

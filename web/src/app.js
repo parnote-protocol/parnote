@@ -36,8 +36,6 @@ const E8 = 100_000_000n;
 const FEE_RESERVE = 5_000_000n; // ~0.005 SOL kept public for network fees
 const SOLANA_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SHIELDED_RE = /^[1-9A-HJ-NP-Za-km-z]{85,100}$/;
-const ZEPHYR_RE = /^ZEPHYR[1-9A-HJ-NP-Za-km-z]{89,114}$/;
-const CODE_RE = /^PF-ZPH-[0-9A-Z]{4}-[0-9A-Z]{4}$/;
 const MIN_PASSWORD = 10;
 const READ_ONLY_TEXT = "This tab is read-only: another Parnote Wallet tab is open. Switch to that tab, or close it and reload this one.";
 
@@ -212,7 +210,7 @@ function formMsg(id, text, kind = "", code = "") {
   const m = $(id);
   if (!m) return;
   m.replaceChildren(...(Array.isArray(text) ? text : [text || ""]));
-  m.className = `form-msg${kind === "ok" ? " is-ok" : kind === "err" ? " is-err" : ""}${m.classList.contains("faucet-out") ? " faucet-out" : ""}`;
+  m.className = `form-msg${kind === "ok" ? " is-ok" : kind === "err" ? " is-err" : ""}`;
   setCode(m, code);
 }
 
@@ -378,7 +376,6 @@ function onWorkerMessage(m) {
   } else if (m.type === "progress") {
     // Background progress goes to its own strip, never over the status line.
     if (m.what === "sync") setSyncing(true);
-    else if (m.what === "pow") formMsg("faucet-out", `Solving the proof of work in the Worker (${m.message.replace(/^proof of work: /, "")}).`);
     else if (m.what === "step") setStep(m.step);
   } else if (m.type === "synced") {
     renderShielded(m.balance);
@@ -417,7 +414,7 @@ for (const ev of ["pointerdown", "keydown"]) {
 
 // Buttons that change stored state: in a read-only tab they stay focusable
 // (`aria-disabled`) so a click can explain why nothing happens.
-const WRITER_BUTTONS = ["create-btn", "restore-btn", "import-btn", "ext-btn", "ep-add", "ep-defaults", "fund-btn", "faucet-sol", "faucet-zph", "faucet-redeem", "rename-btn", "bk-continue", "shield-btn", "xfer-btn", "unshield-btn"];
+const WRITER_BUTTONS = ["create-btn", "restore-btn", "import-btn", "ext-btn", "ep-add", "ep-defaults", "fund-btn", "rename-btn", "bk-continue", "shield-btn", "xfer-btn", "unshield-btn"];
 
 function isWriter() {
   return !view.status || view.status.writer !== false;
@@ -667,8 +664,8 @@ function resetConnected() {
   renderAvailable();
 }
 
-const SESSION_INPUTS = ["zw-pass", "export-pass", "xfer-to", "unshield-to", "faucet-addr", "faucet-zaddr", "faucet-code", "ep-url", "ep-op", "bk-pass", "shield-amt", "xfer-amt", "unshield-amt", "unlock-pass", "new-pass", "new-pass2", "new-name", "restore-phrase", "import-pass", "import-name", "ext-pass", "ext-pass2", "wallet-name"];
-const FORM_MSGS = ["zw-msg", "unlock-msg", "create-msg", "restore-msg", "import-msg", "ext-msg", "bk-msg", "fund-msg", "shield-msg", "xfer-msg", "unshield-msg", "rename-msg", "export-msg", "ep-msg", "faucet-out"];
+const SESSION_INPUTS = ["zw-pass", "export-pass", "xfer-to", "unshield-to", "ep-url", "ep-op", "bk-pass", "shield-amt", "xfer-amt", "unshield-amt", "unlock-pass", "new-pass", "new-pass2", "new-name", "restore-phrase", "import-pass", "import-name", "ext-pass", "ext-pass2", "wallet-name"];
+const FORM_MSGS = ["zw-msg", "unlock-msg", "create-msg", "restore-msg", "import-msg", "ext-msg", "bk-msg", "fund-msg", "shield-msg", "xfer-msg", "unshield-msg", "rename-msg", "export-msg", "ep-msg"];
 
 function renderLocked() {
   view.swaps.clear();
@@ -751,8 +748,6 @@ function renderOpen(w, autoLockS, connected, autoText) {
     showTab("wallet");
     toggleAction(null);
   }
-  // The faucet starts with this wallet's own public address.
-  if (switched || !$("faucet-addr").value) $("faucet-addr").value = w.solana_address;
   const external = w.kind === "external";
   $("w-name").textContent = w.name || "";
   if (document.activeElement !== $("wallet-name")) $("wallet-name").value = w.name || "";
@@ -940,14 +935,14 @@ function renderHints() {
   $("b-shielded-hint").hidden = sh !== 0n;
   const hint = $("wallet-hint");
   if (pub === 0n && (sh === 0n || sh === null)) {
-    $("wallet-hint-text").textContent = "This wallet is empty. Get free Devnet SOL from the Faucet tab, then shield it to make it private.";
-    $("wallet-hint-btn").textContent = "Open Faucet";
-    $("wallet-hint-btn").dataset.go = "faucet";
+    // Pip in the project Discord is the only Devnet faucet: nothing to open here.
+    $("wallet-hint-text").textContent = "This wallet is empty. Get free Devnet SOL from Pip in the Parnote Discord (/faucet sol with your public address), then shield it to make it private.";
+    $("wallet-hint-btn").hidden = true;
     hint.hidden = false;
   } else if (pub !== null && pub > FEE_RESERVE && sh === 0n) {
     $("wallet-hint-text").textContent = "You have public SOL. Shield some of it to make it private.";
     $("wallet-hint-btn").textContent = "Shield now";
-    $("wallet-hint-btn").dataset.go = "shield";
+    $("wallet-hint-btn").hidden = false;
     hint.hidden = false;
   } else hint.hidden = true;
 }
@@ -1238,7 +1233,7 @@ function stopExportTimer() {
 
 function startExportTimer(timerId, onEnd) {
   stopExportTimer();
-  let left = 60;
+  let left = 600;
   $(timerId).textContent = `Hides automatically in ${left}s`;
   exportClearTimer = setInterval(() => {
     left -= 1;
@@ -1358,8 +1353,7 @@ function wire() {
   $("act-unshield").addEventListener("click", () => toggleAction("panel-unshield"));
   $("act-swap").addEventListener("click", () => showTab("swap", true));
   $("wallet-hint-btn").addEventListener("click", () => {
-    if ($("wallet-hint-btn").dataset.go === "faucet") showTab("faucet", true);
-    else if ($("panel-shield").hidden) toggleAction("panel-shield");
+    if ($("panel-shield").hidden) toggleAction("panel-shield");
   });
   $("backup-reminder-btn").addEventListener("click", () => view.wallet && renderBackupStep(view.wallet));
   // Explicit per-address copy only (never on open; never a secret).
@@ -1548,14 +1542,6 @@ function wire() {
   );
   $("prefetch-btn").addEventListener("click", () => act(async () => call("prefetch-prover")));
 
-  // Faucet.
-  $("faucet-use-mine").addEventListener("click", () => {
-    if (view.address) $("faucet-addr").value = view.address;
-  });
-  wireForm("faucet-sol-form", () => act(faucetSol, { btn: $("faucet-sol"), msg: "faucet-out", writer: true }));
-  wireForm("faucet-zph-form", () => act(faucetZph, { btn: $("faucet-zph"), msg: "faucet-out", writer: true }));
-  wireForm("faucet-redeem-form", () => act(faucetRedeem, { btn: $("faucet-redeem"), msg: "faucet-out", writer: true }));
-
   $("lock-btn").addEventListener("click", () => act(async () => call("lock")));
 }
 
@@ -1579,37 +1565,6 @@ function refreshSoon() {
   setTimeout(() => {
     if (view.address === address && view.stage === "open") refreshBalances().catch(() => null);
   }, 20000);
-}
-
-// ---------------------------------------------------------------- faucet ---
-
-async function faucetSol() {
-  const a = $("faucet-addr").value.trim() || view.address || "";
-  if (!SOLANA_RE.test(a)) throw coded("ADDRESS", "enter a base58 Solana address (or press Use my address)");
-  formMsg("faucet-out", "Solving the proof of work in the Worker.");
-  const r = await call("faucet-drip", { kind: "sol", api: svc("/faucet"), address: a });
-  formMsg("faucet-out", `Faucet: ${r.message || "sent"}${r.signature ? ` (${r.signature})` : ""}`, "ok");
-  say("Devnet SOL requested.", "ok");
-  if (a === view.address) refreshSoon();
-}
-
-async function faucetZph() {
-  const z = $("faucet-zaddr").value.trim();
-  if (!ZEPHYR_RE.test(z)) throw coded("ADDRESS", "enter a Devnet Zephyr address (it starts with ZEPHYR)");
-  formMsg("faucet-out", "Solving the proof of work in the Worker.");
-  const r = await call("faucet-drip", { kind: "zph", api: svc("/faucet"), zephyr_address: z });
-  formMsg("faucet-out", `ZPH drip: ${r.message || "sent"}`, "ok");
-}
-
-async function faucetRedeem() {
-  const code = $("faucet-code").value.trim().toUpperCase();
-  const z = $("faucet-zaddr").value.trim();
-  if (!CODE_RE.test(code)) throw coded("CODE", "enter a Starter Pack code like PF-ZPH-AB12-CD34");
-  if (!ZEPHYR_RE.test(z)) throw coded("ADDRESS", "enter the Devnet Zephyr address that receives the Starter Pack (it starts with ZEPHYR)");
-  formMsg("faucet-out", "Solving the proof of work in the Worker.");
-  const r = await call("faucet-drip", { kind: "redeem", api: svc("/faucet"), code, zephyr_address: z });
-  $("faucet-code").value = "";
-  formMsg("faucet-out", `Starter Pack: ${r.message || "redeemed"}`, "ok");
 }
 
 // ------------------------------------------------------- Wallet Standard ---
