@@ -8,7 +8,8 @@
 //! is any lamport amount anyone sends to `escrow_vault_pda` at any time.
 
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
-pub const MIN_REFUND_WINDOW_S: i64 = 7_200;
+pub const MIN_REFUND_WINDOW_S: i64 = 86_400;
+pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 216_000;
 pub const SDK_CLAIM_CUTOFF_S: i64 = 600;
 pub const SDK_REFUND_CUTOFF_S: i64 = 900;
 pub const SDK_REFUND_START_DELAY_S: i64 = 60;
@@ -94,6 +95,8 @@ pub enum EscrowError {
     FeeRecipientNotWritable,
     /// `settle_to_pool` must carry `has_adapter_data_hash = 0`.
     AdapterFlagForbidden,
+    /// `punish` rejected because the post-restart grace delay (`RESTART_PUNISH_GRACE_SLOTS`) is active.
+    RestartGraceActive,
 }
 
 /// Every account an escrow instruction can touch. Caller-chosen accounts
@@ -173,7 +176,7 @@ pub struct SettleAccounts {
     /// Whether `DEPLOYER_FEE_RECIPIENT` was passed writable (required iff
     /// `Claimed && deployer_fee > 0 && !deployer_fee_recipient_unpayable`).
     pub deployer_fee_recipient_writable: bool,
-    /// Whether `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || owner == Sysvar111...`).
+    /// Whether `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || !owned_by(SYSTEM)`).
     pub deployer_fee_recipient_unpayable: bool,
 }
 
@@ -267,14 +270,16 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         self.status == Status::Ready && now < self.t_claim_deadline
     }
     pub fn can_refund(&self, now: i64) -> bool {
-        (self.status == Status::Open && self.terms.t0 <= now && now < self.terms.t2)
-            || (self.status == Status::Ready && self.t_claim_deadline <= now && now < self.terms.t2)
+        (self.status == Status::Open && self.terms.t0 <= now)
+            || (self.status == Status::Ready && self.t_claim_deadline <= now)
     }
-    pub fn can_punish(&self, now: i64) -> bool {
-        self.status.is_live() && now >= self.terms.t2
+    pub fn can_punish(&self, now: i64, slot: u64, last_restart_slot: u64) -> bool {
+        self.status.is_live()
+            && now >= self.terms.t2
+            && (last_restart_slot == 0 || slot >= last_restart_slot.saturating_add(RESTART_PUNISH_GRACE_SLOTS))
     }
-    pub fn can_cancel(&self, now: i64) -> bool {
-        self.status.is_live() && now < self.terms.t2
+    pub fn can_cancel(&self) -> bool {
+        self.status.is_live()
     }
     pub fn can_settle(&self) -> bool {
         self.status.is_terminal() && !self.vault_settled && !self.closed
@@ -537,17 +542,23 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         Ok(())
     }
 
-    pub fn punish(&mut self, now: i64) -> Result<(), EscrowError> {
-        if !self.can_punish(now) {
-            return Err(if self.status.is_live() { EscrowError::WindowClosed } else { EscrowError::WrongStatus });
+    pub fn punish(&mut self, now: i64, slot: u64, last_restart_slot: u64) -> Result<(), EscrowError> {
+        if !self.status.is_live() {
+            return Err(EscrowError::WrongStatus);
+        }
+        if now < self.terms.t2 {
+            return Err(EscrowError::WindowClosed);
+        }
+        if last_restart_slot != 0 && slot < last_restart_slot.saturating_add(RESTART_PUNISH_GRACE_SLOTS) {
+            return Err(EscrowError::RestartGraceActive);
         }
         self.status = Status::Punished;
         Ok(())
     }
 
-    pub fn cancel_mutual(&mut self, now: i64) -> Result<(), EscrowError> {
-        if !self.can_cancel(now) {
-            return Err(if self.status.is_live() { EscrowError::WindowClosed } else { EscrowError::WrongStatus });
+    pub fn cancel_mutual(&mut self) -> Result<(), EscrowError> {
+        if !self.can_cancel() {
+            return Err(EscrowError::WrongStatus);
         }
         self.status = Status::Cancelled;
         Ok(())

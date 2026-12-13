@@ -775,7 +775,7 @@ const ctxHex = (x) => ({
 // ---------------------------------------------------------------------------
 // 11. terms_hash, escrow PDAs, deployer fee, window guards, SDK floors
 // ---------------------------------------------------------------------------
-const MIN_CLAIM_WINDOW = 1_200n, MIN_REFUND_WINDOW = 7_200n;
+const MIN_CLAIM_WINDOW = 1_200n, MIN_REFUND_WINDOW = 86_400n;
 const SDK_T0_FLOOR = 900n, SDK_CLAIM_WINDOW_FLOOR = 1_800n;
 // Confirmation tier for payout_amount (lamports): unambiguous band edges.
 const HALF_SOL = 500_000_000n;
@@ -890,7 +890,7 @@ function openSwapGuards(t, openTs) {
     push({
       id: `open_swap_guards.${name}`,
       family: 'open_swap_guards',
-      description: 'Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2',
+      description: 'Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2',
       provenance: [NODE([]), PY],
       input: { open_ts: OPEN.toString(), t0: t.t0.toString(), t_ready_deadline: t.t_ready_deadline.toString(), claim_window: t.claim_window.toString(), t2: t.t2.toString() },
       expected: { accept: ok },

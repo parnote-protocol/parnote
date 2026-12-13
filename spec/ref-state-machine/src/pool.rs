@@ -122,6 +122,9 @@ pub enum PoolError {
     /// `public_out > 0 && flags & FLAG_HAS_ADAPTER_DATA_HASH != 0` but `recipient` did not sign
     /// (Section 5.2.1; closes the instruction-ripping / vault-bricking attack).
     RecipientNotSigner,
+    /// A pool exit (`public_out` or `fee`) would leave the payee below its rent-exempt minimum
+    /// (`0x501D`, with aliasing deferral when `recipient == fee_recipient && fee > 0`).
+    PayeeBelowRent,
 }
 
 /// Counters proving the mandated check order (canonical `< r` first).
@@ -243,6 +246,37 @@ impl PoolState {
         keys: &AccountKeys,
         trace: &mut Trace,
     ) -> Result<(u64, [u8; 32]), PoolError> {
+        self.transact_impl(c, now_ts, slot, input, keys, None, trace)
+    }
+
+    /// `transact` enforcing `PayeeBelowRent` (`0x501D`) on pool exits with aliasing deferral when
+    /// `recipient == fee_recipient && fee > 0` (matches `parnote-pool` processor `pay_from_vault`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transact_with_payee_rent<C: PoolCrypto>(
+        &mut self,
+        c: &C,
+        now_ts: i64,
+        slot: u64,
+        input: &TransactInput,
+        keys: &AccountKeys,
+        recipient_rent_min: u64,
+        fee_recipient_rent_min: u64,
+        trace: &mut Trace,
+    ) -> Result<(u64, [u8; 32]), PoolError> {
+        self.transact_impl(c, now_ts, slot, input, keys, Some((recipient_rent_min, fee_recipient_rent_min)), trace)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transact_impl<C: PoolCrypto>(
+        &mut self,
+        c: &C,
+        now_ts: i64,
+        slot: u64,
+        input: &TransactInput,
+        keys: &AccountKeys,
+        payee_rent_mins: Option<(u64, u64)>,
+        trace: &mut Trace,
+    ) -> Result<(u64, [u8; 32]), PoolError> {
         // 1-2. parse, flags
         if input.flags & !(FLAG_BIND_FEE_RECIPIENT | FLAG_HAS_ADAPTER_DATA_HASH) != 0 {
             return Err(PoolError::ReservedFlags);
@@ -347,16 +381,29 @@ impl PoolState {
             debit(keys.depositor, input.public_in)?; // (b)
             vault += input.public_in as u128;
         }
-        let mut credit = |k: Key, amt: u64| {
-            *bal.entry(k).or_insert(0) += amt;
+        let mut credit = |k: Key, amt: u64| -> u64 {
+            let entry = bal.entry(k).or_insert(0);
+            *entry += amt;
+            *entry
         };
         if input.public_out > 0 {
+            let defer_aliased_rent = input.fee > 0 && keys.recipient == keys.fee_recipient;
             vault = vault.checked_sub(input.public_out as u128).expect("step 12 guarantees (c)"); // (c)
-            credit(keys.recipient, input.public_out);
+            let post = credit(keys.recipient, input.public_out);
+            if let Some((rcpt_min, _)) = payee_rent_mins {
+                if !defer_aliased_rent && post < rcpt_min {
+                    return Err(PoolError::PayeeBelowRent);
+                }
+            }
         }
         if input.fee > 0 {
             vault = vault.checked_sub(input.fee as u128).expect("step 12 guarantees (d)"); // (d)
-            credit(keys.fee_recipient, input.fee);
+            let post = credit(keys.fee_recipient, input.fee);
+            if let Some((_, fee_min)) = payee_rent_mins {
+                if post < fee_min {
+                    return Err(PoolError::PayeeBelowRent);
+                }
+            }
         }
         assert_eq!(vault, new_vault, "live step order reproduces the step-12 balance");
 

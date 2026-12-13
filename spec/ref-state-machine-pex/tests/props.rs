@@ -204,9 +204,11 @@ fn escrow_random_sequences_conserve_lamports_and_terminal_states_are_final() {
         let total = l.total();
         let mut e = Escrow::absent(terms);
         let mut now = t0 - 100;
+        let mut slot = 10_000u64;
         let mut terminal: Option<Status> = None;
         for _ in 0..30 {
             now += [0i64, 1, 60, 1_800, 3_600, 90_000][r.below(6) as usize];
+            slot += [0u64, 1, 10, 500][r.below(4) as usize];
             let pick = |r: &mut Rng| Acct::ALL[r.below(Acct::ALL.len() as u64) as usize];
             let vault_before = l.get(Acct::Vault);
             let res = match r.below(10) {
@@ -223,8 +225,11 @@ fn escrow_random_sequences_conserve_lamports_and_terminal_states_are_final() {
                     &mut l,
                 ),
                 2 => e.close_unfunded(now, &mut l),
-                3 => e.set_ready(now, r.below(6) == 0, RENT0, &mut l).map(|_| ()),
-                4 => e.claim(&Toy, now, &sc([9, 8][r.below(2) as usize])),
+                3 => e.set_ready(now, slot, r.below(6) == 0, RENT0, &mut l).map(|_| ()),
+                4 => {
+                    let lrs = [0u64, 0, e.ready_slot, e.ready_slot.saturating_add(1)][r.below(4) as usize];
+                    e.claim(&Toy, now, lrs, &sc([9, 8][r.below(2) as usize]))
+                }
                 5 => {
                     let ua = sc(7);
                     e.refund(&Toy, now, if r.coin() { Some(&ua) } else { None })

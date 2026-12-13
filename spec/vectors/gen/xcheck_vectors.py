@@ -289,7 +289,7 @@ def serialize_terms(t):
 
 
 MIN_CLAIM_WINDOW = 1200
-MIN_REFUND_WINDOW = 7200
+MIN_REFUND_WINDOW = 86400
 SOL = 10**9
 
 

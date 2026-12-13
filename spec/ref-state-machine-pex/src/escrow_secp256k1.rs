@@ -52,11 +52,12 @@ pub enum SecpEscrowError {
     StateAlreadyExists,
     InvalidAccountState,
     VaultBalanceMismatch,
+    RestartDetected,
 }
 
 /// Constants (`ESCROW_SECP256K1.md` Section 3).
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
-pub const MIN_TARGET_REFUND_GAP_S: i64 = 43_200;
+pub const MIN_TARGET_REFUND_GAP_S: i64 = 86_400;
 pub const SECRETLESS_REFUND_MARGIN_S: i64 = 3_600;
 pub const RETENTION_S: i64 = 2_592_000;
 pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
@@ -171,7 +172,7 @@ pub struct OpenPlan {
 
 /// Window guards (Section 4): `open_ts < t0 < t_ready_deadline`,
 /// `claim_window >= 1_200`, `500_000_000 <= t_target_refund <= u32::MAX` and
-/// `t_target_refund >= t_ready_deadline + claim_window + 43_200` (checked).
+/// `t_target_refund >= t_ready_deadline + claim_window + 86_400` (checked).
 pub fn window_guards(open_ts: i64, t: &Terms) -> bool {
     let cw = t.claim_window as i64;
     let floor = match t.t_ready_deadline.checked_add(cw).and_then(|x| x.checked_add(MIN_TARGET_REFUND_GAP_S)) {
@@ -338,6 +339,7 @@ pub struct Escrow {
     pub terms: Terms,
     pub deployer_fee: u64,
     pub t_claim_deadline: i64,
+    pub ready_slot: u64,
     pub revealed_secret: [u8; 32],
     pub settled_at: i64,
 }
@@ -371,6 +373,7 @@ impl Escrow {
             terms: t,
             deployer_fee: 0,
             t_claim_deadline: 0,
+            ready_slot: 0,
             revealed_secret: [0; 32],
             settled_at: 0,
         }
@@ -397,8 +400,8 @@ impl Escrow {
     pub fn can_set_ready(&self, now: i64) -> bool {
         self.status == Status::Open && now < self.terms.t_ready_deadline
     }
-    pub fn can_claim(&self, now: i64) -> bool {
-        self.status == Status::Ready && now < self.t_claim_deadline
+    pub fn can_claim(&self, now: i64, last_restart_slot: u64) -> bool {
+        self.status == Status::Ready && now < self.t_claim_deadline && last_restart_slot <= self.ready_slot
     }
     pub fn can_refund_with_secret(&self, now: i64) -> bool {
         (self.status == Status::Open && now >= self.terms.t0)
@@ -461,6 +464,7 @@ impl Escrow {
         self.deployer_fee = plan.deployer_fee;
         self.stipend_disbursed = false;
         self.t_claim_deadline = 0;
+        self.ready_slot = 0;
         self.revealed_secret = [0; 32];
         self.settled_at = 0;
         if public {
@@ -518,11 +522,13 @@ impl Escrow {
         Ok(())
     }
 
-    /// `set_ready`: `Open -> Ready` while `now < t_ready_deadline`; returns the
-    /// stipend moved to `bob_claim_auth` (`SECP-D2` skip rule).
+    /// `set_ready`: `Open -> Ready` while `now < t_ready_deadline`; records
+    /// `ready_slot = slot` and returns the stipend moved to `bob_claim_auth`
+    /// (`SECP-D2` skip rule).
     pub fn set_ready(
         &mut self,
         now: i64,
+        slot: u64,
         bob_unpayable: bool,
         bob_rent_min: u64,
         l: &mut Ledger,
@@ -544,6 +550,7 @@ impl Escrow {
             assert!(l.transfer(Acct::Vault, Acct::BobClaimAuth, stipend), "vault >= vault_required");
         }
         self.t_claim_deadline = tcd;
+        self.ready_slot = slot;
         self.stipend_disbursed = disburse;
         self.status = Status::Ready;
         Ok(if disburse { stipend } else { 0 })
@@ -559,15 +566,24 @@ impl Escrow {
         Ok(())
     }
 
-    /// `claim(u_b)`: `Ready -> Claimed` while `now < t_claim_deadline`.
-    pub fn claim<G: SecpGroup>(&mut self, g: &G, now: i64, u_b: &[u8; 32]) -> Result<(), SecpEscrowError> {
+    /// `claim(u_b)`: `Ready -> Claimed` while `now < t_claim_deadline` and
+    /// `last_restart_slot <= ready_slot`.
+    pub fn claim<G: SecpGroup>(
+        &mut self,
+        g: &G,
+        now: i64,
+        last_restart_slot: u64,
+        u_b: &[u8; 32],
+    ) -> Result<(), SecpEscrowError> {
         self.live_full()?;
-        if !self.can_claim(now) {
-            return Err(if self.status == Status::Ready {
-                SecpEscrowError::WindowClosed
-            } else {
-                SecpEscrowError::WrongStatus
-            });
+        if self.status != Status::Ready {
+            return Err(SecpEscrowError::WrongStatus);
+        }
+        if now >= self.t_claim_deadline {
+            return Err(SecpEscrowError::WindowClosed);
+        }
+        if last_restart_slot > self.ready_slot {
+            return Err(SecpEscrowError::RestartDetected);
         }
         Self::check_reveal(g, u_b, &self.terms.u_b)?;
         self.revealed_secret = *u_b;
@@ -785,7 +801,7 @@ mod tests {
             target_amount: 50_000_000,
             t0: T0,
             t_ready_deadline: T0 + 3_600,
-            t_target_refund: T0 + 3_600 + 1_800 + 43_200,
+            t_target_refund: T0 + 3_600 + 1_800 + 86_400,
             claim_window: 1_800,
             target_min_conf: 3,
             target_network_id: [0x4c; 32],
@@ -804,11 +820,13 @@ mod tests {
         let total = l.total();
         let mut e = opened(&mut l);
         assert_eq!(l.get(Acct::Vault), 2_000_000_000 + 40_000_000 + 1_000_000);
-        assert_eq!(e.set_ready(T0 + 1, false, RENT0, &mut l), Ok(1_000_000));
-        assert_eq!(e.claim(&Toy, e.t_claim_deadline, &sc(9)), Err(SecpEscrowError::WindowClosed));
-        assert_eq!(e.claim(&Toy, T0 + 2, &sc(8)), Err(SecpEscrowError::ScalarMismatch));
-        assert_eq!(e.claim(&Toy, T0 + 2, &N_BE), Err(SecpEscrowError::BadScalar));
-        e.claim(&Toy, T0 + 2, &sc(9)).unwrap();
+        assert_eq!(e.set_ready(T0 + 1, 500, false, RENT0, &mut l), Ok(1_000_000));
+        assert_eq!(e.ready_slot, 500);
+        assert_eq!(e.claim(&Toy, e.t_claim_deadline, 0, &sc(9)), Err(SecpEscrowError::WindowClosed));
+        assert_eq!(e.claim(&Toy, T0 + 2, 501, &sc(9)), Err(SecpEscrowError::RestartDetected));
+        assert_eq!(e.claim(&Toy, T0 + 2, 500, &sc(8)), Err(SecpEscrowError::ScalarMismatch));
+        assert_eq!(e.claim(&Toy, T0 + 2, 500, &N_BE), Err(SecpEscrowError::BadScalar));
+        e.claim(&Toy, T0 + 2, 500, &sc(9)).unwrap();
         e.settle(
             T0 + 5,
             Settlement::Public { destination: Acct::BobClaimAuth },
@@ -839,13 +857,13 @@ mod tests {
     fn disjoint_claim_and_refund_windows() {
         let mut l = Ledger::default().with(Acct::Payer, 10_000_000_000);
         let mut e = opened(&mut l);
-        e.set_ready(T0 + 1, false, RENT0, &mut l).unwrap();
+        e.set_ready(T0 + 1, 100, false, RENT0, &mut l).unwrap();
         let tcd = e.t_claim_deadline;
         let mut c = e;
-        assert!(c.claim(&Toy, tcd - 1, &sc(9)).is_ok());
+        assert!(c.claim(&Toy, tcd - 1, 100, &sc(9)).is_ok());
         assert_eq!(e.refund(&Toy, tcd - 1, Some(&sc(7))), Err(SecpEscrowError::WindowClosed));
         let mut c = e;
-        assert_eq!(c.claim(&Toy, tcd, &sc(9)), Err(SecpEscrowError::WindowClosed));
+        assert_eq!(c.claim(&Toy, tcd, 0, &sc(9)), Err(SecpEscrowError::WindowClosed));
         e.refund(&Toy, tcd, Some(&sc(7))).unwrap();
         assert_eq!(e.revealed_secret, sc(7));
     }

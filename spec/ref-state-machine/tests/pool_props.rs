@@ -446,3 +446,30 @@ fn deposit_with_fee() {
     assert!(p.donate_to_vault(GRIEFER, 1_000));
     assert_eq!(p.transact(&C, 1_800_000_000, 1_003, &k, &KEYS, &mut Trace::default()), Err(PoolError::Insolvent));
 }
+
+#[test]
+fn payee_below_rent_and_aliasing_deferral() {
+    let mut p = fresh_pool();
+    p.transact(&C, 1_800_000_000, 1_001, &input(&p, 1, 5 * LAMPORTS_PER_SOL, 0, 0), &KEYS, &mut Trace::default())
+        .unwrap();
+    // Sub-rent recipient rejected.
+    let w_sub = input(&p, 2, 0, RENT - 1, 0);
+    assert_eq!(
+        p.transact_with_payee_rent(&C, 1_800_000_000, 1_002, &w_sub, &KEYS, RENT, RENT, &mut Trace::default()),
+        Err(PoolError::PayeeBelowRent)
+    );
+    // Sub-rent fee_recipient rejected.
+    let f_sub = input(&p, 3, 0, RENT, RENT - 1);
+    assert_eq!(
+        p.transact_with_payee_rent(&C, 1_800_000_000, 1_002, &f_sub, &KEYS, RENT, RENT, &mut Trace::default()),
+        Err(PoolError::PayeeBelowRent)
+    );
+    // Aliasing deferral: recipient == fee_recipient and recipient + fee >= RENT succeeds even if each alone < RENT.
+    let aliased = AccountKeys { fee_recipient: RECIPIENT, ..KEYS };
+    let w_alias = input(&p, 4, 0, RENT / 2, RENT - RENT / 2);
+    assert!(
+        p.transact_with_payee_rent(&C, 1_800_000_000, 1_002, &w_alias, &aliased, RENT, RENT, &mut Trace::default())
+            .is_ok()
+    );
+    assert_eq!(p.balance(RECIPIENT), RENT);
+}

@@ -96,7 +96,7 @@ proptest! {
             0 => o = t0 + d - 1,                              // open_ts >= t0
             1 => t0 = trd + d,                                // t0 > t_ready_deadline
             2 => cw = (MIN_CLAIM_WINDOW_S - d).max(0),        // claim_window < 1200
-            _ => t2 = trd + cw + MIN_REFUND_WINDOW_S - d,     // refund window shorter than 7200
+            _ => t2 = trd + cw + MIN_REFUND_WINDOW_S - d,     // refund window shorter than 86400
         }
         prop_assert!(!window_guards(o, t0, trd, cw as u32, t2));
     }
@@ -112,29 +112,29 @@ proptest! {
         // Unfunded: no swap edge is enabled; exactly one of fund / close_unfunded is, at every `now`.
         let mut u = E::create_swap(&g, terms(w, sa, sb, ua, ub, 1_000_000_000, 0), w.open_ts, 5, RENT, STATE_RENT, &mut l).unwrap();
         for now in nows.iter().copied().chain(boundary_times(&w, None)) {
-            prop_assert!(!u.can_set_ready(now) && !u.can_claim(now) && !u.can_refund(now) && !u.can_punish(now) && !u.can_cancel(now));
+            prop_assert!(!u.can_set_ready(now) && !u.can_claim(now) && !u.can_refund(now) && !u.can_punish(now, 0, 0) && !u.can_cancel());
             prop_assert!(u.can_fund(now) != u.can_close_unfunded(now));
             prop_assert_eq!(u.can_fund(now), now < w.t0);
         }
         prop_assert_eq!(u.set_ready(w.open_ts, RENT, false, &mut l), Err(EscrowError::WrongStatus));
-        prop_assert_eq!(u.punish(i64::MAX), Err(EscrowError::WrongStatus));
-        prop_assert_eq!(u.cancel_mutual(w.open_ts), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(u.punish(i64::MAX, 0, 0), Err(EscrowError::WrongStatus));
+        prop_assert_eq!(u.cancel_mutual(), Err(EscrowError::WrongStatus));
         prop_assert_eq!(u.settle(w.open_ts, PUBLIC, ACC, RENT, &mut l), Err(EscrowError::WrongStatus));
 
         let mut e = open_public(w, sa, sb, ua, ub, &mut rich());
-        // Open: claim unreachable; refund and punish disjoint.
+        // Open: claim unreachable; refund and cancel stay enabled at/after t2 (overlap punish).
         for now in nows.iter().copied().chain(boundary_times(&w, None)) {
             prop_assert!(!e.can_claim(now));
             prop_assert!(!e.can_fund(now) && !e.can_close_unfunded(now));
-            prop_assert!(!(e.can_refund(now) && e.can_punish(now)));
-            prop_assert!(!(e.can_cancel(now) && e.can_punish(now)));
-            // Honest (non-punish) exit from Open: for every now < t2 Alice can refund at
-            // max(now, t0) < t2. From t2 on the only exit is punish (explicit liveness condition:
-            // Alice must act before t2).
+            prop_assert!(e.can_cancel());
             if now < w.t2 {
                 prop_assert!(e.can_refund(now.max(w.t0)), "Open: no honest exit at {now}");
+                prop_assert!(!e.can_punish(now, 0, 0));
             } else {
-                prop_assert!(e.can_punish(now) && !e.can_refund(now) && !e.can_cancel(now));
+                prop_assert!(e.can_punish(now, 0, 0));
+                prop_assert!(!e.can_punish(now, 1_000 + RESTART_PUNISH_GRACE_SLOTS - 1, 1_000));
+                prop_assert!(e.can_punish(now, 1_000 + RESTART_PUNISH_GRACE_SLOTS, 1_000));
+                prop_assert!(e.can_refund(now) && e.can_cancel());
             }
         }
         // The SDK refund signing window from Open, [t0, t2 - 900], is non-empty.
@@ -146,29 +146,29 @@ proptest! {
         let tcd = e.t_claim_deadline;
         for now in nows.iter().copied().chain(boundary_times(&w, Some(tcd))) {
             prop_assert!(!(e.can_claim(now) && e.can_refund(now)), "claim/refund overlap at {now}");
-            prop_assert!(!(e.can_refund(now) && e.can_punish(now)), "refund/punish overlap at {now}");
-            prop_assert!(!(e.can_claim(now) && e.can_punish(now)), "claim/punish overlap at {now}");
-            prop_assert!(!(e.can_cancel(now) && e.can_punish(now)));
-            // Honest (non-punish) exit from Ready: for every now < t2 either Bob can claim now, or
-            // Alice can refund at max(now, tcd) < t2. From t2 on the only exit is punish.
+            prop_assert!(!(e.can_claim(now) && e.can_punish(now, 0, 0)), "claim/punish overlap at {now}");
+            prop_assert!(e.can_cancel());
             if now < w.t2 {
                 prop_assert!(e.can_claim(now) || e.can_refund(now), "Ready: neither claim nor refund at {now}");
                 prop_assert!(e.can_refund(now.max(tcd)), "Ready: no honest refund exit at or after {now}");
+                prop_assert!(!e.can_punish(now, 0, 0));
                 // SDK liveness: any Alice online at some now <= t2 - 900 has a signable refund time.
                 if now <= w.t2 - SDK_REFUND_CUTOFF_S {
                     let sign_at = now.max(tcd + SDK_REFUND_START_DELAY_S);
                     prop_assert!(sign_at <= w.t2 - SDK_REFUND_CUTOFF_S && e.can_refund(sign_at));
                 }
             } else {
-                prop_assert!(e.can_punish(now) && !e.can_refund(now) && !e.can_claim(now) && !e.can_cancel(now));
+                prop_assert!(e.can_punish(now, 0, 0) && !e.can_claim(now));
+                prop_assert!(!e.can_punish(now, 1_000 + RESTART_PUNISH_GRACE_SLOTS - 1, 1_000));
+                prop_assert!(e.can_refund(now) && e.can_cancel());
             }
         }
-        // Non-empty Ready refund window of at least 7,200 s; SDK signing window at least 6,240 s.
+        // Non-empty Ready refund window of at least 86,400 s; SDK signing window at least 85,440 s.
         prop_assert!(w.t2 - tcd >= MIN_REFUND_WINDOW_S);
-        prop_assert!(e.can_refund(tcd) && e.can_refund(w.t2 - 1) && !e.can_refund(w.t2));
+        prop_assert!(e.can_refund(tcd) && e.can_refund(w.t2 - 1) && e.can_refund(w.t2));
         let (lo, hi) = e.sdk_refund_window_ready();
         prop_assert!(hi - lo >= MIN_REFUND_WINDOW_S - SDK_REFUND_CUTOFF_S - SDK_REFUND_START_DELAY_S, "SDK refund signing window too short");
-        prop_assert!(hi - lo >= 6_240);
+        prop_assert!(hi - lo >= 85_440);
         // SDK claim signing window [set_ready, tcd - 600] is non-empty and inside the claim window.
         prop_assert!(sr <= tcd - SDK_CLAIM_CUTOFF_S && e.can_claim(tcd - SDK_CLAIM_CUTOFF_S));
     }
@@ -357,15 +357,15 @@ proptest! {
             Path::Claim => e.claim(&g, tcd - 1, sb_s).unwrap(),
             Path::RefundOpen => e.refund(&g, w.t0, sa_s).unwrap(),
             Path::RefundReady => e.refund(&g, tcd, sa_s).unwrap(),
-            Path::PunishOpen | Path::PunishReady => e.punish(w.t2).unwrap(),
-            Path::CancelOpen | Path::CancelReady => e.cancel_mutual(w.t2 - 1).unwrap(),
+            Path::PunishOpen | Path::PunishReady => e.punish(w.t2, 0, 0).unwrap(),
+            Path::CancelOpen | Path::CancelReady => e.cancel_mutual().unwrap(),
         }
         // Terminal states are absorbing; the revealed scalar is write-once.
         let revealed = e.revealed;
         let st = e.status;
         prop_assert!(e.claim(&g, tcd - 1, sb_s).is_err());
         prop_assert!(e.refund(&g, w.t2 - 1, sa_s).is_err());
-        prop_assert!(e.punish(w.t2).is_err() && e.cancel_mutual(w.t0).is_err());
+        prop_assert!(e.punish(w.t2, 0, 0).is_err() && e.cancel_mutual().is_err());
         prop_assert!(e.set_ready(w.t0, bob_rent_min, m.bob_unpayable, &mut l).is_err());
         prop_assert!(e.close_unfunded(w.t2, &mut l).is_err());
         prop_assert_eq!(e.revealed, revealed);
@@ -479,7 +479,7 @@ proptest! {
         let (_, _, sa, sb, ua, ub) = keys(3, 4);
         let mut l = rich().with(Acct::Griefer, 1_000_000);
         let mut e = open_public(w, sa, sb, ua, ub, &mut l);
-        e.punish(w.t2).unwrap();
+        e.punish(w.t2, 0, 0).unwrap();
         donate(&mut l, dust);
         let before = l;
         let how = if to_pool {
@@ -560,7 +560,7 @@ proptest! {
         let mut l = rich();
         let mut e = open_public(w, sa, sb, ua, ub, &mut l);
         prop_assert_eq!(e.close(w.t2, true, &mut l), Err(EscrowError::NotSettled));
-        e.punish(w.t2).unwrap();
+        e.punish(w.t2, 0, 0).unwrap();
         e.settle(w.t2, PUBLIC, ACC, RENT, &mut l).unwrap();
         prop_assert_eq!(e.close(w.t2 + dt, false, &mut l), Err(EscrowError::RetentionActive));
         let mut e2 = e;
@@ -621,10 +621,11 @@ proptest! {
 fn spec_constants() {
     // ESCROW_ED25519.md Section 2.
     assert_eq!(MIN_CLAIM_WINDOW_S, 1_200);
-    assert_eq!(MIN_REFUND_WINDOW_S, 7_200);
+    assert_eq!(MIN_REFUND_WINDOW_S, 86_400);
+    assert_eq!(RESTART_PUNISH_GRACE_SLOTS, 216_000);
     assert!(MIN_CLAIM_WINDOW_S > SDK_CLAIM_CUTOFF_S);
     assert!(MIN_REFUND_WINDOW_S > SDK_REFUND_CUTOFF_S + SDK_REFUND_START_DELAY_S);
-    assert_eq!(MIN_REFUND_WINDOW_S - SDK_REFUND_CUTOFF_S - SDK_REFUND_START_DELAY_S, 6_240);
+    assert_eq!(MIN_REFUND_WINDOW_S - SDK_REFUND_CUTOFF_S - SDK_REFUND_START_DELAY_S, 85_440);
     assert_eq!(RETENTION_S, 30 * 86_400);
     assert_eq!(Status::Unfunded as u8, 7);
 }
@@ -661,7 +662,7 @@ fn escrow_state_layouts() {
 #[test]
 fn amounts_guards() {
     let g = ToyGroup;
-    let w = Win { open_ts: 100, t0: 200, trd: 300, cw: 1_200, t2: 300 + 1_200 + 7_200 };
+    let w = Win { open_ts: 100, t0: 200, trd: 300, cw: 1_200, t2: 300 + 1_200 + 86_400 };
     let (_, _, sa, sb, ua, ub) = keys(5, 6);
     let open = |payout: u64, stipend: u64, bps: u16, l: &mut Ledger| E::open_swap_public(&g, terms(w, sa, sb, ua, ub, payout, stipend), 100, bps, RENT, STATE_RENT, l);
     assert_eq!(open(890_879, 0, 0, &mut rich()).err(), Some(EscrowError::PayoutBelowRent));
@@ -673,7 +674,7 @@ fn amounts_guards() {
     assert_eq!(open(890_880, 890_880, 0, &mut poor).err(), Some(EscrowError::PayerFunds));
     assert_eq!(poor, snap);
     assert_eq!(open(u64::MAX, 890_880, 200, &mut rich()).err(), Some(EscrowError::Overflow));
-    // The refund floor is 7,200 s: 7,199 s is rejected.
+    // The refund floor is 86,400 s: 86,399 s is rejected.
     let short = Win { t2: w.t2 - 1, ..w };
     assert_eq!(E::open_swap_public(&g, terms(short, sa, sb, ua, ub, 890_880, 0), 100, 0, RENT, STATE_RENT, &mut rich()).err(), Some(EscrowError::WindowGuard));
     // set_ready after the deadline is rejected; Open never exposes claim.

@@ -25,7 +25,7 @@ pub const R_BN254_BE: [u8; 32] = [
 /// `MIN_CLAIM_WINDOW` (seconds), ESCROW_ED25519.md Section 5.
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
 /// `MIN_REFUND_WINDOW` (seconds), ESCROW_ED25519.md Section 5.
-pub const MIN_REFUND_WINDOW_S: i64 = 7_200;
+pub const MIN_REFUND_WINDOW_S: i64 = 86_400;
 /// SDK profile floors (ESCROW_ED25519.md Section 6.4).
 pub const SDK_T0_FLOOR_S: i64 = 900;
 pub const SDK_CLAIM_WINDOW_FLOOR_S: u32 = 1_800;

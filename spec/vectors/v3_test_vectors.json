@@ -26,7 +26,7 @@
     "tvl_end_lamports": "10000000000000",
     "tvl_ramp_seconds": "7776000",
     "min_claim_window_s": "1200",
-    "min_refund_window_s": "7200",
+    "min_refund_window_s": "86400",
     "escrow_retention_s": "2592000",
     "escrow_state_full_len": 400,
     "escrow_state_settled_len": 216,
@@ -4155,7 +4155,7 @@
     {
       "id": "open_swap_guards.valid_minimum_t2",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4171,7 +4171,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1800",
-        "t2": "1830019800"
+        "t2": "1830099000"
       },
       "expected": {
         "accept": true
@@ -4180,7 +4180,7 @@
     {
       "id": "open_swap_guards.t2_one_second_short",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4196,7 +4196,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1800",
-        "t2": "1830019799"
+        "t2": "1830098999"
       },
       "expected": {
         "accept": false
@@ -4205,7 +4205,7 @@
     {
       "id": "open_swap_guards.t0_equals_open_ts",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4230,7 +4230,7 @@
     {
       "id": "open_swap_guards.t0_after_ready_deadline",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4255,7 +4255,7 @@
     {
       "id": "open_swap_guards.t0_equals_ready_deadline",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4280,7 +4280,7 @@
     {
       "id": "open_swap_guards.claim_window_1199",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4296,7 +4296,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1199",
-        "t2": "1830019199"
+        "t2": "1830098399"
       },
       "expected": {
         "accept": false
@@ -4305,7 +4305,7 @@
     {
       "id": "open_swap_guards.claim_window_1200",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4321,7 +4321,7 @@
         "t0": "1830003600",
         "t_ready_deadline": "1830010800",
         "claim_window": "1200",
-        "t2": "1830019200"
+        "t2": "1830098400"
       },
       "expected": {
         "accept": true
@@ -4330,7 +4330,7 @@
     {
       "id": "open_swap_guards.refund_window_7199",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",
@@ -4355,7 +4355,7 @@
     {
       "id": "open_swap_guards.refund_window_1200_old_floor",
       "family": "open_swap_guards",
-      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (7,200 s) <= t2",
+      "description": "Window guards of create_swap / open_swap_public: open_ts < t0 <= t_ready_deadline; claim_window >= MIN_CLAIM_WINDOW (1,200 s); t_ready_deadline + claim_window + MIN_REFUND_WINDOW (86,400 s) <= t2",
       "provenance": [
         {
           "kind": "node-script",

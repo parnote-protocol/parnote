@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-escrow-ed25519` Specification
 
-- **Status:** FROZEN (Gate 0, audit remediation revision 3)
+- **Status:** Pre-freeze v2.3 draft (halt hardening and unified `BOND-D7` `is_unpayable`)
 - **License:** CC0-1.0
 - **Program:** `parnote-escrow-ed25519` (Pinocchio, SBPFv3, deployed `--final`, independently of `parnote-pool`)
 - **Vectors:** [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json); **Model:** [`model/escrow_two_chain.tla`](model/escrow_two_chain.tla); **Reference:** [`ref-state-machine/`](ref-state-machine/)
@@ -21,7 +21,8 @@ The target-chain output is locked to the standard address `(S, V)` with `S = S_a
 | Name | Value | Kind |
 | :--- | :--- | :--- |
 | `MIN_CLAIM_WINDOW` | `1_200` s | on-chain |
-| `MIN_REFUND_WINDOW` | `7_200` s | on-chain |
+| `MIN_REFUND_WINDOW` | `86_400` s (24 hours) | on-chain |
+| `RESTART_PUNISH_GRACE_SLOTS` | `216_000` slots (~24 hours at 400 ms/slot; identical on Devnet and Mainnet) | on-chain |
 | `RETENTION` | `2_592_000` s (30 days) | on-chain |
 | `DEPLOYER_FEE_BPS` | compile-time `u16` in `0..=200` (max `2.00%`; documented example `5`) | on-chain, immutable |
 | `DEPLOYER_FEE_RECIPIENT` | compile-time `Pubkey` | on-chain, immutable |
@@ -40,7 +41,7 @@ The target-chain output is locked to the standard address `(S, V)` with `S = S_a
 | `SDK_HINT_MAX_AGE` | `30` target-chain blocks | SDK |
 | `SDK_HINT_RESCAN_MARGIN` | `10` target-chain blocks | SDK |
 
-`MIN_CLAIM_WINDOW` is strictly larger than `SDK_CLAIM_CUTOFF`. `MIN_REFUND_WINDOW` exceeds `SDK_REFUND_CUTOFF + SDK_REFUND_START_DELAY = 960` s by `6_240` s: that difference is the minimum length of the honest SDK refund signing window in `Ready` (Section 5.1). It is sized to absorb RPC outages, congestion and retries; the previous `1_200` s floor left only `240` s.
+`MIN_CLAIM_WINDOW` is strictly larger than `SDK_CLAIM_CUTOFF`. `MIN_REFUND_WINDOW` (`86_400` s, 24 hours) exceeds `SDK_REFUND_CUTOFF + SDK_REFUND_START_DELAY = 960` s by `85_440` s: that difference is the minimum length of the honest SDK refund signing window in `Ready` (Section 5.1). It is sized to absorb extended RPC outages, congestion, clock halts and retries. `RESTART_PUNISH_GRACE_SLOTS = 216_000` delays `punish` after a cluster restart (read via `sol_get_sysvar` on `SysvarLastRestartS1ot1111111111111111111111`, SIMD-0047 / SIMD-0127), while fresh test validators with `last_restart_slot == 0` bypass the delay immediately.
 
 ## 3. Vocabulary, Terms and PDAs
 
@@ -130,9 +131,9 @@ The earlier 2-instruction opening (a top-level `parnote-pool` `transact` paying 
 
 1. `open_ts < t0 <= t_ready_deadline`
 2. `claim_window >= MIN_CLAIM_WINDOW` (`1_200` s)
-3. `t_ready_deadline + claim_window + MIN_REFUND_WINDOW <= t2` (`MIN_REFUND_WINDOW = 7_200` s)
+3. `t_ready_deadline + claim_window + MIN_REFUND_WINDOW <= t2` (`MIN_REFUND_WINDOW = 86_400` s)
 
-Because `set_ready` requires `now <= t_ready_deadline`, every reachable `t_claim_deadline = set_ready_ts + claim_window` satisfies `t2 - t_claim_deadline >= MIN_REFUND_WINDOW = 7_200` s. The `Ready` refund window `[t_claim_deadline, t2)` is never empty, and the honest SDK signing window `[t_claim_deadline + 60, t2 - 900]` is at least `6_240` s long, so Bob can never strand Alice by skipping `claim` and waiting for `punish`.
+Because `set_ready` requires `now <= t_ready_deadline`, every reachable `t_claim_deadline = set_ready_ts + claim_window` satisfies `t2 - t_claim_deadline >= MIN_REFUND_WINDOW = 86_400` s. The `Ready` refund window is never empty, and the honest SDK signing window `[t_claim_deadline + 60, t2 - 900]` is at least `85_440` s long, so Bob can never strand Alice by skipping `claim` and waiting for `punish`.
 
 The program enforces only these guards. The profile floors (`t0` floor, `t_ready_deadline` coupling, confirmation tier, `claim_window` floor) are **normative SDK checks** (Section 6.4 item 10); the direction-aware defaults of the architecture document (Maker = Alice `ZEPH -> SOL`: `t0 = 15m`, `claim_window = 2h`, `t2 = 72h`; Mobile Taker = Alice `SOL -> ZEPH`: `t0 = 60m`, `claim_window = 30m`, `t2 = 7d`) are maker policy on top of those floors.
 
@@ -201,10 +202,10 @@ Signer: `payer` only.
 | `open_swap_public` | (none) or `Unfunded` | `payer` | Fresh: Sections 5.1 to 5.3 (`open_ts = now`); existing `Unfunded`: matching `terms_hash` and `now < t0`; Section 5.5 | `Open`; `vault_required` transferred from `payer` |
 | `set_ready` | `Open` | `alice_refund_auth` | `now <= t_ready_deadline`; Section 6.5 | `Ready`; `tcd = now + claim_window`; `claim_stipend` to `bob_claim_auth` if payable and rent-sufficient |
 | `claim(s_b)` | `Ready` | `bob_claim_auth` | `now < tcd`; Section 4.3 on `s_b`, `S_b` | `Claimed`; `revealed_scalar = s_b` |
-| `refund(s_a)` | `Open` | `alice_refund_auth` | `t0 <= now < t2`; Section 4.3 on `s_a`, `S_a` | `Refunded`; `revealed_scalar = s_a` |
-| `refund(s_a)` | `Ready` | `alice_refund_auth` | `tcd <= now < t2`; Section 4.3 | `Refunded`; `revealed_scalar = s_a` |
-| `punish` | `Open` or `Ready` | `bob_claim_auth` | `now >= t2` | `Punished` |
-| `cancel_mutual` | `Open` or `Ready` | `alice_refund_auth` and `bob_claim_auth` | `now < t2` | `Cancelled` (no secret revealed) |
+| `refund(s_a)` | `Open` | `alice_refund_auth` | `t0 <= now` (no `now < t2` upper bound); Section 4.3 on `s_a`, `S_a` | `Refunded`; `revealed_scalar = s_a` |
+| `refund(s_a)` | `Ready` | `alice_refund_auth` | `tcd <= now` (no `now < t2` upper bound); Section 4.3 | `Refunded`; `revealed_scalar = s_a` |
+| `punish` | `Open` or `Ready` | `bob_claim_auth` | `now >= t2` and (`last_restart_slot == 0 \|\| slot >= last_restart_slot.saturating_add(216_000)`) | `Punished` |
+| `cancel_mutual` | `Open` or `Ready` | `alice_refund_auth` and `bob_claim_auth` | none (no `now < t2` upper bound) | `Cancelled` (no secret revealed) |
 | `settle_public` / `settle_to_pool` | terminal, vault not settled | winner auth (Section 7.1) | none (deadline-free) | lamports per Section 7.2; vault ends at 0; state shrinks |
 | `close_settled_state` | settled | none, or both auths | `now >= settled_at + RETENTION`, or both `alice_refund_auth` and `bob_claim_auth` sign | state closed (Section 8.3) |
 
@@ -217,11 +218,9 @@ For every `now: i64` and every reachable state:
 - no swap edge is reachable in `Unfunded`, and `fund_swap_from_pool` (`now < t0`) and `close_unfunded` (`now >= t0`) are mutually exclusive;
 - `claim` is unreachable in `Open`;
 - `!(can_claim && can_refund)`: claim needs `now < tcd`, refund from `Ready` needs `now >= tcd`;
-- `!(can_refund && can_punish)`: refund needs `now < t2`, punish needs `now >= t2`;
-- `!(can_claim && can_punish)`: `tcd <= t2 - MIN_REFUND_WINDOW < t2`;
-- `!(can_cancel && can_punish)`.
+- `!(can_claim && can_punish)`: `tcd <= t2 - MIN_REFUND_WINDOW < t2`.
 
-This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahead of Alice's `refund(s_a)` and the reverted refund leaks `s_a`. `punish` is allowed in **both** `Open` and `Ready` at `now >= t2`: without `Open -> Punished`, a malicious Alice could leave the swap `Open` past `t2` and ransom Bob's locked funds at zero risk.
+`can_refund` and `can_cancel` intentionally have no `now < t2` upper bound and overlap `can_punish` once `punish` is live. During a post-restart grace period (`last_restart_slot > 0 && slot < last_restart_slot.saturating_add(RESTART_PUNISH_GRACE_SLOTS)`), `punish` is blocked (`RestartGraceActive`), while `refund(s_a)` and `cancel_mutual` remain enabled even when the cluster clock has jumped past `t2`. `claim(s_b)` remains strictly gated on `Ready && now < tcd` and is never allowed past `tcd`. `punish` remains allowed in **both** `Open` and `Ready` once `now >= t2` and any post-restart grace delay has elapsed: without `Open -> Punished`, a malicious Alice could leave the swap `Open` past `t2` and ransom Bob's locked funds at zero risk.
 
 ### 6.4 SDK Signing Rules (normative for `parnote-sdk`)
 
@@ -273,19 +272,20 @@ This removes the same-block (Jito) front-run in which Bob lands `claim(s_b)` ahe
 
 ### 6.5 `set_ready` Stipend Disbursement and Unpayable Account Predicate
 
-Define the unpayable predicate matching Solana's `AccountLoader` writability ban:
+Define two unpayable predicates:
 
 ```text
-is_unpayable(a) := a.executable || a.owner == Sysvar1111111111111111111111111111111111111
+is_unpayable_bob(a) := a.executable || a.owner == Sysvar1111111111111111111111111111111111111
+is_unpayable_fee_recipient(a) := a.executable || a.owner != SYSTEM_PROGRAM_ID   (unified BOND-D7)
 ```
 
-In `set_ready`:
+`is_unpayable_fee_recipient` (`BOND-D7`) applies strictly to `deployer_fee_recipient` (Section 7.1 and Section 7.3) and NEVER to winner payouts. In `set_ready`:
 
-1. `bob_claim_auth` MUST equal the stored key and MUST be passed writable **iff** `claim_stipend > 0 && !is_unpayable(bob_claim_auth)`. When `claim_stipend == 0` or `is_unpayable(bob_claim_auth)`, `bob_claim_auth` may be read-only.
+1. `bob_claim_auth` MUST equal the stored key and MUST be passed writable **iff** `claim_stipend > 0 && !is_unpayable_bob(bob_claim_auth)`. When `claim_stipend == 0` or `is_unpayable_bob(bob_claim_auth)`, `bob_claim_auth` may be read-only.
 2. `claim_stipend` is transferred from `escrow_vault_pda` to `bob_claim_auth` and `stipend_disbursed` is set to `true` **iff**:
    ```text
    claim_stipend > 0
-       && !is_unpayable(bob_claim_auth)
+       && !is_unpayable_bob(bob_claim_auth)
        && bob_claim_auth.lamports + claim_stipend >= rent_min(bob_claim_auth.data_len)
    ```
    Otherwise `0` lamports leave `escrow_vault_pda`, `stipend_disbursed` remains `false`, and `set_ready` still succeeds (`Open -> Ready`). The undisbursed `claim_stipend` remains in `escrow_vault_pda` and is paid out or swept at settlement (Section 7.2).
@@ -539,9 +539,9 @@ Discriminators `0x01` to `0x08` are unchanged from the first Gate 0 freeze; `0x0
 
 | ID | Invariant | Section | Verified by (phase) |
 | :--- | :--- | :--- | :--- |
-| E-1 | `claim` unreachable in `Open`; `!(can_claim && can_refund)`; `!(can_refund && can_punish)` for all `now: i64`; no swap edge in `Unfunded` | 6.3 | Kani `kani_escrow_disjoint_windows_and_monotonicity` (2); `ref-state-machine`; TLC `WindowsDisjoint` |
+| E-1 | `claim` unreachable in `Open`; `!(can_claim && can_refund)`; `!(can_claim && can_punish)` for all `now: i64`, `slot: u64`, `last_restart_slot: u64`; no swap edge in `Unfunded`; post-restart anti-deadlock during `RESTART_PUNISH_GRACE_SLOTS` | 6.3 | Kani `kani_escrow_disjoint_windows_and_monotonicity`, `kani_escrow_post_restart_anti_deadlock_and_safety` (2); `ref-state-machine`; TLC `WindowsDisjoint` |
 | E-2 | Terminal states absorbing; `revealed_scalar` write-once | 6.1 | Kani (2); `ref-state-machine`; TLC `RevealedConsistent` |
-| E-3 | `Ready` refund window `>= 7_200` s and SDK signing window `>= 6_240` s for every accepted parameter set | 5.1 | `ref-state-machine`; TLC `RefundWindowNonEmpty`, `AliceExits` |
+| E-3 | `Ready` refund window `>= 86_400` s and SDK signing window `>= 85_440` s for every accepted parameter set | 5.1 | `ref-state-machine`; TLC `RefundWindowNonEmpty`, `AliceExits` |
 | E-4 | Every non-terminal state has an honest (non-`punish`) exit before `t2`; vault `>= payout_amount >= rent_min_0` after `set_ready`; vault `== 0` after settlement for every `griefer_dust`; no double settlement; close iff `vault_settled && (now >= settled_at + 2_592_000 \|\| cosigned)` | 7, 8.3 | Kani `kani_escrow_no_deadlock_and_zero_dust_sweep` (2); `ref-state-machine` |
 | E-5 | `check_ed25519_scalar(s)` accepts iff `1 <= u256_le(s) <= l - 1` | 4.3 | Kani `kani_ed25519_scalar_canonical` (2); vectors `ed25519_scalar_check.*` |
 | E-6 | Point check rejects identity, all 7 `E[8]` points, mixed order, `y >= p`, `-0`; `S_a == +-S_b` rejected | 4.1, 4.2 | `LiteSVM` torsion matrix (2); vectors `ed25519_point_check.*`, `ed25519_rogue` |
@@ -558,7 +558,7 @@ The TLC result (E-8) holds under the following assumptions. Each one is either e
 | ID | Assumption | Where it lives in the model | Backed by | Residual risk if violated |
 | :--- | :--- | :--- | :--- | :--- |
 | A1 | An honest broadcast transaction lands before its blockhash expires | `Tick` guard, positive configurations with `UnlandedBroadcast = FALSE` | none (network liveness) | covered by A1u |
-| A1u | Honest transactions may be dropped any number of times, but censorship is not sustained to the end of the on-chain window: the last retry of `refund(s_a)` before `t2` and of `claim(s_b)` before `tcd` lands | `Tick` guard, `escrow_two_chain_unlanded.cfg` | Section 6.4 item 5 (irrevocable retry); `MIN_REFUND_WINDOW = 7_200` s and `MIN_CLAIM_WINDOW = 1_200` s give the retries room | An adversary that censors one party's transactions on Solana for the whole remaining window (up to `t2`, or up to `tcd`) after the secret is public can take both sides. Not preventable by any protocol rule; mitigated by long windows and multiple RPC / relay paths |
+| A1u | Honest transactions may be dropped any number of times, but censorship is not sustained to the end of the on-chain window: the last retry of `refund(s_a)` before `t2` (or post-restart grace expiry) and of `claim(s_b)` before `tcd` lands | `Tick` guard, `escrow_two_chain_unlanded.cfg` | Section 6.4 item 5 (irrevocable retry); `MIN_REFUND_WINDOW = 86_400` s and `MIN_CLAIM_WINDOW = 1_200` s give the retries room | An adversary that censors one party's transactions on Solana for the whole remaining window (up to `t2` / grace expiry, or up to `tcd`) after the secret is public can take both sides. Not preventable by any protocol rule; mitigated by long windows and multiple RPC / relay paths |
 | A2 | An honest Alice who crashed is back (seed-only recovery) by `t2 - 900` | `Tick` guard | user obligation; profiles with `t2` of 72 h or 7 d | Alice offline past `t2` loses the `SOL` to `punish` (by design: this is what protects Bob from a ransom) |
 | A3 | No target-chain reorg of depth `>= target_min_conf` | guard `zConf < K` in `BobReorg` | Section 10.3 tiers and the maker global exposure cap | A deeper reorg after `set_ready` lets Bob double-spend the lock; economic bound only |
 | A4 | Honest Alice signs `refund` no later than `t2 - 900` | `Tick` guard | Section 6.4 item 4 | as A2 |
@@ -570,4 +570,4 @@ Abstractions of the model that are not assumptions about the environment: one sw
 
 ## 14. Test Vectors
 
-`vectors/v3_test_vectors.json` families covering this document: `terms_hash` (absolute vs relative timelock encoding, PDAs, fees, the normative SDK profile floors and the `fund_swap_from_pool` `ext_hash` binding), `open_swap_guards` (the window guards of `create_swap` / `open_swap_public`, including the `7_200` s refund floor), `conf_tier` (band edges), `ready_deadline_floor`, `deployer_fee`, `pok` (context-bound transcript, rebinding negatives, and a torsioned negative that a cofactored verifier would accept), `ed25519_split` (`ks1-split-nowrap`, `ks1-split-wrap`, `v3-nowrap`, `v3-wrap` with `(s, S)`, `(u, U)`, `Z_uv`, `v`), `ed25519_rogue`, `ed25519_point_check`, `ed25519_scalar_check`.
+`vectors/v3_test_vectors.json` families covering this document: `terms_hash` (absolute vs relative timelock encoding, PDAs, fees, the normative SDK profile floors and the `fund_swap_from_pool` `ext_hash` binding), `open_swap_guards` (the window guards of `create_swap` / `open_swap_public`, including the `86_400` s refund floor), `conf_tier` (band edges), `ready_deadline_floor`, `deployer_fee`, `pok` (context-bound transcript, rebinding negatives, and a torsioned negative that a cofactored verifier would accept), `ed25519_split` (`ks1-split-nowrap`, `ks1-split-wrap`, `v3-nowrap`, `v3-wrap` with `(s, S)`, `(u, U)`, `Z_uv`, `v`), `ed25519_rogue`, `ed25519_point_check`, `ed25519_scalar_check`.

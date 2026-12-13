@@ -42,7 +42,8 @@ pub enum BondStatus {
     Unlocking = 2,
 }
 
-/// Supported-asset bits `0..=6` (`ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`).
+/// Initially assigned supported-asset bits `0..=6` (`ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`).
+/// Bits `7..=63` are permitted on chain for forward-compatible future assets.
 pub const ASSETS_DEFINED: u64 = 0x7f;
 /// `transact` `flags` bit 0.
 pub const FLAG_BIND_FEE_RECIPIENT: u8 = 0x01;
@@ -310,8 +311,8 @@ impl Bond {
         if w.fee_recipient.is_bond_pda() {
             return Err(BondError::AliasedRecipient);
         }
-        let tier = self.bonded_lamports;
-        if w.flags & !FLAGS_DEFINED != 0 || w.public_in != 0 || w.public_out != tier {
+        let bonded = self.bonded_lamports;
+        if w.flags & !FLAGS_DEFINED != 0 || w.public_in != 0 || w.public_out != bonded {
             return Err(BondError::InvalidTransactArgs);
         }
         if !w.accepted {
@@ -325,7 +326,7 @@ impl Bond {
         {
             return Err(BondError::InvalidTransactArgs);
         }
-        if tmp.get(AccountId::VaultPda) - before != tier {
+        if tmp.get(AccountId::VaultPda) - before != bonded {
             return Err(BondError::VaultBalanceMismatch);
         }
         *l = tmp;
@@ -481,15 +482,15 @@ impl Bond {
         }
         // The deployer fee recipient is a compile-time key; it can equal a bond PDA
         // only in a misconfigured build, which the aliasing rule still rejects.
-        let tier = self.bonded_lamports;
-        let fee = deployer_fee(tier, p.deployer_fee_bps);
+        let bonded = self.bonded_lamports;
+        let fee = deployer_fee(bonded, p.deployer_fee_bps);
         if fee > 0 && !dfr.unpayable && !dfr.writable {
             return Err(BondError::AccountNotWritable);
         }
         if let WithdrawRoute::ToPool { deposit } = route {
             if deposit.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0
                 || deposit.flags & !FLAGS_DEFINED != 0
-                || deposit.public_in != tier - fee
+                || deposit.public_in != bonded - fee
                 || deposit.public_out != 0
             {
                 return Err(BondError::InvalidTransactArgs);
@@ -503,13 +504,13 @@ impl Bond {
             && !dfr.unpayable
             && (l.get(AccountId::DeployerFeeRecipient) as u128) + (fee as u128) >= dfr.rent_min as u128;
         if fee_paid {
-            assert!(l.transfer(AccountId::VaultPda, AccountId::DeployerFeeRecipient, fee), "vault >= tier");
+            assert!(l.transfer(AccountId::VaultPda, AccountId::DeployerFeeRecipient, fee), "vault >= bonded");
         }
         // (2) Route, (3) sweep to exactly 0.
         let sweep_to = match route {
             WithdrawRoute::Public { exit_recipient } => exit_recipient,
             WithdrawRoute::ToPool { deposit } => {
-                assert!(l.transfer(AccountId::VaultPda, AccountId::PoolVault, deposit.public_in), "vault >= tier");
+                assert!(l.transfer(AccountId::VaultPda, AccountId::PoolVault, deposit.public_in), "vault >= bonded");
                 assert!(l.transfer(AccountId::PoolVault, deposit.fee_recipient, deposit.pool_fee));
                 rent_recipient
             }
@@ -549,9 +550,9 @@ pub fn check_onion(onion: &[u8; 32]) -> Result<(), BondError> {
     if onion == &[0u8; 32] { Err(BondError::InvalidOnionPubkey) } else { Ok(()) }
 }
 
-/// `assets != 0` and bits `7..=63` clear.
+/// `assets != 0` (bits `7..=63` are permitted on chain for forward-compatible assets).
 pub fn check_assets(assets: u64) -> Result<(), BondError> {
-    if assets == 0 || assets & !ASSETS_DEFINED != 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
+    if assets == 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
 }
 
 /// The `transact` flags the bond sends on `fund_bond_from_pool`.
@@ -720,17 +721,21 @@ mod tests {
             Err(BondError::InvalidOnionPubkey)
         );
         assert_eq!(
-            b.create(&P, CreateArgs { supported_assets_bitmask: 0x80, ..ok }, &mut l),
+            b.create(&P, CreateArgs { supported_assets_bitmask: 0, ..ok }, &mut l),
             Err(BondError::InvalidAssetsBitmask)
         );
         assert_eq!(
             b.create(&P, CreateArgs { fee_payer: AccountId::BondPda, ..ok }, &mut l),
             Err(BondError::AliasedRecipient)
         );
-        // Over-funded PDA: no top-up.
+        // Over-funded PDA: no top-up. High asset bits (7..=63) are accepted for forward compatibility.
         l = l.with(AccountId::BondPda, 5_000_000);
-        b.create(&P, ok, &mut l).unwrap();
+        b.create(&P, CreateArgs { supported_assets_bitmask: 1u64 << 7, ..ok }, &mut l).unwrap();
         assert_eq!(l.get(AccountId::FeePayer), 10_000_000_000);
+        assert_eq!(b.supported_assets_bitmask, 1u64 << 7);
+        b.update_descriptor(10, &HOT, &ONION, 1u64 << 63).unwrap();
+        assert_eq!(b.supported_assets_bitmask, 1u64 << 63);
+        assert_eq!(b.update_descriptor(11, &HOT, &ONION, 0), Err(BondError::InvalidAssetsBitmask));
         assert_eq!(b.create(&P, ok, &mut l), Err(BondError::AccountAlreadyInitialized));
     }
 
