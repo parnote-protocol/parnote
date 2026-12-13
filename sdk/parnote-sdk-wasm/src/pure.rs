@@ -446,41 +446,6 @@ pub fn broadcast_outcome(acks: usize, failed: usize, mismatched: usize) -> Resul
     Ok(json!({ "acks": acks, "failed": failed, "mismatched": mismatched }))
 }
 
-// ---------------------------------------------------------------- pow ------
-
-/// Faucet proof of work: the first decimal counter in
-/// `[start, start + max_iters)` whose `SHA-256(nonce || counter)` has
-/// `bits` leading zero bits.
-pub fn solve_pow(nonce: &str, bits: u32, start: u64, max_iters: u64) -> Option<String> {
-    if bits > 40 {
-        return None;
-    }
-    let base = Sha256::new().chain_update(nonce.as_bytes());
-    let end = start.saturating_add(max_iters);
-    let mut n = start;
-    while n < end {
-        let s = n.to_string();
-        let d = base.clone().chain_update(s.as_bytes()).finalize();
-        if leading_zero_bits(&d) >= bits {
-            return Some(s);
-        }
-        n += 1;
-    }
-    None
-}
-
-fn leading_zero_bits(d: &[u8]) -> u32 {
-    let mut z = 0;
-    for b in d {
-        if *b == 0 {
-            z += 8;
-        } else {
-            return z + b.leading_zeros();
-        }
-    }
-    z
-}
-
 // ----------------------------------------------------- funding (wallet std) -
 
 /// The only message a connected external wallet is asked to sign: a

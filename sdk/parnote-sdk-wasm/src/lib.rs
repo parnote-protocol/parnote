@@ -770,11 +770,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     pure::sha256_hex(bytes)
 }
 
-#[wasm_bindgen(js_name = solvePow)]
-pub fn solve_pow(nonce: &str, bits: u32, start: f64, max_iters: f64) -> Option<String> {
-    pure::solve_pow(nonce, bits, start as u64, max_iters as u64)
-}
-
 #[wasm_bindgen(js_name = latestSafeReturn)]
 pub fn latest_safe_return(
     role: &str,
