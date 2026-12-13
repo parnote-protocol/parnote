@@ -16,8 +16,8 @@ use pinocchio::{AccountView, Address, ProgramResult, cpi::Signer};
 
 use super::{
     accounts::{
-        check_vault, is_unpayable, load_full, now, rent_min, require_auth, require_key, require_system_program,
-        require_writable, store_full, vault_seeds,
+        check_vault, clock, is_unpayable_bob, last_restart_slot, load_full, now, rent_min, require_auth, require_key,
+        require_system_program, require_writable, store_full, vault_seeds,
     },
     system,
 };
@@ -49,14 +49,15 @@ pub fn set_ready(program_id: &Address, accounts: &mut [AccountView], data: &[u8]
     let mut escrow = load_full(program_id, state, SecpEscrowError::WrongStatus)?;
     require_auth(alice, &escrow.alice_refund_auth)?;
     require_key(bob, &escrow.bob_claim_auth)?;
-    let bob_unpayable = is_unpayable(bob);
+    let bob_unpayable = is_unpayable_bob(bob);
     if escrow.claim_stipend > 0 && !bob_unpayable && !bob.is_writable() {
         return Err(SecpEscrowError::AccountNotWritable.into());
     }
     check_vault(program_id, vault, &escrow.terms_hash, escrow.vault_bump)?;
 
+    let clk = clock()?;
     let bob_rent_min = rent_min(bob.data_len())?;
-    let stipend = escrow.set_ready(now()?, bob.lamports(), bob_rent_min, bob_unpayable)?;
+    let stipend = escrow.set_ready(clk.unix_timestamp, clk.slot, bob.lamports(), bob_rent_min, bob_unpayable)?;
     if stipend > 0 {
         let bump = [escrow.vault_bump];
         let seeds = vault_seeds(&escrow.terms_hash, &bump);
@@ -75,7 +76,7 @@ pub fn claim(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) ->
     require_writable(state)?;
     let mut escrow = load_full(program_id, state, SecpEscrowError::WrongStatus)?;
     require_auth(bob, &escrow.bob_claim_auth)?;
-    escrow.claim(&SyscallSecp, now()?, u_b)?;
+    escrow.claim(&SyscallSecp, now()?, last_restart_slot()?, u_b)?;
     store_full(state, &escrow)
 }
 

@@ -12,9 +12,41 @@
 //! division is out of reach for CBMC); the division-free cases are
 //! proven symbolically.
 
-use parnote_bond::state::deployer_fee;
+use parnote_bond::{cluster::MIN_BOND_LAMPORTS, state::deployer_fee};
 
 const MAX_BPS: u16 = 200;
+
+#[test]
+fn deployer_fee_grid_stub_matches_real_deployer_fee() {
+    let k_max = u64::MAX / MIN_BOND_LAMPORTS;
+    let mut ks = vec![
+        1u64,
+        2,
+        3,
+        10,
+        20,
+        123,
+        u16::MAX as u64 - 1,
+        u16::MAX as u64,
+        u16::MAX as u64 + 1,
+        u32::MAX as u64,
+        k_max - 2,
+        k_max - 1,
+        k_max,
+    ];
+    for k in 1u64..=1_024 {
+        ks.push(k);
+    }
+    for bps in 0..=MAX_BPS {
+        for &k in &ks {
+            let bonded = k.checked_mul(MIN_BOND_LAMPORTS).expect("k * MIN_BOND_LAMPORTS fits in u64");
+            let stub = (bonded / MIN_BOND_LAMPORTS) * 5_000 * bps as u64;
+            let real = deployer_fee(bonded, bps);
+            assert_eq!(stub, real, "grid stub mismatch: k={k}, bonded={bonded}, bps={bps}");
+            assert!(stub <= bonded / 50, "grid stub 2% bound: k={k}, bps={bps}");
+        }
+    }
+}
 
 #[test]
 fn deployer_fee_is_exact_on_every_residue_and_bps() {

@@ -6,11 +6,11 @@
 //!
 //! | Module | Role | Syscalls |
 //! | :--- | :--- | :--- |
-//! | [`cluster`] | tier amounts and slot delays of the selected cluster feature | none |
+//! | [`cluster`] | flexible bond floor and slot delays of the selected cluster feature | none |
 //! | [`config`] | compile-time `DEPLOYER_FEE_BPS` (`0..=200`) and `DEPLOYER_FEE_RECIPIENT` | none |
 //! | [`constants`] | discriminators, seeds, lengths, account counts | none |
 //! | [`layout`] | the 168-byte `BondState` | none |
-//! | [`adapter`] | the 221-byte `adapter_data_hash` preimage | SHA-256 |
+//! | [`adapter`] | the 220-byte `adapter_data_hash` preimage | SHA-256 |
 //! | [`state`] | the state machine, 1-for-1 with `spec/ref-state-machine-pex/src/bond.rs` | none (pure) |
 //! | [`pool_args`] | the `transact` arguments of the two `parnote-pool` CPIs | none |
 //! | [`processor`] | account checks, System and `parnote-pool` CPIs, dispatch | yes |

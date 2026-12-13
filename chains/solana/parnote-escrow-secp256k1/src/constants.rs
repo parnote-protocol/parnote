@@ -33,8 +33,8 @@ pub const MAX_IX_ACCOUNTS: usize = 13;
 
 /// Minimum `claim_window` (`1_200` s).
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
-/// Minimum gap between `t_ready_deadline + claim_window` and `t_target_refund` (`43_200` s).
-pub const MIN_TARGET_REFUND_GAP_S: i64 = 43_200;
+/// Minimum gap between `t_ready_deadline + claim_window` and `t_target_refund` (`86_400` s = 24 hours).
+pub const MIN_TARGET_REFUND_GAP_S: i64 = 86_400;
 /// Secretless refund margin after `t_target_refund` (`3_600` s).
 pub const SECRETLESS_REFUND_MARGIN_S: i64 = 3_600;
 /// Retention of the settled layout before permissionless `close_settled_state` (30 days).
@@ -83,6 +83,10 @@ pub const STATE_FLAGS_DEFINED: u8 = FLAG_STIPEND_DISBURSED | FLAG_VAULT_SETTLED;
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 /// The Sysvar owner program ID (`Sysvar1111111111111111111111111111111111111`).
 pub const SYSVAR_OWNER_ID: [u8; 32] = crate::config::parse_key("Sysvar1111111111111111111111111111111111111");
+/// The `LastRestartSlot` sysvar ID (`SysvarLastRestartS1ot1111111111111111111111`,
+/// note digit `1` in `S1ot`, `SIMD-0047` / `SIMD-0127`).
+pub const LAST_RESTART_SLOT_SYSVAR_ID: [u8; 32] =
+    crate::config::parse_key("SysvarLastRestartS1ot1111111111111111111111");
 
 const _: () = {
     assert!(TERMS_TAG.len() == 16);

@@ -62,7 +62,7 @@ MUTANTS=(
     "P11|${BOND}|test:bond_fee_exhaustive|parnote-bond/src/state.rs|((bonded_lamports as u128 * bps as u128) / 10_000) as u64|((bonded_lamports as u128 * bps as u128) / 9_999) as u64|exhaustive fee mismatch|deployer_fee divides by 9,999"
     "P12|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/state.rs|self.status == Status::Ready \&\& now < self.t_claim_deadline|self.status == Status::Ready \&\& now <= self.t_claim_deadline|claim and refund(u_a) overlap|allow claim at now == t_claim_deadline"
     "P13|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/state.rs|now >= self.t_target_refund.saturating_add(SECRETLESS_REFUND_MARGIN_S)|now >= self.t_target_refund|before.t_target_refund.saturating_add(SECRETLESS_REFUND_MARGIN_S)|secretless refund without the 1 h margin"
-    "P14|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/constants.rs|pub const MIN_TARGET_REFUND_GAP_S: i64 = 43_200;|pub const MIN_TARGET_REFUND_GAP_S: i64 = 43_199;|window guards|shorten the target refund gap to 43,199 s"
+    "P14|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/constants.rs|pub const MIN_TARGET_REFUND_GAP_S: i64 = 86_400;|pub const MIN_TARGET_REFUND_GAP_S: i64 = 86_399;|window guards|shorten the target refund gap to 86,399 s"
     "P15|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/state.rs|        if !window_open {|        if false \&\& !window_open {|before.status.is_live()|refund outside its window, terminal statuses included"
     "P16|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/state.rs|            \&\& !bob_unpayable\n            \&\& (bob_lamports|            \&\& true\n            \&\& (bob_lamports|stipend to an unpayable bob_claim_auth|disburse claim_stipend to an unpayable bob_claim_auth"
     "P17|${SECP}|kani_secp_settlement_zero_dust_and_fee|parnote-escrow-secp256k1/src/state.rs|let deployer_fee_paid = self.status == Status::Claimed|let deployer_fee_paid = self.status != Status::Open|out.deployer_fee_paid == paid|pay the deployer fee on Refunded and Cancelled"
@@ -108,10 +108,14 @@ unescape() { sed -e 's/\\&/\&/g' -e 's/\\|/|/g' <<<"$1"; }
 selected=0
 caught=0
 with_playback=0
-# A full run starts a new summary; a run of selected mutants appends to it.
-if [[ $# -eq 0 ]]; then
-    : >"${LOGS}/summary.txt"
+# Always start a fresh summary so stale prior-run verdicts can never pollute
+# the aggregate count.
+SUMMARY_FILE="${LOGS}/summary.txt"
+if [[ $# -gt 0 ]]; then
+    SUMMARY_FILE="${LOGS}/summary-partial.txt"
 fi
+HEAD_REV="$(git -C "${WS}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+printf '# kani_mutation_pex run head=%s args=%s\n' "${HEAD_REV}" "${*:-ALL}" >"${SUMMARY_FILE}"
 for entry in "${MUTANTS[@]}"; do
     # Split on unescaped `|` only.
     mapfile -t f < <(python3 -I -c '
@@ -211,7 +215,7 @@ for part in re.split(r"(?<!\\)\|", sys.argv[1]):
         line="SURVIVED  ${id}  ${harness}  ${bug}"
     fi
     echo "${line}"
-    echo "${line}" >>"${LOGS}/summary.txt"
+    echo "${line}" >>"${SUMMARY_FILE}"
 done
 
 if [[ "${selected}" -eq 0 ]]; then
@@ -221,11 +225,11 @@ fi
 printf '\nthis run: %d of %d mutants caught (%d with a concrete playback test)\n' "${caught}" "${selected}" \
     "${with_playback}"
 
-# Rewrite the summary from the last record of every mutant ID, with a
-# recomputed footer.
-python3 -I - "${LOGS}/summary.txt" <<'PY'
+# Rewrite the summary strictly from this invocation's verdicts, with a
+# recomputed footer (never merges stale prior-run verdicts).
+python3 -I - "${SUMMARY_FILE}" "${HEAD_REV}" <<'PY'
 import re, sys
-path = sys.argv[1]
+path, head_rev = sys.argv[1], sys.argv[2]
 records = {}
 for line in open(path, encoding="utf-8"):
     m = re.match(r"^(CAUGHT-TEST|CAUGHT-NP|CAUGHT|SURVIVED|BUILD-ERR|UNWIND|WRONG-KILL|OOM|TIMEOUT)\s+(P\d+)\s", line)
@@ -236,6 +240,7 @@ caught = sum(1 for k in ids if records[k][0].startswith("CAUGHT"))
 playback = sum(1 for k in ids if records[k][0] == "CAUGHT")
 tests = sum(1 for k in ids if records[k][0] == "CAUGHT-TEST")
 with open(path, "w", encoding="utf-8") as f:
+    f.write(f"# kani_mutation_pex verified fresh against HEAD={head_rev}\n")
     for k in ids:
         f.write(records[k][1] + "\n")
     f.write(f"\n{caught} of {len(ids)} mutants caught ({playback} with a concrete playback test, "

@@ -34,7 +34,7 @@ pub enum BondError {
     InvalidAuthority = 0x100B,
     /// `onion_v3_pubkey == 0`.
     InvalidOnionPubkey = 0x100C,
-    /// `supported_assets_bitmask == 0` or a reserved bit is set.
+    /// `supported_assets_bitmask == 0`.
     InvalidAssetsBitmask = 0x100D,
     /// A caller-chosen account equals `bond_pda` or `vault_pda`.
     AliasedRecipient = 0x100E,

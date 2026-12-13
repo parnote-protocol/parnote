@@ -16,6 +16,8 @@
 //! | `kani_bond_withdraw_conservation_and_zero_dust` | the withdrawal flows conserve lamports, pay the fee iff payable and rent-exempt after the credit, leave exactly `0` in the vault, and sweep every unpaid fee |
 //! | `kani_bond_layout_and_adapter_preimage` | `decode(encode(s)) == s`, every accepted 168-byte layout is canonical (`encode(decode(d)) == d`) and on the `0.05 SOL` grid, and the 220-byte adapter preimage places every field at its offset |
 
+use core::sync::atomic::{AtomicU16, Ordering};
+
 use crate::{
     adapter,
     cluster::{MIN_BOND_LAMPORTS, UNBONDING_DELAY_SLOTS},
@@ -25,15 +27,33 @@ use crate::{
     state::{BondState, BondStatus, WithdrawChecks, WithdrawLedger, WithdrawRoute, validate_create},
 };
 
-/// `deployer_fee` characterized without a division (a symbolic 64-bit divider
-/// times out in CBMC): the unique `f` with `f * 10_000 <= b * bps < (f + 1) * 10_000`
-/// in `u128`, i.e. exactly `floor(b * bps / 10_000)`. `tests/bond_fee_exhaustive.rs`
-/// checks the real function on every residue and boundary quotient.
-fn stub_deployer_fee(bonded_lamports: u64, bps: u16) -> u64 {
-    let f: u64 = kani::any();
-    let num = bonded_lamports as u128 * bps as u128;
-    kani::assume(f as u128 * 10_000 <= num && num < (f as u128 + 1) * 10_000);
-    f
+/// Symbolic grid index `k` of the current harness's `bonded_lamports = k * MIN_BOND_LAMPORTS`.
+/// Checked by [`deployer_fee_grid_stub`] via `assert!(k * MIN_BOND_LAMPORTS == bonded_lamports)`
+/// so CBMC never has to invert a 64-bit multiplier or division circuit while still
+/// proving `withdraw_check` passes the exact `bonded_lamports`.
+static STUB_GRID_K: AtomicU16 = AtomicU16::new(0);
+
+/// Exact `deployer_fee` on the `MIN_BOND_LAMPORTS` (`0.05 SOL`) grid, avoiding
+/// CBMC `u128` / `u64` division and variable-by-variable multiplication:
+/// for every `bonded = k * MIN_BOND_LAMPORTS` (`1 <= k <= u16::MAX`),
+/// `floor(bonded * bps / 10_000) == (bonded / MIN_BOND_LAMPORTS) * 5_000 * bps == k * 5_000 * bps`.
+/// `tests/bond_fee_exhaustive.rs` verifies this identity exhaustively against
+/// real `deployer_fee` across `bps in 0..=200` and boundary `k` values
+/// (`1`, `u16::MAX`, `u64::MAX / MIN_BOND_LAMPORTS`).
+fn deployer_fee_grid_stub(bonded_lamports: u64, bps: u16) -> u64 {
+    let k = STUB_GRID_K.load(Ordering::Relaxed) as u64;
+    assert!(k >= 1 && k * MIN_BOND_LAMPORTS == bonded_lamports, "deployer_fee called with unexpected bonded_lamports");
+    grid_fee_const_bps(k, bps)
+}
+
+#[inline(always)]
+fn grid_fee_const_bps(k: u64, bps: u16) -> u64 {
+    match bps {
+        0 => 0,
+        5 => k * 25_000,
+        200 => k * 1_000_000,
+        _ => k * 5_000 * bps as u64,
+    }
 }
 
 fn any_status() -> BondStatus {
@@ -48,11 +68,12 @@ fn any_bps() -> u16 {
     [0u16, 5, 200][b as usize]
 }
 
-/// A symbolic on-grid `bonded_lamports` (`k * MIN_BOND_LAMPORTS`, `1 <= k < 2^16`,
+/// A symbolic on-grid `bonded_lamports` (`k * MIN_BOND_LAMPORTS`, `1 <= k <= u16::MAX`,
 /// i.e. `0.05 SOL` up to `3,276.75 SOL`).
 fn any_bonded() -> u64 {
     let k: u16 = kani::any();
     kani::assume(k >= 1);
+    STUB_GRID_K.store(k, Ordering::Relaxed);
     k as u64 * MIN_BOND_LAMPORTS
 }
 
@@ -88,7 +109,7 @@ fn any_state() -> BondState {
 }
 
 #[kani::proof]
-#[kani::stub(crate::state::deployer_fee, stub_deployer_fee)]
+#[kani::stub(crate::state::deployer_fee, deployer_fee_grid_stub)]
 fn kani_bond_transitions_and_monotonicity() {
     let before = any_state();
     let mut s = before;
@@ -104,12 +125,13 @@ fn kani_bond_transitions_and_monotonicity() {
             if r.is_ok() {
                 assert!(before.state != BondStatus::Unlocking, "update_descriptor while Unlocking");
                 assert!(auth == before.hot_pubkey || auth == before.cold_authority);
-                assert!(onion != [0u8; 32] && assets != 0 && assets & !0x7f == 0);
+                assert!(onion != [0u8; 32] && assets != 0);
                 assert!(s.descriptor_rev == before.descriptor_rev + 1);
                 assert!(s.state == before.state && s.funded_slot == before.funded_slot);
                 assert!(s.hot_pubkey == before.hot_pubkey && s.cold_authority == before.cold_authority);
                 assert!(s.descriptor_updated_slot == slot);
                 kani::cover!(true, "update_descriptor succeeds");
+                kani::cover!(assets & !0x7f != 0, "update_descriptor accepts future asset bits");
             } else {
                 assert!(s == before, "a failed update_descriptor changed the state");
                 if before.state == BondStatus::Unlocking {
@@ -120,7 +142,6 @@ fn kani_bond_transitions_and_monotonicity() {
                     && (auth == before.hot_pubkey || auth == before.cold_authority)
                     && onion != [0u8; 32]
                     && assets != 0
-                    && assets & !0x7f == 0
                 {
                     assert!(r == Err(BondError::ArithmeticOverflow));
                 }
@@ -174,8 +195,9 @@ fn kani_bond_transitions_and_monotonicity() {
             let r = validate_create(bonded, &cold, &hot, &onion, assets);
             if r.is_ok() {
                 assert!(on_grid, "create accepts an off-grid amount");
-                assert!(cold != hot && onion != [0u8; 32] && assets != 0 && assets & !0x7f == 0);
+                assert!(cold != hot && onion != [0u8; 32] && assets != 0);
                 kani::cover!(bonded == MIN_BOND_LAMPORTS, "the 0.05 SOL floor is accepted");
+                kani::cover!(assets & !0x7f != 0, "create accepts future asset bits");
             } else if !on_grid {
                 assert!(r == Err(BondError::InvalidBondAmount), "off-grid amounts fail with InvalidBondAmount");
             }
@@ -224,32 +246,17 @@ fn any_checks() -> WithdrawChecks {
 }
 
 #[kani::proof]
-#[kani::stub(crate::state::deployer_fee, stub_deployer_fee)]
+#[kani::stub(crate::state::deployer_fee, deployer_fee_grid_stub)]
 fn kani_bond_withdraw_check_iff() {
-    // One concrete build per path (0, 5, 200 bps): the fee is then a product by
-    // constants, which keeps the u128 floor constraint of the stub tractable.
-    let sel: u8 = kani::any();
-    kani::assume(sel < 3);
-    match sel {
-        0 => check_iff::<0>(),
-        1 => check_iff::<5>(),
-        _ => check_iff::<200>(),
-    }
-}
-
-fn check_iff<const BPS: u16>() {
-    let k: u16 = kani::any();
-    kani::assume(k >= 1);
-    let mut s = any_state();
-    s.bonded_lamports = k as u64 * MIN_BOND_LAMPORTS;
+    let s = any_state();
+    let k = STUB_GRID_K.load(Ordering::Relaxed) as u64;
     let slot: u64 = kani::any();
     let cold_matches: bool = kani::any();
-    let bps = BPS;
+    let bps = any_bps();
     let c = any_checks();
     let r = s.withdraw_check(slot, cold_matches, bps, &c);
     let bonded = s.bonded_lamports;
-    // floor(k * 50_000_000 * bps / 10_000) = k * 5_000 * bps, with no division.
-    let fee = k as u64 * 5_000 * bps as u64;
+    let fee = grid_fee_const_bps(k, bps);
     let first_alias = match c.route {
         WithdrawRoute::Public { exit_recipient_is_bond_pda } => exit_recipient_is_bond_pda,
         WithdrawRoute::ToPool { fee_recipient_is_bond_pda, .. } => fee_recipient_is_bond_pda,
@@ -324,13 +331,13 @@ impl WithdrawLedger for Ledger {
 }
 
 #[kani::proof]
-#[kani::stub(crate::state::deployer_fee, stub_deployer_fee)]
+#[kani::stub(crate::state::deployer_fee, deployer_fee_grid_stub)]
 fn kani_bond_withdraw_conservation_and_zero_dust() {
     let mut s = any_state();
     s.state = BondStatus::Unlocking;
     let bps = any_bps();
     let bonded = s.bonded_lamports;
-    let fee = stub_deployer_fee(bonded, bps);
+    let fee = deployer_fee_grid_stub(bonded, bps);
     let to_pool: bool = kani::any();
     let dust: u32 = kani::any();
     let vault0 = bonded + dust as u64;

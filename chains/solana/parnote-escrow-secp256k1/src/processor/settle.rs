@@ -14,7 +14,7 @@
 //!
 //! `deployer_fee_recipient` MUST equal `DEPLOYER_FEE_RECIPIENT` and MUST be
 //! writable iff `status == Claimed`, the stored `deployer_fee > 0`, and it is
-//! payable (neither executable nor owned by the Sysvar program). `settle_to_pool`
+//! payable (`BOND-D7`: neither executable nor non-System-owned). `settle_to_pool`
 //! data is the 493 `transact` field bytes with `flags & 0x02 == 0`, `public_in ==
 //! winner_amount` and `public_out == 0`; the CPI passes `payer = fee_payer`,
 //! `depositor = escrow_vault` (signed), `recipient = fee_payer` (unused).
@@ -31,7 +31,7 @@ use pinocchio::{AccountView, Address, ProgramResult, Resize, cpi::Signer, error:
 
 use super::{
     accounts::{
-        check_vault, is_escrow_pda, is_unpayable, load_full, now, rent_min, require_auth, require_signer,
+        check_vault, is_escrow_pda, is_unpayable_fee_recipient, load_full, now, rent_min, require_auth, require_signer,
         require_system_program, require_writable, vault_seeds,
     },
     fund::require_pool_program,
@@ -95,7 +95,7 @@ impl SettleLedger for ChainSettle<'_> {
     }
 
     fn deployer_fee_recipient_unpayable(&self) -> bool {
-        is_unpayable(self.deployer_fee_recipient)
+        is_unpayable_fee_recipient(self.deployer_fee_recipient)
     }
 
     fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), ProgramError> {
@@ -166,11 +166,18 @@ fn finish(
         return Err(SecpEscrowError::VaultBalanceMismatch.into());
     }
     escrow.mark_settled(now()?);
-    state.resize(ESCROW_STATE_SETTLED_LEN)?;
-    let mut data = state.try_borrow_mut()?;
-    if !encode_settled(&escrow.settled_state(), &mut data) {
+    let mut settled_buf = [0u8; ESCROW_STATE_SETTLED_LEN];
+    if !encode_settled(&escrow.settled_state(), &mut settled_buf) {
         return Err(SecpEscrowError::InvalidEscrowState.into());
     }
+    {
+        let mut data = state.try_borrow_mut()?;
+        if data.len() < ESCROW_STATE_SETTLED_LEN {
+            return Err(SecpEscrowError::InvalidEscrowState.into());
+        }
+        data[..ESCROW_STATE_SETTLED_LEN].copy_from_slice(&settled_buf);
+    }
+    state.resize(ESCROW_STATE_SETTLED_LEN)?;
     Ok(())
 }
 
@@ -188,7 +195,7 @@ pub fn settle_public(program_id: &Address, accounts: &mut [AccountView], data: &
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: is_escrow_pda(fee_payer, vault, state),
         deployer_fee_recipient_writable: deployer_fee_recipient.is_writable(),
-        deployer_fee_recipient_unpayable: is_unpayable(deployer_fee_recipient),
+        deployer_fee_recipient_unpayable: is_unpayable_fee_recipient(deployer_fee_recipient),
         route: SettleRoute::Public {
             destination_is_escrow_pda: is_escrow_pda(destination, vault, state),
             destination_system_owned: destination.owned_by(&system::SYSTEM_PROGRAM),
@@ -238,7 +245,7 @@ pub fn settle_to_pool(program_id: &Address, accounts: &mut [AccountView], data: 
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: is_escrow_pda(fee_payer, vault, state),
         deployer_fee_recipient_writable: deployer_fee_recipient.is_writable(),
-        deployer_fee_recipient_unpayable: is_unpayable(deployer_fee_recipient),
+        deployer_fee_recipient_unpayable: is_unpayable_fee_recipient(deployer_fee_recipient),
         route: SettleRoute::ToPool {
             has_adapter_data_hash: view.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0,
             pool_fee_recipient_is_escrow_pda: is_escrow_pda(fee_recipient, vault, state),

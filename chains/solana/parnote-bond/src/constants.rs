@@ -50,7 +50,8 @@ pub const BOND_STATE_LEN: usize = 168;
 /// `BondState.version`.
 pub const BOND_VERSION: u8 = 1;
 
-/// Defined supported-asset bits `0..=6` (`ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`).
+/// Initially assigned supported-asset bits `0..=6` (`ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`).
+/// Bits `7..=63` are permitted on chain for forward-compatible future assets.
 pub const ASSETS_DEFINED: u64 = 0x7f;
 /// Upper bound of the compile-time `DEPLOYER_FEE_BPS` (`2.00%`).
 pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;

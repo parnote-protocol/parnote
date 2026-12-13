@@ -19,7 +19,7 @@
 
 use crate::{
     cluster::{UNBONDING_DELAY_SLOTS, bond_amount_ok},
-    constants::{ASSETS_DEFINED, MAX_DEPLOYER_FEE_BPS, SALT_LEN},
+    constants::{MAX_DEPLOYER_FEE_BPS, SALT_LEN},
     error::BondError,
 };
 use parnote_cpi::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH, FLAGS_DEFINED};
@@ -67,10 +67,10 @@ pub fn check_onion(onion: &[u8; 32]) -> Result<(), BondError> {
     if onion == &[0u8; 32] { Err(BondError::InvalidOnionPubkey) } else { Ok(()) }
 }
 
-/// `assets != 0` and bits `7..=63` clear.
+/// `assets != 0` (bits `7..=63` are permitted on chain for forward-compatible assets).
 #[inline]
 pub const fn check_assets(assets: u64) -> Result<(), BondError> {
-    if assets == 0 || assets & !ASSETS_DEFINED != 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
+    if assets == 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
 }
 
 /// Semantic checks of `create_bond` (`BOND.md` Section 7.1, `BOND-D9`), in

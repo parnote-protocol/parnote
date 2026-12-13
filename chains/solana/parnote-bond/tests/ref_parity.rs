@@ -266,8 +266,8 @@ fn state_functions_match_the_reference_model() {
                     (got, want)
                 }
                 _ => {
-                    let tier = m.bonded_lamports;
-                    let fee = r::deployer_fee(tier, bps);
+                    let bonded = m.bonded_lamports;
+                    let fee = r::deployer_fee(bonded, bps);
                     let cold_ok = g.below(6) != 0;
                     let rent_rcpt = pick_wallet(&mut g);
                     let dfr = r::FeeRecipient {
@@ -280,7 +280,7 @@ fn state_functions_match_the_reference_model() {
                     kind = if public { 7 } else { 8 };
                     let dep = r::PoolDeposit {
                         accepted: true,
-                        public_in: tier - fee + [0, 0, 0, 0, 0, 1][g.below(6) as usize],
+                        public_in: bonded - fee + [0, 0, 0, 0, 0, 1][g.below(6) as usize],
                         public_out: [0, 0, 0, 0, 0, 5][g.below(6) as usize],
                         pool_fee: g.below(2) * 5_000,
                         flags: [0, 1, 0, 1, 2, 3, 8][g.below(7) as usize],

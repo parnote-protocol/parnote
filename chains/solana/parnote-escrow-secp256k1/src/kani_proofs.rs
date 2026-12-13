@@ -74,6 +74,7 @@ fn any_escrow() -> EscrowState {
         target_min_conf: kani::any(),
         asset_chain_tag: kani::any(),
         target_network_id: kani::any(),
+        ready_slot: kani::any(),
     }
 }
 
@@ -82,19 +83,35 @@ fn any_escrow() -> EscrowState {
 fn kani_secp_disjoint_windows_and_monotonicity() {
     let before = any_escrow();
     let now: i64 = kani::any();
-    // Disjoint windows for every state and time.
-    assert!(!(before.can_claim(now) && before.can_refund_with_secret(now)), "claim and refund(u_a) overlap");
+    let slot: u64 = kani::any();
+    let last_restart_slot: u64 = kani::any();
+    // Disjoint windows for every state, time, and restart slot.
+    assert!(
+        !(before.can_claim(now, last_restart_slot) && before.can_refund_with_secret(now)),
+        "claim and refund(u_a) overlap"
+    );
     let mut s = before;
     let op: u8 = kani::any();
     kani::assume(op < 5);
     let r: Result<(), SecpEscrowError> = match op {
         0 => {
             let u: [u8; 32] = kani::any();
-            let r = s.claim(&NoCurve, now, &u);
+            let r = s.claim(&NoCurve, now, last_restart_slot, &u);
             if r.is_ok() {
-                assert!(before.status == Status::Ready && now < before.t_claim_deadline);
+                assert!(
+                    before.status == Status::Ready
+                        && now < before.t_claim_deadline
+                        && last_restart_slot <= before.ready_slot,
+                    "claim outside window or after restart"
+                );
                 assert!(s.status == Status::Claimed && s.revealed_secret == u && s.settled_at == 0);
                 kani::cover!(true, "claim succeeds");
+            } else if before.status == Status::Ready
+                && now < before.t_claim_deadline
+                && last_restart_slot > before.ready_slot
+            {
+                assert!(r == Err(SecpEscrowError::RestartDetected), "post-restart claim must return RestartDetected");
+                kani::cover!(true, "post-restart claim rejected");
             }
             r
         }
@@ -125,14 +142,18 @@ fn kani_secp_disjoint_windows_and_monotonicity() {
             let bob_lamports: u64 = kani::any();
             let bob_rent: u64 = kani::any();
             let unpayable: bool = kani::any();
-            let r = s.set_ready(now, bob_lamports, bob_rent, unpayable).map(|stipend| {
+            let r = s.set_ready(now, slot, bob_lamports, bob_rent, unpayable).map(|stipend| {
                 assert!(stipend == 0 || stipend == before.claim_stipend);
                 assert!((stipend > 0) == s.stipend_disbursed);
                 assert!(!(unpayable && s.stipend_disbursed), "stipend to an unpayable bob_claim_auth");
             });
             if r.is_ok() {
                 assert!(before.status == Status::Open && now < before.t_ready_deadline);
-                assert!(s.status == Status::Ready && s.t_claim_deadline == now + before.claim_window as i64);
+                assert!(
+                    s.status == Status::Ready
+                        && s.t_claim_deadline == now + before.claim_window as i64
+                        && s.ready_slot == slot
+                );
                 kani::cover!(true, "set_ready succeeds");
             }
             r
@@ -152,15 +173,15 @@ fn kani_secp_disjoint_windows_and_monotonicity() {
         assert!(r.is_err() && s.status == before.status, "terminal statuses are final");
     }
     // Window guards equal the Section 4 formula (checked, in i128; the spec's
-    // literal 43,200 s gap, independent of the crate constant).
+    // literal 86,400 s gap, independent of the crate constant).
     let (open_ts, t0, trd, tref): (i64, i64, i64, i64) = (kani::any(), kani::any(), kani::any(), kani::any());
     let cw: u32 = kani::any();
     let spec = (open_ts as i128) < t0 as i128
         && (t0 as i128) < trd as i128
         && cw as i128 >= 1_200
         && (500_000_000..=u32::MAX as i128).contains(&(tref as i128))
-        && tref as i128 >= trd as i128 + cw as i128 + 43_200
-        && trd as i128 + cw as i128 + 43_200 <= i64::MAX as i128;
+        && tref as i128 >= trd as i128 + cw as i128 + 86_400
+        && trd as i128 + cw as i128 + 86_400 <= i64::MAX as i128;
     assert!(window_guards(open_ts, t0, trd, cw, tref) == spec, "window guards");
 }
 
@@ -386,7 +407,7 @@ fn kani_secp_layouts_shrink_and_low_s() {
             // verbatim, so any structural byte set to any value is either
             // rejected or still re-encodes to exactly the same bytes.
             let i: usize = kani::any();
-            kani::assume(i < 8 || (202..208).contains(&i) || (408..ESCROW_STATE_FULL_LEN).contains(&i));
+            kani::assume(i < 8 || (202..208).contains(&i) || (416..ESCROW_STATE_FULL_LEN).contains(&i));
             let mut raw = d;
             raw[i] = kani::any();
             if let Some(t) = layout::decode_full(&raw) {

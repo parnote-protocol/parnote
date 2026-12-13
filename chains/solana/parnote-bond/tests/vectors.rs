@@ -189,4 +189,26 @@ fn create_negatives_match() {
         let err = validate_create(bonded, &cold, &h, &o, assets).unwrap_err();
         assert_eq!(format!("{err:?}"), n["error"].as_str().unwrap(), "{name}");
     }
+    // Forward-compatible high bits (7..=63) are accepted on chain; only 0 is rejected.
+    for p in v["create_positive_future_assets"].as_array().unwrap() {
+        let assets = p["supported_assets_bitmask"].as_u64().unwrap();
+        let name = p["name"].as_str().unwrap();
+        validate_create(cluster::MIN_BOND_LAMPORTS, &cold, &hot, &onion, assets).expect(name);
+        let mut s = parnote_bond::state::BondState::new_unfunded(
+            cluster::MIN_BOND_LAMPORTS,
+            255,
+            254,
+            &cold,
+            &hot,
+            &onion,
+            assets,
+            &[7u8; 16],
+        );
+        let mut raw = [0u8; BOND_STATE_LEN];
+        assert!(layout::encode(&s, &mut raw));
+        assert_eq!(layout::decode(&raw), Some(s), "{name}: decode roundtrip");
+        s.update_descriptor(42, &hot, &onion, assets).expect(name);
+        assert_eq!(s.supported_assets_bitmask, assets);
+        assert_eq!(s.update_descriptor(43, &hot, &onion, 0), Err(BondError::InvalidAssetsBitmask));
+    }
 }

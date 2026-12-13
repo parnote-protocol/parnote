@@ -149,3 +149,57 @@ fn swaps_terms_hash_pdas_and_plan() {
         assert!(validate_open(&t, t.t0, 0, 890_880).is_err());
     }
 }
+
+#[test]
+fn ready_slot_layout_and_last_restart_slot_sysvar_id() {
+    use parnote_escrow_secp256k1::{
+        config::parse_key,
+        error::SecpEscrowError,
+        layout::{self, full},
+        state::{EscrowState, SettleChecks, SettleRoute},
+    };
+    // Verify digit `1` in `S1ot` (SysvarLastRestartS1ot1111111111111111111111).
+    let expected = parse_key("SysvarLastRestartS1ot1111111111111111111111");
+    assert_eq!(LAST_RESTART_SLOT_SYSVAR_ID, expected);
+    // Known canonical decoded bytes for SysvarLastRestartS1ot1111111111111111111111.
+    assert_eq!(
+        to_hex(&LAST_RESTART_SLOT_SYSVAR_ID),
+        "06a7d5171906dde1cd3f947dcab4c8f4f4f51bad0f9813b800d289471fc00000"
+    );
+    // `ready_slot` sits at offset 408..416 and `_reserved` at 416..448 in the 448-byte full layout.
+    assert_eq!(full::READY_SLOT, 408);
+    assert_eq!(full::RESERVED, 416);
+    let v = vectors();
+    let s0 = &v["swaps"][0];
+    let bytes: [u8; SWAP_TERMS_LEN] = hex(s0["terms_hex"].as_str().unwrap()).try_into().unwrap();
+    let t = SwapTerms::parse(&bytes);
+    let plan = validate_open(&t, t.t0 - 1, 5, 890_880).unwrap();
+    let mut e = EscrowState::new_unfunded(&t, &h32(&s0["terms_hash_hex"]), 255, 254, &plan);
+    e.mark_open();
+    assert_eq!(e.ready_slot, 0);
+    e.set_ready(t.t0 + 1, 123_456_789, 890_880, 890_880, false).unwrap();
+    assert_eq!(e.ready_slot, 123_456_789);
+    let mut raw = [0u8; ESCROW_STATE_FULL_LEN];
+    assert!(layout::encode_full(&e, &mut raw));
+    assert_eq!(&raw[408..416], &123_456_789u64.to_le_bytes());
+    assert_eq!(&raw[416..448], &[0u8; 32]);
+    assert_eq!(layout::decode_full(&raw), Some(e));
+    // Non-zero byte in `_reserved` (416..448) is still rejected.
+    raw[416] = 1;
+    assert!(layout::decode_full(&raw).is_none());
+    // `claim` rejects `last_restart_slot > ready_slot` with `RestartDetected`, accepts `<= ready_slot`.
+    let u_b = h32(&s0["key_handover"]["u_b_hex"]);
+    assert_eq!(e.claim(&SyscallSecp, t.t0 + 2, 123_456_790, &u_b), Err(SecpEscrowError::RestartDetected));
+    assert_eq!(e.status, Status::Ready);
+    e.claim(&SyscallSecp, t.t0 + 2, 123_456_789, &u_b).unwrap();
+    assert_eq!(e.status, Status::Claimed);
+    // Vault CPI aliasing invariant: `destination == winner_auth` and `fee_payer == winner_auth`
+    // are permitted (aliasing is rejected strictly against `escrow_state` and `escrow_vault`).
+    let checks = SettleChecks {
+        fee_payer_is_escrow_pda: false,
+        deployer_fee_recipient_writable: true,
+        deployer_fee_recipient_unpayable: false,
+        route: SettleRoute::Public { destination_is_escrow_pda: false, destination_system_owned: true },
+    };
+    assert_eq!(e.settle_check(&checks), Ok(t.payout_amount));
+}
