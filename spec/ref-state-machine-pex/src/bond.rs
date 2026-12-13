@@ -25,6 +25,7 @@ pub enum BondError {
     InvalidBondAmount = 0x100A,
     InvalidAuthority = 0x100B,
     InvalidOnionPubkey = 0x100C,
+    /// Reserved: never returned since v2.3 (`0` is the discovery soft-pause).
     InvalidAssetsBitmask = 0x100D,
     AliasedRecipient = 0x100E,
     InvalidTransactArgs = 0x100F,
@@ -363,7 +364,8 @@ impl Bond {
         Ok(())
     }
 
-    /// `update_descriptor` (`BOND.md` Section 7.4).
+    /// `update_descriptor` (`BOND.md` Section 7.4). Every `u64` `assets` is
+    /// accepted (`0` is the soft-pause); `state` and `funded_slot` never change.
     pub fn update_descriptor(
         &mut self,
         slot: u64,
@@ -381,7 +383,6 @@ impl Bond {
             return Err(BondError::InvalidAuthority);
         }
         check_onion(onion_v3_pubkey)?;
-        check_assets(assets)?;
         let rev = self.descriptor_rev.checked_add(1).ok_or(BondError::ArithmeticOverflow)?;
         self.onion_v3_pubkey = *onion_v3_pubkey;
         self.supported_assets_bitmask = assets;
@@ -526,14 +527,16 @@ impl Bond {
 }
 
 /// Semantic checks of `create_bond` (`BOND-D9` order): bond amount (floor,
-/// rounding step), `cold != hot`, onion, assets.
+/// rounding step), `cold != hot`, onion. Every `u64` assets bitmask is
+/// accepted: `0` is the discovery soft-pause, bits `7..=63` are
+/// forward-compatible future assets.
 pub fn validate_create(
     cluster: &Cluster,
     bonded_lamports: u64,
     cold: &[u8; 32],
     hot: &[u8; 32],
     onion: &[u8; 32],
-    assets: u64,
+    _assets: u64,
 ) -> Result<(), BondError> {
     if !cluster.bond_amount_ok(bonded_lamports) {
         return Err(BondError::InvalidBondAmount);
@@ -541,18 +544,12 @@ pub fn validate_create(
     if cold == hot {
         return Err(BondError::InvalidAuthority);
     }
-    check_onion(onion)?;
-    check_assets(assets)
+    check_onion(onion)
 }
 
 /// `onion_v3_pubkey != 0`.
 pub fn check_onion(onion: &[u8; 32]) -> Result<(), BondError> {
     if onion == &[0u8; 32] { Err(BondError::InvalidOnionPubkey) } else { Ok(()) }
-}
-
-/// `assets != 0` (bits `7..=63` are permitted on chain for forward-compatible assets).
-pub fn check_assets(assets: u64) -> Result<(), BondError> {
-    if assets == 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
 }
 
 /// The `transact` flags the bond sends on `fund_bond_from_pool`.
@@ -721,10 +718,6 @@ mod tests {
             Err(BondError::InvalidOnionPubkey)
         );
         assert_eq!(
-            b.create(&P, CreateArgs { supported_assets_bitmask: 0, ..ok }, &mut l),
-            Err(BondError::InvalidAssetsBitmask)
-        );
-        assert_eq!(
             b.create(&P, CreateArgs { fee_payer: AccountId::BondPda, ..ok }, &mut l),
             Err(BondError::AliasedRecipient)
         );
@@ -735,7 +728,12 @@ mod tests {
         assert_eq!(b.supported_assets_bitmask, 1u64 << 7);
         b.update_descriptor(10, &HOT, &ONION, 1u64 << 63).unwrap();
         assert_eq!(b.supported_assets_bitmask, 1u64 << 63);
-        assert_eq!(b.update_descriptor(11, &HOT, &ONION, 0), Err(BondError::InvalidAssetsBitmask));
+        // Soft-pause: `assets == 0` is accepted and never touches `state` or `funded_slot`.
+        let (state, funded) = (b.state, b.funded_slot);
+        b.update_descriptor(11, &HOT, &ONION, 0).unwrap();
+        assert_eq!((b.supported_assets_bitmask, b.state, b.funded_slot), (0, state, funded));
+        b.update_descriptor(12, &HOT, &ONION, 1).unwrap();
+        assert_eq!((b.supported_assets_bitmask, b.state, b.funded_slot), (1, state, funded));
         assert_eq!(b.create(&P, ok, &mut l), Err(BondError::AccountAlreadyInitialized));
     }
 

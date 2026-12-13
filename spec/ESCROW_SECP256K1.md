@@ -4,7 +4,7 @@
 - **License:** CC0-1.0
 - **Programs:** `parnote-escrow-secp256k1` (host-testable `rlib`, Kani target) and `parnote-escrow-secp256k1-program` (thin SBPF `cdylib` entrypoint), Pinocchio, SBPFv3, deployed `--final`
 - **Reference:** [`ref-state-machine-pex/src/escrow_secp256k1.rs`](ref-state-machine-pex/src/escrow_secp256k1.rs); **Vectors:** [`vectors/escrow_secp256k1_v2_vectors.json`](vectors/escrow_secp256k1_v2_vectors.json)
-- **Changes to `parnote-pool`, `parnote-cpi` or `parnote-escrow-ed25519`:** none
+- **Changes to `parnote-pool`, `parnote-cpi` or `circuits`:** none (byte-identical to `main`). `parnote-escrow-ed25519` received the separate v2.3 clock-halt hardening ([`ESCROW_ED25519.md`](ESCROW_ED25519.md)); this program shares no code or account with it.
 - **Target chains:** `litecoin:LTC`, `litecoin:tLTC`, `bitcoin:BTC`, `bitcoin:tBTC`, `bitcoin:sBTC`, and any future secp256k1 Taproot chain
 
 ## 1. Scope and Dependencies
@@ -34,7 +34,8 @@
 | `ESCROW_VAULT_SEED` | `b"escrow-secp-vt"` (`[b"escrow-secp-vt", terms_hash]`) |
 | `STATE_VERSION`, `KIND_FULL`, `KIND_SETTLED` | `1`, `1`, `2` |
 | `MIN_CLAIM_WINDOW_S` | `1_200` (20 min on-chain floor; SDK and maker defaults `>= 1_800` s for LTC, `>= 3_600` s for BTC) |
-| `MIN_TARGET_REFUND_GAP_S` | `86_400` (24 h immutable on-chain floor between `t_ready_deadline + claim_window` and `t_target_refund`, surviving multi-hour Solana halts and clock lag; SDK and maker defaults `>= 24 h` for LTC and BTC) |
+| `MIN_TARGET_REFUND_GAP_S` | `86_400` (24 h immutable on-chain floor between `t_ready_deadline + claim_window` and `t_target_refund`, above Solana's longest historical halt of about 19 h; raised from the v2.2 value `43_200`) |
+| `SDK_TARGET_REFUND_GAP_POLICY_S` (off chain) | `172_800` (48 h SDK and maker policy default for LTC and BTC, Section 8.1) |
 | `SECRETLESS_REFUND_MARGIN_S` | `3_600` (1 h after `t_target_refund`) |
 | `RETENTION_S` | `2_592_000` (30 days after `settled_at`) |
 | `MAX_DEPLOYER_FEE_BPS` | `200` (2.00%) |
@@ -108,8 +109,7 @@ Both layouts keep every field that seed-only Taproot Key-Handover recovery needs
 | `356` | `4` | `target_min_conf` | `u32` LE |
 | `360` | `16` | `asset_chain_tag` | `[u8; 16]` |
 | `376` | `32` | `target_network_id` | `[u8; 32]` |
-| `408` | `8` | `ready_slot` (`0` until `set_ready`, which records `clock.slot`) | `u64` LE |
-| `416` | `32` | `_reserved` (`[0; 32]`) | `[u8; 32]` |
+| `408` | `40` | `_reserved` (`[0; 40]`, zero-checked on decode; identical to v2.2, `STATE_VERSION = 1`) | `[u8; 40]` |
 
 ### 5.2 `EscrowStateSettled` (`312` Bytes, `kind = 2`, Written by `settle_public` and `settle_to_pool`)
 
@@ -158,14 +158,14 @@ Compile-time assertions: `assert!(ESCROW_STATE_FULL_LEN == 448);` and `assert!(E
 ### 6.1 Transition Rules
 
 - **`open_swap_public`:** single-transaction public opening (`Open`); no `point_check` syscall.
-- **`set_ready`:** `Open -> Ready` while `now < t_ready_deadline`; disburses `claim_stipend`; sets `t_claim_deadline = now + claim_window` and `ready_slot = clock.slot`.
-- **`claim`:** strictly while `Ready && now < t_claim_deadline` AND `last_restart_slot <= state.ready_slot` (read via `sol_get_sysvar` on `SysvarLastRestartS1ot1111111111111111111111` with zero ABI/account changes; rejects post-restart claims with `RestartDetected` so a lagged post-halt `Clock` can never accept a stale claim after the target-chain CLTV has approached or elapsed); verifies `mul_base_eq(u_b, U_b)`, writes `revealed_secret = u_b`, sets `status = Claimed`. `settled_at` stays `0` and no lamports move. Compute ceiling: `<= 40,000 CU`.
+- **`set_ready`:** `Open -> Ready` while `now < t_ready_deadline`; disburses `claim_stipend`; sets `t_claim_deadline = now + claim_window`.
+- **`claim`:** strictly while `Ready && now < t_claim_deadline`; verifies `mul_base_eq(u_b, U_b)`, writes `revealed_secret = u_b`, sets `status = Claimed`. `settled_at` stays `0` and no lamports move. Compute ceiling: `<= 40,000 CU`. There is deliberately **no** `LastRestartSlot` gate (`SECP-D11`): a cluster restart can roll back an unfinalized `claim(u_b)` after `u_b` became public, and Bob MUST then be able to re-claim. Clock-halt safety comes from the `86_400` s on-chain gap and the SDK signing rules of Section 8.1.
 - **`refund`:** no upper `t2` expiry; `settled_at` stays `0` and no lamports move.
   - **33-byte form (with `u_a`):** valid when `(Open && now >= t0) || (Ready && now >= t_claim_deadline)`; verifies `mul_base_eq(u_a, U_a)`, writes `revealed_secret = u_a`, sets `status = Refunded`. Compute ceiling: `<= 40,000 CU`.
   - **1-byte secretless fallback:** valid when `(Open || Ready) && now >= t_target_refund.saturating_add(SECRETLESS_REFUND_MARGIN_S)`; writes `revealed_secret = [0; 32]`, sets `status = Refunded`.
 - **`cancel_mutual`:** valid while `Open || Ready`; sets `status = Cancelled` (`settled_at` stays `0`).
 - **`settle_public`, `settle_to_pool`:** deadline-free settlement from `Claimed`, `Refunded` or `Cancelled`. Pays the winner, pays `deployer_fee` ONLY on `Claimed` (with the `BOND-D7` `is_unpayable` and `rent_min` guard), sweeps the remaining `escrow_vault` dust to `0` lamports, builds the `312 B` `EscrowStateSettled` layout in a buffer, writes it into `escrow_state`, and resizes `448 B -> 312 B` (the excess shrink rent stays in `escrow_state` until `close_settled_state`, which always returns all remaining `escrow_state` lamports to `alice_refund_auth`, see `SECP-D1`; never assert an exact upper bound `escrow_state.lamports() == rent_min(448)`), and sets `settled_at = now`. `settle_to_pool` requires `has_adapter_data_hash == 0` and stays `<= 280,000 CU`.
-- **Vault CPI compatibility:** `open_swap_public`, `set_ready`, `claim`, `refund`, `cancel_mutual`, `settle_public`, and `close_settled_state` permit `payer == alice_refund_auth` and `destination == winner_auth` (aliasing is rejected strictly against `escrow_state` and `escrow_vault` only), with zero stack-height or `Instructions`-sysvar checks, so v2 `parnote-maker-vault` PDA signers (`invoke_signed`) work seamlessly.
+- **Vault CPI compatibility:** `open_swap_public`, `set_ready`, `claim`, `refund`, `cancel_mutual`, `settle_public`, and `close_settled_state` permit `payer == alice_refund_auth` and `destination == winner_auth` (aliasing is rejected strictly against `escrow_state` and `escrow_vault` only: `fee_payer`, `destination`, the pool `fee_recipient` and `deployer_fee_recipient` equal to either PDA fail with `ForbiddenAlias` before any lamport moves), with zero stack-height or `Instructions`-sysvar checks, so v2 `parnote-maker-vault` PDA signers (`invoke_signed`) work seamlessly.
 - **`close_settled_state`:** after `now >= settled_at + RETENTION_S`, or earlier with both signatures, closes `EscrowStateSettled` to `alice_refund_auth`.
 - **`create_swap`:** creates the `448 B` `Unfunded` state (`open_ts < t0`).
 - **`fund_swap_from_pool`:** `Unfunded -> Open` while `now < t0`; `<= 280,000 CU`.
@@ -194,8 +194,22 @@ With `z = 0` and `r = G_x`, recovery returns `r^-1 * (s * R)`, where `R = G` for
      - `0x8000_0000 ..= 0xFFFF_FFFF`: 5-byte push `0x05 || t.to_le_bytes()[0..4] || 0x00` (otherwise bit 31 would parse as a negative locktime).
    - Output key: the BIP341 Taproot tweak `Q = P_even + H_TapTweak(P_x || tapleaf_hash) * G`.
    - Alice reconstructs the exact P2TR `scriptPubKey`, checks Bob's confirmed UTXO (`>= target_min_conf`, exact `target_amount`, non-duplicate `(txid, vout)`), then calls `set_ready`.
-2. **Happy path (`claim(u_b)`):** Bob calls `claim(u_b)` on Solana while `now < t_claim_deadline` (Bob's SDK cutoff: `t_claim_deadline - 600` s) and `last_restart_slot <= ready_slot`. Alice reads `u_b` from `EscrowState.revealed_secret` (Full or Settled), reconstructs `d_Q`, and broadcasts a BIP340 Schnorr key-path sweep with full RBF freedom (minimum on-chain margin 24 h on LTC and BTC).
+2. **Happy path (`claim(u_b)`):** Bob calls `claim(u_b)` on Solana while `now < t_claim_deadline` under the signing rules of Section 8.1. Alice reads `u_b` from `EscrowState.revealed_secret` (Full or Settled), reconstructs `d_Q`, and broadcasts a BIP340 Schnorr key-path sweep with full RBF freedom (minimum on-chain margin 24 h on LTC and BTC).
 3. **Timeout path (`refund(u_a)`):** Alice's SDK gates `refund(u_a)` strictly on the **on-chain Solana `Clock` at finalized commitment plus a state re-read** (`status == Ready && clock.unix_timestamp >= t_claim_deadline`, never the local wall clock), which prevents a premature `u_a` leak. Bob reads `u_a` from `EscrowState.revealed_secret` and sweeps his LTC or BTC back immediately through the key path with full RBF freedom. Only if Alice disappears completely does Bob use the `OP_CHECKLOCKTIMEVERIFY` Tapleaf at `t_target_refund` (`nLockTime = t_target_refund`, `nSequence = 0xFFFFFFFE`).
+
+### 8.1 Normative SDK Signing Rules (Clock Halts and Cluster Restarts)
+
+Every SDK, wallet daemon and maker that drives this program MUST implement these rules. They are off chain (the program cannot observe them) and deterministic: each rule is a fixed bound, never a best-effort heuristic.
+
+1. **Target refund gap policy.** Quotes and terms default to `t_target_refund - (t_ready_deadline + claim_window) >= SDK_TARGET_REFUND_GAP_POLICY_S = 172_800` s (48 h). Bob's SDK MUST reject, before locking LTC or BTC, any terms below this policy bound; the on-chain floor `MIN_TARGET_REFUND_GAP_S = 86_400` s is the last line of defense only.
+2. **Write-ahead log before the first broadcast.** Bob's SDK MUST durably persist (`fsync`) a `SECRET_BROADCAST(Claim)` WAL record holding the fully signed `claim(u_b)` transaction bytes, its `recent_blockhash` and `t_claim_deadline` BEFORE the first `sendTransaction`. A process restart resumes from this record and never re-derives a different `u_b`.
+3. **`broadcast_claim`.** Every `claim(u_b)` send (initial, re-signed, or rebroadcast) MUST use `sendTransaction` with `skipPreflight: false` and `maxRetries: 0`, so the RPC node neither relays a transaction that fails simulation nor retries it past the SDK's own cutoffs. Transactions carry a `recent_blockhash` only (no durable nonce).
+4. **Clock cutoffs.** Both the quorum (finalized) `Clock` and the local wall clock MUST satisfy each bound:
+   - Initial broadcast: `< t_claim_deadline - 600` s (`SDK_CLAIM_CUTOFF`).
+   - Re-sign with a fresh `recent_blockhash` after the WAL record exists: `< t_claim_deadline - 120` s (`SDK_CLAIM_RETRY_CUTOFF`).
+   - Rebroadcast of the identical already-signed bytes: `< t_claim_deadline`.
+5. **`u_b` is public from the first broadcast.** A `claim(u_b)` that fails, expires, is dropped, or is rolled back by a cluster restart has still exposed `u_b` (RPC nodes, leaders, logs). From the first broadcast Bob's SDK MUST treat `u_b` as leaked: it keeps re-claiming within rule 4 until the `claim` is finalized (the program has no restart gate, so a rolled-back `claim` can always be re-submitted while `now < t_claim_deadline`), and it MUST re-read `escrow_state` at finalized commitment after any `LastRestartSlot` change. Alice can sweep the target-chain output with `u_b` as soon as she observes it, so a `claim` that never lands before `t_claim_deadline` loses Bob's LTC or BTC; rules 1 to 4 bound that window.
+6. **Alice's timeout path.** Alice's SDK gates `refund(u_a)` on the finalized on-chain `Clock` plus a state re-read (Section 8, step 3), never on the local wall clock, and never reveals `u_a` while the state is `Ready` with `clock.unix_timestamp < t_claim_deadline`.
 
 ## 9. Draft Resolutions (Daytime Audit Input)
 
@@ -213,6 +227,7 @@ The v2.2 source leaves the following points open. The draft implementation resol
 | `SECP-D8` | Position of `:` in `asset_chain_tag`. | Any position inside the non-empty printable prefix. |
 | `SECP-D9` | Reachability of the Round-3 257th-bit carry (`KS_SECP256K1_REPORT.md` finding `KS-SECP-F1`). | Unreachable on the on-chain path (`u < N`, multiplicand `G_x`): `P_2 < 2^257 - c`. The check stays mandatory for `mul_mod_n` in general; vectors exercise it with general operands. |
 | `SECP-D10` | Time bound of `cancel_mutual`. | None (`Open || Ready` only), since the design has no `t2`. |
+| `SECP-D11` | Cluster-restart gate on `claim` (the v2.3 draft `ready_slot` and `RestartDetected` `0x7026`). | Removed. `ready_slot` was never re-anchored after `set_ready`, so any restart that rolled back an unfinalized `claim(u_b)` after Alice observed `u_b` blocked Bob's re-claim permanently and let Alice take both the target-chain output (with `u_b`) and the `SOL` (with `refund(u_a)`). Bytes `408..448` are zero-checked reserved bytes again (v2.2 layout, `STATE_VERSION = 1`); restart safety relies on the `86_400` s on-chain gap and Section 8.1. |
 | `SECP-D11` | `flags` of the settled layout. | `VAULT_SETTLED` plus the `STIPEND_DISBURSED` bit kept from the full layout. |
 | `SECP-D12` | Settlement of a `Refunded` swap by the secretless fallback. | `counterparty_U = U_a`, `recovery_salt = bob_salt`, `revealed_secret = [0; 32]` (Bob uses the CLTV Tapleaf, already live). |
 | `SECP-D13` | `is_unpayable` for `DEPLOYER_FEE_RECIPIENT` (`settle_*`) vs `bob_claim_auth` (`set_ready`). | Unified onto `BOND-D7` for `DEPLOYER_FEE_RECIPIENT`: `dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)`, applied strictly to `deployer_fee_recipient` and never to winner payout recipients. `set_ready` stipend disbursement keeps `bob.executable() || bob.is_owned_by(&SYSVAR_OWNER)`. |

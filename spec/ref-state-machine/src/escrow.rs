@@ -173,6 +173,9 @@ impl Ledger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettleAccounts {
     pub fee_payer: Acct,
+    /// Whether `DEPLOYER_FEE_RECIPIENT` equals `escrow_vault_pda` or
+    /// `escrow_state_pda` (rejected with `ForbiddenAlias`, like `fee_payer`).
+    pub deployer_fee_recipient_is_escrow_pda: bool,
     /// Whether `DEPLOYER_FEE_RECIPIENT` was passed writable (required iff
     /// `Claimed && deployer_fee > 0 && !deployer_fee_recipient_unpayable`).
     pub deployer_fee_recipient_writable: bool,
@@ -574,7 +577,7 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
         if !self.status.is_terminal() {
             return Err(EscrowError::WrongStatus);
         }
-        if acc.fee_payer.is_escrow_pda() {
+        if acc.fee_payer.is_escrow_pda() || acc.deployer_fee_recipient_is_escrow_pda {
             return Err(EscrowError::ForbiddenAlias);
         }
         if self.status == Status::Claimed

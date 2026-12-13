@@ -58,6 +58,7 @@ fn open_public(w: Win, sa: ToyPoint, sb: ToyPoint, ua: ToyPoint, ub: ToyPoint, l
 const PUBLIC: Settlement = Settlement::Public { destination: Acct::Wallet };
 const ACC: SettleAccounts = SettleAccounts {
     fee_payer: Acct::FeePayer,
+    deployer_fee_recipient_is_escrow_pda: false,
     deployer_fee_recipient_writable: true,
     deployer_fee_recipient_unpayable: false,
 };
@@ -375,6 +376,7 @@ proptest! {
         let before = l;
         let acc = SettleAccounts {
             fee_payer,
+            deployer_fee_recipient_is_escrow_pda: false,
             deployer_fee_recipient_writable: true,
             deployer_fee_recipient_unpayable: m.dfr_unpayable,
         };
@@ -467,14 +469,15 @@ proptest! {
         prop_assert_eq!(l.total(), total0);
     }
 
-    /// Escrow account aliasing rules: `destination`, `fee_payer` and the pool `fee_recipient`
-    /// may never be `escrow_vault_pda` or `escrow_state_pda`; a `settle_public` destination
+    /// Escrow account aliasing rules: `destination`, `fee_payer`, `DEPLOYER_FEE_RECIPIENT`
+    /// and the pool `fee_recipient` may never be `escrow_vault_pda` or `escrow_state_pda`; a `settle_public` destination
     /// must be system-owned; `settle_to_pool` must carry `has_adapter_data_hash = 0`. Every
     /// rejection is atomic and every accepted combination ends with a 0-lamport vault.
     #[test]
     fn settlement_account_aliasing(
         w in valid_windows(), destination in any_acct(), fee_payer in any_acct(), relayer in any_acct(),
         to_pool in any::<bool>(), adapter_flag in any::<bool>(), dust in prop_oneof![Just(0u64), 0u64..1_000_000],
+        dfr_is_escrow_pda in prop_oneof![3 => Just(false), 1 => Just(true)],
     ) {
         let (_, _, sa, sb, ua, ub) = keys(3, 4);
         let mut l = rich().with(Acct::Griefer, 1_000_000);
@@ -489,10 +492,11 @@ proptest! {
         };
         let acc = SettleAccounts {
             fee_payer,
+            deployer_fee_recipient_is_escrow_pda: dfr_is_escrow_pda,
             deployer_fee_recipient_writable: false,
             deployer_fee_recipient_unpayable: false,
         };
-        let expect = if fee_payer.is_escrow_pda() {
+        let expect = if fee_payer.is_escrow_pda() || dfr_is_escrow_pda {
             Err(EscrowError::ForbiddenAlias)
         } else if to_pool {
             if adapter_flag { Err(EscrowError::AdapterFlagForbidden) } else if relayer.is_escrow_pda() { Err(EscrowError::ForbiddenAlias) } else { Ok(()) }

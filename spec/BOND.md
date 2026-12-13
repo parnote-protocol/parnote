@@ -1,11 +1,11 @@
 # Parnote v3: `parnote-bond` Specification
 
 - **Status:** DRAFT (Phase 5 PEX, v2.3 pre-freeze; daytime audit input, not frozen)
-- **Revision:** v2.3 relaxes `supported_assets_bitmask` on-chain validation to `!= 0` (permitting bits `7..=63` for forward-compatible future assets) and unifies `is_unpayable(dfr)` (`BOND-D7`) across `parnote-bond`, `parnote-escrow-secp256k1`, and `parnote-escrow-ed25519`. Flexible `bonded_lamports` sizing (`MIN_BOND_LAMPORTS` floor and rounding step), `BondState` with `bonded_lamports` at offset 8, 220-byte adapter preimage, 65-byte `create_bond`, and `0x100A InvalidBondAmount` carry forward unchanged.
+- **Revision:** v2.3 accepts every `u64` `supported_assets_bitmask` on chain (`0` is the maker discovery soft-pause, bits `7..=63` are forward-compatible future assets; `BOND-D11`) and unifies `is_unpayable(dfr)` (`BOND-D7`) across `parnote-bond`, `parnote-escrow-secp256k1`, and `parnote-escrow-ed25519`. Flexible `bonded_lamports` sizing (`MIN_BOND_LAMPORTS` floor and rounding step), `BondState` with `bonded_lamports` at offset 8, 220-byte adapter preimage, 65-byte `create_bond`, and `0x100A InvalidBondAmount` carry forward unchanged.
 - **License:** CC0-1.0
 - **Programs:** `parnote-bond` (host-testable `rlib`, Kani target) and `parnote-bond-program` (thin SBPF `cdylib` entrypoint), Pinocchio, SBPFv3, deployed `--final`
 - **Reference:** [`ref-state-machine-pex/src/bond.rs`](ref-state-machine-pex/src/bond.rs); **Vectors:** [`vectors/bond_v1_vectors.json`](vectors/bond_v1_vectors.json)
-- **Changes to `parnote-pool`, `parnote-cpi` or `parnote-escrow-ed25519`:** none
+- **Changes to `parnote-pool`, `parnote-cpi` or `circuits`:** none (byte-identical to `main`). `parnote-escrow-ed25519` received the separate v2.3 clock-halt hardening ([`ESCROW_ED25519.md`](ESCROW_ED25519.md)), which does not change any interface this program uses.
 
 ## 1. Scope
 
@@ -88,7 +88,7 @@ The fee is charged ONLY on `withdraw_public` and `withdraw_to_pool`. `close_unfu
 | `16` | `32` | `cold_authority` | `[u8; 32]` | Capital, rotation, unlock and withdraw authority. |
 | `48` | `32` | `hot_pubkey` | `[u8; 32]` | Signs snapshots and quotes; must differ from `cold_authority`. |
 | `80` | `32` | `onion_v3_pubkey` | `[u8; 32]` | Raw Tor v3 Ed25519 public key; non-zero on chain. |
-| `112` | `8` | `supported_assets_bitmask` | `u64` LE | Non-zero; bits `0..=6` are `ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`; bits `7..=63` are permitted on chain for forward-compatible future assets (enforces only `!= 0`). |
+| `112` | `8` | `supported_assets_bitmask` | `u64` LE | Any `u64` (no on-chain check); bits `0..=6` are `ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`; bits `7..=63` are forward-compatible future assets; `0` is the discovery soft-pause (`BOND-D11`). |
 | `120` | `8` | `descriptor_rev` | `u64` LE | Starts at `1`; `checked_add(1)` on `update_descriptor` and `rotate_hot_key`. |
 | `128` | `8` | `funded_slot` | `u64` LE | `0` while `Unfunded`; set by `fund_bond_from_pool` and `cancel_unlock`. |
 | `136` | `8` | `unlock_requested_slot` | `u64` LE | `0` while `Unfunded` or `Active`; set by `request_unlock`. |
@@ -122,7 +122,7 @@ Exact length: `20 + 32 * 4 + 8 + 32 * 2 = 220` bytes (`assert!(ADAPTER_HASH_PREI
 
 - Data (`65` B): `[0x00, bonded_lamports(8 LE), salt(16), onion_v3_pubkey(32), supported_assets_bitmask(8 LE)]`.
 - Accounts (`5`): `#0 fee_payer (w, s)`, `#1 cold_authority (s)`, `#2 hot_pubkey (s)`, `#3 bond_pda (w)`, `#4 system_program`.
-- Checks: `bonded_lamports >= MIN_BOND_LAMPORTS`, `bonded_lamports % MIN_BOND_LAMPORTS == 0`, `cold != hot`, `onion != 0`, `assets != 0` (bits `7..=63` permitted on chain), `fee_payer != bond_pda`, uninitialized System-owned `bond_pda`.
+- Checks: `bonded_lamports >= MIN_BOND_LAMPORTS`, `bonded_lamports % MIN_BOND_LAMPORTS == 0`, `cold != hot`, `onion != 0`, `fee_payer != bond_pda`, uninitialized System-owned `bond_pda`.
 
 ### 7.2 `0x01` `fund_bond_from_pool` (Permissionless)
 
@@ -140,8 +140,8 @@ Exact length: `20 + 32 * 4 + 8 + 32 * 2 = 220` bytes (`assert!(ADAPTER_HASH_PREI
 ### 7.4 `0x03` `update_descriptor`
 
 - Data (`41` B): `[0x03, onion_v3_pubkey(32), supported_assets_bitmask(8 LE)]`. Accounts (`2`): `#0 authority (s)`, `#1 bond_pda (w)`.
-- Checks: `state == Active || state == Unfunded` (rejects `Unlocking`), `authority == hot_pubkey || authority == cold_authority`, `onion != 0`, `assets != 0` (bits `7..=63` permitted on chain).
-- Effect: updates both fields, `descriptor_rev.checked_add(1)`, `descriptor_updated_slot = slot`.
+- Checks: `state == Active || state == Unfunded` (rejects `Unlocking`), `authority == hot_pubkey || authority == cold_authority`, `onion != 0`. Every `u64` `assets` is accepted, including `0` (`BOND-D11`).
+- Effect: updates both fields, `descriptor_rev.checked_add(1)`, `descriptor_updated_slot = slot`; preserves `state` and `funded_slot` (an `Active` bond stays `Active` across `0 <-> non-zero` updates, with its SOL still locked under `UNBONDING_DELAY_SLOTS`).
 
 ### 7.5 `0x04` `rotate_hot_key`
 
@@ -192,7 +192,7 @@ Exact length: `20 + 32 * 4 + 8 + 32 * 2 = 220` bytes (`assert!(ADAPTER_HASH_PREI
 | `0x100A` | `InvalidBondAmount` |
 | `0x100B` | `InvalidAuthority` |
 | `0x100C` | `InvalidOnionPubkey` |
-| `0x100D` | `InvalidAssetsBitmask` |
+| `0x100D` | `InvalidAssetsBitmask` (reserved: never returned since v2.3, `BOND-D11`) |
 | `0x100E` | `AliasedRecipient` |
 | `0x100F` | `InvalidTransactArgs` |
 | `0x1010` | `VaultBalanceMismatch` |
@@ -224,5 +224,6 @@ The v2.2 source leaves the following points open. The draft implementation resol
 | `BOND-D6` | `create_bond` on an address that is System-owned with non-zero data length. | `AccountAlreadyInitialized` (`0x1008`); a program-owned `bond_pda` is `AccountAlreadyInitialized` as well. |
 | `BOND-D7` | `is_unpayable(dfr)` definition for `deployer_fee_recipient`. | `is_unpayable(dfr) = dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)`, applied strictly to `deployer_fee_recipient` (never to user or winner payouts). A program-owned fee recipient is skipped and the fee sweeps to the exit or rent recipient instead of requiring writability. Unified across `parnote-bond`, `parnote-escrow-secp256k1`, and `parnote-escrow-ed25519`. |
 | `BOND-D8` | Spec helper names (`is_owned_by`). | Pinocchio 0.12 spells the safe owner check `AccountView::owned_by`; it is used everywhere. |
-| `BOND-D9` | Order of the `create_bond` checks (Section 7.1 lists the amount checks first). | `bonded_lamports >= MIN_BOND_LAMPORTS` and `% MIN_BOND_LAMPORTS == 0` (both `InvalidBondAmount`), then `cold != hot`, onion, assets, alias, uninitialized `bond_pda`. |
+| `BOND-D9` | Order of the `create_bond` checks (Section 7.1 lists the amount checks first). | `bonded_lamports >= MIN_BOND_LAMPORTS` and `% MIN_BOND_LAMPORTS == 0` (both `InvalidBondAmount`), then `cold != hot`, onion, alias, uninitialized `bond_pda` (no assets check, `BOND-D11`). |
 | `BOND-D10` | Overflow of `bonded_lamports * DEPLOYER_FEE_BPS`. | Computed in `u128`; `fee <= bonded_lamports / 50` for every `u64` amount, so `bonded_lamports - fee` never underflows. |
+| `BOND-D11` | Maintenance pause of maker discovery without a fresh `ACTIVATION_DELAY_SLOTS` penalty (`request_unlock -> cancel_unlock` resets `funded_slot`). | `supported_assets_bitmask == 0` is accepted on `create_bond` and `update_descriptor` (all values `0..=u64::MAX`). Discovery clients MUST NOT route quotes to a bond whose bitmask has no bit for the requested asset (so `0` hides the maker). `update_descriptor` never changes `state` or `funded_slot`, so the bond keeps its activation age and stays `Active` with its SOL still locked under `UNBONDING_DELAY_SLOTS`; a later non-zero update resumes discovery immediately. `0x100D InvalidAssetsBitmask` stays reserved and is never returned. |
