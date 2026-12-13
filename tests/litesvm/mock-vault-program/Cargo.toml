@@ -1,0 +1,22 @@
+[package]
+name = "parnote-mock-vault-program"
+description = "Test-only SBPFv3 mock-vault CPI caller proving v2 parnote-maker-vault PDA signers against parnote-escrow-secp256k1 and parnote-escrow-ed25519"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinocchio = { version = "=0.12.0", default-features = false, features = ["cpi", "copy"] }
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = 3

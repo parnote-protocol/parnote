@@ -95,7 +95,7 @@ fn seeded_terms(i: u8, alice: &Address, bob: &Address, asset: &str) -> Terms {
         target: 7_000_000_000_000,
         t0: NOW0 + 900,
         t_ready_deadline: NOW0 + 4_500,
-        t2: NOW0 + 4_500 + 1_800 + 7_200 + 600,
+        t2: NOW0 + 4_500 + 1_800 + 86_400 + 600,
         claim_window: 1_800,
         conf: 15,
     }

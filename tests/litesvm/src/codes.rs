@@ -76,4 +76,5 @@ pub mod escrow {
     pub const INVALID_ACCOUNT_STATE: u32 = 0x6021;
     pub const VAULT_BALANCE_MISMATCH: u32 = 0x6022;
     pub const FEE_BPS_OUT_OF_RANGE: u32 = 0x6023;
+    pub const RESTART_GRACE_ACTIVE: u32 = 0x6024;
 }

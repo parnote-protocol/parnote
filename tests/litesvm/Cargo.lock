@@ -1590,6 +1590,7 @@ dependencies = [
  "solana-instruction 3.5.1",
  "solana-instruction-error",
  "solana-keypair",
+ "solana-last-restart-slot",
  "solana-message",
  "solana-poseidon",
  "solana-signer",

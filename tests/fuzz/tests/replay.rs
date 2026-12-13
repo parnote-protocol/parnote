@@ -123,6 +123,8 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
                 A::Claim { slot: 0, scalar: S_A, raw: [0; 32], fault: NF },
                 A::Claim { slot: 0, scalar: S_B, raw: [0; 32], fault: NF },
                 donate(D_ESCROW_VAULT, DUST, 0),
+                // Sweeping sub-rent vault dust to 0-lamport ALICE triggers the runtime rent-state check (fault 1).
+                A::SettlePublic { slot: 0, dest: 0, fee_payer: 5, dfr_writable: 1, fault: NF },
                 A::SettleToPool {
                     slot: 0,
                     proof: pi("settle0_f5"),
@@ -662,7 +664,10 @@ fn engine_detects_injected_reference_faults() {
             })
         });
         parnote_fuzz::engine::inject_fault(0);
-        let (name, msg) = caught.unwrap_or_else(|| panic!("fault {f} ({what}) was not detected"));
+        let Some((name, msg)) = caught else {
+            std::panic::set_hook(quiet);
+            panic!("fault {f} ({what}) was not detected");
+        };
         assert!(msg.contains("DIVERGENCE"), "fault {f}: {msg}");
         eprintln!("fault {f} ({what}): detected by {name}: {}", msg.lines().next().unwrap_or(""));
     }

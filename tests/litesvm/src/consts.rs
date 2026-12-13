@@ -192,7 +192,7 @@ pub const SWAPS: [SwapParams; 3] = [
         t0: NOW0 + 3_600,
         t_ready_deadline: NOW0 + 3_600 + 7_200,
         claim_window: 1_800,
-        t2: NOW0 + 3_600 + 7_200 + 1_800 + 7_200 + 3_600,
+        t2: NOW0 + 3_600 + 7_200 + 1_800 + 86_400 + 3_600,
         conf: 30,
     },
     SwapParams {
@@ -203,7 +203,7 @@ pub const SWAPS: [SwapParams; 3] = [
         t0: NOW0 + 7_200,
         t_ready_deadline: NOW0 + 7_200 + 3_600,
         claim_window: 1_200,
-        t2: NOW0 + 7_200 + 3_600 + 1_200 + 7_200,
+        t2: NOW0 + 7_200 + 3_600 + 1_200 + 86_400,
         conf: 10,
     },
     SwapParams {
@@ -214,7 +214,7 @@ pub const SWAPS: [SwapParams; 3] = [
         t0: NOW0 + 600,
         t_ready_deadline: NOW0 + 600,
         claim_window: 3_600,
-        t2: NOW0 + 600 + 3_600 + 7_200 + 1,
+        t2: NOW0 + 600 + 3_600 + 86_400 + 1,
         conf: 10,
     },
 ];

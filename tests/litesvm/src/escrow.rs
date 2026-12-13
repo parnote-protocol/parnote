@@ -24,7 +24,7 @@ pub const FULL_LEN: usize = 400;
 pub const SETTLED_LEN: usize = 216;
 pub const RETENTION: i64 = 2_592_000;
 pub const MIN_CLAIM_WINDOW: i64 = 1_200;
-pub const MIN_REFUND_WINDOW: i64 = 7_200;
+pub const MIN_REFUND_WINDOW: i64 = 86_400;
 
 /// 16-byte NUL-padded `asset_chain_tag`.
 pub fn tag(s: &str) -> [u8; 16] {

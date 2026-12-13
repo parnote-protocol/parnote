@@ -331,12 +331,13 @@ impl Engine {
             Act::SetReady { bob_writable } => {
                 let ix = pex::secp_set_ready(&t, bob_writable);
                 let stipend_needs_w = t.stipend > 0;
+                let slot = self.env.slot();
                 self.apply(&label, ix, |m, l| {
                     // The processor's writability rule precedes the transition (bob payable here).
                     if m.exists && !m.settled && stipend_needs_w && !bob_writable {
                         return Err(Some(pex::serr::ACCOUNT_NOT_WRITABLE));
                     }
-                    m.set_ready(now, false, rent0, l).map(|_| ()).map_err(code)
+                    m.set_ready(now, slot, false, rent0, l).map(|_| ()).map_err(code)
                 });
             }
             Act::Claim { secret, raw } => {
@@ -345,7 +346,8 @@ impl Engine {
                 rnd[31] = raw[1];
                 let u = [self.swap.u_b, self.swap.u_b, self.swap.u_a, [0; 32], hex32(N_HEX), [0xff; 32], rnd]
                     [secret as usize % 7];
-                self.apply(&label, pex::secp_claim(&t, &u), |m, _| m.claim(&K256, now, &u).map_err(code));
+                let lrs = self.env.svm.get_sysvar::<solana_last_restart_slot::LastRestartSlot>().last_restart_slot;
+                self.apply(&label, pex::secp_claim(&t, &u), |m, _| m.claim(&K256, now, lrs, &u).map_err(code));
             }
             Act::Refund { secret } => {
                 let ua = self.swap.u_a;
@@ -489,13 +491,10 @@ impl Engine {
 
     fn dfr(&self) -> (Address, bool) {
         let a = self.build.deployer_fee_recipient();
-        let unpayable = self.env.account(&a).is_some_and(|x| x.executable || x.owner == sysvar_owner());
+        let unpayable =
+            self.env.account(&a).is_some_and(|x| x.executable || x.owner != parnote_litesvm_tests::consts::SYSTEM);
         (a, unpayable)
     }
-}
-
-fn sysvar_owner() -> Address {
-    "Sysvar1111111111111111111111111111111111111".parse().expect("sysvar owner")
 }
 
 thread_local! {

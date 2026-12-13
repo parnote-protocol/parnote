@@ -265,7 +265,12 @@ fn account_and_authority_guards() {
         "griefer",
     );
     env.expect_custom(&[pex::update_descriptor(&a.cold, &a, &[0; 32], 1)], berr::INVALID_ONION_PUBKEY, "zero onion");
-    env.expect_custom(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 0x80)], berr::INVALID_ASSETS_BITMASK, "bit 7");
+    env.expect_custom(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 0)], berr::INVALID_ASSETS_BITMASK, "zero assets");
+    // Forward-compatible high bits (7..=63) are accepted on chain.
+    env.send(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 1u64 << 7)]).expect("bit 7 accepted");
+    assert_eq!(bond_view(&env, &a).assets, 1u64 << 7);
+    env.send(&[pex::update_descriptor(&a.cold, &a, &[1; 32], 1u64 << 63)]).expect("bit 63 accepted");
+    assert_eq!(bond_view(&env, &a).assets, 1u64 << 63);
     env.expect_custom(&[pex::unlock(&a.cold, &a, true)], berr::INVALID_STATE, "unlock Unfunded");
     // Unsigned cold key.
     let mut ix = pex::unlock(&a.cold, &a, true);
@@ -298,7 +303,11 @@ fn create_guards_and_over_funded_pda() {
         env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::INVALID_BOND_AMOUNT, "off-grid amount");
     }
     a.bonded = 1_000_000_000;
+    a.assets = 0;
+    env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::INVALID_ASSETS_BITMASK, "zero assets");
+    a.assets = (1u64 << 63) | (1u64 << 7) | 1;
     create(&mut env, &a);
+    assert_eq!(bond_view(&env, &a).assets, (1u64 << 63) | (1u64 << 7) | 1);
     assert_eq!(env.lamports(&key(seed::PAYER)), payer0, "over-funded PDA: zero top-up");
     assert_eq!(env.lamports(&a.pda()), 10 * LAMPORTS_PER_SOL);
     env.expect_custom(&[pex::create_bond(&key(seed::PAYER), &a)], berr::ACCOUNT_ALREADY_INITIALIZED, "twice");

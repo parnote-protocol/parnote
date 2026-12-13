@@ -1607,6 +1607,7 @@ dependencies = [
  "parnote-spec-ref-state-machine-pex",
  "solana-address 2.7.0",
  "solana-instruction 3.5.1",
+ "solana-last-restart-slot",
 ]
 
 [[package]]
@@ -1630,6 +1631,7 @@ dependencies = [
  "solana-instruction 3.5.1",
  "solana-instruction-error",
  "solana-keypair",
+ "solana-last-restart-slot",
  "solana-message",
  "solana-poseidon",
  "solana-signer",

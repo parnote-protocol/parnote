@@ -246,11 +246,18 @@ pub enum Expect {
 const SYSTEM_INSUFFICIENT: u32 = 1;
 
 fn pool_code(e: rp::PoolError) -> u32 {
-    if e == rp::PoolError::InsufficientFunds { SYSTEM_INSUFFICIENT } else { 0x5000 + e as u32 }
+    match e {
+        rp::PoolError::InsufficientFunds => SYSTEM_INSUFFICIENT,
+        rp::PoolError::PayeeBelowRent => codes::pool::PAYEE_BELOW_RENT,
+        _ => 0x5000 + e as u32,
+    }
 }
 
 fn escrow_code(e: re::EscrowError) -> u32 {
-    let c = 0x6000 + e as u32;
+    let c = match e {
+        re::EscrowError::RestartGraceActive => codes::escrow::RESTART_GRACE_ACTIVE,
+        _ => 0x6000 + e as u32,
+    };
     if injected(2) && e == re::EscrowError::WindowClosed { c + 1 } else { c }
 }
 
@@ -922,9 +929,9 @@ fn signer_menu(sel: u8) -> Address {
         [(sel % 7) as usize])
 }
 
-const WARPS: [i64; 20] = [
-    1, 59, 60, 61, 599, 600, 601, 1_199, 1_200, 1_800, 3_600, 7_199, 7_200, 7_201, 7_856, 10_801, 86_400, 2_592_000,
-    7_776_000, 0,
+const WARPS: [i64; 22] = [
+    1, 59, 60, 61, 599, 600, 601, 1_199, 1_200, 1_800, 3_600, 7_199, 7_200, 7_201, 7_856, 10_801, 2_592_000, 7_776_000,
+    0, 86_399, 86_400, 86_401,
 ];
 
 fn amount_menu(m: &Model, sel: u8) -> u64 {
@@ -1102,7 +1109,26 @@ impl Model {
         pool.balances = tracked.iter().map(|(k, a)| (*k, self.bal(a))).collect();
         let addr = |k: rp::Key| self.addr_of(k, nf, &ext);
         let crypto = Crypto { addr: &addr };
-        let r = pool.transact(&crypto, self.now, self.slot, input, &keys, &mut rp::Trace::default());
+        let acct_rent = |a: &Address| -> u64 {
+            match self.kind(a) {
+                Kind::EscrowState(s) => match self.swaps[s].esc {
+                    Some(e) if !e.closed => self.rent(if e.vault_settled { esc::SETTLED_LEN } else { esc::FULL_LEN }),
+                    _ => self.rent0,
+                },
+                _ => self.rent0,
+            }
+        };
+        let (rcpt_rent, fee_rent) = (acct_rent(&recipient), acct_rent(&fee_recipient));
+        let r = pool.transact_with_payee_rent(
+            &crypto,
+            self.now,
+            self.slot,
+            input,
+            &keys,
+            rcpt_rent,
+            fee_rent,
+            &mut rp::Trace::default(),
+        );
         let bals = std::mem::take(&mut pool.balances);
         if r.is_ok() {
             for (k, a) in &tracked {
@@ -1354,7 +1380,16 @@ impl Model {
                 break 'ext Some(c::INVALID_SYSTEM_PROGRAM);
             }
             if sw.live() {
-                break 'ext Some(c::STATE_ALREADY_EXISTS);
+                if !public {
+                    break 'ext Some(c::STATE_ALREADY_EXISTS);
+                }
+                let e = sw.esc.expect("live swap has escrow");
+                if e.vault_settled || e.status != re::Status::Unfunded {
+                    break 'ext Some(c::STATE_ALREADY_EXISTS);
+                }
+                if self.now >= t.t0 {
+                    break 'ext Some(c::WINDOW_CLOSED);
+                }
             }
             if public {
                 if at(&ix, 2) != t.vault() && !injected(10) {
@@ -1376,7 +1411,10 @@ impl Model {
         let before = roles.ledger(self);
         let mut l = before;
         let (bps, rent400) = (self.build.bps(), self.rent(esc::FULL_LEN));
-        let r = if public {
+        let r = if sw.live() {
+            let mut e = sw.esc.expect("live unfunded swap");
+            e.fund_unfunded_public(self.now, rent400, &mut l).map(|_| e)
+        } else if public {
             REscrow::open_swap_public(&Group, ref_terms(t), self.now, bps, self.rent0, rent400, &mut l)
         } else {
             REscrow::create_swap(&Group, ref_terms(t), self.now, bps, self.rent0, rent400, &mut l)
@@ -1683,7 +1721,7 @@ impl Model {
             Ok(e) => e,
             Err(code) => return Plan::fail(label, vec![ix], code),
         };
-        let r = if punish { e2.punish(self.now) } else { e2.cancel_mutual(self.now) };
+        let r = if punish { e2.punish(self.now, self.slot, 0) } else { e2.cancel_mutual() };
         match r {
             Err(err) => Plan::fail(label, vec![ix], escrow_code(err)),
             Ok(()) => {
@@ -2190,7 +2228,7 @@ fn custom_template(n: u16) -> Terms {
     t.t0 = NOW0 + 1_800;
     t.t_ready_deadline = NOW0 + 1_800 + 3_600;
     t.claim_window = 1_800;
-    t.t2 = NOW0 + 1_800 + 3_600 + 1_800 + 7_200 + 600;
+    t.t2 = NOW0 + 1_800 + 3_600 + 1_800 + esc::MIN_REFUND_WINDOW + 600;
     t
 }
 

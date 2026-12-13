@@ -71,16 +71,16 @@
       "fee_5bps": "750000",
       "payout": "1500000000",
       "stipend": "0",
-      "terms_hash_hex": "009766343b81a4d30c53f26c2481937aaab1a594467159831d74330abd345325",
-      "vault_hex": "71a62a622efd59690c4f436159c17f351ade42ef167603c6edc9017099f53a1e"
+      "terms_hash_hex": "c16757cbb88ede90982b548f87c224c0af9822e82b9e34dd7515c9c6f1fcd643",
+      "vault_hex": "bb1865a50d62699b279365871e1659e966e16bcb1843c07c09286d1ed6c8cd80"
     },
     {
       "fee_200bps": "20000000",
       "fee_5bps": "500000",
       "payout": "1000000000",
       "stipend": "650240",
-      "terms_hash_hex": "1eb555924642b6b498758b1b4e677b3248a3c13105818ee9efafd4d1f7bf9963",
-      "vault_hex": "80242eb74504ea4ea84fb1eee5de9bfdd70ec9ac866c52178652efd03e7ef793"
+      "terms_hash_hex": "b4cb22b303f9325feb1426a785cda7def8544c54dca88cf1576bb993ce147994",
+      "vault_hex": "297a96926461c63e458a0f88cbf12a0ffcae259e200784f5c8e2ea241b02c4d7"
     }
   ]
 }
