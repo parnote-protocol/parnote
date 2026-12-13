@@ -83,10 +83,6 @@ pub const STATE_FLAGS_DEFINED: u8 = FLAG_STIPEND_DISBURSED | FLAG_VAULT_SETTLED;
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 /// The Sysvar owner program ID (`Sysvar1111111111111111111111111111111111111`).
 pub const SYSVAR_OWNER_ID: [u8; 32] = crate::config::parse_key("Sysvar1111111111111111111111111111111111111");
-/// The `LastRestartSlot` sysvar ID (`SysvarLastRestartS1ot1111111111111111111111`,
-/// note digit `1` in `S1ot`, `SIMD-0047` / `SIMD-0127`).
-pub const LAST_RESTART_SLOT_SYSVAR_ID: [u8; 32] =
-    crate::config::parse_key("SysvarLastRestartS1ot1111111111111111111111");
 
 const _: () = {
     assert!(TERMS_TAG.len() == 16);

@@ -125,24 +125,34 @@ fn kani_bond_transitions_and_monotonicity() {
             if r.is_ok() {
                 assert!(before.state != BondStatus::Unlocking, "update_descriptor while Unlocking");
                 assert!(auth == before.hot_pubkey || auth == before.cold_authority);
-                assert!(onion != [0u8; 32] && assets != 0);
+                assert!(onion != [0u8; 32]);
+                assert!(s.supported_assets_bitmask == assets && s.onion_v3_pubkey == onion);
                 assert!(s.descriptor_rev == before.descriptor_rev + 1);
                 assert!(s.state == before.state && s.funded_slot == before.funded_slot);
                 assert!(s.hot_pubkey == before.hot_pubkey && s.cold_authority == before.cold_authority);
                 assert!(s.descriptor_updated_slot == slot);
                 kani::cover!(true, "update_descriptor succeeds");
                 kani::cover!(assets & !0x7f != 0, "update_descriptor accepts future asset bits");
+                kani::cover!(
+                    assets == 0 && before.state == BondStatus::Active,
+                    "update_descriptor soft-pauses an Active bond (assets == 0)"
+                );
+                kani::cover!(
+                    assets != 0 && before.supported_assets_bitmask == 0 && before.state == BondStatus::Active,
+                    "update_descriptor resumes a soft-paused Active bond"
+                );
             } else {
                 assert!(s == before, "a failed update_descriptor changed the state");
                 if before.state == BondStatus::Unlocking {
                     assert!(r == Err(BondError::InvalidState));
                 }
-                if before.descriptor_rev == u64::MAX
-                    && before.state != BondStatus::Unlocking
+                // Completeness: every assets value (the 0 soft-pause included)
+                // passes; only the state, authority, onion and revision can fail.
+                let valid = before.state != BondStatus::Unlocking
                     && (auth == before.hot_pubkey || auth == before.cold_authority)
-                    && onion != [0u8; 32]
-                    && assets != 0
-                {
+                    && onion != [0u8; 32];
+                assert!(!valid || before.descriptor_rev == u64::MAX, "update_descriptor rejected a valid descriptor");
+                if valid {
                     assert!(r == Err(BondError::ArithmeticOverflow));
                 }
             }
@@ -195,11 +205,15 @@ fn kani_bond_transitions_and_monotonicity() {
             let r = validate_create(bonded, &cold, &hot, &onion, assets);
             if r.is_ok() {
                 assert!(on_grid, "create accepts an off-grid amount");
-                assert!(cold != hot && onion != [0u8; 32] && assets != 0);
+                assert!(cold != hot && onion != [0u8; 32]);
                 kani::cover!(bonded == MIN_BOND_LAMPORTS, "the 0.05 SOL floor is accepted");
                 kani::cover!(assets & !0x7f != 0, "create accepts future asset bits");
+                kani::cover!(assets == 0, "create accepts the assets == 0 soft-pause");
             } else if !on_grid {
                 assert!(r == Err(BondError::InvalidBondAmount), "off-grid amounts fail with InvalidBondAmount");
+            } else {
+                // Completeness: an on-grid amount fails only on the keys or the onion, never on assets.
+                assert!(cold == hot || onion == [0u8; 32], "create rejected valid arguments");
             }
         }
         _ => {

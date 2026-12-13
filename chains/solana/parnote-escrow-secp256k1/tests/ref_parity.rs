@@ -175,7 +175,6 @@ fn compare(m: &r::Escrow, c: &Crate) {
             assert_eq!(m.stipend_disbursed, s.stipend_disbursed);
             assert_eq!(m.deployer_fee, s.deployer_fee);
             assert_eq!(m.t_claim_deadline, s.t_claim_deadline);
-            assert_eq!(m.ready_slot, s.ready_slot);
             assert_eq!(m.revealed_secret, s.revealed_secret);
             assert_eq!(m.vault_required(), s.vault_required());
         }
@@ -218,11 +217,9 @@ fn state_functions_match_the_reference_model() {
         let mut m = r::Escrow::absent(to_ref(&t));
         let mut c = Crate::None;
         let mut now = T0 - 100;
-        let mut slot = 10_000u64;
         for _ in 0..24 {
             steps += 1;
             now += [0i64, 0, 1, 1, 10, 60, 60, 600, 1_799, 1_800, 3_600, 90_000, 2_592_000][g.below(13) as usize];
-            slot += [0u64, 1, 10, 500][g.below(4) as usize];
             let pick = |g: &mut Rng| {
                 if g.below(6) == 0 {
                     r::Acct::ALL[g.below(11) as usize]
@@ -323,11 +320,11 @@ fn state_functions_match_the_reference_model() {
                 3 => {
                     let unpayable = g.below(6) == 0;
                     let bob_before = ml.get(r::Acct::BobClaimAuth);
-                    let want = m.set_ready(now, slot, unpayable, RENT0, &mut ml).map(|_| ()).map_err(|e| e as u32);
+                    let want = m.set_ready(now, unpayable, RENT0, &mut ml).map(|_| ()).map_err(|e| e as u32);
                     let got = match &mut c {
                         Crate::None => Err(SecpEscrowError::InvalidEscrowState as u32),
                         Crate::Settled(_) => Err(SecpEscrowError::WrongStatus as u32),
-                        Crate::Full(s) => match s.set_ready(now, slot, bob_before, RENT0, unpayable) {
+                        Crate::Full(s) => match s.set_ready(now, bob_before, RENT0, unpayable) {
                             Err(e) => Err(e as u32),
                             Ok(st) => {
                                 assert_eq!(ml.get(r::Acct::BobClaimAuth) - bob_before, st);
@@ -340,12 +337,11 @@ fn state_functions_match_the_reference_model() {
                 4 => {
                     let u = [ub, ua, [0; 32], common::sbytes(&-red(&ub))]
                         [[0usize, 0, 0, 0, 0, 1, 2, 3][g.below(8) as usize]];
-                    let lrs = [0u64, 0, m.ready_slot, m.ready_slot.saturating_add(1)][g.below(4) as usize];
-                    let want = m.claim(&Real, now, lrs, &u).map_err(|e| e as u32);
+                    let want = m.claim(&Real, now, &u).map_err(|e| e as u32);
                     let got = match &mut c {
                         Crate::None => Err(SecpEscrowError::InvalidEscrowState as u32),
                         Crate::Settled(_) => Err(SecpEscrowError::WrongStatus as u32),
-                        Crate::Full(s) => s.claim(&SyscallSecp, now, lrs, &u).map_err(|e| e as u32),
+                        Crate::Full(s) => s.claim(&SyscallSecp, now, &u).map_err(|e| e as u32),
                     };
                     (got, want)
                 }
@@ -377,6 +373,7 @@ fn state_functions_match_the_reference_model() {
                     let has_adapter = g.below(10) == 0;
                     let acc = r::SettleAccounts {
                         fee_payer,
+                        deployer_fee_recipient_is_escrow_pda: g.below(12) == 0,
                         deployer_fee_recipient_writable: g.below(5) != 0,
                         deployer_fee_recipient_unpayable: g.below(6) == 0,
                     };
@@ -402,6 +399,7 @@ fn state_functions_match_the_reference_model() {
                         Crate::Full(s) => {
                             let checks = SettleChecks {
                                 fee_payer_is_escrow_pda: fee_payer.is_escrow_pda(),
+                                deployer_fee_recipient_is_escrow_pda: acc.deployer_fee_recipient_is_escrow_pda,
                                 deployer_fee_recipient_writable: acc.deployer_fee_recipient_writable,
                                 deployer_fee_recipient_unpayable: acc.deployer_fee_recipient_unpayable,
                                 route: if public {

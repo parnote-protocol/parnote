@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # Phase 5 PEX anti-vacuity gate: proof mutation testing of the 8 PEX Kani
-# harnesses (scripts/kani_pex.sh). scripts/kani_mutation.sh and its 32
-# mutants are untouched.
+# harnesses (scripts/kani_pex.sh). The ed25519 mutants live in
+# scripts/kani_mutation.sh.
 #
 # Each mutant injects one known invariant violation into a private copy of the
 # sources (the working tree is never modified), runs the Kani harness (or, for
@@ -74,6 +74,10 @@ MUTANTS=(
     "P24|${BOND}|kani_bond_layout_and_adapter_preimage|parnote-bond/src/layout.rs|    if !bond_amount_ok(bonded_lamports) {\n        return None;|    if false {\n        return None;|decoded bond amount off the grid|accept an off-grid bonded_lamports in a stored layout"
     "P25|${BOND}|kani_bond_transitions_and_monotonicity|parnote-bond/src/state.rs|    if !bond_amount_ok(bonded_lamports) {\n        return Err(BondError::InvalidBondAmount);|    if false {\n        return Err(BondError::InvalidBondAmount);|create accepts an off-grid amount|create_bond accepts any bonded_lamports"
     "P23|${SECP}|test:secp_fee_exhaustive|parnote-escrow-secp256k1/src/state.rs|((payout_amount as u128 * bps as u128) / 10_000) as u64|((payout_amount as u128 * bps as u128) / 9_999) as u64|exhaustive fee mismatch|deployer_fee divides by 9,999"
+    "P26|${SECP}|kani_secp_settlement_zero_dust_and_fee|parnote-escrow-secp256k1/src/state.rs|if acc.deployer_fee_recipient_is_escrow_pda {|if false \&\& acc.deployer_fee_recipient_is_escrow_pda {|deployer_fee_recipient aliases an escrow PDA|drop the deployer_fee_recipient escrow-PDA alias check"
+    "P27|${SECP}|kani_secp_disjoint_windows_and_monotonicity|parnote-escrow-secp256k1/src/state.rs|        if !self.can_claim(now) {\n            return Err(if self.status == Status::Ready {|        if !self.can_claim(now) \|\| now >= self.t_ready_deadline {\n            return Err(if self.status == Status::Ready {|in-window claim rejected for a non-secret reason|re-introduce a non-window claim gate (the removed restart-gate pattern)"
+    "P28|${BOND}|kani_bond_transitions_and_monotonicity|parnote-bond/src/state.rs|        check_onion(onion)?;\n        let rev|        check_onion(onion)?;\n        if assets == 0 {\n            return Err(BondError::InvalidAssetsBitmask);\n        }\n        let rev|update_descriptor rejected a valid descriptor|reject the assets == 0 soft-pause on update_descriptor"
+    "P29|${BOND}|kani_bond_transitions_and_monotonicity|parnote-bond/src/state.rs|    check_onion(onion)\n}|    if _assets == 0 {\n        return Err(BondError::InvalidAssetsBitmask);\n    }\n    check_onion(onion)\n}|create rejected valid arguments|reject the assets == 0 soft-pause on create_bond"
 )
 
 # Captured first: `grep -q` closing the pipe early would fail it under pipefail.

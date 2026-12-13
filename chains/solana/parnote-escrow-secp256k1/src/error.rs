@@ -88,8 +88,6 @@ pub enum SecpEscrowError {
     InvalidAccountState,
     /// The vault did not change by exactly the expected amount, or is not empty after settlement.
     VaultBalanceMismatch,
-    /// A cluster restart occurred after `set_ready` (`last_restart_slot > ready_slot`).
-    RestartDetected,
 }
 
 impl From<SecpEscrowError> for ProgramError {

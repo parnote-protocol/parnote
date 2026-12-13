@@ -10,7 +10,7 @@
 //!
 //! | Reference model (`bond.rs`) | This module |
 //! | :--- | :--- |
-//! | `validate_create`, `check_onion`, `check_assets`, `fund_cpi_flags`, `deployer_fee` | same names |
+//! | `validate_create`, `check_onion`, `fund_cpi_flags`, `deployer_fee` | same names |
 //! | `Bond::create` | [`validate_create`], the alias check, [`create_top_up`], [`BondState::new_unfunded`] |
 //! | `Bond::fund` | [`BondState::fund_check`] (pre-CPI) and [`BondState::fund_finish`] (post-CPI delta) |
 //! | `Bond::close_unfunded` | [`BondState::close_unfunded_check`]; the sweep and close are lamport glue |
@@ -67,20 +67,16 @@ pub fn check_onion(onion: &[u8; 32]) -> Result<(), BondError> {
     if onion == &[0u8; 32] { Err(BondError::InvalidOnionPubkey) } else { Ok(()) }
 }
 
-/// `assets != 0` (bits `7..=63` are permitted on chain for forward-compatible assets).
-#[inline]
-pub const fn check_assets(assets: u64) -> Result<(), BondError> {
-    if assets == 0 { Err(BondError::InvalidAssetsBitmask) } else { Ok(()) }
-}
-
 /// Semantic checks of `create_bond` (`BOND.md` Section 7.1, `BOND-D9`), in
-/// order: bond amount (floor, rounding step), `cold != hot`, onion, assets.
+/// order: bond amount (floor, rounding step), `cold != hot`, onion. Every
+/// `u64` `supported_assets_bitmask` is accepted: `0` is the discovery
+/// soft-pause and bits `7..=63` are forward-compatible future assets.
 pub fn validate_create(
     bonded_lamports: u64,
     cold: &[u8; 32],
     hot: &[u8; 32],
     onion: &[u8; 32],
-    assets: u64,
+    _assets: u64,
 ) -> Result<(), BondError> {
     if !bond_amount_ok(bonded_lamports) {
         return Err(BondError::InvalidBondAmount);
@@ -88,8 +84,7 @@ pub fn validate_create(
     if cold == hot {
         return Err(BondError::InvalidAuthority);
     }
-    check_onion(onion)?;
-    check_assets(assets)
+    check_onion(onion)
 }
 
 /// Griefing-immune creation: `fee_payer` funds only the rent shortfall of
@@ -287,7 +282,11 @@ impl BondState {
         Ok(())
     }
 
-    /// `update_descriptor`, in order: state, authority (hot or cold), onion, assets, revision.
+    /// `update_descriptor`, in order: state, authority (hot or cold), onion, revision.
+    /// Every `u64` `assets` is accepted (`0` is the discovery soft-pause);
+    /// `state` and `funded_slot` are never changed, so an `Active` bond stays
+    /// `Active` (bond SOL still locked under `unbonding_delay`) across
+    /// `0 <-> non-zero` updates.
     pub fn update_descriptor(
         &mut self,
         slot: u64,
@@ -302,7 +301,6 @@ impl BondState {
             return Err(BondError::InvalidAuthority);
         }
         check_onion(onion)?;
-        check_assets(assets)?;
         let rev = self.descriptor_rev.checked_add(1).ok_or(BondError::ArithmeticOverflow)?;
         self.onion_v3_pubkey = *onion;
         self.supported_assets_bitmask = assets;

@@ -74,7 +74,6 @@ fn any_escrow() -> EscrowState {
         target_min_conf: kani::any(),
         asset_chain_tag: kani::any(),
         target_network_id: kani::any(),
-        ready_slot: kani::any(),
     }
 }
 
@@ -83,35 +82,27 @@ fn any_escrow() -> EscrowState {
 fn kani_secp_disjoint_windows_and_monotonicity() {
     let before = any_escrow();
     let now: i64 = kani::any();
-    let slot: u64 = kani::any();
-    let last_restart_slot: u64 = kani::any();
-    // Disjoint windows for every state, time, and restart slot.
-    assert!(
-        !(before.can_claim(now, last_restart_slot) && before.can_refund_with_secret(now)),
-        "claim and refund(u_a) overlap"
-    );
+    // Disjoint windows for every state and time.
+    assert!(!(before.can_claim(now) && before.can_refund_with_secret(now)), "claim and refund(u_a) overlap");
     let mut s = before;
     let op: u8 = kani::any();
     kani::assume(op < 5);
     let r: Result<(), SecpEscrowError> = match op {
         0 => {
             let u: [u8; 32] = kani::any();
-            let r = s.claim(&NoCurve, now, last_restart_slot, &u);
+            let r = s.claim(&NoCurve, now, &u);
             if r.is_ok() {
-                assert!(
-                    before.status == Status::Ready
-                        && now < before.t_claim_deadline
-                        && last_restart_slot <= before.ready_slot,
-                    "claim outside window or after restart"
-                );
+                assert!(before.status == Status::Ready && now < before.t_claim_deadline, "claim outside window");
                 assert!(s.status == Status::Claimed && s.revealed_secret == u && s.settled_at == 0);
                 kani::cover!(true, "claim succeeds");
-            } else if before.status == Status::Ready
-                && now < before.t_claim_deadline
-                && last_restart_slot > before.ready_slot
-            {
-                assert!(r == Err(SecpEscrowError::RestartDetected), "post-restart claim must return RestartDetected");
-                kani::cover!(true, "post-restart claim rejected");
+            } else if before.status == Status::Ready && now < before.t_claim_deadline {
+                // Liveness (no restart gate): inside the window only a bad or wrong
+                // secret can reject a claim from Ready, for every cluster history.
+                assert!(
+                    r == Err(SecpEscrowError::BadScalar) || r == Err(SecpEscrowError::ScalarMismatch),
+                    "in-window claim rejected for a non-secret reason"
+                );
+                kani::cover!(true, "in-window claim with a wrong secret rejected");
             }
             r
         }
@@ -142,18 +133,14 @@ fn kani_secp_disjoint_windows_and_monotonicity() {
             let bob_lamports: u64 = kani::any();
             let bob_rent: u64 = kani::any();
             let unpayable: bool = kani::any();
-            let r = s.set_ready(now, slot, bob_lamports, bob_rent, unpayable).map(|stipend| {
+            let r = s.set_ready(now, bob_lamports, bob_rent, unpayable).map(|stipend| {
                 assert!(stipend == 0 || stipend == before.claim_stipend);
                 assert!((stipend > 0) == s.stipend_disbursed);
                 assert!(!(unpayable && s.stipend_disbursed), "stipend to an unpayable bob_claim_auth");
             });
             if r.is_ok() {
                 assert!(before.status == Status::Open && now < before.t_ready_deadline);
-                assert!(
-                    s.status == Status::Ready
-                        && s.t_claim_deadline == now + before.claim_window as i64
-                        && s.ready_slot == slot
-                );
+                assert!(s.status == Status::Ready && s.t_claim_deadline == now + before.claim_window as i64);
                 kani::cover!(true, "set_ready succeeds");
             }
             r
@@ -233,6 +220,7 @@ fn kani_secp_settlement_zero_dust_and_fee() {
     let to_pool: bool = kani::any();
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: kani::any(),
+        deployer_fee_recipient_is_escrow_pda: kani::any(),
         deployer_fee_recipient_writable: kani::any(),
         deployer_fee_recipient_unpayable: kani::any(),
         route: if to_pool {
@@ -253,6 +241,7 @@ fn kani_secp_settlement_zero_dust_and_fee() {
     };
     assert!(win == if e.status == Status::Claimed { e.payout_amount } else { e.vault_floor_owed() });
     assert!(!checks.fee_payer_is_escrow_pda);
+    assert!(!checks.deployer_fee_recipient_is_escrow_pda, "deployer_fee_recipient aliases an escrow PDA");
     if let SettleRoute::ToPool { public_in, public_out, has_adapter_data_hash, .. } = checks.route {
         assert!(public_in == win && public_out == 0 && !has_adapter_data_hash);
     }

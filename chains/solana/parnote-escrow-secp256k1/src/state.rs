@@ -226,6 +226,9 @@ pub enum SettleRoute {
 pub struct SettleChecks {
     /// `fee_payer` equals `escrow_vault` or `escrow_state`.
     pub fee_payer_is_escrow_pda: bool,
+    /// `DEPLOYER_FEE_RECIPIENT` equals `escrow_vault` or `escrow_state` (never
+    /// payable: rejected with `ForbiddenAlias` before any lamport moves).
+    pub deployer_fee_recipient_is_escrow_pda: bool,
     /// `DEPLOYER_FEE_RECIPIENT` was passed writable.
     pub deployer_fee_recipient_writable: bool,
     /// `DEPLOYER_FEE_RECIPIENT` is unpayable (`BOND-D7`: executable or not System-owned).
@@ -299,8 +302,6 @@ pub struct EscrowState {
     pub target_min_conf: u32,
     pub asset_chain_tag: [u8; 16],
     pub target_network_id: [u8; 32],
-    /// `0` until `set_ready`, which records `clock.slot`.
-    pub ready_slot: u64,
 }
 
 impl EscrowState {
@@ -335,7 +336,6 @@ impl EscrowState {
             target_min_conf: t.target_min_conf,
             asset_chain_tag: t.asset_chain_tag,
             target_network_id: t.target_network_id,
-            ready_slot: 0,
         }
     }
 
@@ -351,9 +351,9 @@ impl EscrowState {
         self.status == Status::Open && now < self.t_ready_deadline
     }
 
-    /// `claim`: `Ready`, `now < t_claim_deadline`, and `last_restart_slot <= ready_slot`.
-    pub fn can_claim(&self, now: i64, last_restart_slot: u64) -> bool {
-        self.status == Status::Ready && now < self.t_claim_deadline && last_restart_slot <= self.ready_slot
+    /// `claim`: `Ready` and `now < t_claim_deadline`.
+    pub fn can_claim(&self, now: i64) -> bool {
+        self.status == Status::Ready && now < self.t_claim_deadline
     }
 
     /// `refund(u_a)`: `(Open && now >= t0) || (Ready && now >= t_claim_deadline)`.
@@ -462,13 +462,12 @@ impl EscrowState {
         Ok(())
     }
 
-    /// `set_ready`: `Open -> Ready`, `t_claim_deadline = now + claim_window`,
-    /// `ready_slot = slot`. Returns the stipend to transfer (`SECP-D2`: skipped
-    /// for an unpayable or sub-rent `bob_claim_auth`).
+    /// `set_ready`: `Open -> Ready`, `t_claim_deadline = now + claim_window`.
+    /// Returns the stipend to transfer (`SECP-D2`: skipped for an unpayable or
+    /// sub-rent `bob_claim_auth`).
     pub fn set_ready(
         &mut self,
         now: i64,
-        slot: u64,
         bob_lamports: u64,
         bob_rent_min: u64,
         bob_unpayable: bool,
@@ -485,7 +484,6 @@ impl EscrowState {
             && !bob_unpayable
             && (bob_lamports as u128) + (self.claim_stipend as u128) >= bob_rent_min as u128;
         self.t_claim_deadline = tcd;
-        self.ready_slot = slot;
         self.stipend_disbursed = disburse;
         self.status = Status::Ready;
         Ok(if disburse { self.claim_stipend } else { 0 })
@@ -501,23 +499,16 @@ impl EscrowState {
         Ok(())
     }
 
-    /// `claim(u_b)`: `Ready -> Claimed` while `now < t_claim_deadline` and
-    /// `last_restart_slot <= ready_slot` (no cluster restart since `set_ready`).
-    pub fn claim<G: Secp256k1Group>(
-        &mut self,
-        g: &G,
-        now: i64,
-        last_restart_slot: u64,
-        u_b: &[u8; 32],
-    ) -> Result<(), SecpEscrowError> {
-        if self.status != Status::Ready {
-            return Err(SecpEscrowError::WrongStatus);
-        }
-        if now >= self.t_claim_deadline {
-            return Err(SecpEscrowError::WindowClosed);
-        }
-        if last_restart_slot > self.ready_slot {
-            return Err(SecpEscrowError::RestartDetected);
+    /// `claim(u_b)`: `Ready -> Claimed` while `now < t_claim_deadline`. No
+    /// `LastRestartSlot` gate: a cluster restart that rolls back an unfinalized
+    /// `claim` must never block Bob's re-claim (`ESCROW_SECP256K1.md` Section 6).
+    pub fn claim<G: Secp256k1Group>(&mut self, g: &G, now: i64, u_b: &[u8; 32]) -> Result<(), SecpEscrowError> {
+        if !self.can_claim(now) {
+            return Err(if self.status == Status::Ready {
+                SecpEscrowError::WindowClosed
+            } else {
+                SecpEscrowError::WrongStatus
+            });
         }
         Self::check_reveal(g, u_b, &self.u_b)?;
         self.revealed_secret = *u_b;
@@ -572,6 +563,9 @@ impl EscrowState {
             return Err(SecpEscrowError::WrongStatus);
         }
         if acc.fee_payer_is_escrow_pda {
+            return Err(SecpEscrowError::ForbiddenAlias);
+        }
+        if acc.deployer_fee_recipient_is_escrow_pda {
             return Err(SecpEscrowError::ForbiddenAlias);
         }
         if self.status == Status::Claimed
