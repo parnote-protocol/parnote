@@ -186,6 +186,7 @@ const PUBLIC_OK: SettleRoute = SettleRoute::Public { destination_is_escrow_pda: 
 fn checks(route: SettleRoute) -> SettleChecks {
     SettleChecks {
         fee_payer_is_escrow_pda: false,
+        deployer_fee_recipient_is_escrow_pda: false,
         deployer_fee_recipient_writable: true,
         deployer_fee_recipient_unpayable: false,
         route,
@@ -321,11 +322,27 @@ fn settle_checks_order_and_pool_amounts() {
     assert_eq!(e.settle_check(&checks(pool(false, false, win, 1))), Err(EscrowError::DepositRejected));
     let bad_fp = SettleChecks {
         fee_payer_is_escrow_pda: true,
+        deployer_fee_recipient_is_escrow_pda: false,
         deployer_fee_recipient_writable: false,
         deployer_fee_recipient_unpayable: false,
         route: PUBLIC_OK,
     };
     assert_eq!(e.settle_check(&bad_fp), Err(EscrowError::ForbiddenAlias));
+    // DEPLOYER_FEE_RECIPIENT aliasing escrow_vault or escrow_state is rejected
+    // before any other check that depends on it, payable or not, on every route.
+    for unpayable in [false, true] {
+        for writable in [false, true] {
+            for route in [PUBLIC_OK, pool(false, false, win, 0)] {
+                let bad_dfr = SettleChecks {
+                    deployer_fee_recipient_is_escrow_pda: true,
+                    deployer_fee_recipient_writable: writable,
+                    deployer_fee_recipient_unpayable: unpayable,
+                    ..checks(route)
+                };
+                assert_eq!(e.settle_check(&bad_dfr), Err(EscrowError::ForbiddenAlias));
+            }
+        }
+    }
     let ro = SettleChecks { deployer_fee_recipient_writable: false, ..checks(PUBLIC_OK) };
     assert_eq!(e.settle_check(&ro), Err(EscrowError::FeeRecipientNotWritable));
     // Unpayable deployer_fee_recipient is accepted read-only even on Claimed with fee > 0.

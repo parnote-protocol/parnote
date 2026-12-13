@@ -111,6 +111,7 @@ fn claimed_settlement_at_compiled_fee() {
     e.claim(&SyscallCurve, t0 + 1, &s5).unwrap();
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: false,
+        deployer_fee_recipient_is_escrow_pda: false,
         deployer_fee_recipient_writable: DEPLOYER_FEE_BPS > 0,
         deployer_fee_recipient_unpayable: false,
         route: SettleRoute::Public { destination_is_escrow_pda: false, destination_system_owned: true },

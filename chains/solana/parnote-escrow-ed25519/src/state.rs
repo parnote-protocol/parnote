@@ -217,6 +217,9 @@ pub enum SettleRoute {
 pub struct SettleChecks {
     /// `fee_payer` equals `escrow_vault_pda` or `escrow_state_pda`.
     pub fee_payer_is_escrow_pda: bool,
+    /// `DEPLOYER_FEE_RECIPIENT` equals `escrow_vault` or `escrow_state` (never
+    /// payable: rejected with `ForbiddenAlias` before any lamport moves).
+    pub deployer_fee_recipient_is_escrow_pda: bool,
     /// `DEPLOYER_FEE_RECIPIENT` was passed writable.
     pub deployer_fee_recipient_writable: bool,
     /// `DEPLOYER_FEE_RECIPIENT` is unpayable (`executable || !owned_by(SYSTEM)`).
@@ -610,6 +613,9 @@ impl EscrowState {
             return Err(EscrowError::WrongStatus);
         }
         if acc.fee_payer_is_escrow_pda {
+            return Err(EscrowError::ForbiddenAlias);
+        }
+        if acc.deployer_fee_recipient_is_escrow_pda {
             return Err(EscrowError::ForbiddenAlias);
         }
         if self.status == Status::Claimed

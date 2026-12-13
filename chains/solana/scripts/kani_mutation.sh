@@ -98,6 +98,7 @@ MUTANTS=(
     "M32|${POOL}|kani_tvl_ramp_unix_timestamp|parnote-pool/src/state.rs|!state.reserved_is_zero()|!true|PoolState header must reject invalid kind, version, or non-zero reserved bytes|accept PoolState with non-zero reserved padding bytes"
     "M33|${ESCROW}|kani_escrow_post_restart_anti_deadlock_and_safety|parnote-escrow-ed25519/src/constants.rs|pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 216_000;|pub const RESTART_PUNISH_GRACE_SLOTS: u64 = 215_999;|punish must be blocked during restart grace|shorten post-restart punish grace by 1 slot"
     "M34|${ESCROW}|kani_escrow_post_restart_anti_deadlock_and_safety|parnote-escrow-ed25519/src/state.rs|(self.status == Status::Ready && self.t_claim_deadline <= now)|(self.status == Status::Ready \&\& self.t_claim_deadline <= now \&\& now < self.t2)|refund must remain enabled during post-restart grace|re-introduce now < t2 upper bound on Ready refund"
+    "M35|${ESCROW}|kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep|parnote-escrow-ed25519/src/state.rs|if acc.deployer_fee_recipient_is_escrow_pda {|if false \&\& acc.deployer_fee_recipient_is_escrow_pda {|deployer_fee_recipient aliases an escrow PDA|drop the deployer_fee_recipient escrow-PDA alias check"
 )
 
 # Captured first: `grep -q` closing the pipe early would fail it under pipefail.

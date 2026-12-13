@@ -185,6 +185,7 @@ pub fn settle_public(program_id: &Address, accounts: &mut [AccountView], data: &
         load_for_settlement(program_id, state, winner, vault, deployer_fee_recipient, fee_payer, system_program)?;
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: is_escrow_pda(fee_payer, vault, state),
+        deployer_fee_recipient_is_escrow_pda: is_escrow_pda(deployer_fee_recipient, vault, state),
         deployer_fee_recipient_writable: deployer_fee_recipient.is_writable(),
         deployer_fee_recipient_unpayable: is_unpayable_fee_recipient(deployer_fee_recipient),
         route: SettleRoute::Public {
@@ -235,6 +236,7 @@ pub fn settle_to_pool(program_id: &Address, accounts: &mut [AccountView], data: 
     let view = parse_transact(&buf)?;
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: is_escrow_pda(fee_payer, vault, state),
+        deployer_fee_recipient_is_escrow_pda: is_escrow_pda(deployer_fee_recipient, vault, state),
         deployer_fee_recipient_writable: deployer_fee_recipient.is_writable(),
         deployer_fee_recipient_unpayable: is_unpayable_fee_recipient(deployer_fee_recipient),
         route: SettleRoute::ToPool {

@@ -316,6 +316,7 @@ impl World {
                 };
                 let checks = SettleChecks {
                     fee_payer_is_escrow_pda: acc.fee_payer.is_escrow_pda(),
+                    deployer_fee_recipient_is_escrow_pda: acc.deployer_fee_recipient_is_escrow_pda,
                     deployer_fee_recipient_writable: acc.deployer_fee_recipient_writable,
                     deployer_fee_recipient_unpayable: acc.deployer_fee_recipient_unpayable,
                     route,
@@ -797,6 +798,7 @@ fn gen_op(rng: &mut Rng, w: &World) -> Op {
             let fee_payer = if rng.chance(1, 10) { pick!(rng, [Acct::Vault, Acct::State]) } else { gen_acct(rng) };
             let acc = r::SettleAccounts {
                 fee_payer,
+                deployer_fee_recipient_is_escrow_pda: rng.chance(1, 12),
                 deployer_fee_recipient_writable: !rng.chance(1, 3),
                 deployer_fee_recipient_unpayable: rng.chance(1, 4),
             };

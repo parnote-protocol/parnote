@@ -3,8 +3,12 @@
 //!
 //! Numeric codes are implementation-defined and not part of the frozen
 //! interface (`ESCROW_ED25519.md` Section 12); clients MUST NOT depend on them.
-//! The first twenty-two variants are exactly the error set of the reference
-//! model (`spec/ref-state-machine/src/escrow.rs` `EscrowError`), in the same order.
+//! The enum has 37 variants (`0x6000..=0x6024`). The first twenty-two are the
+//! first twenty-two variants of the reference model
+//! (`spec/ref-state-machine/src/escrow.rs` `EscrowError`), in the same order;
+//! the reference model's twenty-third variant, `RestartGraceActive` (v2.3), is
+//! appended here as the last variant (`0x6024`), after the fourteen account
+//! and runtime checks the model abstracts, so no earlier code moved.
 
 use pinocchio::error::ProgramError;
 
@@ -87,6 +91,8 @@ pub enum EscrowError {
     VaultBalanceMismatch,
     /// The build's `DEPLOYER_FEE_BPS` exceeds `200` (unreachable: also rejected at compile time).
     FeeBpsOutOfRange,
+
+    // ---- v2.3 reference model error, appended to keep earlier codes stable ----
     /// `punish` rejected because the post-restart grace delay (`RESTART_PUNISH_GRACE_SLOTS`) is active.
     RestartGraceActive,
 }

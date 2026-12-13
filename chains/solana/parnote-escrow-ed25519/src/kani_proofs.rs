@@ -793,14 +793,14 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     let vault: u64 = kani::any();
     let invariant = fits_u64(&st) && vault >= st.vault_floor_owed();
 
-    // Settlement accounts (identities): destination and fee_payer may be any
-    // account, including the escrow PDAs; DEPLOYER_FEE_RECIPIENT is the
-    // compile-time wallet key (a PDA is never a wallet key).
+    // Settlement accounts (identities): destination, fee_payer and
+    // DEPLOYER_FEE_RECIPIENT may each be any account, including the escrow
+    // PDAs (the settle_check alias guards are what exclude them).
     let id = |n: usize| kani::any::<u8>() as usize % n;
     let dest_id = id(N_ACC);
     let fee_payer_id = id(N_ACC);
     let pool_fee_recipient_id = id(N_ACC);
-    let dfr_id = FIRST_WALLET + id(N_ACC - FIRST_WALLET);
+    let dfr_id = id(N_ACC);
     let wallet_system_owned: [bool; N_ACC] = kani::any();
     let system_owned = |i: usize| i == A_VAULT || (i >= FIRST_WALLET && wallet_system_owned[i]);
     let to_pool: bool = kani::any();
@@ -819,6 +819,7 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
     let dfr_rent_min: u64 = kani::any();
     let checks = SettleChecks {
         fee_payer_is_escrow_pda: fee_payer_id < 2,
+        deployer_fee_recipient_is_escrow_pda: dfr_id < 2,
         deployer_fee_recipient_writable: dfr_writable,
         deployer_fee_recipient_unpayable: dfr_unpayable,
         route,
@@ -848,6 +849,7 @@ fn kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep() {
         assert_eq!(win as u128, expected);
     }
     assert!(fee_payer_id >= 2);
+    assert!(dfr_id >= 2, "deployer_fee_recipient aliases an escrow PDA");
     let dest = match route {
         SettleRoute::Public { .. } => {
             assert!(dest_id >= 2 && system_owned(dest_id));

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Phase 2.3: runs the 10 bounded AWS Kani proof harnesses (run from anywhere).
+# Phase 2.3: runs the 11 bounded AWS Kani proof harnesses (run from anywhere).
 #
 #   parnote-pool (src/kani_proofs.rs)
 #     1. kani_pool_solvency_and_rent_floor
@@ -33,7 +33,7 @@
 # of harness 8); the script fails if either fails.
 #
 # Usage:
-#   scripts/kani.sh                 all 10 harnesses, sequentially
+#   scripts/kani.sh                 all 11 harnesses, sequentially
 #   scripts/kani.sh tvl root        only harnesses whose name contains a filter
 #
 # Harnesses run one at a time (the host has 24 GiB of RAM; see the Phase 2.3
