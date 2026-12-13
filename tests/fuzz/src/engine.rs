@@ -1560,7 +1560,7 @@ impl Model {
         let mut label = format!("set_ready swap#{s}");
         label += &self.apply_fault(&mut ix, fault, &SET_READY, None);
         // transitions.rs: count, state writable, System program, load, Alice
-        // (key, signature), Bob (key, writable), vault.
+        // (key, signature), Bob (key; writable when a stipend is paid), vault.
         let ext = 'ext: {
             if bad_count(&ix, 5) {
                 break 'ext Err(c::WRONG_ACCOUNT_COUNT);
@@ -1581,7 +1581,9 @@ impl Model {
             if at(&ix, 3) != t.bob {
                 break 'ext Err(c::WRONG_AUTHORITY);
             }
-            if self.not_writable(&ix, 3) {
+            // `bob_claim_auth` must be writable only when a stipend is paid to it: it is
+            // always a system-owned wallet here, never unpayable (executable or Sysvar-owned).
+            if e.terms.claim_stipend > 0 && self.not_writable(&ix, 3) {
                 break 'ext Err(c::ACCOUNT_NOT_WRITABLE);
             }
             if let Some(code) = self.vault_check(&ix, 2, t) {
@@ -1599,9 +1601,9 @@ impl Model {
         let before = roles.ledger(self);
         let mut l = before;
         let mut e2 = e;
-        match e2.set_ready(self.now, self.rent0, &mut l) {
+        match e2.set_ready(self.now, self.rent0, false, &mut l) {
             Err(err) => Plan::fail(label, vec![ix], escrow_code(err)),
-            Ok(()) => {
+            Ok(_stipend) => {
                 let mut after = self.clone();
                 roles.apply(&mut after, &before, &l);
                 after.swaps[s].esc = Some(e2);
@@ -1745,7 +1747,13 @@ impl Model {
 
     fn settle_accounts(&self, fee_payer: Address, dfr_writable: bool, roles: &mut Roles) -> re::SettleAccounts {
         let fp = roles.param(fee_payer);
-        re::SettleAccounts { fee_payer: fp, deployer_fee_recipient_writable: dfr_writable && self.build.bps() > 0 }
+        // `DEPLOYER_FEE_RECIPIENT` is the System program (executable, hence unpayable) exactly
+        // at 0 bps, and otherwise the system-owned test recipient.
+        re::SettleAccounts {
+            fee_payer: fp,
+            deployer_fee_recipient_writable: dfr_writable && self.build.bps() > 0,
+            deployer_fee_recipient_unpayable: self.build.bps() == 0,
+        }
     }
 
     fn plan_settle_public(&self, s: usize, dest_sel: u8, fee_payer: Address, dfr_writable: bool, fault: Fault) -> Plan {
