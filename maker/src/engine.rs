@@ -35,8 +35,7 @@ use parnote_ffi_common::{
 use parnote_sdk_core::{
     consts::{
         MIN_REFUND_WINDOW, POLICY_T2_MAKER_ALICE_S, POLICY_T2_TAKER_ALICE_S, READY_DEADLINE_MIN_S,
-        READY_DEADLINE_SECS_PER_CONF, SDK_CLAIM_WINDOW_FLOOR, SDK_HINT_MAX_AGE, SDK_T0_FLOOR,
-        SDK_T0_FLOOR_MAKER_BOB,
+        READY_DEADLINE_SECS_PER_CONF, SDK_HINT_MAX_AGE, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB,
     },
     escrow::{
         SwapTerms, deployer_fee,
@@ -2186,7 +2185,11 @@ impl MakerDaemon {
             };
             let ready_span =
                 (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S);
-            let cw = SDK_CLAIM_WINDOW_FLOOR;
+            // Direction-aware claim window (`ESCROW_ED25519.md` Section 5.1):
+            // 2 h when the maker is Alice (`ZphToSol`), 30 min when the taker is Alice.
+            let cw = parnote_sdk_core::swap::rules::policy_claim_window(
+                direction == SwapDirection::ZphToSol,
+            );
             let min_t2_offset = t0_offset + ready_span + cw as i64 + MIN_REFUND_WINDOW;
             let policy_t2_offset = match direction {
                 SwapDirection::ZphToSol => POLICY_T2_MAKER_ALICE_S,
@@ -2542,7 +2545,9 @@ impl MakerDaemon {
         let ready_span =
             (min_conf as i64 * READY_DEADLINE_SECS_PER_CONF).max(READY_DEADLINE_MIN_S) + 60;
         let t_ready_deadline = t0.saturating_add(ready_span);
-        let claim_window = SDK_CLAIM_WINDOW_FLOOR;
+        // Direction-aware claim window, identical to the quoted one.
+        let claim_window =
+            parnote_sdk_core::swap::rules::policy_claim_window(maker_role == CommonRole::Alice);
         let min_t2 = t_ready_deadline
             .saturating_add(claim_window as i64)
             .saturating_add(MIN_REFUND_WINDOW)

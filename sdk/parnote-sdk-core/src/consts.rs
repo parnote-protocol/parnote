@@ -69,12 +69,21 @@ pub const SDK_CLAIM_SLOT_STALL_MS: u64 = 30_000;
 pub const POLICY_T2_MAKER_ALICE_S: i64 = 259_200;
 /// Direction-aware `t2` policy default when Taker = Alice (`SolToZph`): 7 days.
 pub const POLICY_T2_TAKER_ALICE_S: i64 = 604_800;
+/// Direction-aware `claim_window` policy default when Maker = Alice (`ZphToSol`):
+/// 2 hours (`ESCROW_ED25519.md` Section 5.1), giving the mobile taker Bob a long
+/// `claim(s_b)` window.
+pub const POLICY_CLAIM_WINDOW_MAKER_ALICE_S: u32 = 7_200;
+/// Direction-aware `claim_window` policy default when Taker = Alice (`SolToZph`):
+/// 30 minutes, the `SDK_CLAIM_WINDOW_FLOOR`.
+pub const POLICY_CLAIM_WINDOW_TAKER_ALICE_S: u32 = 1_800;
 pub const RETENTION: i64 = 2_592_000;
 pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 pub const ESCROW_STATE_FULL_LEN: usize = 400;
 pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
 pub const SWAP_TERMS_LEN: usize = 304;
 
+/// Initial `claim(s_b)` cutoff: the first `claim` is signed only while both
+/// `now_hi <= tcd - 600` and `local_wall_utc < tcd - 600` (Section 6.4 item 3).
 pub const SDK_CLAIM_CUTOFF: i64 = 600;
 /// Re-sign cutoff of `claim(s_b)` once `SECRET_BROADCAST(claim)` is durable:
 /// no fresh blockhash is signed at or after `tcd - 120` (Section 6.4 item 5).

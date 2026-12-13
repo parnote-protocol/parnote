@@ -102,6 +102,18 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         u64_of(&v, "block height")
     }
 
+    /// Highest `getSlot` at `"processed"` over every reachable safety-route
+    /// endpoint (`None` when none answered). A single endpoint suffices:
+    /// this is liveness evidence for the `claim` slot-stall detector while
+    /// the `>= 2`-operator quorum is unavailable, never a timing input.
+    pub async fn safety_max_slot(&self) -> Option<u64> {
+        self.call_all(Route::Safety, "getSlot", json!([{"commitment": "processed"}]))
+            .await
+            .into_iter()
+            .filter_map(|(_, r)| r.ok().and_then(|v| v.as_u64()))
+            .max()
+    }
+
     /// `getMinimumBalanceForRentExemption(0)` plus the current epoch. Never a
     /// constant (Gate 2 `E-2`, SIMD-0437).
     pub async fn rent_floor(&self) -> Result<RentFloor> {

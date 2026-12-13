@@ -61,6 +61,13 @@ pub fn min_t2_offset_for_policy(
     policy_default.max(floor)
 }
 
+/// Direction-aware policy `claim_window` (`ESCROW_ED25519.md` Section 5.1):
+/// `2h` (`7_200` s) when Maker = Alice (`ZphToSol`, the taker is Bob), `30m`
+/// (`1_800` s, `SDK_CLAIM_WINDOW_FLOOR`) when Taker = Alice (`SolToZph`).
+pub const fn policy_claim_window(maker_is_alice: bool) -> u32 {
+    if maker_is_alice { POLICY_CLAIM_WINDOW_MAKER_ALICE_S } else { POLICY_CLAIM_WINDOW_TAKER_ALICE_S }
+}
+
 /// Effective `punish` cutoff for `ed25519` auto-refund:
 /// `(now_hi <= t2 - 900) || (last_restart_slot > 0 && current_slot + 2_250 < last_restart_slot + 216_000)`.
 /// Allows safe auto-refund during the 24h post-restart grace window even when
@@ -84,27 +91,37 @@ pub fn refund_before_effective_punish(
 }
 
 /// `true` iff `punish` is enabled on chain (`now_lo >= t2` and any post-restart
-/// grace delay `216_000` slots has elapsed). Fails closed (returns `false`)
-/// when `last_restart_slot` is non-zero and grace has not yet elapsed.
+/// grace delay of `216_000` slots has elapsed).
+///
+/// Fails CLOSED: an unknown `last_restart_slot` (`None`: not observed, or the
+/// quorum legs disagreed) returns `false`, because the program would reject
+/// `punish` with `RestartGraceActive` inside the grace window and an unknown
+/// value cannot rule that out. `Some(0)` (no restart since genesis) enables
+/// `punish` at `t2`.
 pub fn punish_enabled(now_lo: i64, t2: i64, current_slot: u64, last_restart_slot: Option<u64>) -> bool {
     if now_lo < t2 {
         return false;
     }
     match last_restart_slot {
-        Some(lrs) if lrs > 0 => current_slot >= lrs.saturating_add(RESTART_PUNISH_GRACE_SLOTS),
-        _ => true,
+        None => false,
+        Some(0) => true,
+        Some(lrs) => current_slot >= lrs.saturating_add(RESTART_PUNISH_GRACE_SLOTS),
     }
 }
 
-/// Item 3: Bob's `claim(s_b)` requires BOTH quorum `now_hi <= tcd - 600` AND
-/// `device_utc < tcd - 600` (so a frozen Solana clock during a halt never
-/// lets a local wall clock past `tcd - 600` submit or resend a `claim`).
+/// Item 3 (quorum half of the **initial** `claim(s_b)` gate): `now_hi <= tcd - 600`
+/// (`SDK_CLAIM_CUTOFF`). The caller pairs it with [`claim_wall_clock_ok`] (the
+/// local wall-clock half), the slot-stall veto and the RPC clock spread check.
 pub fn initial_claim_allowed(c: &Clocks, tcd: i64) -> bool {
     c.now_hi <= tcd.saturating_sub(SDK_CLAIM_CUTOFF)
 }
 
-/// Strict wall-clock guard for `claim(s_b)` / `claim(u_b)` initial sends and
-/// resend loops: aborts immediately once `local_wall_utc >= t_claim_deadline - 600`.
+/// Item 3 (wall-clock half of the **initial** `claim(s_b)` gate):
+/// `local_wall_utc < t_claim_deadline - 600` (`SDK_CLAIM_CUTOFF`), so a frozen
+/// Solana clock during a halt never lets a first `claim` be signed inside the
+/// final `600` s. Re-signs after `SECRET_BROADCAST(claim)` are governed by
+/// [`claim_retry_allowed`] (`120` s) and rebroadcasts by
+/// [`claim_rebroadcast_allowed`] (`tcd`).
 pub fn claim_wall_clock_ok(device_utc: i64, tcd: i64) -> bool {
     device_utc < tcd.saturating_sub(SDK_CLAIM_CUTOFF)
 }
@@ -247,17 +264,19 @@ pub fn secret_resign_allowed(now_hi: Option<i64>, device_utc: i64, deadline: i64
 }
 
 /// Item 5: after `SECRET_BROADCAST(claim)` Bob re-signs `claim(s_b)` with a
-/// fresh blockhash only while BOTH the quorum clock clears `tcd - 600`
-/// (`SDK_CLAIM_CUTOFF`) AND `local_wall_utc < tcd - 600` (so a frozen cluster
-/// clock during a halt can never allow a late `claim` re-sign). An unknown
-/// `tcd` (no `Ready` view this run) refuses.
+/// fresh blockhash only while BOTH the quorum clock clears
+/// `tcd - SDK_CLAIM_RETRY_CUTOFF` (`hi < tcd - 120`; without a quorum clock
+/// the device clock must clear it by the extra `SDK_CLOCK_SKEW_MAX` margin, as
+/// in [`secret_resign_allowed`]) AND the local wall clock does
+/// (`local_wall_utc < tcd - 120`), so a frozen cluster clock during a halt can
+/// never allow a late `claim` re-sign. This mirrors [`refund_retry_allowed`].
+/// The `600` s `SDK_CLAIM_CUTOFF` binds only the initial broadcast: once
+/// `s_b` is public, abandoning re-signs early only hands Alice a free option.
+/// An unknown `tcd` (no `Ready` view and no persisted deadline) refuses.
 pub fn claim_retry_allowed(now_hi: Option<i64>, device_utc: i64, tcd: Option<i64>) -> bool {
     tcd.is_some_and(|tcd| {
-        claim_wall_clock_ok(device_utc, tcd)
-            && match now_hi {
-                Some(hi) => hi < tcd.saturating_sub(SDK_CLAIM_CUTOFF),
-                None => device_utc.saturating_add(SDK_CLOCK_SKEW_MAX) < tcd.saturating_sub(SDK_CLAIM_CUTOFF),
-            }
+        device_utc < tcd.saturating_sub(SDK_CLAIM_RETRY_CUTOFF)
+            && secret_resign_allowed(now_hi, device_utc, tcd, SDK_CLAIM_RETRY_CUTOFF)
     })
 }
 
@@ -285,11 +304,12 @@ pub fn refund_retry_allowed_with_restart(
     secret_resign_allowed(now_hi, device_utc, t2, SDK_REFUND_RETRY_CUTOFF)
 }
 
-/// Item 5: identical signed bytes of an earlier `claim(s_b)` may be
-/// rebroadcast only while `now_lo < tcd - 600` (when known) AND
-/// `local_wall_utc < tcd - 600`.
-pub fn claim_rebroadcast_allowed(now_lo: Option<i64>, tcd: i64) -> bool {
-    now_lo.is_none_or(|lo| lo < tcd.saturating_sub(SDK_CLAIM_CUTOFF))
+/// Item 5: identical signed bytes of an earlier `claim(s_b)` (all signed
+/// before the re-sign cutoff) may be rebroadcast while `now_lo < tcd` (when a
+/// quorum clock is known) AND `local_wall_utc < tcd`, matching
+/// [`refund_rebroadcast_allowed`].
+pub fn claim_rebroadcast_allowed(now_lo: Option<i64>, device_utc: i64, tcd: i64) -> bool {
+    now_lo.is_none_or(|lo| lo < tcd) && device_utc < tcd
 }
 
 /// Item 5: identical signed bytes of an earlier `refund(s_a)` may be
@@ -541,46 +561,74 @@ mod tests {
     const TCD: i64 = 1_000_000;
     const T2: i64 = 2_000_000;
 
-    /// Hardened `claim` cutoff (`>= 600s` on both quorum clock and local wall clock).
+    /// The initial `claim(s_b)` gate keeps the `600` s cutoff on both clocks.
     #[test]
-    fn claim_resign_allowed_well_before_cutoff() {
+    fn initial_claim_keeps_600s_cutoff() {
         assert_eq!(SDK_CLAIM_CUTOFF, 600);
-        for hi in [TCD - 1_200, TCD - 900, TCD - 601] {
-            assert!(claim_retry_allowed(Some(hi), hi, Some(TCD)), "now_hi = tcd - {}", TCD - hi);
-        }
-        // Local wall clock at or past tcd - 600 aborts immediately even if quorum clock is lagged (halt protection).
-        assert!(!claim_retry_allowed(Some(TCD - 900), TCD - 600, Some(TCD)));
-        assert!(!claim_retry_allowed(Some(TCD - 900), TCD + 10_000, Some(TCD)));
-        // No quorum: the device clock must clear the 600s cutoff by SDK_CLOCK_SKEW_MAX.
-        let last_ok = TCD - SDK_CLAIM_CUTOFF - SDK_CLOCK_SKEW_MAX - 1;
-        assert!(claim_retry_allowed(None, last_ok, Some(TCD)));
+        let c = |hi: i64| Clocks { now_lo: hi - 5, now_hi: hi };
+        assert!(initial_claim_allowed(&c(TCD - 600), TCD));
+        assert!(!initial_claim_allowed(&c(TCD - 599), TCD));
+        assert!(claim_wall_clock_ok(TCD - 601, TCD));
+        assert!(!claim_wall_clock_ok(TCD - 600, TCD));
     }
 
-    /// Every `claim` re-sign inside `[tcd - 600, tcd)` (and after) is refused.
+    /// `claim` re-signs after `SECRET_BROADCAST(claim)` use `SDK_CLAIM_RETRY_CUTOFF`
+    /// (`120` s) on both the quorum clock and the local wall clock.
+    #[test]
+    fn claim_resign_allowed_until_retry_cutoff() {
+        assert_eq!(SDK_CLAIM_RETRY_CUTOFF, 120);
+        for hi in [TCD - 1_200, TCD - 600, TCD - 599, TCD - 121] {
+            assert!(claim_retry_allowed(Some(hi), hi, Some(TCD)), "now_hi = tcd - {}", TCD - hi);
+        }
+        // Inside the old 600 s band the re-sign is still allowed (no early abandonment of a public s_b).
+        assert!(claim_retry_allowed(Some(TCD - 300), TCD - 300, Some(TCD)));
+        // Local wall clock at or past tcd - 120 aborts even if the quorum clock is lagged (halt protection).
+        assert!(!claim_retry_allowed(Some(TCD - 900), TCD - 120, Some(TCD)));
+        assert!(!claim_retry_allowed(Some(TCD - 900), TCD + 10_000, Some(TCD)));
+        // No quorum: the device clock must clear the 120 s cutoff by SDK_CLOCK_SKEW_MAX.
+        let last_ok = TCD - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX - 1;
+        assert!(claim_retry_allowed(None, last_ok, Some(TCD)));
+        assert!(!claim_retry_allowed(None, last_ok + 1, Some(TCD)));
+    }
+
+    /// Every `claim` re-sign inside `[tcd - 120, tcd)` (and after) is refused.
     #[test]
     fn claim_resign_refused_inside_final_window() {
-        for hi in [TCD - 600, TCD - 599, TCD - 120, TCD - 1, TCD, TCD + 1, i64::MAX] {
+        for hi in [TCD - 120, TCD - 119, TCD - 1, TCD, TCD + 1, i64::MAX] {
             assert!(!claim_retry_allowed(Some(hi), TCD - 10_000, Some(TCD)), "now_hi = {hi}");
         }
-        // No quorum: refused once the device clock plus the skew margin reaches the 600s cutoff.
-        let first_refused = TCD - SDK_CLAIM_CUTOFF - SDK_CLOCK_SKEW_MAX;
+        let first_refused = TCD - SDK_CLAIM_RETRY_CUTOFF - SDK_CLOCK_SKEW_MAX;
         for d in [first_refused, first_refused + 1, TCD - 1, TCD, i64::MAX] {
             assert!(!claim_retry_allowed(None, d, Some(TCD)), "device_utc = {d}");
         }
-        // Unknown tcd (no `Ready` view this run) fails closed.
+        // Unknown tcd (no `Ready` view and no persisted deadline) fails closed.
         assert!(!claim_retry_allowed(Some(0), 0, None));
         assert!(!claim_retry_allowed(None, 0, None));
         // Saturating arithmetic: an extreme deadline never wraps into "allowed".
         assert!(!claim_retry_allowed(Some(i64::MIN), i64::MIN, Some(i64::MIN)));
     }
 
-    /// `claim` rebroadcasts stop at `tcd - 600`.
+    /// `claim` rebroadcasts of identical bytes continue until `tcd` on both clocks.
     #[test]
-    fn claim_rebroadcast_stops_at_cutoff() {
-        assert!(claim_rebroadcast_allowed(Some(TCD - 601), TCD));
-        assert!(claim_rebroadcast_allowed(None, TCD));
-        assert!(!claim_rebroadcast_allowed(Some(TCD - 600), TCD));
-        assert!(!claim_rebroadcast_allowed(Some(TCD), TCD));
+    fn claim_rebroadcast_stops_at_tcd() {
+        assert!(claim_rebroadcast_allowed(Some(TCD - 1), TCD - 1, TCD));
+        assert!(claim_rebroadcast_allowed(Some(TCD - 600), TCD - 600, TCD));
+        assert!(claim_rebroadcast_allowed(None, TCD - 1, TCD));
+        assert!(!claim_rebroadcast_allowed(Some(TCD), TCD - 10, TCD));
+        assert!(!claim_rebroadcast_allowed(Some(TCD - 10), TCD, TCD));
+        assert!(!claim_rebroadcast_allowed(None, TCD, TCD));
+    }
+
+    /// `punish_enabled` fails closed on an unknown `last_restart_slot`.
+    #[test]
+    fn punish_enabled_fails_closed_on_unknown_restart_slot() {
+        assert!(!punish_enabled(T2 + 10_000, T2, 1_000_000, None));
+        assert!(punish_enabled(T2, T2, 1, Some(0)));
+        assert!(!punish_enabled(T2 - 1, T2, 1, Some(0)));
+        let lrs = 500_000u64;
+        assert!(!punish_enabled(T2 + 10_000, T2, lrs + RESTART_PUNISH_GRACE_SLOTS - 1, Some(lrs)));
+        assert!(punish_enabled(T2 + 10_000, T2, lrs + RESTART_PUNISH_GRACE_SLOTS, Some(lrs)));
+        assert!(!punish_enabled(T2, T2, u64::MAX - 1, Some(u64::MAX)));
     }
 
     /// Effective punish cutoff allows auto-refund past `t2` during post-restart grace

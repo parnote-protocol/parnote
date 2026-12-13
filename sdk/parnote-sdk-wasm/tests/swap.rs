@@ -106,6 +106,19 @@ fn maker_pow_solver_refuses_excessive_bits() {
 const MAKER_KEY: &str = "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4";
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
+/// The quoted `t2_offset_s` of the maker policy (`72h` Maker = Alice for
+/// `zph_to_sol`, `7d` Taker = Alice for `sol_to_zph`).
+fn policy_t2_offset(direction: &str) -> i64 {
+    if direction == "zph_to_sol" {
+        parnote_sdk_core::consts::POLICY_T2_MAKER_ALICE_S
+    } else {
+        parnote_sdk_core::consts::POLICY_T2_TAKER_ALICE_S
+    }
+}
+
+/// The negotiation time of the fixtures (`check_quote`'s `now_utc`).
+const NEGOTIATED_AT: i64 = 1_900_000_000;
+
 fn quote(direction: &str, asset: &str) -> Value {
     json!({
         "ask_e8": "5041090935", "bid_e8": "4966224481", "asset": asset, "asset_status": "OK",
@@ -114,7 +127,7 @@ fn quote(direction: &str, asset: &str) -> Value {
         "expires_at": 2_000_000_000i64, "include_oracle_memo_default": true, "maker_key": MAKER_KEY,
         "payout_amount": "100000000",
         "pow_challenge": { "expires_at": 2_000_000_000i64, "maker_key": MAKER_KEY, "nonce_hex": NONCE, "pow_bits": 12 },
-        "price_e8": "4966224481", "quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": 14400,
+        "price_e8": "4966224481", "quote_id": NONCE, "t0_offset_s": 3600, "t2_offset_s": policy_t2_offset(direction),
         "target_amount": "4966224481000", "target_min_conf": 10,
         "signed_quote": { "quote_id": NONCE, "signature_hex": "00" }
     })
@@ -226,12 +239,110 @@ fn quote_check_refuses_a_lowball_or_inflated_quote_outside_the_user_approved_bou
     assert!(PriceBounds::parse(&json!("7")).is_err());
 }
 
+/// v2.3 port (`walletd` parity): the quote's `t2_offset_s` must reach the
+/// direction-aware policy minimum (`min_t2_offset_for_policy`, never below the
+/// `MIN_REFUND_WINDOW` floor), stay within 30 days, and its claim window must
+/// reach `SDK_CLAIM_WINDOW_FLOOR`; the offsets and the negotiation time travel
+/// with the checked quote.
+#[test]
+fn quote_check_enforces_policy_t2_refund_floor_and_claim_window_floor() {
+    use parnote_sdk_core::{
+        consts::{MIN_REFUND_WINDOW, POLICY_T2_MAKER_ALICE_S, POLICY_T2_TAKER_ALICE_S},
+        swap::rules::min_t2_offset_for_policy,
+    };
+    let check = |direction: &str, f: &dyn Fn(&mut Value)| {
+        let mut q = quote(direction, "zephyr:ZPH");
+        f(&mut q);
+        negotiate::check_quote(&q, &req(direction, "zephyr:ZPH"), NEGOTIATED_AT)
+    };
+    let ok = check("sol_to_zph", &|_| {}).unwrap();
+    assert_eq!(ok["t0_offset_s"], 3600);
+    assert_eq!(ok["t2_offset_s"], POLICY_T2_TAKER_ALICE_S);
+    assert_eq!(ok["negotiated_at"], NEGOTIATED_AT);
+    check("zph_to_sol", &|_| {}).unwrap();
+    // Taker = Alice: anything below 7 d is refused, including the bare 24 h refund floor.
+    let bare = 3_600 + 3_600 + 1_800 + MIN_REFUND_WINDOW;
+    assert_eq!(min_t2_offset_for_policy(false, 3_600, 10, 1_800), POLICY_T2_TAKER_ALICE_S);
+    let e = check("sol_to_zph", &|q| q["t2_offset_s"] = json!(bare)).unwrap_err();
+    assert!(e.contains("policy minimum"), "{e}");
+    let e = check("sol_to_zph", &|q| q["t2_offset_s"] = json!(POLICY_T2_TAKER_ALICE_S - 1)).unwrap_err();
+    assert!(e.contains("policy minimum"), "{e}");
+    // Maker = Alice: 72 h is the minimum.
+    let e = check("zph_to_sol", &|q| q["t2_offset_s"] = json!(POLICY_T2_MAKER_ALICE_S - 1)).unwrap_err();
+    assert!(e.contains("policy minimum"), "{e}");
+    check("zph_to_sol", &|q| q["t2_offset_s"] = json!(POLICY_T2_MAKER_ALICE_S)).unwrap();
+    // A slow confirmation tier lifts the floor above the policy default (refund floor wins).
+    let deep = min_t2_offset_for_policy(true, 3_600, 1_000, 1_800);
+    assert!(deep > POLICY_T2_MAKER_ALICE_S);
+    assert!(check("zph_to_sol", &|q| q["target_min_conf"] = json!(1_000)).unwrap_err().contains("policy minimum"));
+    // Above 30 days, a missing offset, and a sub-floor claim window are refused.
+    assert!(check("zph_to_sol", &|q| q["t2_offset_s"] = json!(30 * 86_400 + 1)).unwrap_err().contains("above"));
+    assert!(check("zph_to_sol", &|q| drop(q.as_object_mut().unwrap().remove("t2_offset_s"))).is_err());
+    assert!(check("zph_to_sol", &|q| q["claim_window_s"] = json!(1_200)).unwrap_err().contains("1,800"));
+}
+
+/// v2.3 port (`walletd` P2-2): the signed terms must sit at the quoted offsets
+/// from the negotiation time; `t_ready_deadline` is anchored to `t0_offset_s +
+/// ready_span` (never `t2 - claim_window`), the claim window reaches the
+/// `SDK_CLAIM_WINDOW_FLOOR`, and the refund window is at least `MIN_REFUND_WINDOW`.
+#[test]
+fn init_check_binds_timelocks_and_anchors_the_ready_deadline() {
+    use negotiate::{TIMELOCK_SKEW_S, TIMELOCK_SLACK_S};
+    let p = Parties { alice_root: WalletRoot::from_bytes([7; 64]), bob_root: WalletRoot::from_bytes([8; 64]) };
+    assert_eq!(negotiate::ready_span_s(10), 3_600);
+    assert_eq!(negotiate::ready_span_s(60), 14_400);
+    for (direction, role) in [("sol_to_zph", "alice"), ("zph_to_sol", "bob")] {
+        let t = terms_for(&p, "zephyr:ZPH", direction);
+        let offer = offer_of(&t, role);
+        let q = checked_quote(direction, "zephyr:ZPH");
+        negotiate::check_init(&init_for(&t), &q, &offer).unwrap();
+        let refused = |f: &dyn Fn(&mut CommonSwapTerms)| {
+            let mut tt = t.clone();
+            f(&mut tt);
+            negotiate::check_init(&init_for(&tt), &q, &offer).unwrap_err()
+        };
+        assert!(refused(&|tt| tt.t0 += TIMELOCK_SLACK_S + 1_000).contains("t0"));
+        assert!(refused(&|tt| tt.t0 -= TIMELOCK_SKEW_S + 1_000).contains("t0"));
+        assert!(refused(&|tt| tt.t2 += 86_400).contains("t2"));
+        assert!(refused(&|tt| tt.t2 -= TIMELOCK_SKEW_S + 2_000).contains("t2"));
+        // Ready deadline: the exact bound passes, one second more is refused.
+        let bound = NEGOTIATED_AT + 3_600 + 3_600 + TIMELOCK_SLACK_S;
+        let mut tt = t.clone();
+        tt.t_ready_deadline = bound;
+        negotiate::check_init(&init_for(&tt), &q, &offer).unwrap();
+        assert!(refused(&|tt| tt.t_ready_deadline = bound + 1).contains("t_ready_deadline"));
+        // The stretch the `t2 - claim_window` anchor would allow (days under the policy t2).
+        let stretched = t.t2 - i64::from(t.claim_window) - parnote_sdk_core::consts::MIN_REFUND_WINDOW;
+        assert!(stretched > bound + 100_000);
+        assert!(refused(&|tt| tt.t_ready_deadline = stretched).contains("t_ready_deadline"));
+        assert!(refused(&|tt| tt.t_ready_deadline = tt.t0).contains("t_ready_deadline"));
+        // A checked quote without its negotiation time is never trusted.
+        let mut bare = q.clone();
+        bare.as_object_mut().unwrap().remove("negotiated_at");
+        assert!(negotiate::check_init(&init_for(&t), &bare, &offer).unwrap_err().contains("negotiated_at"));
+    }
+    // Sub-floor claim window and a refund window below MIN_REFUND_WINDOW (direct timelock check).
+    let t = terms_for(&p, "zephyr:ZPH", "zph_to_sol");
+    let q = checked_quote("zph_to_sol", "zephyr:ZPH");
+    let mut tt = t.clone();
+    tt.claim_window = 1_200;
+    assert!(negotiate::check_timelocks(&tt, &q).unwrap_err().contains("1,800"));
+    let mut q_short = q.clone();
+    q_short["t2_offset_s"] = json!(3_600 + 765 + 3_660 + 1_800 + 86_000);
+    let mut tt = t.clone();
+    tt.t2 = NEGOTIATED_AT + 3_600 + 765 + 3_660 + 1_800 + 86_000;
+    assert!(negotiate::check_timelocks(&tt, &q_short).unwrap_err().contains("MIN_REFUND_WINDOW"));
+}
+
 struct Parties {
     alice_root: WalletRoot,
     bob_root: WalletRoot,
 }
 
-fn terms_for(p: &Parties, asset: &str) -> CommonSwapTerms {
+/// Honest terms as the maker builds them at the negotiation time: `t0` =
+/// now + 3600 + TTL 45 + 120 + lock margin 600, `t_ready_deadline` = t0 +
+/// ready span (3600) + 60, `t2` = now + the policy offset.
+fn terms_for(p: &Parties, asset: &str, direction: &str) -> CommonSwapTerms {
     let prog = Pubkey::from_base58(profile::ESCROW_PROGRAM_ID).unwrap();
     let a = new_offer(Role::Alice, &p.alice_root.swap_seed(), &prog, &mut rand_core::OsRng);
     let b = new_offer(Role::Bob, &p.bob_root.swap_seed(), &prog, &mut rand_core::OsRng);
@@ -249,9 +360,9 @@ fn terms_for(p: &Parties, asset: &str) -> CommonSwapTerms {
         payout_amount: 100_000_000,
         claim_stipend: 5_000_000,
         target_amount: 4_966_224_481_000,
-        t0: 1_900_010_000,
-        t_ready_deadline: 1_900_020_000,
-        t2: 1_900_040_000,
+        t0: NEGOTIATED_AT + 3_600 + 765,
+        t_ready_deadline: NEGOTIATED_AT + 3_600 + 765 + 3_660,
+        t2: NEGOTIATED_AT + policy_t2_offset(direction) + 60,
         claim_window: 1800,
         target_min_conf: 10,
     }
@@ -288,13 +399,13 @@ fn offer_of(t: &CommonSwapTerms, role: &str) -> TakerOffer {
 fn checked_quote(direction: &str, asset: &str) -> Value {
     let mut q = quote(direction, asset);
     q["target_amount"] = json!("4966224481000");
-    negotiate::check_quote(&q, &req(direction, asset), 1_900_000_000).unwrap()
+    negotiate::check_quote(&q, &req(direction, asset), NEGOTIATED_AT).unwrap()
 }
 
 #[test]
 fn init_body_hash_covers_everything_but_the_solution() {
     let p = Parties { alice_root: WalletRoot::from_bytes([1; 64]), bob_root: WalletRoot::from_bytes([2; 64]) };
-    let t = terms_for(&p, "zephyr:ZPH");
+    let t = terms_for(&p, "zephyr:ZPH", "sol_to_zph");
     let q = checked_quote("sol_to_zph", "zephyr:ZPH");
     let (body, h) = negotiate::init_body(&q, &offer_of(&t, "alice")).unwrap();
     assert_eq!(body["pow"], json!({ "nonce_hex": NONCE }));
@@ -311,7 +422,7 @@ fn init_body_hash_covers_everything_but_the_solution() {
 fn init_check_binds_terms_to_the_quote_and_the_takers_own_offer_in_both_directions() {
     let p = Parties { alice_root: WalletRoot::from_bytes([3; 64]), bob_root: WalletRoot::from_bytes([4; 64]) };
     for (direction, role) in [("sol_to_zph", "alice"), ("zph_to_sol", "bob")] {
-        let t = terms_for(&p, "zephyr:ZYS");
+        let t = terms_for(&p, "zephyr:ZYS", direction);
         let q = checked_quote(direction, "zephyr:ZYS");
         let offer = offer_of(&t, role);
         let ok = negotiate::check_init(&init_for(&t), &q, &offer).unwrap();
@@ -354,7 +465,7 @@ fn init_check_binds_terms_to_the_quote_and_the_takers_own_offer_in_both_directio
 fn init_check_refuses_signed_terms_outside_the_user_approved_bounds() {
     let p = Parties { alice_root: WalletRoot::from_bytes([5; 64]), bob_root: WalletRoot::from_bytes([6; 64]) };
     for (direction, role) in [("sol_to_zph", "alice"), ("zph_to_sol", "bob")] {
-        let t = terms_for(&p, "zephyr:ZPH");
+        let t = terms_for(&p, "zephyr:ZPH", direction);
         let offer = offer_of(&t, role);
         let q = checked_quote(direction, "zephyr:ZPH");
         negotiate::check_init(&init_for(&t), &q, &offer).unwrap();

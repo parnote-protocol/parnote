@@ -127,8 +127,15 @@ pub struct Observation {
     pub bob_claim_auth_unpayable: bool,
     /// `true` iff `deployer_fee_recipient` is executable or not System-owned (`BOND-D7`).
     pub deployer_fee_recipient_unpayable: bool,
-    /// Quorum-verified `LastRestartSlot::last_restart_slot` (`None` if not queried/unavailable).
+    /// Quorum-verified `LastRestartSlot::last_restart_slot`, read in the same
+    /// `getMultipleAccounts` call as the escrow view (`None` if unavailable;
+    /// `punish` then fails closed).
     pub last_restart_slot: Option<u64>,
+    /// Highest Solana slot reported by any single reachable safety-route
+    /// endpoint this tick (for example `getSlot` at `"processed"`), read when
+    /// the quorum view is unavailable. Liveness evidence only: it feeds the
+    /// `SDK_CLAIM_SLOT_STALL_MS` stall detector, never a timing decision.
+    pub safety_slot: Option<u64>,
 }
 
 /// Final outcome for this party.
@@ -158,8 +165,9 @@ pub enum Outcome {
 #[non_exhaustive]
 pub enum Action {
     Wait(&'static str),
-    /// The user must confirm (item 2 timer rule); sticky until
-    /// [`SwapSession::confirm_user`] records the answer.
+    /// The user must confirm (item 2 timer rule). Recomputed on every
+    /// `Ready` tick (never latched) until [`SwapSession::confirm_user`]
+    /// records the answer; never returned while `LastRestartSlot` is unknown.
     NeedsUser(&'static str),
     Escrow(EscrowIxKind),
     /// Resend these identical signed transactions to every reachable
@@ -236,6 +244,8 @@ pub struct WalState {
     pub lock_built: Option<(String, Zeroizing<Vec<u8>>)>,
     pub lock_tx: Option<String>,
     pub secret: Option<SecretKind>,
+    /// `t_claim_deadline` persisted with `SECRET_BROADCAST(claim)`.
+    pub secret_t_claim_deadline: Option<i64>,
     pub ever_signed: Vec<EscrowIxKind>,
     pub in_flight: Vec<InFlight>,
     pub local_aborted: bool,
@@ -258,6 +268,7 @@ impl core::fmt::Debug for WalState {
             .field("lock_built", &self.lock_built.as_ref().map(|(h, m)| (h, m.len())))
             .field("lock_tx", &self.lock_tx)
             .field("secret", &self.secret)
+            .field("secret_t_claim_deadline", &self.secret_t_claim_deadline)
             .field("ever_signed", &self.ever_signed)
             .field("in_flight_len", &self.in_flight.len())
             .field("local_aborted", &self.local_aborted)
@@ -285,11 +296,14 @@ impl WalState {
             }
             WalRecord::TargetLockSent { tx_hash } => self.lock_tx = Some(tx_hash.clone()),
             WalRecord::LockAbsent => self.lock_absent = true,
-            WalRecord::SecretBroadcast { kind } => {
+            WalRecord::SecretBroadcast { kind, t_claim_deadline } => {
                 if self.secret.is_some_and(|k| k != *kind) {
                     return Err(err!(Wal, "two different secrets broadcast"));
                 }
                 self.secret = Some(*kind);
+                if t_claim_deadline.is_some() {
+                    self.secret_t_claim_deadline = *t_claim_deadline;
+                }
             }
             WalRecord::TxSigned { kind, sig_hex, last_valid_block_height, wire_hex } => {
                 self.ever_signed.push(*kind);
@@ -342,7 +356,9 @@ pub struct SwapSession<W: WalStorage> {
     scalars: SwapScalars,
     /// Local monotonic timer of the first `Ready` observation in this process.
     ready_timer_ms: Option<u64>,
-    /// The fresh-timer rule fired in this process (sticky until confirmed).
+    /// The fresh-timer rule holds on the latest `Ready` tick (recomputed live
+    /// every tick, never latched, so a later `LastRestartSlot` observation
+    /// that opens post-restart grace can still lead to an automatic refund).
     needs_user: bool,
     /// Target-chain height at which Alice may sign `set_ready` (+1..4 block jitter).
     ready_after_tip: Option<u64>,
@@ -355,7 +371,8 @@ pub struct SwapSession<W: WalStorage> {
     last_secret_prepare_ms: Option<u64>,
     last_height: Option<QuorumHeight>,
     last_clocks: Option<Clocks>,
-    /// Observed on-chain `EscrowFull.t_claim_deadline` from `Status::Ready`.
+    /// Observed on-chain `EscrowFull.t_claim_deadline` from `Status::Ready`,
+    /// seeded on resume from the one persisted with `SECRET_BROADCAST(claim)`.
     last_t_claim_deadline: Option<i64>,
     /// `ADR-005`: bilaterally negotiated memo flag (persisted in WAL before signing).
     include_oracle_memo: bool,
@@ -934,6 +951,7 @@ impl<W: WalStorage> SwapSession<W> {
         p: &SessionParams,
         rng: &mut R,
     ) -> Self {
+        let last_t_claim_deadline = st.secret_t_claim_deadline;
         SwapSession {
             wal,
             st,
@@ -955,7 +973,7 @@ impl<W: WalStorage> SwapSession<W> {
             last_secret_prepare_ms: None,
             last_height: None,
             last_clocks: None,
-            last_t_claim_deadline: None,
+            last_t_claim_deadline,
             include_oracle_memo: memo_cfg.include_oracle_memo,
             oracle_memo: memo_cfg.memo,
             last_bob_claim_auth_unpayable: false,
@@ -1229,7 +1247,17 @@ impl<W: WalStorage> SwapSession<W> {
         self.last_clocks = obs.quorum.as_ref().map(|q| q.clocks);
         self.last_bob_claim_auth_unpayable = obs.bob_claim_auth_unpayable;
         self.last_deployer_fee_recipient_unpayable = obs.deployer_fee_recipient_unpayable;
-        if let Some(slot) = obs.quorum.as_ref().map(|q| q.min_slot).filter(|&s| s > 0) {
+        // Slot progress from every source this tick: the quorum view, the
+        // quorum height read, or a single reachable safety-route endpoint, so
+        // the outage of one RPC operator (no quorum) never reads as a stall
+        // while the cluster is still producing slots.
+        let observed_slot =
+            [obs.quorum.as_ref().map(|q| q.min_slot), obs.quorum_height.map(|h| h.max_slot), obs.safety_slot]
+                .into_iter()
+                .flatten()
+                .filter(|&s| s > 0)
+                .max();
+        if let Some(slot) = observed_slot {
             match self.last_slot_progress {
                 Some((prev_slot, _)) if slot > prev_slot => {
                     self.last_slot_progress = Some((slot, obs.monotonic_ms));
@@ -1291,7 +1319,7 @@ impl<W: WalStorage> SwapSession<W> {
             None => Ok(self.decide_absent(q, obs)),
             Some(EscrowState::Settled(_)) => Ok(Action::Wait("settled layout without terminal record")),
             Some(EscrowState::Full(f)) => match f.status {
-                Status::Unfunded => Ok(self.decide_unfunded(q)),
+                Status::Unfunded => Ok(self.decide_unfunded(q, obs)),
                 Status::Open => self.decide_open(q, obs, rng),
                 Status::Ready => self.decide_ready(q, f.t_claim_deadline, obs, rng),
                 _ => Ok(Action::Wait("terminal")),
@@ -1393,6 +1421,16 @@ impl<W: WalStorage> SwapSession<W> {
             .is_some_and(|(_, since_ms)| monotonic_ms.saturating_sub(since_ms) > SDK_CLAIM_SLOT_STALL_MS)
     }
 
+    /// Item 5 without a quorum view. Only secret retries continue.
+    ///
+    /// For `claim` the stall veto applies only when every source of slot
+    /// progress (quorum view, quorum height, any single reachable safety-route
+    /// endpoint) has shown zero movement for `> SDK_CLAIM_SLOT_STALL_MS`, so a
+    /// one-operator outage never aborts retries. The wall-clock checks are
+    /// folded into the re-sign boolean: identical already-signed bytes are
+    /// still rebroadcast while `local_wall_utc < tcd`, and also when `tcd` is
+    /// unknown (a legacy WAL resumed before any `Ready` view), since every
+    /// such byte string was signed before the re-sign cutoff.
     fn retry_without_quorum(&self, obs: &Observation) -> Action {
         match self.st.secret {
             Some(SecretKind::Refund) => self.refund_retry(None, None, obs),
@@ -1400,17 +1438,18 @@ impl<W: WalStorage> SwapSession<W> {
                 if self.slot_stalled(obs.monotonic_ms) {
                     return Action::Wait("claim resend aborted: Solana slot progression stalled > 30s");
                 }
-                if self.last_t_claim_deadline.is_none_or(|tcd| !rules::claim_wall_clock_ok(obs.device_utc, tcd)) {
-                    return Action::Wait("claim resend aborted: local_wall_utc >= t_claim_deadline - 600");
+                let tcd = self.last_t_claim_deadline;
+                if tcd.is_some_and(|tcd| !rules::claim_rebroadcast_allowed(None, obs.device_utc, tcd)) {
+                    return Action::Wait("claim resend aborted: local_wall_utc >= t_claim_deadline");
                 }
-                let ok = rules::claim_retry_allowed(None, obs.device_utc, self.last_t_claim_deadline);
+                let ok = rules::claim_retry_allowed(None, obs.device_utc, tcd);
                 self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms, ok)
             }
             None => Action::Wait("no >= 2-operator finalized view"),
         }
     }
 
-    fn decide_absent(&self, q: &QuorumObs, _obs: &Observation) -> Action {
+    fn decide_absent(&self, q: &QuorumObs, obs: &Observation) -> Action {
         let c = &q.clocks;
         match self.role {
             Role::Alice => {
@@ -1420,6 +1459,11 @@ impl<W: WalStorage> SwapSession<W> {
                 }
                 if c.now_hi.saturating_add(self.t0_profile.floor_s()) > self.terms.t0 {
                     return Action::Done(Outcome::NeverOpened);
+                }
+                // New risk entry (`open_swap_public` / `create_swap`): the full
+                // `SDK_CLOCK_SKEW_MAX` local-vs-RPC check applies.
+                if !rules::clock_sane(c, obs.device_utc) {
+                    return Action::Wait("clock veto on opening");
                 }
                 Action::Escrow(first)
             }
@@ -1433,8 +1477,12 @@ impl<W: WalStorage> SwapSession<W> {
         }
     }
 
-    fn decide_unfunded(&self, q: &QuorumObs) -> Action {
+    fn decide_unfunded(&self, q: &QuorumObs, obs: &Observation) -> Action {
         let c = &q.clocks;
+        // New risk entry (`fund_swap_from_pool`, `open_swap_public`) needs the
+        // full `SDK_CLOCK_SKEW_MAX` check; `close_unfunded` is an exit and is
+        // skew-exempt.
+        let sane = rules::clock_sane(c, obs.device_utc);
         match self.role {
             Role::Alice => {
                 if c.now_lo >= self.terms.t0 {
@@ -1454,6 +1502,9 @@ impl<W: WalStorage> SwapSession<W> {
                             // Bob would not lock any more (item 11); let it lapse and close at t0.
                             return Action::Wait("too late to fund; close after t0");
                         }
+                        if !sane {
+                            return Action::Wait("clock veto on funding");
+                        }
                         Action::Escrow(EscrowIxKind::FundSwapFromPool)
                     }
                     Some(EscrowIxKind::OpenSwapPublic) => {
@@ -1465,6 +1516,9 @@ impl<W: WalStorage> SwapSession<W> {
                         }
                         if c.now_hi > self.terms.t0.saturating_sub(SDK_LOCK_CUTOFF) {
                             return Action::Wait("too late to fund; close after t0");
+                        }
+                        if !sane {
+                            return Action::Wait("clock veto on funding");
                         }
                         Action::Escrow(EscrowIxKind::OpenSwapPublic)
                     }
@@ -1660,7 +1714,9 @@ impl<W: WalStorage> SwapSession<W> {
         rng: &mut R,
     ) -> Result<Action> {
         let c = q.clocks;
-        let sane = rules::clock_sane(&c, obs.device_utc);
+        // `claim(s_b)` from `Ready` is an active-swap exit for Bob (his target
+        // asset is already locked), not new risk entry: only the RPC clock
+        // spread check applies, never the local-vs-RPC `SDK_CLOCK_SKEW_MAX`.
         let spread_ok = rules::rpc_clock_spread_ok(&c);
         match self.role {
             Role::Alice => {
@@ -1669,17 +1725,23 @@ impl<W: WalStorage> SwapSession<W> {
                 }
                 let start = *self.ready_timer_ms.get_or_insert(obs.monotonic_ms);
                 let elapsed = obs.monotonic_ms.saturating_sub(start);
-                if rules::remaining_timer_needs_user_with_restart(
+                let would_need_user = rules::remaining_timer_needs_user_with_restart(
                     &c,
                     self.terms.claim_window,
                     self.terms.t2,
                     elapsed,
                     Some(q.min_slot),
                     obs.last_restart_slot,
-                ) {
-                    self.needs_user = true;
-                }
+                );
                 let confirmed = self.st.user_confirmed.contains(&UserConfirmation::RefundFromReadyWithoutFullTimer);
+                // Without a `LastRestartSlot` observation the post-restart grace
+                // cannot be ruled in or out: wait for one instead of asking the
+                // user (a headless daemon must never be parked on a transient gap).
+                if would_need_user && !confirmed && obs.last_restart_slot.is_none() {
+                    return Ok(Action::Wait("waiting for LastRestartSlot observation"));
+                }
+                // Recomputed live every tick, never latched.
+                self.needs_user = would_need_user;
                 if self.needs_user && !confirmed {
                     return Ok(Action::NeedsUser("the fresh refund timer cannot finish before t2 - 900"));
                 }
@@ -1719,10 +1781,9 @@ impl<W: WalStorage> SwapSession<W> {
                     if self.slot_stalled(obs.monotonic_ms) {
                         return Ok(Action::Wait("claim resend aborted: Solana slot progression stalled > 30s"));
                     }
-                    if !rules::claim_wall_clock_ok(obs.device_utc, tcd) {
-                        return Ok(self.punish_or_wait_at(c.now_lo, q.min_slot, obs.last_restart_slot));
-                    }
-                    if rules::claim_rebroadcast_allowed(Some(c.now_lo), tcd) {
+                    // Item 5: identical bytes until `tcd` (both clocks); fresh
+                    // re-signs until `tcd - SDK_CLAIM_RETRY_CUTOFF` (both clocks).
+                    if rules::claim_rebroadcast_allowed(Some(c.now_lo), obs.device_utc, tcd) {
                         let ok = rules::claim_retry_allowed(Some(c.now_hi), obs.device_utc, Some(tcd));
                         return Ok(self.secret_step(EscrowIxKind::Claim, obs.monotonic_ms, ok));
                     }
@@ -1738,7 +1799,7 @@ impl<W: WalStorage> SwapSession<W> {
                 if rules::initial_claim_allowed(&c, tcd)
                     && rules::claim_wall_clock_ok(obs.device_utc, tcd)
                     && !self.slot_stalled(obs.monotonic_ms)
-                    && sane
+                    && spread_ok
                     && !self.other_kind_in_flight(EscrowIxKind::Claim)
                 {
                     if !self.st.recovered && self.st.lock_tx.is_none() {
@@ -1847,9 +1908,13 @@ impl<W: WalStorage> SwapSession<W> {
                 if !self.st.sweep_sent.is_empty() {
                     return Ok(Action::Wait("sweep sent; waiting for a confirmed receipt"));
                 }
+                // A planned `not_before` more than `SWEEP_JITTER_MAX_S` ahead of
+                // the device clock can only come from a backward device-clock
+                // jump: re-plan from the current clock (durably) instead of
+                // parking the sweep until the clock catches up.
                 let nb = match self.st.sweep_not_before {
-                    Some(nb) => nb,
-                    None => {
+                    Some(nb) if nb <= obs.device_utc.saturating_add(SWEEP_JITTER_MAX_S) => nb,
+                    _ => {
                         let j = uniform(rng, SWEEP_JITTER_MIN_S as u64, SWEEP_JITTER_MAX_S as u64) as i64;
                         let nb = obs.device_utc.saturating_add(j);
                         self.record(WalRecord::SweepPlanned { not_before_utc: nb }, rng)?;
@@ -1975,7 +2040,13 @@ impl<W: WalStorage> SwapSession<W> {
                             )
                         });
                         if !secret_already_broadcast {
-                            self.record(WalRecord::SecretBroadcast { kind: SecretKind::Claim }, rng)?;
+                            self.record(
+                                WalRecord::SecretBroadcast {
+                                    kind: SecretKind::Claim,
+                                    t_claim_deadline: self.last_t_claim_deadline,
+                                },
+                                rng,
+                            )?;
                         }
                         self.last_secret_prepare_ms = Some(mono);
                         let claim_ix = eix::claim(&d, &t, &a, &self.scalars.s.to_bytes());
@@ -1993,7 +2064,10 @@ impl<W: WalStorage> SwapSession<W> {
                             return Err(err!(Refused, "never set_ready and refund in flight together"));
                         }
                         if self.st.secret != Some(SecretKind::Refund) {
-                            self.record(WalRecord::SecretBroadcast { kind: SecretKind::Refund }, rng)?;
+                            self.record(
+                                WalRecord::SecretBroadcast { kind: SecretKind::Refund, t_claim_deadline: None },
+                                rng,
+                            )?;
                         }
                         self.last_secret_prepare_ms = Some(mono);
                         (

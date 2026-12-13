@@ -621,6 +621,7 @@ fn recovered_terms_and_recovered_session_rules() {
         device_utc: now,
         monotonic_ms: mono,
         target: None,
+        last_restart_slot: Some(0),
         ..Default::default()
     };
     // First observation well after tcd: the timer starts now.
@@ -650,7 +651,14 @@ fn recovered_terms_and_recovered_session_rules() {
     )
     .unwrap();
     assert!(matches!(s.decide(&mk_obs(s2.t2 - 1_500, 0), &mut rng).unwrap(), Action::NeedsUser(_)));
-    assert!(matches!(s.decide(&mk_obs(s2.t2 - 1_490, 10_000), &mut rng).unwrap(), Action::NeedsUser(_)), "sticky");
+    assert!(
+        matches!(s.decide(&mk_obs(s2.t2 - 1_490, 10_000), &mut rng).unwrap(), Action::NeedsUser(_)),
+        "holds while the rule holds"
+    );
+    // An unknown `LastRestartSlot` waits for the observation instead of asking.
+    let mut o = mk_obs(s2.t2 - 1_480, 20_000);
+    o.last_restart_slot = None;
+    assert_eq!(s.decide(&o, &mut rng).unwrap(), Action::Wait("waiting for LastRestartSlot observation"));
 }
 
 /// R3-C-P2-1: when one of two `gpa` endpoints ignores `memcmp` filters and

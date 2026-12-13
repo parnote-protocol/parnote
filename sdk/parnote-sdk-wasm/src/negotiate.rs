@@ -23,6 +23,15 @@
 //!   price bounds), and its `swap_id_hex` and `state_pda` are the ones the
 //!   terms derive on the pinned escrow program.
 //!
+//! Both checks also bind the timelocks, as `walletd` does: the quote's
+//! `t2_offset_s` must reach the direction-aware policy minimum
+//! (`rules::min_t2_offset_for_policy`: `72h` Maker = Alice, `7d` Taker =
+//! Alice, never below `t_ready_deadline + claim_window + MIN_REFUND_WINDOW`,
+//! `86_400` s) and its `claim_window_s` the `SDK_CLAIM_WINDOW_FLOOR`
+//! (`1_800` s); the signed terms must then sit at the quoted offsets from the
+//! negotiation time ([`check_timelocks`]), with `t_ready_deadline` anchored to
+//! `t0_offset_s + ready_span` so a maker cannot stretch it towards `t2`.
+//!
 //! The quorum-clock profile floors, the counterparty proofs of knowledge and
 //! the memo are then checked by `ffi-common` (`check_agreed_terms`,
 //! `open_swap_session`), exactly as on mobile.
@@ -41,6 +50,15 @@ pub const POW_DOMAIN: &[u8] = b"parnote-pow-v1";
 /// average: tens of seconds in a Worker). A maker asking more is refused
 /// before any work starts.
 pub const MAX_MAKER_POW_BITS: u64 = 24;
+
+/// How much earlier than the quoted offsets a timelock may fall (clock skew
+/// between the browser and the maker), as in `walletd`.
+pub const TIMELOCK_SKEW_S: i64 = 300;
+/// How much later than the quoted offsets a timelock may fall (the maker's
+/// negotiation lifetime, lock margin and the proof-of-work time), as in `walletd`.
+pub const TIMELOCK_SLACK_S: i64 = 1_800;
+/// Longest `t2_offset_s` accepted (30 days), as in `walletd`.
+pub const MAX_T2_OFFSET_S: u64 = 30 * 24 * 3_600;
 
 /// The two swap directions of the maker API: `sol_to_zph` (taker is Alice,
 /// sends `SOL`) and `zph_to_sol` (taker is Bob, sends the Zephyr asset).
@@ -319,6 +337,21 @@ pub fn check_quote(raw: &Value, req: &QuoteRequest, now_utc: i64) -> Result<Valu
     if claim_window < u64::from(parnote_sdk_core::consts::SDK_CLAIM_WINDOW_FLOOR) {
         return Err("claim_window_s below the 1,800 s floor".into());
     }
+    let t0_offset = uint(raw.get("t0_offset_s"), "t0_offset_s")?;
+    let t2_offset = uint(raw.get("t2_offset_s"), "t2_offset_s")?;
+    let maker_is_alice = taker_role(&req.direction)? == "bob";
+    let min_t2_offset = parnote_sdk_core::swap::rules::min_t2_offset_for_policy(
+        maker_is_alice,
+        i64::try_from(t0_offset).unwrap_or(i64::MAX),
+        u32::try_from(min_conf).unwrap_or(u32::MAX),
+        u32::try_from(claim_window).unwrap_or(u32::MAX),
+    ) as u64;
+    if t2_offset < min_t2_offset {
+        return Err(format!("t2_offset_s {t2_offset} is below the policy minimum {min_t2_offset}"));
+    }
+    if t2_offset > MAX_T2_OFFSET_S {
+        return Err(format!("t2_offset_s {t2_offset} is above {MAX_T2_OFFSET_S}"));
+    }
     let expires_at = raw.get("expires_at").and_then(Value::as_i64).ok_or("expires_at missing")?;
     if expires_at <= now_utc {
         return Err("the quote has expired".into());
@@ -356,6 +389,9 @@ pub fn check_quote(raw: &Value, req: &QuoteRequest, now_utc: i64) -> Result<Valu
         "claim_stipend": stipend.to_string(),
         "target_min_conf": min_conf,
         "claim_window": claim_window,
+        "t0_offset_s": t0_offset,
+        "t2_offset_s": t2_offset,
+        "negotiated_at": now_utc,
         "bid_e8": s("bid_e8"),
         "ask_e8": s("ask_e8"),
         "include_oracle_memo_default": raw.get("include_oracle_memo_default").and_then(Value::as_bool).unwrap_or(true),
@@ -465,6 +501,55 @@ pub fn solve_maker_pow(
     Ok(None)
 }
 
+/// `t_ready_deadline - t0` coupling: `max(READY_DEADLINE_MIN_S, target_min_conf
+/// * READY_DEADLINE_SECS_PER_CONF)` seconds (the maker's and
+/// `rules::min_t2_offset_for_policy`'s `ready_span`).
+pub fn ready_span_s(target_min_conf: u64) -> u64 {
+    use parnote_sdk_core::consts::{READY_DEADLINE_MIN_S, READY_DEADLINE_SECS_PER_CONF};
+    (READY_DEADLINE_MIN_S as u64).max(target_min_conf.saturating_mul(READY_DEADLINE_SECS_PER_CONF as u64))
+}
+
+/// The signed terms' timelocks against the checked quote's offsets, from the
+/// negotiation time the quote was checked at (`walletd`'s `check_timelocks`):
+///
+/// - `claim_window >= SDK_CLAIM_WINDOW_FLOOR` (`1_800` s);
+/// - `t0` and `t2` within `[-TIMELOCK_SKEW_S, +TIMELOCK_SLACK_S]` of
+///   `negotiated_at + t0_offset_s` and `negotiated_at + t2_offset_s`;
+/// - `t0 < t_ready_deadline <= negotiated_at + t0_offset_s + ready_span +
+///   TIMELOCK_SLACK_S` (anchored to `t0`, never to `t2 - claim_window`);
+/// - `t_ready_deadline + claim_window + MIN_REFUND_WINDOW <= t2`.
+pub fn check_timelocks(t: &CommonSwapTerms, quote: &Value) -> Result<(), String> {
+    let at = quote.get("negotiated_at").and_then(Value::as_i64).ok_or("checked quote lacks negotiated_at")?;
+    let qu = |k: &str| quote.get(k).and_then(Value::as_u64).ok_or_else(|| format!("checked quote lacks {k}"));
+    let (t0_offset, t2_offset, min_conf) = (qu("t0_offset_s")?, qu("t2_offset_s")?, qu("target_min_conf")?);
+    if t.claim_window < parnote_sdk_core::consts::SDK_CLAIM_WINDOW_FLOOR {
+        return Err("the terms carry a claim window below the 1,800 s floor".into());
+    }
+    let off = |o: u64| at.saturating_add(i64::try_from(o).unwrap_or(i64::MAX));
+    let within = |v: i64, a: i64| v >= a.saturating_sub(TIMELOCK_SKEW_S) && v <= a.saturating_add(TIMELOCK_SLACK_S);
+    if !within(t.t0, off(t0_offset)) {
+        return Err("the terms carry a t0 outside the quoted offset".into());
+    }
+    let ready_at = off(t0_offset.saturating_add(ready_span_s(min_conf)));
+    if t.t_ready_deadline <= t.t0
+        || t.t_ready_deadline < off(t0_offset).saturating_sub(TIMELOCK_SKEW_S)
+        || t.t_ready_deadline > ready_at.saturating_add(TIMELOCK_SLACK_S)
+    {
+        return Err("the terms carry a t_ready_deadline outside the quoted offsets".into());
+    }
+    if !within(t.t2, off(t2_offset)) {
+        return Err("the terms carry a t2 outside the quoted offset".into());
+    }
+    if t.t2
+        < t.t_ready_deadline
+            .saturating_add(i64::from(t.claim_window))
+            .saturating_add(parnote_sdk_core::consts::MIN_REFUND_WINDOW)
+    {
+        return Err("the terms leave less than MIN_REFUND_WINDOW (86,400 s) after the claim window".into());
+    }
+    Ok(())
+}
+
 /// Checks a `/swap/init` answer against the checked quote and the taker's
 /// own offer; returns the agreed terms (ffi-common JSON names) and the
 /// public negotiation fields.
@@ -501,6 +586,7 @@ pub fn check_init(raw: &Value, quote: &Value, offer: &TakerOffer) -> Result<Valu
     if u64::from(t.target_min_conf) != qu("target_min_conf") || u64::from(t.claim_window) != qu("claim_window") {
         return Err("the terms do not carry the quoted depth and claim window".into());
     }
+    check_timelocks(&t, quote)?;
     let role = quote.get("role").and_then(Value::as_str).ok_or("checked quote lacks role")?;
     let (auth, s, u, salt) = match role {
         "alice" => (&t.alice_refund_auth, &t.s_a_hex, &t.u_a_hex, &t.alice_salt_hex),

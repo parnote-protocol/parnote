@@ -115,7 +115,8 @@ pub struct Policy {
     pub quote_min_remaining_ms: u64,
     /// Smallest acceptable `t0_offset_s` (ready deadline) in a firm quote.
     pub min_t0_offset_s: u64,
-    /// Smallest acceptable `claim_window_s` in a firm quote.
+    /// Smallest acceptable `claim_window_s` in a firm quote (never effectively
+    /// below `SDK_CLAIM_WINDOW_FLOOR`, `1_800` s).
     pub min_claim_window_s: u64,
     /// Largest Node A / Node B height difference still treated as agreement.
     pub max_node_height_skew: u64,
@@ -169,7 +170,7 @@ impl Default for Policy {
             max_slippage_bps: 300,
             quote_min_remaining_ms: 15_000,
             min_t0_offset_s: 1_800,
-            min_claim_window_s: 600,
+            min_claim_window_s: 1_800,
             max_node_height_skew: 2,
             max_prepared_intents: 8,
             makers: BTreeMap::new(),

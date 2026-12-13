@@ -136,7 +136,18 @@ pub enum Ed25519WalRecord {
     LockAbsent,
     /// `SECRET_BROADCAST(kind)`: written and synced before the first send of
     /// `claim(s_b)` / `refund(s_a)`. Irrevocable.
-    SecretBroadcast { kind: SecretKind },
+    SecretBroadcast {
+        kind: SecretKind,
+        /// `SECRET_BROADCAST(claim)`: the on-chain `t_claim_deadline` of the
+        /// `Ready` view the first `claim` was decided on, restored on resume
+        /// so already-signed `claim` bytes can be rebroadcast (and re-signs
+        /// gated) after a restart before any new quorum view. `None` for
+        /// `refund` and in WALs written before this field existed
+        /// (`#[serde(default)]`); omitted from the encoding when `None`, so
+        /// such records keep their exact earlier bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        t_claim_deadline: Option<i64>,
+    },
     /// An escrow transaction was signed (written before it is sent): in flight
     /// until finalized or expired. `wire_hex` is the signed transaction, kept
     /// so it can be rebroadcast after a restart.

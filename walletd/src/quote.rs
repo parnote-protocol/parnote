@@ -503,10 +503,13 @@ pub fn check_quote(
     if q.t0_offset_s < policy.min_t0_offset_s {
         return Err(deadline("t0_too_short").with("t0_offset_s", q.t0_offset_s).with("min", policy.min_t0_offset_s));
     }
-    if q.claim_window_s < policy.min_claim_window_s {
+    // Never below `SDK_CLAIM_WINDOW_FLOOR` (`1_800` s), whatever the policy says:
+    // a maker quoting the bare on-chain `MIN_CLAIM_WINDOW` (`1_200` s) is refused.
+    let min_claim_window_s = policy.min_claim_window_s.max(u64::from(parnote_sdk_core::consts::SDK_CLAIM_WINDOW_FLOOR));
+    if q.claim_window_s < min_claim_window_s {
         return Err(deadline("claim_window_too_short")
             .with("claim_window_s", q.claim_window_s)
-            .with("min", policy.min_claim_window_s));
+            .with("min", min_claim_window_s));
     }
     let min_t2_offset_s = parnote_sdk_core::swap::rules::min_t2_offset_for_policy(
         q.direction == Direction::ZphToSol,
@@ -742,6 +745,20 @@ mod tests {
         let mut q = good.clone();
         q.claim_window_s = 10;
         assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "claim_window_too_short");
+        // The bare on-chain minimum (1,200 s) is refused even under a laxer policy:
+        // SDK_CLAIM_WINDOW_FLOOR (1,800 s) always applies.
+        let mut lax = p.clone();
+        lax.min_claim_window_s = 600;
+        let mut q = good.clone();
+        q.claim_window_s = 1_200;
+        let e = check_quote(&r, 1, &q, NOW, &lax).unwrap_err();
+        assert_eq!(
+            (e.detail["reason"].as_str(), e.detail["min"].as_u64()),
+            (Some("claim_window_too_short"), Some(1_800))
+        );
+        q.claim_window_s = 1_800;
+        q.t2_offset_s = good.t2_offset_s;
+        assert!(check_quote(&r, 1, &q, NOW, &lax).is_ok());
         let mut q = good.clone();
         q.t2_offset_s = q.t0_offset_s + q.claim_window_s;
         assert_eq!(check_quote(&r, 1, &q, NOW, &p).unwrap_err().detail["reason"], "t2_below_policy_minimum");

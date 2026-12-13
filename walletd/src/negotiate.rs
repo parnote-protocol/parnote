@@ -13,12 +13,18 @@
 //! The signed terms are also bound to what the user approved in time and
 //! price, before anything is signed or funded:
 //!
-//! - Timelocks: `t0`, `t_ready_deadline` and `t2` must sit at the confirmed
-//!   `t0_offset_s`, `t2_offset_s - claim_window_s` and `t2_offset_s` from
-//!   the negotiation time, no earlier than [`TIMELOCK_SKEW_S`] before and no
-//!   later than [`TIMELOCK_SLACK_S`] after (the maker adds its negotiation
-//!   lifetime and lock margin, under 20 minutes by default). A maker can
-//!   therefore not stretch the windows that lock the taker's funds.
+//! - Timelocks: `t0` and `t2` must sit at the confirmed `t0_offset_s` and
+//!   `t2_offset_s` from the negotiation time, and `t_ready_deadline` at most
+//!   at `t0_offset_s + ready_span` (`ready_span = max(READY_DEADLINE_MIN_S,
+//!   target_min_conf * READY_DEADLINE_SECS_PER_CONF)`, the coupling the
+//!   maker and `rules::min_t2_offset_for_policy` use), no earlier than
+//!   [`TIMELOCK_SKEW_S`] before and no later than [`TIMELOCK_SLACK_S`] after
+//!   (the maker adds its negotiation lifetime and lock margin, under 20
+//!   minutes by default). A maker can therefore not stretch the windows that
+//!   lock the taker's funds (in particular not `t_ready_deadline` towards
+//!   `t2 - claim_window - MIN_REFUND_WINDOW` under a long policy `t2`). The
+//!   claim window is at least `SDK_CLAIM_WINDOW_FLOOR` (`1_800` s), above the
+//!   bare on-chain `MIN_CLAIM_WINDOW` (`1_200` s).
 //! - Price: the terms' output may fall short of the confirmed `quoted_out`,
 //!   and their input exceed `amount_in`, by at most `max_slippage_bps` in
 //!   total, and the output never below `min_out`. (The exact-equality check
@@ -172,6 +178,9 @@ pub fn check_quote(raw: &Value, summary: &Value, now_utc: u64, cx: &crate::quote
     {
         return Err(tok("quote_depth_or_window_differs_from_confirmed_summary"));
     }
+    if claim_window < u64::from(parnote_sdk_core::consts::SDK_CLAIM_WINDOW_FLOOR) {
+        return Err(tok("quote_claim_window_below_sdk_floor"));
+    }
     let t0_offset_s = uint(raw.get("t0_offset_s"), "t0_offset_s")?;
     let t2_offset_s = uint(raw.get("t2_offset_s"), "t2_offset_s")?;
     let min_t2_offset_s = parnote_sdk_core::swap::rules::min_t2_offset_for_policy(
@@ -250,6 +259,14 @@ pub fn check_quote(raw: &Value, summary: &Value, now_utc: u64, cx: &crate::quote
     })
 }
 
+/// `t_ready_deadline - t0` coupling: `max(READY_DEADLINE_MIN_S, target_min_conf
+/// * READY_DEADLINE_SECS_PER_CONF)` seconds (the maker's and
+/// `rules::min_t2_offset_for_policy`'s `ready_span`).
+pub fn ready_span_s(target_min_conf: u64) -> u64 {
+    use parnote_sdk_core::consts::{READY_DEADLINE_MIN_S, READY_DEADLINE_SECS_PER_CONF};
+    (READY_DEADLINE_MIN_S as u64).max(target_min_conf.saturating_mul(READY_DEADLINE_SECS_PER_CONF as u64))
+}
+
 /// The terms' timelocks against the confirmed offsets (module docs).
 pub fn check_timelocks(t: &CommonSwapTerms, q: &CheckedQuote, now_utc: i64) -> R<()> {
     let off = |o: u64| now_utc.saturating_add(i64::try_from(o).unwrap_or(i64::MAX));
@@ -257,7 +274,10 @@ pub fn check_timelocks(t: &CommonSwapTerms, q: &CheckedQuote, now_utc: i64) -> R
     if !within(t.t0, off(q.t0_offset_s)) {
         return Err(tok("terms_t0_outside_confirmed_offset"));
     }
-    let ready_at = off(q.t2_offset_s.saturating_sub(q.claim_window));
+    if t.claim_window < parnote_sdk_core::consts::SDK_CLAIM_WINDOW_FLOOR {
+        return Err(tok("terms_claim_window_below_sdk_floor"));
+    }
+    let ready_at = off(q.t0_offset_s.saturating_add(ready_span_s(q.target_min_conf)));
     if t.t_ready_deadline <= t.t0
         || t.t_ready_deadline < off(q.t0_offset_s).saturating_sub(TIMELOCK_SKEW_S)
         || t.t_ready_deadline > ready_at.saturating_add(TIMELOCK_SLACK_S)
@@ -712,6 +732,60 @@ pub(crate) mod tests {
         let mut r = raw_quote();
         r["t2_offset_s"] = json!(99_999);
         assert_eq!(check_quote(&r, &summary(), 1).unwrap_err(), "quote_timelocks_differ_from_confirmed_summary");
+    }
+
+    /// P2-2: `t_ready_deadline` is anchored to `t0_offset_s + ready_span`
+    /// (not `t2_offset_s - claim_window`), so a maker cannot stretch it towards
+    /// `t2` under the 7-day policy `t2`, while every other timelock stays valid.
+    #[test]
+    fn ready_deadline_is_anchored_to_t0_plus_ready_span() {
+        let t2_off = 3600 + 3600 + 1800 + 604_800;
+        let q = quote_with_offsets(3600, t2_off);
+        assert_eq!(ready_span_s(10), 3_600);
+        assert_eq!(ready_span_s(60), 14_400);
+        // The honest deadline (t0 + ready span + 60 + maker slack) passes.
+        assert!(check_init(&init_answer(&terms()), &q, &offer(), NOW).is_ok());
+        // Exactly at the bound: off(t0_offset + ready_span) + TIMELOCK_SLACK_S.
+        let bound = NOW + 3600 + 3600 + TIMELOCK_SLACK_S;
+        let mut t = terms();
+        t.t_ready_deadline = bound;
+        assert!(check_init(&init_answer(&t), &q, &offer(), NOW).is_ok());
+        t.t_ready_deadline = bound + 1;
+        assert_eq!(
+            check_init(&init_answer(&t), &q, &offer(), NOW).unwrap_err(),
+            "terms_t_ready_deadline_outside_confirmed_offsets"
+        );
+        // The stretch the old `t2_offset_s - claim_window` anchor allowed (~7 days, with
+        // `t2` and the refund window still valid) is refused.
+        let mut t = terms();
+        t.t_ready_deadline = t.t2 - i64::from(t.claim_window) - parnote_sdk_core::consts::MIN_REFUND_WINDOW;
+        assert!(t.t_ready_deadline > bound + 400_000);
+        assert_eq!(
+            check_init(&init_answer(&t), &q, &offer(), NOW).unwrap_err(),
+            "terms_t_ready_deadline_outside_confirmed_offsets"
+        );
+    }
+
+    /// P2-8/P2-9: a quote or terms with a claim window below
+    /// `SDK_CLAIM_WINDOW_FLOOR` (`1_800` s), such as the bare on-chain
+    /// `MIN_CLAIM_WINDOW` (`1_200` s), is refused off-chain.
+    #[test]
+    fn claim_window_below_sdk_floor_is_refused() {
+        let mut s = summary();
+        let mut r = raw_quote();
+        s["claim_window_s"] = json!(1_200);
+        r["claim_window_s"] = json!(1_200);
+        crate::quote::sign_test_quote(&mut r, &crate::quote::test_maker_sk());
+        assert_eq!(check_quote(&r, &s, 1).unwrap_err(), "quote_claim_window_below_sdk_floor");
+        s["claim_window_s"] = json!(1_799);
+        r["claim_window_s"] = json!(1_799);
+        crate::quote::sign_test_quote(&mut r, &crate::quote::test_maker_sk());
+        assert_eq!(check_quote(&r, &s, 1).unwrap_err(), "quote_claim_window_below_sdk_floor");
+        // Terms carrying a sub-floor claim window (whatever the quote said) are refused.
+        let q = quote_with_offsets(3600, 3600 + 3600 + 1800 + 604_800);
+        let mut t = CommonSwapTerms::from_core(&terms());
+        t.claim_window = 1_200;
+        assert_eq!(check_timelocks(&t, &q, NOW).unwrap_err(), "terms_claim_window_below_sdk_floor");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use parnote_sdk_core::{
-    consts::{SDK_CLAIM_WINDOW_FLOOR, SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB},
+    consts::{SDK_T0_FLOOR, SDK_T0_FLOOR_MAKER_BOB},
     escrow::{AssetChainTag, deployer_fee},
     mirror::registry::MakerAnnouncement,
     solana::{message::verify_strict, pubkey::Pubkey},
@@ -1140,17 +1140,20 @@ pub fn build_signed_announcement(
     let ready_span = max_conf.saturating_mul(240).max(3_600);
     let alice_t0 = SDK_T0_FLOOR as u32;
     let bob_t0 = SDK_T0_FLOOR_MAKER_BOB as u32;
-    let cw = SDK_CLAIM_WINDOW_FLOOR;
+    // Direction-aware claim windows (`ESCROW_ED25519.md` Section 5.1): profile 0
+    // (maker Alice) 2 h, profile 1 (maker Bob, taker Alice) 30 min.
+    let alice_cw = parnote_sdk_core::swap::rules::policy_claim_window(true);
+    let bob_cw = parnote_sdk_core::swap::rules::policy_claim_window(false);
     let alice_t2 = (parnote_sdk_core::consts::POLICY_T2_MAKER_ALICE_S as u32).max(
         alice_t0
             .saturating_add(ready_span)
-            .saturating_add(cw)
+            .saturating_add(alice_cw)
             .saturating_add(parnote_sdk_core::consts::MIN_REFUND_WINDOW as u32),
     );
     let bob_t2 = (parnote_sdk_core::consts::POLICY_T2_TAKER_ALICE_S as u32).max(
         bob_t0
             .saturating_add(ready_span)
-            .saturating_add(cw)
+            .saturating_add(bob_cw)
             .saturating_add(parnote_sdk_core::consts::MIN_REFUND_WINDOW as u32),
     );
 
@@ -1167,7 +1170,10 @@ pub fn build_signed_announcement(
         min_payout: cfg.min_payout_lamports,
         max_payout: cfg.max_payout_lamports,
         exposure_cap: cfg.exposure_cap_lamports,
-        timelock_profiles: vec![(0, alice_t0, cw, alice_t2), (1, bob_t0, cw, bob_t2)],
+        timelock_profiles: vec![
+            (0, alice_t0, alice_cw, alice_t2),
+            (1, bob_t0, bob_cw, bob_t2),
+        ],
         conf_tiers: cfg
             .conf_tiers
             .iter()
@@ -1693,5 +1699,8 @@ mod p35b_tests {
             "bob_t2_offset_s ({bob_t2}) must be >= 7 d"
         );
         assert!(bob_t2 > alice_t2);
+        // Direction-aware claim windows: profile 0 (maker Alice) 2 h, profile 1 30 min.
+        assert_eq!(ann.timelock_profiles[0].2, 7_200);
+        assert_eq!(ann.timelock_profiles[1].2, 1_800);
     }
 }

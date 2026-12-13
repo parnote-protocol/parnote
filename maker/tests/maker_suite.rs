@@ -474,6 +474,14 @@ impl HostHttpTransportCallback for SimRpc {
                             "lamports": 1,
                             "executable": false
                         }));
+                    } else if pk == well_known::sysvar_last_restart_slot() {
+                        // `LastRestartSlot` (no restart): read atomically with the escrow view.
+                        values.push(json!({
+                            "data": [b64_enc(&0u64.to_le_bytes()), "base64"],
+                            "owner": "Sysvar1111111111111111111111111111111111111",
+                            "lamports": 1,
+                            "executable": false
+                        }));
                     } else if let Some((owner, data)) = st.accounts.get(&pk) {
                         values.push(json!({
                             "data": [b64_enc(data), "base64"],
@@ -1007,6 +1015,10 @@ fn build_solved_init_body(
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_01_and_mk_02_wal_restart_and_wal_head_rollback_alert() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -1139,6 +1151,10 @@ fn mk_03_split_brain_flock_boot_id_lease_refuses_second_instance() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_04_new_1_alice_ready_restart_manual_confirmation_alert() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -1383,6 +1399,10 @@ fn build_sponsor_txs_with_real_groth16(
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -1742,6 +1762,10 @@ fn mk_07_new_3_sponsorship_proof_negatives_and_fail_closed_503() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_08_pow_flood_probe_zero_allocation_and_signed_indicative_quote() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -1838,6 +1862,10 @@ fn mk_08_pow_flood_probe_zero_allocation_and_signed_indicative_quote() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_09_100_abandoned_negotiations_recycle_without_hitting_gap_limit() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -1889,6 +1917,10 @@ fn mk_09_100_abandoned_negotiations_recycle_without_hitting_gap_limit() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_10_item_9_15m_mempool_watchdog_and_double_grief_charge() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -1950,6 +1982,10 @@ fn mk_10_item_9_15m_mempool_watchdog_and_double_grief_charge() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_11_kill_switch_dual_daemon_pause_and_retention_schedule() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -2306,6 +2342,10 @@ fn mk_12_wallet_rpc_hang_recovery_and_failover() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_13_e2e_sol_zph_and_zph_sol_fee_tiers_0_5_50_and_memo_matrix() {
     let _serial = serial_test();
     // Exercise 0 bps, 5 bps, and 50 (>= 10) bps adapters across BOTH directions and memo ON / OFF / mixed!
@@ -2522,6 +2562,10 @@ fn mk_13_e2e_sol_zph_and_zph_sol_fee_tiers_0_5_50_and_memo_matrix() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_14_stale_feed_503_quote_tolerance_drift_and_float_rejection() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -2579,6 +2623,10 @@ fn mk_14_stale_feed_503_quote_tolerance_drift_and_float_rejection() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn mk_13b_shielded_opening_create_swap_fund_from_pool_and_settle() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -2775,6 +2823,10 @@ fn mk_13b_shielded_opening_create_swap_fund_from_pool_and_settle() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r1_m2_p1_01_02_boot_recovery_sigusr1_and_admin_uds_isolation() {
     let _serial = serial_test();
     reset_sigusr1_kill_switch();
@@ -2933,6 +2985,10 @@ fn r1_m2_p1_01_02_boot_recovery_sigusr1_and_admin_uds_isolation() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
     let _serial = serial_test();
     // 1. WAL rollback -> recovered-party mode keeps swap active and steppable (`M2-P1-04`)
@@ -3262,6 +3318,10 @@ fn r1_m2_p1_03_04_confirm_user_wal_rollback_recovered_mode_and_fsync_failure() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
     let _serial = serial_test();
     // 1. Completing > max_open_swaps (12) swaps removes Done swaps cleanly so #13..#15 succeed!
@@ -3438,6 +3498,10 @@ fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r1_m2_p1_07_one_sided_quote_rejection_and_feed_sanity() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -3502,6 +3566,10 @@ fn r1_m2_p1_07_one_sided_quote_rejection_and_feed_sanity() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announcement_seq() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -3683,6 +3751,10 @@ fn r1_m2_p1_10_p2_01_http_oversized_header_cosign_sponsor_pow_flood_and_announce
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed() {
     let _serial = serial_test();
     reset_sigusr1_kill_switch();
@@ -3906,6 +3978,10 @@ fn r2_m2_p1_01_wallet_pool_relay_pinning_disjoint_ephemeral_and_zph_fail_closed(
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
     let _serial = serial_test();
     reset_sigusr1_kill_switch();
@@ -4248,6 +4324,10 @@ fn r2_m2_p1_02_sponsor_cosign_pinned_jito_tip_swap_id_and_session_binding() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r2_m2_p2_robustness_cached_tip_cosign_restart_auto_pause_admin_resume_and_corrupt_housekeeping()
 {
     let _serial = serial_test();
@@ -4533,6 +4613,10 @@ fn open_sol_to_zph_taker_session(
 /// swap completes. With the pre-fix order (quorum height read before the slow
 /// target observation) every one of those signatures was refused.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn g3_f16_slow_remote_target_view_still_signs_open_and_set_ready() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -4661,6 +4745,10 @@ impl HostWalletCallback for BlockingTargetWallet {
 /// refreshed after the step returns, the pre-fix tick loop) fails closed with
 /// `PRICE_STALE` in the same window.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn g3_f17_blocked_swap_step_never_starves_feed_or_indicative_quote() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -4931,6 +5019,10 @@ fn g3_f19_run(lock_margin_s: i64, fail_secs: i64) -> G3F19Run {
 /// recovers; the swap completes on the claim path. The negative control
 /// (margin 0, the pre-fix `t0`) never locks and logs the closed lock window.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn g3_f19_failing_target_view_is_logged_and_lock_margin_keeps_maker_locking() {
     let _serial = serial_test();
     let fixed = g3_f19_run(DEFAULT_MAKER_BOB_LOCK_MARGIN_S, 300);
@@ -5001,6 +5093,10 @@ fn g3_f19_failing_target_view_is_logged_and_lock_margin_keeps_maker_locking() {
 /// origin (`dev` default) on `OPTIONS` and `GET /quote/indicative`; other
 /// origins get no grant; the admin surface never answers preflights.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn w3_cors_preflight_and_indicative_quote_headers() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -5303,6 +5399,10 @@ fn w20_assert_rejected(env: &TestEnv, mid: u64, what: &str) {
 /// rejected, the normal price stays active, and a spike interrupted by a normal
 /// sample never accumulates toward a regime-shift confirmation.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn w20_single_sample_spike_rejected_normal_price_stays_active() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -5356,6 +5456,10 @@ fn w20_single_sample_spike_rejected_normal_price_stays_active() {
 /// `W-20` Test 2: an oscillating noisy feed (+15% / +35% / +15% ...) and a
 /// feed that wanders more than 200 bps between over-cap samples never confirm.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn w20_oscillating_noisy_feed_never_confirms() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -5408,6 +5512,10 @@ fn w20_oscillating_noisy_feed_never_confirms() {
 /// `/quote/indicative` answers `200` at the new market level (never latched in
 /// `503 PRICE_STALE`).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn w20_sustained_regime_shift_confirms_after_three_samples() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -5786,6 +5894,10 @@ impl HostWalletTwoPhaseCallback for AssetSimWallet {
 /// token, the maker's lock is built in exactly that asset (the split binding
 /// routes it), and every lock check by both parties names that asset.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_e2e_each_zephyr_asset_both_directions() {
     let _serial = serial_test();
     for (tag, wire, _) in P35B_ASSETS {
@@ -5961,6 +6073,10 @@ fn p35b_e2e_each_zephyr_asset_both_directions() {
 /// the receiving maker: the swap does not reach `set_ready` (`Neg-2`, all 12
 /// cross-asset pairs, maker as SOL-side Alice).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_neg2_maker_never_accepts_cross_asset_lock() {
     let _serial = serial_test();
     let mut pairs = 0;
@@ -6095,6 +6211,10 @@ fn p35b_neg2_maker_never_accepts_cross_asset_lock() {
 /// under the maker key; an unserved or malformed asset is `400`; a stale feed
 /// of one asset is `503 PRICE_STALE` for that asset only.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_indicative_quotes_per_asset_and_feed_isolation() {
     let _serial = serial_test();
     let env = p35b_env(|c| {
@@ -6190,6 +6310,10 @@ fn p35b_indicative_quotes_per_asset_and_feed_isolation() {
 /// The reserve-ratio policy widens and pauses only the covered assets, fails
 /// closed on an unknown ratio, and blocks new swaps (not quotes alone).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_reserve_ratio_policy_widen_and_pause() {
     let _serial = serial_test();
     let env = p35b_env(|c| {
@@ -6302,6 +6426,10 @@ fn p35b_reserve_ratio_policy_widen_and_pause() {
 /// observed (a ZPH balance does not count), respects the ZSD hot floor, and
 /// counts target amounts already promised by pending ZSD negotiations.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_per_asset_inventory_fail_closed_and_floor() {
     let _serial = serial_test();
     let env = setup_env_with(50, true, |c| {
@@ -6394,6 +6522,10 @@ fn p35b_per_asset_inventory_fail_closed_and_floor() {
 /// reflected in the target balance, so a second swap cannot breach
 /// `hot_floor_atomic` (for ZSD and ZYS alike).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_r1_active_unlocked_sol_to_target_swap_stays_reserved() {
     for asset in ["zephyr:ZSD", "zephyr:ZYS"] {
         let _serial = serial_test();
@@ -6533,6 +6665,10 @@ fn r2_open_active_sol_to_target(env: &TestEnv, asset: &str, key_index: u32) -> O
 /// latch semantics survive: every locked swap stays reserved until two
 /// target balance refreshes after its lock.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn r2_p1_01_concurrent_step_and_inventory_never_deadlock() {
     const SWAPS: u32 = 6;
     const ASSET: &str = "zephyr:ZSD";
@@ -6664,6 +6800,10 @@ fn r2_p1_01_concurrent_step_and_inventory_never_deadlock() {
 /// the missing sidecar `terms_hex`), repopulates `terms_hex`, and the resumed
 /// swap still locks in ZSD.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_r1_sidecarless_wal_recovery_resolves_wire_asset() {
     let _serial = serial_test();
     let env = p35b_env(|_| {});
@@ -6776,6 +6916,10 @@ fn p35b_r1_sidecarless_wal_recovery_resolves_wire_asset() {
 /// /quote/indicative` answers `200` with `RESERVE_RATIO_WIDENED` for every
 /// asset (four different mids) and `(ask - bid) * 10_000 <= bid * 500`.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_r1_widened_indicative_quote_http_200_within_cap() {
     let _serial = serial_test();
     let all = ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"];
@@ -6817,6 +6961,10 @@ fn p35b_r1_widened_indicative_quote_http_200_within_cap() {
 /// (here out of the per-asset sanity band) leaves it unchanged, and an
 /// explicit `None` clears it (covered assets then pause).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_r1_reserve_ratio_moves_only_with_accepted_feed_samples() {
     let _serial = serial_test();
     let env = p35b_env(|c| {
@@ -6954,6 +7102,10 @@ fn p35b_config_validation() {
 /// is `400 INVALID_REQUEST`, and a reserve-ratio pause is `503 PAUSED` with
 /// its own public message (no internal detail).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_http_indicative_quotes_and_asset_pause_body() {
     let _serial = serial_test();
     let env = p35b_env(|c| {
@@ -7033,6 +7185,10 @@ fn p35b_http_indicative_quotes_and_asset_pause_body() {
 /// leaving 15 blocks of headroom before the SDK's 30-block cutoff (audit R1
 /// `P1-03`).
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
     let _serial = serial_test();
     let env = p35b_env(|_| {});
@@ -7129,6 +7285,10 @@ fn p35b_taker_hint_ahead_of_maker_tip_is_clamped_and_stale_hint_refused() {
 /// accepted at init (15 blocks old) still confirms 10 blocks later, but not
 /// once the live tip has moved past the SDK's 30-block cutoff.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn p35b_r1_confirm_checks_hint_against_live_target_tip() {
     let _serial = serial_test();
     let env = p35b_env(|_| {});
@@ -7179,6 +7339,10 @@ fn p35b_r1_confirm_checks_hint_against_live_target_tip() {
 ///   bucket and hit 429 on the 31st request.
 /// - `/swap/init` rejects `signed_quote.quote_id != pow.nonce_hex`.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn track2_t2_2_pow_stateless_ipv6_subnet_malformed_header_and_quote_binding() {
     let _serial = serial_test();
     let mk = [0x42u8; 32];
@@ -7330,6 +7494,10 @@ fn track2_t2_2_pow_stateless_ipv6_subnet_malformed_header_and_quote_binding() {
 /// - Sponsor nullifier reuse (leased or spent on-chain) fails closed.
 /// - `/swap/sponsor` fails closed when live SOL falls below `min_sol_reserve_lamports`.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn track2_t2_3_sol_outflow_reservation_sponsor_cu_limit_nullifier_and_reserve() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -7605,6 +7773,10 @@ fn track2_t2_3_sol_outflow_reservation_sponsor_cu_limit_nullifier_and_reserve() 
 /// - `execute_due_retention_closes` does NOT mark a `state_pda` closed when its
 ///   on-chain lamport balance remains non-zero.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -8076,6 +8248,10 @@ fn reaudit_pin_hook(
 /// is fsynced into the sidecar BEFORE the lock is built, and a restarted maker
 /// restores that pin before any resumed swap is stepped.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn reaudit_o_f1_worker_pin_persisted_before_lock_and_restored_after_restart() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -8143,6 +8319,10 @@ fn reaudit_o_f1_worker_pin_persisted_before_lock_and_restored_after_restart() {
 /// or reconciled on another worker; once it is available the swap proceeds
 /// on exactly that worker.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn reaudit_o_f1_persisted_worker_unavailable_fails_closed() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -8204,6 +8384,10 @@ fn reaudit_o_f1_persisted_worker_unavailable_fails_closed() {
 /// the engine honoring a clearnet bucket regardless of
 /// `trust_cloudflare_headers` while Tor never shares one griefing bucket.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn reaudit_o_f2_peer_origin_clearnet_tor_and_spoofed_bucket() {
     use parnote_maker::{
         http_api::public_peer_origin,
@@ -8324,6 +8508,10 @@ fn reaudit_o_f2_peer_origin_clearnet_tor_and_spoofed_bucket() {
 /// restarted maker latches again from the chain instead of reserving the
 /// already-spent outflow forever.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn reaudit_o_f3_sol_lock_latches_on_funded_escrow_and_after_restart() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -8381,6 +8569,10 @@ fn reaudit_o_f3_sol_lock_latches_on_funded_escrow_and_after_restart() {
 /// `MAX_RECOVERY_RETRIES` (20) with a capped backoff, and recovers as soon as
 /// the fault clears.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn reaudit_o_f8_pending_recovery_never_parks() {
     let _serial = serial_test();
     let env = setup_env(50, true);
@@ -8429,6 +8621,10 @@ fn reaudit_o_f8_pending_recovery_never_parks() {
 /// direction-aware policy `t2` floors (72 h Maker=Alice for `zph_to_sol`, 7 d
 /// Taker=Alice for `sol_to_zph`), never falling back to the bare 24 h floor.
 #[test]
+#[cfg_attr(
+    not(feature = "devnet"),
+    ignore = "needs CommonClient::new_devnet (devnet feature)"
+)]
 fn v23_quote_and_terms_enforce_direction_aware_t2_policy() {
     use parnote_sdk_core::consts::{
         MIN_REFUND_WINDOW, POLICY_T2_MAKER_ALICE_S, POLICY_T2_TAKER_ALICE_S,
@@ -8492,5 +8688,31 @@ fn v23_quote_and_terms_enforce_direction_aware_t2_policy() {
             >= terms_maker_alice.t_ready_deadline
                 + terms_maker_alice.claim_window as i64
                 + MIN_REFUND_WINDOW
+    );
+
+    // Direction-aware claim window (`ESCROW_ED25519.md` Section 5.1): 2 h when the
+    // maker is Alice (`zph_to_sol`), 30 min when the taker is Alice (`sol_to_zph`),
+    // identical in the quote and in the negotiated terms.
+    use parnote_sdk_core::consts::{
+        POLICY_CLAIM_WINDOW_MAKER_ALICE_S, POLICY_CLAIM_WINDOW_TAKER_ALICE_S,
+        SDK_CLAIM_WINDOW_FLOOR,
+    };
+    assert_eq!(POLICY_CLAIM_WINDOW_MAKER_ALICE_S, 7_200);
+    assert_eq!(POLICY_CLAIM_WINDOW_TAKER_ALICE_S, SDK_CLAIM_WINDOW_FLOOR);
+    assert_eq!(
+        q_maker_alice.claim_window_s,
+        POLICY_CLAIM_WINDOW_MAKER_ALICE_S
+    );
+    assert_eq!(
+        q_taker_alice.claim_window_s,
+        POLICY_CLAIM_WINDOW_TAKER_ALICE_S
+    );
+    assert_eq!(
+        terms_maker_alice.claim_window,
+        POLICY_CLAIM_WINDOW_MAKER_ALICE_S
+    );
+    assert_eq!(
+        terms_taker_alice.claim_window,
+        POLICY_CLAIM_WINDOW_TAKER_ALICE_S
     );
 }

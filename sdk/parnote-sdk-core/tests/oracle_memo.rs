@@ -809,6 +809,8 @@ fn or_01_forbidden_instructions_never_carry_memo() {
         device_utc: terms.t2,
         monotonic_ms: 4_000,
         target: None,
+        // `punish` fails closed without a `LastRestartSlot` observation.
+        last_restart_slot: Some(0),
         ..Default::default()
     };
     let b1 = bob.decide(&obs_punish, &mut rng).unwrap();

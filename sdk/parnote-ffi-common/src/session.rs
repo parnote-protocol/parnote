@@ -52,7 +52,7 @@ use parnote_sdk_core::{
             TargetObs, asset_wire_tag,
         },
         rules::{Clocks, lock_provably_dead},
-        wal::Role,
+        wal::{Role, SecretKind},
     },
     wallet::{BuiltLock, CryptoNoteChainWallet, LockVerdict, SWEEP_MIN_CONF},
 };
@@ -512,14 +512,18 @@ impl CommonSwapSession {
         let bob_claim_auth = inner.session.terms().bob_claim_auth;
         let dfr_addr = inner.session.deployment().deployer_fee_recipient;
         let in_flight_sigs: Vec<[u8; 64]> = inner.session.wal_state().in_flight.iter().map(|f| f.sig).collect();
+        let claim_secret_pending = inner.session.wal_state().secret == Some(SecretKind::Claim);
         // P32-C-P0-1 / P32-F-P2-04: use persistent shared clock and propagate callback errors cleanly.
         // Read after the target observation so the device clock is compared
         // with quorum clocks taken at the same moment (`G3-F16`).
         let device_utc = inner.clock.checked_device_utc()?;
         let monotonic_ms = inner.clock.checked_monotonic_ms()?;
 
-        let (quorum_height, quorum_obs, landed, bob_unpayable, dfr_unpayable, last_restart_slot) =
+        let (quorum_height, quorum_obs, landed, bob_unpayable, dfr_unpayable, last_restart_slot, safety_slot) =
             inner.router.exec_high(move |router, _, _| {
+                // `LastRestartSlot` comes from the same `getMultipleAccounts`
+                // call as the escrow state and the clock (one context slot).
+                let mut last_restart_slot = None;
                 let (qh, qobs) = match block_on(router.observe_escrow(&state_addr, &escrow_prog)) {
                     Ok((h, v)) => {
                         let qh = QuorumHeight {
@@ -536,6 +540,7 @@ impl CommonSwapSession {
                             clocks: Clocks { now_lo: v.now_lo, now_hi: v.now_hi },
                             min_slot: v.min_slot,
                         };
+                        last_restart_slot = v.last_restart_slot;
                         (Some(qh), Some(qobs))
                     }
                     Err(_) => (None, None),
@@ -559,12 +564,11 @@ impl CommonSwapSession {
                 } else {
                     (false, false)
                 };
-                let need_lrs = matches!(
-                    qobs.as_ref().and_then(|q| q.state.as_ref()),
-                    Some(s) if matches!(s.status(), Status::Open | Status::Ready)
-                );
-                let last_restart_slot = if need_lrs { block_on(router.quorum_last_restart_slot()).ok() } else { None };
-                Ok((qh, qobs, landed, bob_unp, dfr_unp, last_restart_slot))
+                // Without a quorum view, a single reachable safety-route
+                // endpoint still proves slot progress for `claim` retries.
+                let safety_slot =
+                    if qobs.is_none() && claim_secret_pending { block_on(router.safety_max_slot()) } else { None };
+                Ok((qh, qobs, landed, bob_unp, dfr_unp, last_restart_slot, safety_slot))
             })?;
         inner.last_deployer_fee_recipient_unpayable = dfr_unpayable;
 
@@ -578,6 +582,7 @@ impl CommonSwapSession {
             bob_claim_auth_unpayable: bob_unpayable,
             deployer_fee_recipient_unpayable: dfr_unpayable,
             last_restart_slot,
+            safety_slot,
         })
     }
 

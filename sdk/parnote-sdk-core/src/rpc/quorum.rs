@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The `"finalized"` multi-operator chain view of `ESCROW_ED25519.md`
-//! Section 6.4 item 2: `EscrowState` and `Sysvar::Clock` read together with
-//! one `getMultipleAccounts` at `"finalized"` from `>= 2` distinct operators
-//! (and distinct hosts), byte-identical state, clock spread `<= 30 s`,
-//! `now_lo` / `now_hi` the extremes.
+//! Section 6.4 item 2: `EscrowState`, `Sysvar::Clock` and
+//! `Sysvar::LastRestartSlot` read together with one `getMultipleAccounts` at
+//! `"finalized"` from `>= 2` distinct operators (and distinct hosts),
+//! byte-identical state and identical `last_restart_slot`, clock spread
+//! `<= 30 s`, `now_lo` / `now_hi` the extremes.
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
@@ -26,6 +27,11 @@ pub struct FinalizedView {
     pub now_hi: i64,
     /// Lowest context slot over the agreeing legs.
     pub min_slot: u64,
+    /// `LastRestartSlot::last_restart_slot` read in the same
+    /// `getMultipleAccounts` call (same context slot as the state and the
+    /// clock) and agreed by the same legs. `None` when the legs were not asked
+    /// for it (a two-entry answer) or the sysvar account does not exist.
+    pub last_restart_slot: Option<u64>,
     pub operators: Vec<String>,
     /// Operators whose leg disagreed with the chosen subset (diagnostics).
     pub dissenters: Vec<String>,
@@ -37,6 +43,25 @@ pub fn clock_unix_timestamp(data: &[u8]) -> Result<i64> {
         return Err(err!(Rpc, "Clock sysvar must be 40 bytes"));
     }
     Ok(i64::from_le_bytes(data[32..40].try_into().expect("8")))
+}
+
+/// `LastRestartSlot::last_restart_slot` of a `getMultipleAccounts` entry:
+/// `None` for a missing account; an error unless the account is owned by the
+/// sysvar owner (`Sysvar1111111111111111111111111111111111111`) and its data
+/// is exactly `8` bytes (the sibling `Clock` decoder requires exactly `40`).
+pub fn last_restart_slot_entry(v: &Value) -> Result<Option<u64>> {
+    match decode_account(v)? {
+        None => Ok(None),
+        Some((data, owner, _)) => {
+            if owner.0 != crate::escrow::ix::SYSVAR_OWNER {
+                return Err(err!(Rpc, "LastRestartSlot sysvar is not owned by the sysvar owner"));
+            }
+            if data.len() != 8 {
+                return Err(err!(Rpc, "LastRestartSlot sysvar must be 8 bytes"));
+            }
+            Ok(Some(u64::from_le_bytes(data[..8].try_into().expect("8"))))
+        }
+    }
 }
 
 pub(crate) fn decode_account(v: &Value) -> Result<Option<(Vec<u8>, Pubkey, u64)>> {
@@ -124,10 +149,14 @@ pub(crate) fn largest_agreeing<'a, 'b, K: PartialEq + Clone>(
     }
 }
 
-/// Builds the view from quorum legs of `getMultipleAccounts([account, Clock])`:
-/// the largest set of `>= 2` distinct-operator, distinct-host legs that agree
-/// byte for byte with clocks within `30 s`. One lagging or hostile leg is
-/// reported as a dissenter instead of vetoing the view.
+/// Builds the view from quorum legs of
+/// `getMultipleAccounts([account, Clock, LastRestartSlot])` (or the two-entry
+/// `[account, Clock]` form, whose `last_restart_slot` is `None`): the largest
+/// set of `>= 2` distinct-operator, distinct-host legs that agree byte for
+/// byte on the account and exactly on `last_restart_slot`, with clocks within
+/// `30 s`. One lagging or hostile leg is reported as a dissenter instead of
+/// vetoing the view; a leg whose `LastRestartSlot` entry is malformed (wrong
+/// owner or not exactly `8` bytes) is excluded.
 pub fn view_from_legs(legs: &[QuorumLeg], expected_owner: &Pubkey) -> Result<FinalizedView> {
     view_from_legs_at(legs, expected_owner, None)
 }
@@ -141,11 +170,12 @@ pub fn view_from_legs_at(
     expected_owner: &Pubkey,
     min_context_slot: Option<u64>,
 ) -> Result<FinalizedView> {
-    let mut items: Vec<(Option<Vec<u8>>, i128, &QuorumLeg)> = Vec::new();
+    type Key = (Option<Vec<u8>>, Option<u64>);
+    let mut items: Vec<(Key, i128, &QuorumLeg)> = Vec::new();
     let mut slots: Vec<u64> = Vec::new();
     let mut malformed: Vec<String> = Vec::new();
     for l in legs {
-        let parsed = (|| -> Result<(Option<Vec<u8>>, i64, u64)> {
+        let parsed = (|| -> Result<(Key, i64, u64)> {
             let slot = l
                 .result
                 .get("context")
@@ -156,12 +186,16 @@ pub fn view_from_legs_at(
                 return Err(err!(Quorum, "leg slot {slot} is below required minContextSlot"));
             }
             let vals = l.result.get("value").and_then(Value::as_array).ok_or_else(|| err!(Rpc, "no value array"))?;
-            if vals.len() != 2 {
+            if vals.len() != 2 && vals.len() != 3 {
                 return Err(err!(Rpc, "getMultipleAccounts returned {} entries", vals.len()));
             }
             let acc = decode_account(&vals[0])?.and_then(|(d, o, _)| (o == *expected_owner).then_some(d));
             let clock = decode_account(&vals[1])?.ok_or_else(|| err!(Rpc, "no Clock sysvar"))?;
-            Ok((acc, clock_unix_timestamp(&clock.0)?, slot))
+            let lrs = match vals.get(2) {
+                Some(v) => last_restart_slot_entry(v)?,
+                None => None,
+            };
+            Ok(((acc, lrs), clock_unix_timestamp(&clock.0)?, slot))
         })();
         match parsed {
             Ok((acc, ts, slot)) => {
@@ -171,7 +205,7 @@ pub fn view_from_legs_at(
             Err(_) => malformed.push(l.operator_id.clone()),
         }
     }
-    let (data, win) = largest_agreeing(&items, SDK_RPC_CLOCK_SPREAD_MAX as i128)?;
+    let ((data, last_restart_slot), win) = largest_agreeing(&items, SDK_RPC_CLOCK_SPREAD_MAX as i128)?;
     let lo = win.iter().map(|x| x.1).min().unwrap_or(0) as i64;
     let hi = win.iter().map(|x| x.1).max().unwrap_or(0) as i64;
     let chosen: BTreeSet<&str> = win.iter().map(|x| x.2.operator_id.as_str()).collect();
@@ -192,6 +226,7 @@ pub fn view_from_legs_at(
         now_lo: lo,
         now_hi: hi,
         min_slot,
+        last_restart_slot,
         operators: chosen.into_iter().map(String::from).collect(),
         dissenters,
     })
@@ -306,6 +341,11 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
 
     /// [`Router::finalized_view`] with `minContextSlot`: every leg must answer
     /// at or after `min_context_slot` (the causal barrier after a height read).
+    ///
+    /// `LastRestartSlot` rides in the **same** `getMultipleAccounts` call as
+    /// the account and `Clock` (zero extra round trips, one context slot per
+    /// leg, no extra token-bucket cost), so the restart grace an engine
+    /// decision uses is exactly the one of the state and clock it reads.
     pub async fn finalized_view_at(
         &self,
         account: &Pubkey,
@@ -316,7 +356,14 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
         if let Some(s) = min_context_slot {
             cfg["minContextSlot"] = json!(s);
         }
-        let params = json!([[account.to_base58(), well_known::sysvar_clock().to_base58()], cfg]);
+        let params = json!([
+            [
+                account.to_base58(),
+                well_known::sysvar_clock().to_base58(),
+                well_known::sysvar_last_restart_slot().to_base58()
+            ],
+            cfg
+        ]);
         let legs = self.quorum_call("getMultipleAccounts", params, SDK_QUORUM_MIN).await?;
         view_from_legs_at(&legs, expected_owner, min_context_slot)
     }
@@ -432,14 +479,15 @@ impl<T: HttpTransport, C: Clock> Router<T, C> {
 
     /// Quorum-verified `LastRestartSlot::last_restart_slot` (`SysvarLastRestartS1ot...`,
     /// 8-byte LE `u64`, SIMD-0047) across `>= 2` distinct operators and hosts.
+    /// Standalone read for callers without an escrow view; the swap engine
+    /// takes it from [`Router::finalized_view_at`] instead. Each leg must
+    /// carry the account owned by the sysvar owner with exactly `8` bytes
+    /// (the same validation as [`last_restart_slot_entry`]).
     pub async fn quorum_last_restart_slot(&self) -> Result<u64> {
         let legs = self.quorum_accounts(&[well_known::sysvar_last_restart_slot()]).await?;
         let mut items: Vec<(u64, i128, &QuorumLeg)> = Vec::new();
         for l in &legs {
-            if let Ok(Some((data, _, _))) = decode_account(&l.result["value"][0])
-                && data.len() >= 8
-            {
-                let slot = u64::from_le_bytes(data[..8].try_into().expect("8"));
+            if let Ok(Some(slot)) = last_restart_slot_entry(&l.result["value"][0]) {
                 items.push((slot, 0, l));
             }
         }

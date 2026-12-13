@@ -1673,3 +1673,110 @@ fn broadcast_claim_uses_max_retries_zero_and_preflight_enabled() {
         assert_eq!(cfg["maxRetries"], json!(0));
     }
 }
+
+fn lrs_entry(slot: u64) -> Value {
+    acct(&slot.to_le_bytes(), &Pubkey(parnote_sdk_core::escrow::ix::SYSVAR_OWNER))
+}
+
+/// P1-2: `finalized_view_at` reads `LastRestartSlot` in the SAME
+/// `getMultipleAccounts` call as the state and the `Clock` (one request per
+/// leg, zero extra round trips), validates owner `== SYSVAR_OWNER` and an
+/// exact `8`-byte length, and agrees on it across the quorum legs.
+#[test]
+fn finalized_view_reads_last_restart_slot_atomically_and_validates_it() {
+    use parnote_sdk_core::rpc::{
+        QuorumLeg,
+        quorum::{last_restart_slot_entry, view_from_legs_at},
+    };
+    let owner = Pubkey([7; 32]);
+    let state = vec![1u8; 400];
+    let lrs_key = well_known::sysvar_last_restart_slot().to_base58();
+    let handler = move |lrs: Value, ts: i64| {
+        let state = state.clone();
+        let lrs_key = lrs_key.clone();
+        move |_: &str, params: &Value| {
+            let keys = params[0].as_array().unwrap();
+            assert_eq!(keys.len(), 3, "state, Clock and LastRestartSlot in one call");
+            assert_eq!(keys[2].as_str().unwrap(), lrs_key);
+            ok(json!({"context": {"slot": 1000}, "value": [
+                acct(&state, &owner), acct(&clock_data(ts), &well_known::sysvar_clock()), lrs.clone()
+            ]}))
+        }
+    };
+    let m = Mock::new();
+    m.on("https://q.op-a.example", handler(lrs_entry(777), 1_900_000_000));
+    m.on("https://q.op-b.example2", handler(lrs_entry(777), 1_900_000_003));
+    let eps = vec![
+        ep("https://q.op-a.example", "op-a", &["quorum"], 100),
+        ep("https://q.op-b.example2", "op-b", &["quorum"], 100),
+    ];
+    let r = router(&m, ManualClock::new(1_900_000_000), eps);
+    let before = m.methods().len();
+    let v = block_on(r.finalized_view_at(&Pubkey([9; 32]), &owner, None)).unwrap();
+    assert_eq!(v.last_restart_slot, Some(777));
+    assert_eq!(m.methods().len(), before + 2, "exactly one getMultipleAccounts per leg");
+    assert!(m.methods()[before..].iter().all(|(_, meth)| meth == "getMultipleAccounts"));
+    // Legs disagreeing on LastRestartSlot are not a quorum.
+    m.on("https://q.op-b.example2", handler(lrs_entry(778), 1_900_000_003));
+    assert!(block_on(r.finalized_view_at(&Pubkey([9; 32]), &owner, None)).is_err());
+    // A missing sysvar account reads as None on every leg (the engine then fails closed).
+    m.on("https://q.op-a.example", handler(Value::Null, 1_900_000_000));
+    m.on("https://q.op-b.example2", handler(Value::Null, 1_900_000_003));
+    assert_eq!(block_on(r.finalized_view_at(&Pubkey([9; 32]), &owner, None)).unwrap().last_restart_slot, None);
+
+    // Entry validation: exact 8 bytes, sysvar owner.
+    assert_eq!(last_restart_slot_entry(&lrs_entry(5)).unwrap(), Some(5));
+    assert_eq!(last_restart_slot_entry(&Value::Null).unwrap(), None);
+    let sysvar_owner = Pubkey(parnote_sdk_core::escrow::ix::SYSVAR_OWNER);
+    assert!(last_restart_slot_entry(&acct(&[0u8; 9], &sysvar_owner)).is_err(), "9 bytes");
+    assert!(last_restart_slot_entry(&acct(&[0u8; 7], &sysvar_owner)).is_err(), "7 bytes");
+    assert!(last_restart_slot_entry(&acct(&5u64.to_le_bytes(), &Pubkey([3; 32]))).is_err(), "foreign owner");
+
+    // A hostile leg with a malformed or foreign-owned entry is excluded, never a veto.
+    let leg = |op: &str, url: &str, lrs: Value| QuorumLeg {
+        operator_id: op.into(),
+        url: url.into(),
+        result: json!({"context": {"slot": 1_000}, "value": [
+            acct(&[1u8; 400], &owner), acct(&clock_data(1_900_000_000), &well_known::sysvar_clock()), lrs
+        ]}),
+    };
+    let legs = vec![
+        leg("evil", "https://evil.example0", acct(&0u64.to_le_bytes(), &Pubkey([3; 32]))),
+        leg("op-a", "https://a.op-a.example", lrs_entry(42)),
+        leg("op-b", "https://b.op-b.example2", lrs_entry(42)),
+    ];
+    let v = view_from_legs_at(&legs, &owner, None).unwrap();
+    assert_eq!(v.last_restart_slot, Some(42));
+    assert_eq!(v.dissenters, vec!["evil".to_string()]);
+    // A hostile leg claiming a different restart slot is a dissenter.
+    let legs = vec![
+        leg("evil", "https://evil.example0", lrs_entry(0)),
+        leg("op-a", "https://a.op-a.example", lrs_entry(42)),
+        leg("op-b", "https://b.op-b.example2", lrs_entry(42)),
+    ];
+    let v = view_from_legs_at(&legs, &owner, None).unwrap();
+    assert_eq!(v.last_restart_slot, Some(42));
+    assert_eq!(v.dissenters, vec!["evil".to_string()]);
+}
+
+/// P1-2 (stall detector input): `safety_max_slot` takes the highest
+/// `getSlot` over every reachable safety-route endpoint; one live endpoint is
+/// enough, and no answer at all is `None`.
+#[test]
+fn safety_max_slot_needs_only_one_reachable_endpoint() {
+    let m = Mock::new();
+    m.on("https://s.op-a.example", |_, _| ok(json!(1_000)));
+    m.on("https://s.op-b.example2", |_, _| status(503, None));
+    let eps = vec![
+        ep("https://s.op-a.example", "op-a", &["quorum"], 100),
+        ep("https://s.op-b.example2", "op-b", &["quorum"], 100),
+    ];
+    let r = router(&m, ManualClock::new(0), eps.clone());
+    assert_eq!(block_on(r.safety_max_slot()), Some(1_000));
+    m.on("https://s.op-b.example2", |_, _| ok(json!(1_007)));
+    assert_eq!(block_on(r.safety_max_slot()), Some(1_007));
+    m.on("https://s.op-a.example", |_, _| status(503, None));
+    m.on("https://s.op-b.example2", |_, _| status(503, None));
+    let r = router(&m, ManualClock::new(10_000), eps);
+    assert_eq!(block_on(r.safety_max_slot()), None);
+}
