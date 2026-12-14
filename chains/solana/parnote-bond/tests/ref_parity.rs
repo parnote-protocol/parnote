@@ -28,7 +28,6 @@ impl Rng {
     }
 }
 
-const RENT0: u64 = 890_880;
 const RENT_STATE: u64 = 2_060_160;
 const KEYS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
 
@@ -68,13 +67,6 @@ struct ModelLedger<'a> {
 
 impl WithdrawLedger for ModelLedger<'_> {
     type Error = BondError;
-    fn deployer_fee_recipient_lamports(&self) -> u64 {
-        self.l.get(r::AccountId::DeployerFeeRecipient)
-    }
-    fn pay_deployer_fee(&mut self, a: u64) -> Result<(), BondError> {
-        assert!(self.l.transfer(r::AccountId::VaultPda, r::AccountId::DeployerFeeRecipient, a));
-        Ok(())
-    }
     fn deposit_to_pool(&mut self, a: u64) -> Result<(), BondError> {
         assert!(self.l.transfer(r::AccountId::VaultPda, r::AccountId::PoolVault, a));
         assert!(self.l.transfer(r::AccountId::PoolVault, self.pool_fee_recipient, self.pool_fee));
@@ -97,16 +89,13 @@ fn state_functions_match_the_reference_model() {
     let mut per_op = [0u64; 9];
     for seed in 1..=3_000u64 {
         let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let bps = [0u16, 5, 200][g.below(3) as usize];
         let params = r::Params {
             cluster: r::Cluster { min_bond_lamports: MIN_BOND_LAMPORTS, unbonding_delay_slots: UNBONDING_DELAY_SLOTS },
-            deployer_fee_bps: bps,
             rent_min_state: RENT_STATE,
         };
         let mut ml = r::Ledger::default()
             .with(r::AccountId::FeePayer, 1_000_000_000_000)
             .with(r::AccountId::PoolVault, 1_000_000_000_000)
-            .with(r::AccountId::DeployerFeeRecipient, [0, 1, RENT0][g.below(3) as usize])
             .with(r::AccountId::BondPda, [0, 1, 3_000_000][g.below(3) as usize])
             .with(r::AccountId::VaultPda, [0, 0, 7][g.below(3) as usize]);
         let mut m = r::Bond::absent();
@@ -267,20 +256,14 @@ fn state_functions_match_the_reference_model() {
                 }
                 _ => {
                     let bonded = m.bonded_lamports;
-                    let fee = r::deployer_fee(bonded, bps);
                     let cold_ok = g.below(6) != 0;
                     let rent_rcpt = pick_wallet(&mut g);
-                    let dfr = r::FeeRecipient {
-                        matches: g.below(16) != 0,
-                        writable: g.below(8) != 0,
-                        unpayable: g.below(5) == 0,
-                        rent_min: RENT0,
-                    };
                     let public = g.below(2) == 0;
                     kind = if public { 7 } else { 8 };
                     let dep = r::PoolDeposit {
                         accepted: true,
-                        public_in: bonded - fee + [0, 0, 0, 0, 0, 1][g.below(6) as usize],
+                        public_in: [bonded, bonded, bonded, bonded, bonded + 1, bonded.saturating_sub(1)]
+                            [g.below(6) as usize],
                         public_out: [0, 0, 0, 0, 0, 5][g.below(6) as usize],
                         pool_fee: g.below(2) * 5_000,
                         flags: [0, 1, 0, 1, 2, 3, 8][g.below(7) as usize],
@@ -293,16 +276,11 @@ fn state_functions_match_the_reference_model() {
                         r::WithdrawRoute::ToPool { deposit: dep }
                     };
                     let mut crate_ledger = ml;
-                    let want =
-                        m.withdraw(&params, slot, cold_ok, route, rent_rcpt, dfr, &mut ml).map(|_| ()).map_err(rcode);
+                    let want = m.withdraw(&params, slot, cold_ok, route, rent_rcpt, &mut ml).map(|_| ()).map_err(rcode);
                     let got = match &s {
                         None => Err(code(BondError::InvalidOwner)),
                         Some(st) => {
                             let checks = WithdrawChecks {
-                                deployer_fee_recipient_matches: dfr.matches,
-                                deployer_fee_recipient_is_bond_pda: false,
-                                deployer_fee_recipient_writable: dfr.writable,
-                                deployer_fee_recipient_unpayable: dfr.unpayable,
                                 rent_recipient_is_bond_pda: rent_rcpt.is_bond_pda(),
                                 route: if public {
                                     WithdrawRoute::Public { exit_recipient_is_bond_pda: exit.is_bond_pda() }
@@ -315,29 +293,24 @@ fn state_functions_match_the_reference_model() {
                                     }
                                 },
                             };
-                            match st.withdraw_check(slot, cold_ok, bps, &checks) {
+                            match st.withdraw_check(slot, cold_ok, &checks) {
                                 Err(e) => Err(code(e)),
-                                Ok(f) => {
-                                    assert_eq!(f, fee);
+                                Ok(()) => {
                                     let mut led = ModelLedger {
                                         l: &mut crate_ledger,
                                         sweep_to: if public { exit } else { rent_rcpt },
                                         pool_fee: dep.pool_fee,
                                         pool_fee_recipient: dep.fee_recipient,
                                     };
-                                    let out = st
-                                        .withdraw_flows(
-                                            &mut led,
-                                            f,
-                                            dfr.unpayable,
-                                            dfr.rent_min,
-                                            if public { None } else { Some(dep.public_in) },
-                                        )
-                                        .unwrap();
+                                    let vault0 = led.vault_lamports();
+                                    let deposit = if public { None } else { Some(dep.public_in) };
+                                    let out = st.withdraw_flows(&mut led, deposit).unwrap();
+                                    // Zero fee: the vault leaves only as the full deposit plus the sweep.
+                                    assert_eq!(deposit.unwrap_or(0) + out.swept, vault0);
+                                    assert_eq!(deposit.unwrap_or(bonded), bonded);
                                     assert_eq!(crate_ledger.get(r::AccountId::VaultPda), 0);
                                     let rent = crate_ledger.get(r::AccountId::BondPda);
                                     assert!(crate_ledger.transfer(r::AccountId::BondPda, rent_rcpt, rent));
-                                    let _ = out;
                                     Ok(())
                                 }
                             }

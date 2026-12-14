@@ -2,21 +2,15 @@
 //! Phase E `AWS Kani` proof harnesses of `parnote-bond` (`cargo kani` only).
 //!
 //! Every harness calls the contract's own pure functions (`state`, `layout`,
-//! `adapter`), never a parallel copy. `deployer_fee` (a `u128` division that is
-//! out of reach for CBMC) is stubbed with its exact value on the `0.05 SOL`
-//! grid (`bonded_lamports` is a multiple of `MIN_BOND_LAMPORTS`, itself a
-//! multiple of `10_000`, so `fee = bonded_lamports / 10_000 * bps`);
-//! `tests/bond_fee_exhaustive.rs` checks the real function exhaustively on
-//! every residue and at every boundary quotient.
+//! `adapter`), never a parallel copy. `parnote-bond` is zero-fee
+//! (`BOND.md` `BOND-D12`), so no harness needs a fee stub.
 //!
 //! | Harness | Property |
 //! | :--- | :--- |
 //! | `kani_bond_transitions_and_monotonicity` | every transition moves only along `Unfunded -> Active <-> Unlocking`, changes exactly its fields, bumps `descriptor_rev` by exactly 1, rejects `Unlocking` for update / rotate, preserves `Unfunded` on rotate, keeps `hot != cold`, leaves the state untouched on error, and `create_bond` accepts only on-grid amounts (`>= 0.05 SOL`, multiple of it) |
-//! | `kani_bond_withdraw_check_iff` | `withdraw_check` succeeds iff `Unlocking`, cold signer, `slot >= unlock_requested_slot + UNBONDING_DELAY_SLOTS` (saturating), matching fee recipient, no aliasing, writable payable fee recipient when owed, and (to pool) `flags & 0x02 == 0`, no reserved bits, `public_in == bonded_lamports - fee`, `public_out == 0` |
-//! | `kani_bond_withdraw_conservation_and_zero_dust` | the withdrawal flows conserve lamports, pay the fee iff payable and rent-exempt after the credit, leave exactly `0` in the vault, and sweep every unpaid fee |
+//! | `kani_bond_withdraw_check_iff` | `withdraw_check` succeeds iff `Unlocking`, cold signer, `slot >= unlock_requested_slot + UNBONDING_DELAY_SLOTS` (saturating), no aliasing (`exit_recipient` or pool `fee_recipient`, and `rent_recipient`, are neither `bond_pda` nor `vault_pda`), and (to pool) `flags & 0x02 == 0`, no reserved bits, `public_in == bonded_lamports` (zero fee), `public_out == 0` |
+//! | `kani_bond_withdraw_conservation_and_zero_dust` | the zero-fee withdrawal flows conserve lamports, deposit exactly `bonded_lamports` to the pool (to pool) or sweep the whole vault to `exit_recipient` (public), and leave exactly `0` in the vault |
 //! | `kani_bond_layout_and_adapter_preimage` | `decode(encode(s)) == s`, every accepted 168-byte layout is canonical (`encode(decode(d)) == d`) and on the `0.05 SOL` grid, and the 220-byte adapter preimage places every field at its offset |
-
-use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::{
     adapter,
@@ -27,45 +21,10 @@ use crate::{
     state::{BondState, BondStatus, WithdrawChecks, WithdrawLedger, WithdrawRoute, validate_create},
 };
 
-/// Symbolic grid index `k` of the current harness's `bonded_lamports = k * MIN_BOND_LAMPORTS`.
-/// Checked by [`deployer_fee_grid_stub`] via `assert!(k * MIN_BOND_LAMPORTS == bonded_lamports)`
-/// so CBMC never has to invert a 64-bit multiplier or division circuit while still
-/// proving `withdraw_check` passes the exact `bonded_lamports`.
-static STUB_GRID_K: AtomicU16 = AtomicU16::new(0);
-
-/// Exact `deployer_fee` on the `MIN_BOND_LAMPORTS` (`0.05 SOL`) grid, avoiding
-/// CBMC `u128` / `u64` division and variable-by-variable multiplication:
-/// for every `bonded = k * MIN_BOND_LAMPORTS` (`1 <= k <= u16::MAX`),
-/// `floor(bonded * bps / 10_000) == (bonded / MIN_BOND_LAMPORTS) * 5_000 * bps == k * 5_000 * bps`.
-/// `tests/bond_fee_exhaustive.rs` verifies this identity exhaustively against
-/// real `deployer_fee` across `bps in 0..=200` and boundary `k` values
-/// (`1`, `u16::MAX`, `u64::MAX / MIN_BOND_LAMPORTS`).
-fn deployer_fee_grid_stub(bonded_lamports: u64, bps: u16) -> u64 {
-    let k = STUB_GRID_K.load(Ordering::Relaxed) as u64;
-    assert!(k >= 1 && k * MIN_BOND_LAMPORTS == bonded_lamports, "deployer_fee called with unexpected bonded_lamports");
-    grid_fee_const_bps(k, bps)
-}
-
-#[inline(always)]
-fn grid_fee_const_bps(k: u64, bps: u16) -> u64 {
-    match bps {
-        0 => 0,
-        5 => k * 25_000,
-        200 => k * 1_000_000,
-        _ => k * 5_000 * bps as u64,
-    }
-}
-
 fn any_status() -> BondStatus {
     let s: u8 = kani::any();
     kani::assume(s <= 2);
     BondStatus::from_u8(s).unwrap()
-}
-
-fn any_bps() -> u16 {
-    let b: u8 = kani::any();
-    kani::assume(b < 3);
-    [0u16, 5, 200][b as usize]
 }
 
 /// A symbolic on-grid `bonded_lamports` (`k * MIN_BOND_LAMPORTS`, `1 <= k <= u16::MAX`,
@@ -73,7 +32,6 @@ fn any_bps() -> u16 {
 fn any_bonded() -> u64 {
     let k: u16 = kani::any();
     kani::assume(k >= 1);
-    STUB_GRID_K.store(k, Ordering::Relaxed);
     k as u64 * MIN_BOND_LAMPORTS
 }
 
@@ -109,7 +67,6 @@ fn any_state() -> BondState {
 }
 
 #[kani::proof]
-#[kani::stub(crate::state::deployer_fee, deployer_fee_grid_stub)]
 fn kani_bond_transitions_and_monotonicity() {
     let before = any_state();
     let mut s = before;
@@ -241,10 +198,6 @@ fn kani_bond_transitions_and_monotonicity() {
 fn any_checks() -> WithdrawChecks {
     let to_pool: bool = kani::any();
     WithdrawChecks {
-        deployer_fee_recipient_matches: kani::any(),
-        deployer_fee_recipient_is_bond_pda: kani::any(),
-        deployer_fee_recipient_writable: kani::any(),
-        deployer_fee_recipient_unpayable: kani::any(),
         rent_recipient_is_bond_pda: kani::any(),
         route: if to_pool {
             WithdrawRoute::ToPool {
@@ -260,17 +213,13 @@ fn any_checks() -> WithdrawChecks {
 }
 
 #[kani::proof]
-#[kani::stub(crate::state::deployer_fee, deployer_fee_grid_stub)]
 fn kani_bond_withdraw_check_iff() {
     let s = any_state();
-    let k = STUB_GRID_K.load(Ordering::Relaxed) as u64;
     let slot: u64 = kani::any();
     let cold_matches: bool = kani::any();
-    let bps = any_bps();
     let c = any_checks();
-    let r = s.withdraw_check(slot, cold_matches, bps, &c);
+    let r = s.withdraw_check(slot, cold_matches, &c);
     let bonded = s.bonded_lamports;
-    let fee = grid_fee_const_bps(k, bps);
     let first_alias = match c.route {
         WithdrawRoute::Public { exit_recipient_is_bond_pda } => exit_recipient_is_bond_pda,
         WithdrawRoute::ToPool { fee_recipient_is_bond_pda, .. } => fee_recipient_is_bond_pda,
@@ -278,23 +227,35 @@ fn kani_bond_withdraw_check_iff() {
     let route_ok = match c.route {
         WithdrawRoute::Public { .. } => true,
         WithdrawRoute::ToPool { flags, public_in, public_out, .. } => {
-            flags & 0x02 == 0 && flags & !0x03 == 0 && public_in == bonded - fee && public_out == 0
+            flags & 0x02 == 0 && flags & !0x03 == 0 && public_in == bonded && public_out == 0
         }
     };
     let expect = s.state == BondStatus::Unlocking
         && cold_matches
         && slot >= s.unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS)
-        && c.deployer_fee_recipient_matches
         && !first_alias
         && !c.rent_recipient_is_bond_pda
-        && !c.deployer_fee_recipient_is_bond_pda
-        && (fee == 0 || c.deployer_fee_recipient_unpayable || c.deployer_fee_recipient_writable)
         && route_ok;
     assert!(r.is_ok() == expect, "withdraw_check iff");
-    if let Ok(f) = r {
-        assert!(f == fee);
+    if r.is_ok() {
         kani::cover!(matches!(c.route, WithdrawRoute::ToPool { .. }), "withdraw_to_pool accepted");
-        kani::cover!(fee > 0 && c.deployer_fee_recipient_unpayable, "unpayable recipient accepted read-only");
+        kani::cover!(matches!(c.route, WithdrawRoute::Public { .. }), "withdraw_public accepted");
+    }
+    // Non-aliasing: past the state, authority and delay gates, an aliased
+    // recipient is always rejected with AliasedRecipient.
+    if s.state == BondStatus::Unlocking
+        && cold_matches
+        && slot >= s.unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS)
+        && (first_alias || c.rent_recipient_is_bond_pda)
+    {
+        assert!(r == Err(BondError::AliasedRecipient));
+    }
+    // Zero fee: a to-pool deposit of anything but the full bonded amount is rejected.
+    if let WithdrawRoute::ToPool { public_in, .. } = c.route
+        && public_in != bonded
+    {
+        assert!(r.is_err(), "withdraw_to_pool accepted a partial deposit");
+        kani::cover!(r == Err(BondError::InvalidTransactArgs), "partial deposit rejected");
     }
     // The unbonding delay is exact: one slot earlier is always rejected with UnbondingNotElapsed.
     if s.state == BondStatus::Unlocking
@@ -304,33 +265,24 @@ fn kani_bond_withdraw_check_iff() {
         assert!(r == Err(BondError::UnbondingNotElapsed));
     }
     kani::cover!(r == Err(BondError::UnbondingNotElapsed), "early withdrawal rejected");
+    kani::cover!(r == Err(BondError::AliasedRecipient), "aliased recipient rejected");
 }
 
 /// A model ledger of the withdrawal flows (u128 sums, no wrap).
 struct Ledger {
     vault: u64,
-    dfr: u64,
     pool: u64,
     sweep: u64,
-    calls: u8,
+    deposits: u8,
 }
 
 impl WithdrawLedger for Ledger {
     type Error = BondError;
-    fn deployer_fee_recipient_lamports(&self) -> u64 {
-        self.dfr
-    }
-    fn pay_deployer_fee(&mut self, a: u64) -> Result<(), BondError> {
-        assert!(self.vault >= a, "fee exceeds the vault");
-        self.vault -= a;
-        self.dfr += a;
-        self.calls += 1;
-        Ok(())
-    }
     fn deposit_to_pool(&mut self, a: u64) -> Result<(), BondError> {
         assert!(self.vault >= a, "deposit exceeds the vault");
         self.vault -= a;
         self.pool += a;
+        self.deposits += 1;
         Ok(())
     }
     fn vault_lamports(&self) -> u64 {
@@ -345,40 +297,30 @@ impl WithdrawLedger for Ledger {
 }
 
 #[kani::proof]
-#[kani::stub(crate::state::deployer_fee, deployer_fee_grid_stub)]
 fn kani_bond_withdraw_conservation_and_zero_dust() {
     let mut s = any_state();
     s.state = BondStatus::Unlocking;
-    let bps = any_bps();
     let bonded = s.bonded_lamports;
-    let fee = deployer_fee_grid_stub(bonded, bps);
     let to_pool: bool = kani::any();
     let dust: u32 = kani::any();
     let vault0 = bonded + dust as u64;
-    let dfr0: u64 = kani::any();
-    kani::assume(dfr0 <= u64::MAX / 2);
-    let unpayable: bool = kani::any();
-    let rent_min: u64 = kani::any();
-    kani::assume(rent_min <= 10_000_000);
-    let mut l = Ledger { vault: vault0, dfr: dfr0, pool: 0, sweep: 0, calls: 0 };
-    let deposit = if to_pool { Some(bonded - fee) } else { None };
-    let out = s.withdraw_flows(&mut l, fee, unpayable, rent_min, deposit).unwrap();
+    let mut l = Ledger { vault: vault0, pool: 0, sweep: 0, deposits: 0 };
+    let deposit = if to_pool { Some(bonded) } else { None };
+    let out = s.withdraw_flows(&mut l, deposit).unwrap();
     // Zero dust and conservation.
     assert!(l.vault == 0, "the vault must end at 0 lamports");
-    assert!((l.dfr - dfr0) as u128 + l.pool as u128 + l.sweep as u128 == vault0 as u128, "lamport conservation");
-    // The fee rule.
-    let payable = fee > 0 && !unpayable && dfr0 as u128 + fee as u128 >= rent_min as u128;
-    assert!(out.fee_paid == payable && (l.dfr - dfr0 == if payable { fee } else { 0 }));
-    assert!(l.calls <= 1);
-    // Every unpaid fee is swept (to the exit recipient or the rent recipient).
+    assert!(l.pool as u128 + l.sweep as u128 == vault0 as u128, "lamport conservation");
+    assert!(out.swept == l.sweep);
+    // Zero fee: the full bond goes to the pool (to pool) or to `exit_recipient` (public).
     if to_pool {
-        assert!(l.pool == bonded - fee);
-        assert!(l.sweep == dust as u64 + if payable { 0 } else { fee });
+        assert!(l.deposits == 1 && l.pool == bonded, "withdraw_to_pool deposits exactly bonded_lamports");
+        assert!(l.sweep == dust as u64, "only dust sweeps to rent_recipient");
     } else {
-        assert!(l.sweep == bonded + dust as u64 - if payable { fee } else { 0 });
+        assert!(l.deposits == 0 && l.pool == 0);
+        assert!(l.sweep == vault0, "withdraw_public sweeps 100% of the vault");
     }
-    kani::cover!(fee > 0 && !payable && !unpayable, "sub-rent fee skipped (5 bps at 0.05 SOL and 1 SOL)");
-    kani::cover!(payable && to_pool, "fee paid on withdraw_to_pool");
+    kani::cover!(to_pool && dust > 0, "withdraw_to_pool sweeps griefer dust");
+    kani::cover!(!to_pool && dust == 0, "withdraw_public sweeps exactly bonded_lamports");
 }
 
 #[kani::proof]

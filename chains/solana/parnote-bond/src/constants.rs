@@ -21,9 +21,9 @@ pub const IX_WITHDRAW_PUBLIC: u8 = 0x07;
 pub const IX_WITHDRAW_TO_POOL: u8 = 0x08;
 
 /// Exact account count of each instruction, indexed by discriminator (`BOND.md` Section 7).
-pub const IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 7, 14];
+pub const IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 6, 13];
 /// The largest account count (`withdraw_to_pool`); the entrypoint sees one more.
-pub const MAX_IX_ACCOUNTS: usize = 14;
+pub const MAX_IX_ACCOUNTS: usize = 13;
 
 /// Exact data length of `create_bond`.
 pub const CREATE_BOND_DATA_LEN: usize = 65;
@@ -53,8 +53,6 @@ pub const BOND_VERSION: u8 = 1;
 /// Initially assigned supported-asset bits `0..=6` (`ZPH, ZSD, ZRS, ZYS, XMR, LTC, BTC`).
 /// Bits `7..=63` are permitted on chain for forward-compatible future assets.
 pub const ASSETS_DEFINED: u64 = 0x7f;
-/// Upper bound of the compile-time `DEPLOYER_FEE_BPS` (`2.00%`).
-pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 
 /// The System program ID (all zero bytes).
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
@@ -75,5 +73,5 @@ const _: () = {
         i += 1;
     }
     assert!(max == MAX_IX_ACCOUNTS);
-    assert!(MAX_IX_ACCOUNTS + 1 == 15);
+    assert!(MAX_IX_ACCOUNTS + 1 == 14);
 };

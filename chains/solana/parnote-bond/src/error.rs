@@ -30,7 +30,8 @@ pub enum BondError {
     InvalidState = 0x1009,
     /// `bonded_lamports < MIN_BOND_LAMPORTS` or not a multiple of `MIN_BOND_LAMPORTS`.
     InvalidBondAmount = 0x100A,
-    /// Authority mismatch, `cold == hot`, an invalid new hot key, or a wrong `deployer_fee_recipient` (`BOND-D1`).
+    /// Authority mismatch, `cold == hot`, or an invalid new hot key. (`BOND-D1`, a wrong
+    /// deployer fee recipient, is withdrawn: `parnote-bond` is zero-fee, `BOND-D12`.)
     InvalidAuthority = 0x100B,
     /// `onion_v3_pubkey == 0`.
     InvalidOnionPubkey = 0x100C,

@@ -103,12 +103,6 @@ pub fn is_bond_pda(account: &AccountView, bond: &AccountView, vault: &AccountVie
     account.address() == bond.address() || account.address() == vault.address()
 }
 
-/// `BOND.md` Section 4 item 2: executable or not owned by the System program.
-#[inline]
-pub fn is_unpayable(acc: &AccountView) -> bool {
-    acc.executable() || !acc.owned_by(&system::SYSTEM_PROGRAM)
-}
-
 /// `Clock::slot`.
 #[inline]
 pub fn slot() -> Result<u64, ProgramError> {

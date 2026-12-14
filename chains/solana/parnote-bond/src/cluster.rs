@@ -26,8 +26,6 @@ pub use values::*;
 
 const _: () = {
     assert!(UNBONDING_DELAY_SLOTS > 300 + 150 + 32);
-    // The deployer fee divides MIN_BOND_LAMPORTS exactly at every bps (fee = bonded / 10_000 * bps).
-    assert!(MIN_BOND_LAMPORTS.is_multiple_of(10_000));
 };
 
 /// `bonded_lamports >= MIN_BOND_LAMPORTS && bonded_lamports % MIN_BOND_LAMPORTS == 0`.

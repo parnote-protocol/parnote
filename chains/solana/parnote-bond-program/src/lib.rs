@@ -13,7 +13,7 @@
 
 #[cfg(target_os = "solana")]
 mod entrypoint {
-    // One more than the largest instruction (`withdraw_to_pool`, 14 accounts):
+    // One more than the largest instruction (`withdraw_to_pool`, 13 accounts):
     // Pinocchio ignores accounts beyond this maximum, so a trailing account
     // must stay visible for the processors to reject it (exact account counts).
     pinocchio::program_entrypoint!(parnote_bond::processor::process_instruction, {

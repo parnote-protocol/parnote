@@ -9,25 +9,23 @@
 //! | 2 | `vault_pda` (w) | `vault_pda` (w) | `bond_pda` (w) |
 //! | 3 | `rent_recipient` (w) | `exit_recipient` (w) | `vault_pda` (w) |
 //! | 4 | System program | `rent_recipient` (w) | `rent_recipient` (w) |
-//! | 5 | | `deployer_fee_recipient` | `deployer_fee_recipient` |
-//! | 6 | | System program | System program |
-//! | 7 to 13 | | | `parnote-pool` program, `pool_state`, `root_history`, `pool_vault`, `nf_0`, `nf_1`, `fee_recipient` |
+//! | 5 | | System program | System program |
+//! | 6 to 12 | | | `parnote-pool` program, `pool_state`, `root_history`, `pool_vault`, `nf_0`, `nf_1`, `fee_recipient` |
 //!
 //! Every path ends with `vault_pda.lamports() == 0` and `bond_pda` closed to
-//! `rent_recipient`. The deployer fee is charged only by the two withdrawals.
+//! `rent_recipient`. No path charges a fee (`BOND-D12`).
 
 use parnote_cpi::{TransactAccounts, TransactView, invoke_transact_signed};
 use pinocchio::{AccountView, Address, ProgramResult, cpi::Signer, error::ProgramError};
 
 use super::{
     accounts::{
-        check_vault, close_state_to, is_bond_pda, is_unpayable, load_bond, rent_min, require_pool_program,
-        require_signer, require_system_program, require_writable, slot, vault_seeds,
+        check_vault, close_state_to, is_bond_pda, load_bond, require_pool_program, require_signer,
+        require_system_program, require_writable, slot, vault_seeds,
     },
     system,
 };
 use crate::{
-    config::{DEPLOYER_FEE_BPS, DEPLOYER_FEE_RECIPIENT},
     error::BondError,
     pool_args::{deposit_args, parse_transact, transact_data},
     state::{BondState, WithdrawChecks, WithdrawLedger, WithdrawRoute},
@@ -71,21 +69,12 @@ struct ChainWithdraw<'a> {
     bond: &'a Address,
     vault: &'a AccountView,
     vault_bump: u8,
-    deployer_fee_recipient: &'a AccountView,
     sweep_to: &'a AccountView,
     pool: Option<(TransactView<'a>, TransactAccounts<'a>)>,
 }
 
 impl WithdrawLedger for ChainWithdraw<'_> {
     type Error = ProgramError;
-
-    fn deployer_fee_recipient_lamports(&self) -> u64 {
-        self.deployer_fee_recipient.lamports()
-    }
-
-    fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), ProgramError> {
-        pay_from_vault(self.vault, self.deployer_fee_recipient, self.bond, self.vault_bump, amount)
-    }
 
     fn deposit_to_pool(&mut self, public_in: u64) -> Result<(), ProgramError> {
         let Some((view, accounts)) = &self.pool else {
@@ -141,12 +130,10 @@ fn load_for_withdrawal(
     Ok(s)
 }
 
-/// Runs the flows on live balances (fee, deposit, sweep).
+/// Runs the flows on live balances (deposit, sweep).
 #[inline(never)]
-fn run_flows(s: &BondState, ledger: &mut ChainWithdraw<'_>, fee: u64, deposit: Option<u64>) -> ProgramResult {
-    let dfr = ledger.deployer_fee_recipient;
-    let dfr_rent_min = rent_min(dfr.data_len())?;
-    s.withdraw_flows(ledger, fee, is_unpayable(dfr), dfr_rent_min, deposit)?;
+fn run_flows(s: &BondState, ledger: &mut ChainWithdraw<'_>, deposit: Option<u64>) -> ProgramResult {
+    s.withdraw_flows(ledger, deposit)?;
     Ok(())
 }
 
@@ -168,31 +155,21 @@ pub fn withdraw_public(program_id: &Address, accounts: &mut [AccountView], data:
     if data.len() != 1 {
         return Err(BondError::InvalidInstructionData.into());
     }
-    let [cold, bond, vault, exit_recipient, rent_recipient, deployer_fee_recipient, system_program] = accounts else {
+    let [cold, bond, vault, exit_recipient, rent_recipient, system_program] = accounts else {
         return Err(BondError::WrongAccountCount.into());
     };
     let s = load_for_withdrawal(program_id, cold, bond, vault, rent_recipient, system_program)?;
     require_writable(exit_recipient)?;
     let checks = WithdrawChecks {
-        deployer_fee_recipient_matches: deployer_fee_recipient.address() == &DEPLOYER_FEE_RECIPIENT,
-        deployer_fee_recipient_is_bond_pda: is_bond_pda(deployer_fee_recipient, bond, vault),
-        deployer_fee_recipient_writable: deployer_fee_recipient.is_writable(),
-        deployer_fee_recipient_unpayable: is_unpayable(deployer_fee_recipient),
         rent_recipient_is_bond_pda: is_bond_pda(rent_recipient, bond, vault),
         route: WithdrawRoute::Public { exit_recipient_is_bond_pda: is_bond_pda(exit_recipient, bond, vault) },
     };
-    let fee = s.withdraw_check(slot()?, cold.address().as_array() == &s.cold_authority, DEPLOYER_FEE_BPS, &checks)?;
+    s.withdraw_check(slot()?, cold.address().as_array() == &s.cold_authority, &checks)?;
     let bond_key = *bond.address();
     {
-        let mut ledger = ChainWithdraw {
-            bond: &bond_key,
-            vault,
-            vault_bump: s.vault_bump,
-            deployer_fee_recipient,
-            sweep_to: exit_recipient,
-            pool: None,
-        };
-        run_flows(&s, &mut ledger, fee, None)?;
+        let mut ledger =
+            ChainWithdraw { bond: &bond_key, vault, vault_bump: s.vault_bump, sweep_to: exit_recipient, pool: None };
+        run_flows(&s, &mut ledger, None)?;
     }
     close_after_withdrawal(vault, bond, rent_recipient)
 }
@@ -207,7 +184,6 @@ pub fn withdraw_to_pool(program_id: &Address, accounts: &mut [AccountView], data
         bond,
         vault,
         rent_recipient,
-        deployer_fee_recipient,
         system_program,
         pool_program,
         pool_state,
@@ -226,10 +202,6 @@ pub fn withdraw_to_pool(program_id: &Address, accounts: &mut [AccountView], data
     require_pool_program(pool_program)?;
     let view = parse_transact(&buf)?;
     let checks = WithdrawChecks {
-        deployer_fee_recipient_matches: deployer_fee_recipient.address() == &DEPLOYER_FEE_RECIPIENT,
-        deployer_fee_recipient_is_bond_pda: is_bond_pda(deployer_fee_recipient, bond, vault),
-        deployer_fee_recipient_writable: deployer_fee_recipient.is_writable(),
-        deployer_fee_recipient_unpayable: is_unpayable(deployer_fee_recipient),
         rent_recipient_is_bond_pda: is_bond_pda(rent_recipient, bond, vault),
         route: WithdrawRoute::ToPool {
             fee_recipient_is_bond_pda: is_bond_pda(fee_recipient, bond, vault),
@@ -238,7 +210,7 @@ pub fn withdraw_to_pool(program_id: &Address, accounts: &mut [AccountView], data
             public_out: view.public_out,
         },
     };
-    let fee = s.withdraw_check(slot()?, cold.address().as_array() == &s.cold_authority, DEPLOYER_FEE_BPS, &checks)?;
+    s.withdraw_check(slot()?, cold.address().as_array() == &s.cold_authority, &checks)?;
     let public_in = view.public_in;
     let bond_key = *bond.address();
     {
@@ -246,7 +218,6 @@ pub fn withdraw_to_pool(program_id: &Address, accounts: &mut [AccountView], data
             bond: &bond_key,
             vault,
             vault_bump: s.vault_bump,
-            deployer_fee_recipient,
             sweep_to: rent_recipient,
             pool: Some((
                 view,
@@ -264,7 +235,7 @@ pub fn withdraw_to_pool(program_id: &Address, accounts: &mut [AccountView], data
                 },
             )),
         };
-        run_flows(&s, &mut ledger, fee, Some(public_in))?;
+        run_flows(&s, &mut ledger, Some(public_in))?;
     }
     close_after_withdrawal(vault, bond, rent_recipient)
 }

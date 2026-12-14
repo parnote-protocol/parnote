@@ -10,7 +10,7 @@
 //!
 //! | Reference model (`bond.rs`) | This module |
 //! | :--- | :--- |
-//! | `validate_create`, `check_onion`, `fund_cpi_flags`, `deployer_fee` | same names |
+//! | `validate_create`, `check_onion`, `fund_cpi_flags` | same names |
 //! | `Bond::create` | [`validate_create`], the alias check, [`create_top_up`], [`BondState::new_unfunded`] |
 //! | `Bond::fund` | [`BondState::fund_check`] (pre-CPI) and [`BondState::fund_finish`] (post-CPI delta) |
 //! | `Bond::close_unfunded` | [`BondState::close_unfunded_check`]; the sweep and close are lamport glue |
@@ -19,7 +19,7 @@
 
 use crate::{
     cluster::{UNBONDING_DELAY_SLOTS, bond_amount_ok},
-    constants::{MAX_DEPLOYER_FEE_BPS, SALT_LEN},
+    constants::SALT_LEN,
     error::BondError,
 };
 use parnote_cpi::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH, FLAGS_DEFINED};
@@ -46,12 +46,6 @@ impl BondStatus {
             _ => None,
         }
     }
-}
-
-/// `floor(bonded_lamports * bps / 10_000)` (`BOND.md` Section 4), in `u128`.
-#[inline]
-pub const fn deployer_fee(bonded_lamports: u64, bps: u16) -> u64 {
-    ((bonded_lamports as u128 * bps as u128) / 10_000) as u64
 }
 
 /// The `transact` flags of the `fund_bond_from_pool` CPI: the caller's bit 0
@@ -152,51 +146,37 @@ pub enum WithdrawRoute {
         fee_recipient_is_bond_pda: bool,
         /// `transact.flags`.
         flags: u8,
-        /// `transact.public_in` (MUST be `bonded_lamports - fee`).
+        /// `transact.public_in` (MUST be `bonded_lamports`, zero fee).
         public_in: u64,
         /// `transact.public_out` (MUST be `0`).
         public_out: u64,
     },
 }
 
-/// Account facts of a withdrawal (`BOND.md` Sections 4, 7.8, 7.9).
+/// Account facts of a withdrawal (`BOND.md` Sections 7.8, 7.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WithdrawChecks {
-    /// The account passed equals the compile-time `DEPLOYER_FEE_RECIPIENT`.
-    pub deployer_fee_recipient_matches: bool,
-    /// `deployer_fee_recipient` equals `bond_pda` or `vault_pda`.
-    pub deployer_fee_recipient_is_bond_pda: bool,
-    /// `deployer_fee_recipient` was passed writable.
-    pub deployer_fee_recipient_writable: bool,
-    /// `deployer_fee_recipient` is executable or not System-owned.
-    pub deployer_fee_recipient_unpayable: bool,
     /// `rent_recipient` equals `bond_pda` or `vault_pda`.
     pub rent_recipient_is_bond_pda: bool,
     /// The route.
     pub route: WithdrawRoute,
 }
 
-/// The live-balance lamport flows of a withdrawal.
+/// The live-balance lamport flows of a withdrawal (zero fee, `BOND-D12`).
 pub trait WithdrawLedger {
     /// The error of a failed flow (aborts the whole instruction).
     type Error: From<BondError>;
-    /// Live lamports of `deployer_fee_recipient`.
-    fn deployer_fee_recipient_lamports(&self) -> u64;
-    /// Step 1: `fee` from the vault to `deployer_fee_recipient`.
-    fn pay_deployer_fee(&mut self, amount: u64) -> Result<(), Self::Error>;
-    /// Step 2 (`withdraw_to_pool` only): the `transact` deposit of `public_in` from the vault.
+    /// Step 1 (`withdraw_to_pool` only): the `transact` deposit of `public_in` from the vault.
     fn deposit_to_pool(&mut self, public_in: u64) -> Result<(), Self::Error>;
     /// Live lamports of `vault_pda`.
     fn vault_lamports(&self) -> u64;
-    /// Step 3: the entire remaining vault balance to `exit_recipient` (public) or `rent_recipient` (to pool).
+    /// Step 2: the entire remaining vault balance to `exit_recipient` (public) or `rent_recipient` (to pool).
     fn sweep(&mut self, amount: u64) -> Result<(), Self::Error>;
 }
 
 /// What [`BondState::withdraw_flows`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WithdrawOutcome {
-    /// The deployer fee was paid (`fee > 0`, payable, rent-exempt after the credit).
-    pub fee_paid: bool,
     /// Lamports moved by the final sweep.
     pub swept: u64,
 }
@@ -229,12 +209,6 @@ impl BondState {
             salt: *salt,
             descriptor_updated_slot: 0,
         }
-    }
-
-    /// The deployer fee of this bond at `bps`.
-    #[inline]
-    pub fn fee(&self, bps: u16) -> u64 {
-        deployer_fee(self.bonded_lamports, bps)
     }
 
     /// `fund_bond_from_pool` before the CPI, in order: state, `fee_recipient`
@@ -352,17 +326,10 @@ impl BondState {
     }
 
     /// `withdraw_public` / `withdraw_to_pool` checks, in order: state, cold
-    /// authority, unbonding delay, `deployer_fee_recipient` identity, aliasing
-    /// (`exit_recipient` or pool `fee_recipient`, `rent_recipient`,
-    /// `deployer_fee_recipient`), `deployer_fee_recipient` writability, then (to
-    /// pool) the `transact` arguments. Returns the fee owed at `bps`.
-    pub fn withdraw_check(
-        &self,
-        slot: u64,
-        cold_matches: bool,
-        bps: u16,
-        c: &WithdrawChecks,
-    ) -> Result<u64, BondError> {
+    /// authority, unbonding delay, aliasing (`exit_recipient` or pool
+    /// `fee_recipient`, then `rent_recipient`), then (to pool) the `transact`
+    /// arguments with `public_in == bonded_lamports` (zero fee, `BOND-D12`).
+    pub fn withdraw_check(&self, slot: u64, cold_matches: bool, c: &WithdrawChecks) -> Result<(), BondError> {
         if self.state != BondStatus::Unlocking {
             return Err(BondError::InvalidState);
         }
@@ -372,53 +339,32 @@ impl BondState {
         if slot < self.unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS) {
             return Err(BondError::UnbondingNotElapsed);
         }
-        if !c.deployer_fee_recipient_matches {
-            return Err(BondError::InvalidAuthority);
-        }
         let first_is_pda = match c.route {
             WithdrawRoute::Public { exit_recipient_is_bond_pda } => exit_recipient_is_bond_pda,
             WithdrawRoute::ToPool { fee_recipient_is_bond_pda, .. } => fee_recipient_is_bond_pda,
         };
-        if first_is_pda || c.rent_recipient_is_bond_pda || c.deployer_fee_recipient_is_bond_pda {
+        if first_is_pda || c.rent_recipient_is_bond_pda {
             return Err(BondError::AliasedRecipient);
-        }
-        if bps > MAX_DEPLOYER_FEE_BPS {
-            return Err(BondError::ArithmeticOverflow);
-        }
-        let bonded = self.bonded_lamports;
-        let fee = deployer_fee(bonded, bps);
-        if fee > 0 && !c.deployer_fee_recipient_unpayable && !c.deployer_fee_recipient_writable {
-            return Err(BondError::AccountNotWritable);
         }
         if let WithdrawRoute::ToPool { flags, public_in, public_out, .. } = c.route
             && (flags & FLAG_HAS_ADAPTER_DATA_HASH != 0
                 || flags & !FLAGS_DEFINED != 0
-                || public_in != bonded - fee
+                || public_in != self.bonded_lamports
                 || public_out != 0)
         {
             return Err(BondError::InvalidTransactArgs);
         }
-        Ok(fee)
+        Ok(())
     }
 
-    /// The withdrawal flows on live balances: (1) the deployer fee iff
-    /// `fee > 0`, payable, and `dfr.lamports() + fee >= dfr_rent_min`; (2) the
-    /// pool deposit (`withdraw_to_pool`); (3) the entire remaining vault balance
-    /// to `exit_recipient` or `rent_recipient`.
+    /// The withdrawal flows on live balances: (1) the pool deposit
+    /// (`withdraw_to_pool`); (2) the entire remaining vault balance to
+    /// `exit_recipient` or `rent_recipient`.
     pub fn withdraw_flows<L: WithdrawLedger>(
         &self,
         ledger: &mut L,
-        fee: u64,
-        dfr_unpayable: bool,
-        dfr_rent_min: u64,
         deposit: Option<u64>,
     ) -> Result<WithdrawOutcome, L::Error> {
-        let fee_paid = fee > 0
-            && !dfr_unpayable
-            && (ledger.deployer_fee_recipient_lamports() as u128) + (fee as u128) >= dfr_rent_min as u128;
-        if fee_paid {
-            ledger.pay_deployer_fee(fee)?;
-        }
         if let Some(public_in) = deposit {
             ledger.deposit_to_pool(public_in)?;
         }
@@ -426,6 +372,6 @@ impl BondState {
         if swept > 0 {
             ledger.sweep(swept)?;
         }
-        Ok(WithdrawOutcome { fee_paid, swept })
+        Ok(WithdrawOutcome { swept })
     }
 }

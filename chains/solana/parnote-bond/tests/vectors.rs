@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `spec/vectors/bond_v1_vectors.json` (independent Python provenance) against
 //! this crate: PDAs, the 220-byte adapter preimage and hash, the 168-byte
-//! layout, the fee table, the CPI flag mapping, and the create rejections.
+//! layout, the zero-fee withdrawal amounts, the CPI flag mapping, and the
+//! create rejections.
 
 use parnote_bond::{
     adapter, cluster,
@@ -11,7 +12,7 @@ use parnote_bond::{
     },
     error::BondError,
     layout,
-    state::{BondStatus, deployer_fee, fund_cpi_flags, validate_create},
+    state::{BondState, BondStatus, WithdrawChecks, WithdrawRoute, fund_cpi_flags, validate_create},
 };
 use pinocchio::Address;
 use serde_json::Value;
@@ -155,14 +156,31 @@ fn pdas_adapter_hash_and_layout_match() {
 }
 
 #[test]
-fn fee_table_and_flags_match() {
+fn zero_fee_withdrawals_and_flags_match() {
     let v = vectors();
-    for f in v["deployer_fee"].as_array().unwrap() {
-        let t = f["bonded_lamports"].as_u64().unwrap();
-        let bps = f["bps"].as_u64().unwrap() as u16;
-        let fee = deployer_fee(t, bps);
-        assert_eq!(fee, f["fee"].as_u64().unwrap());
-        assert_eq!(t - fee, f["public_in_to_pool"].as_u64().unwrap());
+    let ws = v["withdraw_zero_fee"].as_array().unwrap();
+    assert!(!ws.is_empty());
+    // No fee table and no fee constant (BOND-D12).
+    let keys = v.as_object().unwrap().keys().chain(v["constants"].as_object().unwrap().keys());
+    assert!(keys.into_iter().all(|k| !k.to_ascii_lowercase().contains("deployer") && !k.contains("BPS")));
+    for w in ws {
+        let t = w["bonded_lamports"].as_u64().unwrap();
+        assert_eq!(w["public_in_to_pool"].as_u64().unwrap(), t);
+        assert_eq!(w["public_exit_lamports"].as_u64().unwrap(), t);
+        let mut s = BondState::new_unfunded(t, 255, 254, &[1; 32], &[2; 32], &[3; 32], 1, &[4; 16]);
+        s.state = BondStatus::Unlocking;
+        let slot = cluster::UNBONDING_DELAY_SLOTS;
+        let to_pool = |public_in: u64| WithdrawChecks {
+            rent_recipient_is_bond_pda: false,
+            route: WithdrawRoute::ToPool { fee_recipient_is_bond_pda: false, flags: 0, public_in, public_out: 0 },
+        };
+        assert_eq!(s.withdraw_check(slot, true, &to_pool(t)), Ok(()));
+        assert_eq!(s.withdraw_check(slot, true, &to_pool(t - 1)), Err(BondError::InvalidTransactArgs));
+        let public = WithdrawChecks {
+            rent_recipient_is_bond_pda: false,
+            route: WithdrawRoute::Public { exit_recipient_is_bond_pda: false },
+        };
+        assert_eq!(s.withdraw_check(slot, true, &public), Ok(()));
     }
     for f in v["fund_flags"].as_array().unwrap() {
         let flags = f["caller_flags"].as_u64().unwrap() as u8;

@@ -23,8 +23,8 @@
 #
 # (fallback without systemd-run: `ulimit -v 16777216`). A timeout or an OOM is
 # a FAIL, never a silent pass, and the remaining harnesses still run. The
-# exhaustive companions tests/bond_fee_exhaustive.rs and
-# tests/secp_fee_exhaustive.rs (the deployer_fee stub) run first.
+# exhaustive companion tests/secp_fee_exhaustive.rs (the secp deployer_fee
+# stub) runs first; parnote-bond is zero-fee (BOND-D12) and needs no stub.
 #
 # Usage: scripts/kani_pex.sh [name filter...]   Logs: target/kani-logs-pex/.
 
@@ -154,7 +154,7 @@ PY
 
 
 if [[ $# -eq 0 ]]; then
-    for t in "parnote-bond devnet bond_fee_exhaustive" "parnote-escrow-secp256k1 devnet secp_fee_exhaustive"; do
+    for t in "parnote-escrow-secp256k1 devnet secp_fee_exhaustive"; do
         read -r pkg feat name <<<"${t}"
         printf '\n== %s (%s, exhaustive test)\n' "${name}" "${pkg}"
         if ! cargo test --release -p "${pkg}" --features "${feat}" --test "${name}" >"${LOGS}/${name}.log" 2>&1 \

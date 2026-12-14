@@ -7,8 +7,7 @@
 //! | Module | Role | Syscalls |
 //! | :--- | :--- | :--- |
 //! | [`cluster`] | flexible bond floor and slot delays of the selected cluster feature | none |
-//! | [`config`] | compile-time `DEPLOYER_FEE_BPS` (`0..=200`) and `DEPLOYER_FEE_RECIPIENT` | none |
-//! | [`constants`] | discriminators, seeds, lengths, account counts | none |
+//! //! | [`constants`] | discriminators, seeds, lengths, account counts | none |
 //! | [`layout`] | the 168-byte `BondState` | none |
 //! | [`adapter`] | the 220-byte `adapter_data_hash` preimage | SHA-256 |
 //! | [`state`] | the state machine, 1-for-1 with `spec/ref-state-machine-pex/src/bond.rs` | none (pure) |
@@ -16,7 +15,7 @@
 //! | [`processor`] | account checks, System and `parnote-pool` CPIs, dispatch | yes |
 //!
 //! The crate is `forbid(unsafe_code)`, uses no heap, and has no admin key, no
-//! pause switch and no upgrade hook.
+//! pause switch, no upgrade hook and no fee of any kind (`BOND-D12`).
 
 #![cfg_attr(target_os = "solana", no_std)]
 #![forbid(unsafe_code)]
@@ -37,7 +36,6 @@ const _: () = assert!(
 
 pub mod adapter;
 pub mod cluster;
-pub mod config;
 pub mod constants;
 pub mod error;
 pub mod layout;

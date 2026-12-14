@@ -11,17 +11,19 @@
 # Per adapter:
 #   1. rustfmt --check and clippy -D warnings (explicit -p, --features devnet)
 #   2. host tests (zero warnings)
-#   3. cargo-build-sbf --features devnet at DEPLOYER_FEE_BPS 0, 5 and 200,
-#      each into its own --sbf-out-dir (target/deploy-<name>-<bps>): zero
+#   3. cargo-build-sbf --features devnet: secp at DEPLOYER_FEE_BPS 0, 5 and 200,
+#      each into its own --sbf-out-dir (target/deploy-secp-<bps>); bond once,
+#      zero-fee (BOND.md BOND-D12), into target/deploy-bond. Every ELF: zero
 #      warnings, zero `Stack offset` / `exceeded max offset` lines (exit code 0
 #      is not sufficient), SBPFv3, SECURITY.TXT V1, and the deploy-tooling scan
 #      recognises the devnet ELF (placeholder POOL_PROGRAM_ID embedded)
 #   4. compile-time guards that MUST fail: `--features mainnet` (parnote-cpi's
 #      unprovisioned-mainnet compile_error!), both cluster features, no cluster
-#      feature, PARNOTE_DEPLOYER_FEE_BPS=201, fee without recipient, and the
-#      recipient denylist
+#      feature; secp only: PARNOTE_DEPLOYER_FEE_BPS=201, fee without recipient,
+#      and the recipient denylist
 #   5. `cargo tree -e features` of the mainnet feature graph has no devnet-test-id
-#   6. tests/fee_config.rs at 0, 5 and 200 bps (PARNOTE_EXPECT_DEPLOYER_FEE_BPS)
+#   6. secp: tests/fee_config.rs at 0, 5 and 200 bps (PARNOTE_EXPECT_DEPLOYER_FEE_BPS);
+#      bond: the sources carry no deployer fee code or build variable at all
 #
 # NEVER run `cargo fmt --all` or unscoped `--workspace` commands here.
 
@@ -66,8 +68,10 @@ expect_failure() {
     rm -f "${log}"
 }
 
-check_adapter() { # <short name> <lib package> <program package> <program manifest> <ELF stem>
-    local name="$1" lib="$2" prog="$3" manifest="$4" stem="$5"
+check_adapter() { # <short name> <lib package> <program package> <program manifest> <ELF stem> <fees|zero-fee>
+    local name="$1" lib="$2" prog="$3" manifest="$4" stem="$5" fees="$6"
+    local builds=(0 5 200)
+    if [[ "${fees}" == zero-fee ]]; then builds=(zero-fee); fi
 
     step "${name}: rustfmt and clippy"
     cargo "${TC[@]}" fmt -p "${lib}" -p "${prog}" --check
@@ -83,10 +87,14 @@ check_adapter() { # <short name> <lib package> <program package> <program manife
         fail=1
     fi
 
-    step "${name}: cargo-build-sbf at 0, 5 and 200 bps"
-    for bps in 0 5 200; do
+    step "${name}: cargo-build-sbf (${builds[*]})"
+    for bps in "${builds[@]}"; do
         local out="target/deploy-${name}-${bps}" log="${LOGS}/sbf-${name}-${bps}.log" envs=()
-        if [[ "${bps}" != 0 ]]; then
+        if [[ "${bps}" == zero-fee ]]; then
+            out="target/deploy-${name}"
+            # The former per-bps outputs must not be picked up by stale harnesses.
+            rm -rf "target/deploy-${name}-0" "target/deploy-${name}-5" "target/deploy-${name}-200"
+        elif [[ "${bps}" != 0 ]]; then
             envs=(PARNOTE_DEPLOYER_FEE_BPS="${bps}" PARNOTE_DEPLOYER_FEE_RECIPIENT="${RCPT_HEX}")
         fi
         rm -rf "${out}"
@@ -133,6 +141,7 @@ PY
     expect_failure "${name}-mainnet" "the mainnet parnote-pool program ID is not provisioned yet" X=1 -- -p "${lib}" --features mainnet
     expect_failure "${name}-both-clusters" "select only one cluster feature" X=1 -- -p "${lib}" --features devnet,mainnet
     expect_failure "${name}-no-cluster" "select either feature" X=1 -- -p "${lib}" --features parnote-cpi/devnet-test-id
+    if [[ "${fees}" == fees ]]; then
     expect_failure "${name}-bps-201" "DEPLOYER_FEE_BPS must be in 0..=200" \
         PARNOTE_DEPLOYER_FEE_BPS=201 PARNOTE_DEPLOYER_FEE_RECIPIENT="${RCPT_HEX}" -- -p "${lib}" --features devnet
     expect_failure "${name}-bps-no-recipient" "set a recipient (other than the System program) iff DEPLOYER_FEE_BPS is non-zero" \
@@ -148,6 +157,7 @@ PY
     expect_failure "${name}-deny-loader-v4" "${deny}: the loader v4" \
         PARNOTE_DEPLOYER_FEE_BPS=200 PARNOTE_DEPLOYER_FEE_RECIPIENT=LoaderV411111111111111111111111111111111111 \
         -- -p "${lib}" --features devnet
+    fi
 
     step "${name}: mainnet feature graph has no devnet-test-id"
     cargo "${TC[@]}" tree -e features -f '{p} [{f}]' -p "${prog}" --features mainnet >"${LOGS}/${name}-tree-mainnet.log" 2>&1
@@ -163,6 +173,18 @@ PY
         fail=1
     else
         echo "PASS  ${name}-tree-devnet: devnet enables parnote-cpi/devnet-test-id"
+    fi
+
+    if [[ "${fees}" == zero-fee ]]; then
+        step "${name}: zero-fee sources (no deployer fee code or build variable)"
+        if grep -rniE 'deployer_fee|DEPLOYER_FEE|is_unpayable|option_env!' \
+            "${lib}/src" "${lib}/tests" "${lib}/Cargo.toml" "${prog}/src" "${prog}/Cargo.toml"; then
+            echo "FAIL  ${name}-zero-fee: deployer fee code found"
+            fail=1
+        else
+            echo "PASS  ${name}-zero-fee: no deployer fee code, no compile-time fee variable"
+        fi
+        return 0
     fi
 
     step "${name}: fee_config at 0, 5 and 200 bps"
@@ -187,11 +209,11 @@ PY
 
 want="${1:-all}"
 if [[ "${want}" == all || "${want}" == bond ]]; then
-    check_adapter bond parnote-bond parnote-bond-program parnote-bond-program/Cargo.toml parnote_bond_program
+    check_adapter bond parnote-bond parnote-bond-program parnote-bond-program/Cargo.toml parnote_bond_program zero-fee
 fi
 if [[ "${want}" == all || "${want}" == secp ]]; then
     check_adapter secp parnote-escrow-secp256k1 parnote-escrow-secp256k1-program \
-        parnote-escrow-secp256k1-program/Cargo.toml parnote_escrow_secp256k1_program
+        parnote-escrow-secp256k1-program/Cargo.toml parnote_escrow_secp256k1_program fees
 fi
 
 if [[ "${fail}" -ne 0 ]]; then
