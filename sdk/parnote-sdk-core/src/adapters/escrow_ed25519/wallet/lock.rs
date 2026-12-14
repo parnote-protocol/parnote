@@ -81,6 +81,27 @@ pub fn is_enabled_wire_asset(expected_asset_type: &str) -> bool {
     crate::adapters::escrow_ed25519::enabled_wire_asset(expected_asset_type).is_some()
 }
 
+/// The asset rule of `Neg-2` for one observed `asset_type` field (wire
+/// `tagged_key.asset_type` or a `wallet2` entry's `asset_type`): on a
+/// multi-asset chain (Zephyr) the field MUST equal `expected` exactly; on a
+/// single-asset chain (Monero, [`super::super::AssetInfo::single_asset`]) the
+/// field MUST be absent, so an output of a multi-asset chain (which always
+/// carries a tag) can never satisfy a Monero swap and vice versa.
+pub fn asset_field_matches(observed: Option<&str>, expected: &str) -> bool {
+    if crate::adapters::escrow_ed25519::is_single_asset_wire(expected) {
+        observed.is_none()
+    } else {
+        is_enabled_wire_asset(expected) && observed == Some(expected)
+    }
+}
+
+/// The asset rule for one daemon `vout` (`as_json`): a tagged output key is
+/// present and its asset field satisfies [`asset_field_matches`].
+fn vout_asset_matches(vo: &Value, expected: &str) -> bool {
+    vo.pointer("/target/tagged_key/key").and_then(Value::as_str).is_some()
+        && asset_field_matches(vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str), expected)
+}
+
 /// The predicate: an empty list means the output qualifies.
 ///
 /// `asset` is the swap's expected wire asset type (`Neg-2`): both the
@@ -112,10 +133,10 @@ pub fn failures(f: &OutputFacts, asset: &str, target_amount: u64, min_conf: u32)
     if f.wire_key_matches != 1 {
         v.push(alloc::format!("output key matches {} vout entries", f.wire_key_matches));
     }
-    if f.wire_asset_type.as_deref() != Some(asset) {
+    if !asset_field_matches(f.wire_asset_type.as_deref(), asset) {
         v.push(alloc::format!("wire asset_type is not exactly {asset:?}"));
     }
-    if f.wallet_asset_type.as_deref() != Some(asset) {
+    if !asset_field_matches(f.wallet_asset_type.as_deref(), asset) {
         v.push(alloc::format!("wallet asset_type is not exactly {asset:?}"));
     }
     if f.amount.is_none_or(|a| a < target_amount) {
@@ -149,8 +170,8 @@ pub fn is_pending_lock(f: &OutputFacts, asset: &str, target_amount: u64) -> bool
         && f.daemon_double_spend_seen == Some(false)
         && f.unlock_time == Some(0)
         && f.wire_key_matches == 1
-        && f.wire_asset_type.as_deref() == Some(asset)
-        && f.wallet_asset_type.as_deref() == Some(asset)
+        && asset_field_matches(f.wire_asset_type.as_deref(), asset)
+        && asset_field_matches(f.wallet_asset_type.as_deref(), asset)
         && f.amount.is_some_and(|a| a >= target_amount)
         && f.wallet_subaddr_index == Some((0, 0))
         && f.wallet_frozen == Some(false)
@@ -464,7 +485,7 @@ pub fn is_pending_pool_lock_verified(
         return false;
     }
     let Some(wallet_amount) = entry.get("amount").and_then(Value::as_u64) else { return false };
-    if entry.get("asset_type").and_then(Value::as_str) != Some(asset)
+    if !asset_field_matches(entry.get("asset_type").and_then(Value::as_str), asset)
         || wallet_amount < target_amount
         || entry.get("subaddr_index").and_then(subaddr) != Some((0, 0))
         || entry.get("double_spend_seen").and_then(Value::as_bool) != Some(false)
@@ -492,13 +513,13 @@ pub fn is_pending_pool_lock_verified(
     let Some(vouts) = dec.get("vout").and_then(Value::as_array) else { return false };
     if let Some((vk, spend)) = view_ctx {
         return vouts.iter().enumerate().any(|(idx, vo)| {
-            vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset)
+            vout_asset_matches(vo, asset)
                 && vo.pointer("/target/tagged_key/key").and_then(Value::as_str).is_some_and(|key_hex| {
                     verify_wire_rct_amount(&dec, idx, key_hex, wallet_amount, &parsed_extra, vk, spend) == Some(true)
                 })
         });
     }
-    vouts.iter().any(|vo| vo.pointer("/target/tagged_key/asset_type").and_then(Value::as_str) == Some(asset))
+    vouts.iter().any(|vo| vout_asset_matches(vo, asset))
 }
 
 /// Validates a daemon `/get_transactions` JSON response: requires

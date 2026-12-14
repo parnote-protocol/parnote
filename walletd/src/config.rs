@@ -99,10 +99,26 @@ pub struct AmountRange {
     pub max: u64,
 }
 
+/// The target chain this walletd instance swaps against. One instance serves
+/// one chain: Zephyr (four assets) or Monero (`monero:XMR`, stagenet soak).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetChain {
+    #[default]
+    Zephyr,
+    /// Monero stagenet: `devnet` builds only, `network = "devnet"` only, the
+    /// operator's `monero-wallet-rpc` pair in the `zephyr_wallet_rpc` fields
+    /// and two explicit `monerod` nodes in `zephyr_node_a` / `zephyr_node_b`
+    /// (no Zephyr defaults, no embedded wallet).
+    Monero,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Policy {
     pub network: Network,
+    /// The target chain (`"zephyr"` by default).
+    pub target_chain: TargetChain,
     /// Escrow `asset_chain_tag` values a `pair` may name (`MAKER_API.md` 4.1).
     pub served_assets: Vec<String>,
     /// `sol_to_zph`: `amount_in` in lamports.
@@ -162,6 +178,7 @@ impl Default for Policy {
     fn default() -> Self {
         Policy {
             network: Network::Devnet,
+            target_chain: TargetChain::Zephyr,
             served_assets: ["zephyr:ZPH", "zephyr:ZSD", "zephyr:ZRS", "zephyr:ZYS"].map(String::from).to_vec(),
             // 0.01 SOL to 100 SOL (the guarded-launch starting cap).
             sol_in: AmountRange { min: 10_000_000, max: 100_000_000_000 },
@@ -243,6 +260,7 @@ impl Policy {
     /// refused unless the network is Devnet.
     pub fn validate_with(&self, net: NetPolicy) -> Result<(), String> {
         self.validate_bounds()?;
+        self.validate_target_chain()?;
         if net.allows_https() && self.network != Network::Devnet {
             return Err("--allow-devnet-https-over-tor is valid only with --network devnet".into());
         }
@@ -338,7 +356,8 @@ impl Policy {
     /// fill in only under HTTPS over Tor on Devnet. Exactly one configured
     /// node, or the same endpoint twice, is a configuration error.
     pub fn node_endpoints(&self, net: NetPolicy) -> Result<Option<(Endpoint, Endpoint)>, String> {
-        let defaults = net.allows_https() && self.network == Network::Devnet;
+        let defaults =
+            net.allows_https() && self.network == Network::Devnet && self.target_chain == TargetChain::Zephyr;
         let pick = |v: &Option<String>, d: &str| v.clone().or_else(|| defaults.then(|| d.to_owned()));
         let (a, b) = (pick(&self.zephyr_node_a, DEVNET_NODE_A), pick(&self.zephyr_node_b, DEVNET_NODE_B));
         match (a, b) {
@@ -353,6 +372,43 @@ impl Policy {
             }
             _ => Err("zephyr_node_a and zephyr_node_b must be configured together".into()),
         }
+    }
+
+    /// Served assets belong to the target chain; `monero:XMR` needs a `devnet`
+    /// build (the SDK enables it nowhere else), `network = "devnet"`, the
+    /// wallet RPC pair and both nodes, and is the only served asset.
+    pub fn validate_target_chain(&self) -> Result<(), String> {
+        if self.served_assets.is_empty() {
+            return Err("served_assets must not be empty".into());
+        }
+        for a in &self.served_assets {
+            let ok = match self.target_chain {
+                TargetChain::Zephyr => a.starts_with("zephyr:") && crate::zephyr::wire_asset(a).is_some(),
+                TargetChain::Monero => a == "monero:XMR" && crate::zephyr::wire_asset(a).is_some(),
+            };
+            if !ok {
+                return Err(format!(
+                    "served_assets entry {a:?} is not an enabled asset of target_chain {:?}",
+                    self.target_chain
+                ));
+            }
+        }
+        if self.target_chain == TargetChain::Monero {
+            if self.network != Network::Devnet {
+                return Err("target_chain monero is a stagenet soak: network must be devnet".into());
+            }
+            if self.served_assets.len() != 1 {
+                return Err("target_chain monero serves exactly monero:XMR".into());
+            }
+            if self.zephyr_wallet_rpc.is_none()
+                || self.zephyr_ephemeral_wallet_rpc.is_none()
+                || self.zephyr_node_a.is_none()
+                || self.zephyr_node_b.is_none()
+            {
+                return Err("target_chain monero needs the monero-wallet-rpc pair (zephyr_wallet_rpc, zephyr_ephemeral_wallet_rpc) and two monerod nodes (zephyr_node_a, zephyr_node_b)".into());
+            }
+        }
+        Ok(())
     }
 
     /// The checks that do not depend on the network flags.
@@ -370,6 +426,64 @@ impl Policy {
             return Err("max_prepared_intents must be in 1..=64".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod target_chain_tests {
+    use super::*;
+
+    const ONION: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+
+    fn monero() -> Policy {
+        Policy {
+            target_chain: TargetChain::Monero,
+            served_assets: vec!["monero:XMR".into()],
+            zephyr_wallet_rpc: Some("http://127.0.0.1:38083".into()),
+            zephyr_ephemeral_wallet_rpc: Some("http://127.0.0.1:38084".into()),
+            zephyr_node_a: Some(format!("http://{ONION}:38081")),
+            zephyr_node_b: Some(format!("http://{ONION}:38089")),
+            ..Policy::default()
+        }
+    }
+
+    #[test]
+    fn zephyr_default_and_asset_membership() {
+        let p = Policy::default();
+        assert_eq!(p.target_chain, TargetChain::Zephyr);
+        assert!(p.validate_target_chain().is_ok());
+        let mut x = Policy::default();
+        x.served_assets.push("monero:XMR".into());
+        assert!(x.validate_target_chain().unwrap_err().contains("monero:XMR"), "XMR on a Zephyr instance");
+        x.served_assets = vec![];
+        assert!(x.validate_target_chain().is_err());
+        let v: Policy = serde_json::from_value(serde_json::json!({"target_chain": "monero"})).unwrap();
+        assert_eq!(v.target_chain, TargetChain::Monero);
+    }
+
+    #[test]
+    fn monero_stagenet_gating() {
+        let p = monero();
+        assert_eq!(p.validate_target_chain().is_ok(), cfg!(feature = "devnet"), "devnet builds only");
+        if cfg!(feature = "devnet") {
+            let mut m = monero();
+            m.network = Network::Mainnet;
+            assert!(m.validate_target_chain().unwrap_err().contains("devnet"));
+            let mut m = monero();
+            m.served_assets.push("zephyr:ZPH".into());
+            assert!(m.validate_target_chain().is_err());
+            let mut m = monero();
+            m.zephyr_node_b = None;
+            assert!(m.validate_target_chain().unwrap_err().contains("monerod"));
+            let mut m = monero();
+            m.zephyr_wallet_rpc = None;
+            assert!(m.validate_target_chain().is_err(), "no embedded Monero wallet");
+            // No Zephyr Devnet node defaults are ever applied to a Monero instance.
+            let mut m = monero();
+            m.zephyr_node_a = None;
+            m.zephyr_node_b = None;
+            assert_eq!(m.node_endpoints(NetPolicy::DevnetHttpsOverTor).unwrap(), None);
+        }
     }
 }
 

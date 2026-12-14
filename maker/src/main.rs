@@ -202,7 +202,8 @@ fn parse_wallet_root(raw: &Zeroizing<Vec<u8>>) -> Result<ParsedWalletSecret, Str
 /// from `zephyr-wallet-rpc` `get_balance({"all_assets": true})` JSON
 /// (`R2-M2-P1-01`, per asset since Phase 3.5b). The top-level
 /// `unlocked_balance` fallback is the wallet's default asset and is trusted
-/// for `ZPH` only.
+/// for `ZPH` only, or for a single-asset chain (`XMR` on `monero-wallet-rpc`,
+/// which has no `balances` list).
 fn parse_unlocked_balance(result: &Value, wire_asset: &str) -> Option<u64> {
     if let Some(balances) = result.get("balances").and_then(Value::as_array) {
         let mut total = 0u64;
@@ -214,7 +215,8 @@ fn parse_unlocked_balance(result: &Value, wire_asset: &str) -> Option<u64> {
         }
         return Some(total);
     }
-    if wire_asset == "ZPH"
+    if (wire_asset == "ZPH"
+        || parnote_sdk_core::adapters::escrow_ed25519::is_single_asset_wire(wire_asset))
         && let Some(unlocked) = result.get("unlocked_balance").and_then(Value::as_u64)
     {
         return Some(unlocked);
@@ -393,6 +395,18 @@ impl LiveWallet2Worker {
     fn query_unlocked_balances(&self) -> Result<BTreeMap<String, u64>, String> {
         let url = format!("{}/json_rpc", self.wallet_rpc_url.trim_end_matches('/'));
         let shown = parnote_maker::rpc_auth::redact_url(&url);
+        // `all_assets` is a zephyr-wallet-rpc parameter; monero-wallet-rpc takes none.
+        let single = self
+            .hot_wallets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .all(|w| w.single_asset());
+        let params = if single {
+            json!({ "account_index": 0 })
+        } else {
+            json!({ "account_index": 0, "all_assets": true })
+        };
         let resp: Value = self
             .http
             .post(&url)
@@ -400,7 +414,7 @@ impl LiveWallet2Worker {
                 "jsonrpc": "2.0",
                 "id": "0",
                 "method": "get_balance",
-                "params": { "account_index": 0, "all_assets": true }
+                "params": params
             }))
             .map_err(|e| format!("wallet-rpc get_balance {shown}: {e}"))?
             .into_json()
@@ -1757,6 +1771,13 @@ mod multi_asset_worker_tests {
         assert_eq!(parse_unlocked_balance(&flat, "ZPH"), Some(7));
         assert_eq!(parse_unlocked_balance(&flat, "ZSD"), None);
         assert_eq!(parse_unlocked_balance(&json!({}), "ZRS"), Some(0));
+        // monero-wallet-rpc: top-level totals only, trusted for XMR where the SDK enables it.
+        let monero = json!({"balance": 12, "unlocked_balance": 10, "per_subaddress": []});
+        assert_eq!(
+            parse_unlocked_balance(&monero, "XMR"),
+            cfg!(feature = "devnet").then_some(10)
+        );
+        assert_eq!(parse_unlocked_balance(&monero, "ZSD"), None);
         let bad = json!({"balances": [{"asset_type": "ZSD", "balance": 5}]});
         assert_eq!(
             parse_unlocked_balance(&bad, "ZSD"),

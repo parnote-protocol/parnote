@@ -194,10 +194,11 @@ pub fn parse_get_balance_result(bal: &Value, asset_type: &str) -> Option<u64> {
         }
         return Some(total);
     }
-    // The top-level `"balance"` is the legacy single-asset (`ZPH`) total: it
-    // never answers for another asset (Phase 3.5b audit R1 Carbon `P2-05`).
+    // The top-level `"balance"` is the legacy single-asset (`ZPH`) total, or
+    // the total of a single-asset chain (`XMR`); it never answers for another
+    // Zephyr asset (Phase 3.5b audit R1 Carbon `P2-05`).
     if let Some(balance_val) = bal.get("balance") {
-        if asset_type != "ZPH" {
+        if asset_type != "ZPH" && !crate::adapters::escrow_ed25519::is_single_asset_wire(asset_type) {
             return None;
         }
         return balance_val.as_u64();
@@ -235,6 +236,16 @@ impl<T: HttpTransport> Wallet2<T> {
     /// `destination_asset` of every lock `transfer`).
     pub fn asset_type(&self) -> &str {
         &self.cfg.asset_type
+    }
+
+    /// `true` for a single-asset chain wallet (`monero-wallet-rpc`).
+    pub fn single_asset(&self) -> bool {
+        crate::adapters::escrow_ed25519::is_single_asset_wire(&self.cfg.asset_type)
+    }
+
+    /// `get_balance` parameters: `all_assets` on Zephyr, none on Monero.
+    pub fn balance_params(&self) -> Value {
+        if self.single_asset() { json!({"account_index": 0}) } else { json!({"account_index": 0, "all_assets": true}) }
     }
 
     async fn post_raw(&self, url: &str, body: &[u8]) -> Result<Value> {
@@ -527,7 +538,11 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
                 .rpc(
                     eph,
                     "sweep_all",
-                    json!({"address": req.destination, "asset_type": req.asset_type, "account_index": 0}),
+                    if self.single_asset() {
+                        json!({"address": req.destination, "account_index": 0})
+                    } else {
+                        json!({"address": req.destination, "asset_type": req.asset_type, "account_index": 0})
+                    },
                 )
                 .await?;
             let tx_hashes: Vec<String> = v
@@ -548,7 +563,7 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
             // `tx_hashes` if `refresh` or `get_balance` fails or dust remains.
             let remaining_balance = async {
                 self.rpc(eph, "refresh", json!({})).await.ok()?;
-                let bal = self.rpc(eph, "get_balance", json!({"account_index": 0, "all_assets": true})).await.ok()?;
+                let bal = self.rpc(eph, "get_balance", self.balance_params()).await.ok()?;
                 parse_get_balance_result(&bal, &req.asset_type)
             }
             .await;
@@ -601,7 +616,7 @@ impl<T: HttpTransport> CryptoNoteChainWallet for Wallet2<T> {
         // of another asset to the same split address is never our lock
         // (Phase 3.5b audit R1 `P1-01`).
         let pays = |e: &Value| {
-            e.get("asset_type").and_then(Value::as_str) == Some(self.cfg.asset_type.as_str())
+            super::lock::asset_field_matches(e.get("asset_type").and_then(Value::as_str), &self.cfg.asset_type)
                 && e.get("destinations").and_then(Value::as_array).is_some_and(|d| {
                     d.iter().any(|x| x.get("address").and_then(Value::as_str) == Some(split.address.as_str()))
                 })
@@ -650,23 +665,21 @@ impl<T: HttpTransport> Wallet2<T> {
         if d.spend != split.spend || d.view != split.view || d.prefix != split.prefix {
             return Err(err!(Wallet, "split address does not encode (S, V)"));
         }
-        let v = self
-            .rpc(
-                &self.cfg.wallet_rpc_url,
-                "transfer",
-                json!({
-                    "destinations": [{"amount": amount, "address": split.address}],
-                    "source_asset": self.cfg.asset_type,
-                    "destination_asset": self.cfg.asset_type,
-                    "account_index": 0,
-                    "priority": 0,
-                    "unlock_time": 0,
-                    "get_tx_key": false,
-                    "do_not_relay": two_phase,
-                    "get_tx_metadata": two_phase
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "destinations": [{"amount": amount, "address": split.address}],
+            "account_index": 0,
+            "priority": 0,
+            "unlock_time": 0,
+            "get_tx_key": false,
+            "do_not_relay": two_phase,
+            "get_tx_metadata": two_phase
+        });
+        // Zephyr's multi-asset `transfer` names the asset; Monero's takes no asset fields.
+        if !self.single_asset() {
+            params["source_asset"] = json!(self.cfg.asset_type);
+            params["destination_asset"] = json!(self.cfg.asset_type);
+        }
+        let v = self.rpc(&self.cfg.wallet_rpc_url, "transfer", params).await?;
         // Best-effort cache flush so outgoing `destinations` survive a crash.
         let _ = self.rpc(&self.cfg.wallet_rpc_url, "store", json!({})).await;
         let tx_hash = v.get("tx_hash").and_then(Value::as_str).ok_or_else(|| err!(Wallet, "no tx_hash"))?.to_string();

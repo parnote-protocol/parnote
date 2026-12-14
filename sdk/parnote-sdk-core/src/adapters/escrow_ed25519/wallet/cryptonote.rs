@@ -14,6 +14,10 @@ use crate::{
 pub const ZEPHYR_STD_PREFIX: u64 = 0x6241d18c0;
 /// Monero mainnet standard-address prefix (`18`, base58 `4...`).
 pub const MONERO_STD_PREFIX: u64 = 18;
+/// Monero stagenet standard-address prefix (`24`, base58 `5...`).
+pub const MONERO_STAGENET_STD_PREFIX: u64 = 24;
+/// Monero testnet standard-address prefix (`53`, base58 `9...` or `A...`).
+pub const MONERO_TESTNET_STD_PREFIX: u64 = 53;
 
 pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {

@@ -45,10 +45,20 @@ use crate::http::{HttpClient, SdkHttp};
 /// The Zephyr assets walletd reports, in wire form (12 decimals each).
 pub const ZEPHYR_ASSETS: [&str; 4] = ["ZPH", "ZSD", "ZRS", "ZYS"];
 
-/// The wire asset of an escrow `asset_chain_tag` (`zephyr:ZPH` to `ZPH`).
+/// The Monero asset (12 decimals), served only where the SDK enables it
+/// (`devnet` builds, Monero stagenet).
+pub const MONERO_ASSETS: [&str; 1] = ["XMR"];
+
+/// The wire asset of an escrow `asset_chain_tag` (`zephyr:ZPH` to `ZPH`,
+/// `monero:XMR` to `XMR` in `devnet` builds only).
 pub fn wire_asset(tag: &str) -> Option<&'static str> {
-    let w = tag.strip_prefix("zephyr:")?;
-    ZEPHYR_ASSETS.iter().copied().find(|a| *a == w)
+    if let Some(w) = tag.strip_prefix("zephyr:") {
+        return ZEPHYR_ASSETS.iter().copied().find(|a| *a == w);
+    }
+    if tag == "monero:XMR" && parnote_sdk_core::adapters::escrow_ed25519::is_single_asset_wire("XMR") {
+        return Some(MONERO_ASSETS[0]);
+    }
+    None
 }
 
 /// A backend failure: a stable reason token (never a secret).
@@ -105,7 +115,12 @@ pub trait ZephyrWalletBackend: Send + Sync + core::fmt::Debug {
     /// walletd was locked: a backend that keeps its own keys wipes them.
     fn lock(&self) {}
 
-    /// The wallet's balance of every asset in [`ZEPHYR_ASSETS`], atomic units.
+    /// The wire assets this backend holds ([`ZEPHYR_ASSETS`] unless overridden).
+    fn assets(&self) -> &'static [&'static str] {
+        &ZEPHYR_ASSETS
+    }
+
+    /// The wallet's balance of every asset in [`Self::assets`], atomic units.
     fn balances(&self) -> Result<BTreeMap<String, u64>, BackendError>;
 
     /// Sends exactly one output of `amount` of `asset` to `split` (the lock).
@@ -308,6 +323,7 @@ pub struct ZephyrRpcConfig {
 pub struct ZephyrRpcBackend {
     http: Arc<HttpClient>,
     cfg: ZephyrRpcConfig,
+    assets: &'static [&'static str],
     wallets: Mutex<BTreeMap<&'static str, Wallet2<SdkHttp>>>,
 }
 
@@ -319,8 +335,20 @@ impl core::fmt::Debug for ZephyrRpcBackend {
 
 impl ZephyrRpcBackend {
     pub fn new(http: Arc<HttpClient>, cfg: ZephyrRpcConfig) -> Result<Self, String> {
+        Self::new_for(http, cfg, &ZEPHYR_ASSETS)
+    }
+
+    /// One `Wallet2` per wire asset of `assets` over the same RPC pair:
+    /// [`ZEPHYR_ASSETS`] on `zephyr-wallet-rpc`, or [`MONERO_ASSETS`] on
+    /// `monero-wallet-rpc` (single-asset dialect; refused where the SDK does
+    /// not enable `XMR`).
+    pub fn new_for(
+        http: Arc<HttpClient>,
+        cfg: ZephyrRpcConfig,
+        assets: &'static [&'static str],
+    ) -> Result<Self, String> {
         let mut wallets = BTreeMap::new();
-        for a in ZEPHYR_ASSETS {
+        for a in assets.iter().copied() {
             let c = Wallet2Config {
                 daemon_url: cfg.daemon_url.clone(),
                 second_daemon_url: Some(cfg.second_daemon_url.clone()),
@@ -332,7 +360,7 @@ impl ZephyrRpcBackend {
             let w = Wallet2::new(SdkHttp(http.clone()), c, &mut rand_core::OsRng).map_err(|e| e.to_string())?;
             wallets.insert(a, w);
         }
-        Ok(ZephyrRpcBackend { http, cfg, wallets: Mutex::new(wallets) })
+        Ok(ZephyrRpcBackend { http, cfg, assets, wallets: Mutex::new(wallets) })
     }
 
     fn with<T>(
@@ -340,7 +368,8 @@ impl ZephyrRpcBackend {
         asset: &str,
         f: impl FnOnce(&Wallet2<SdkHttp>) -> Result<T, parnote_sdk_core::Error>,
     ) -> Result<T, BackendError> {
-        let key = ZEPHYR_ASSETS
+        let key = self
+            .assets
             .iter()
             .copied()
             .find(|a| *a == asset)
@@ -374,13 +403,23 @@ impl ZephyrRpcBackend {
 
 impl ZephyrWalletBackend for ZephyrRpcBackend {
     fn name(&self) -> &'static str {
-        "zephyr-wallet-rpc"
+        if self.assets == MONERO_ASSETS { "monero-wallet-rpc" } else { "zephyr-wallet-rpc" }
+    }
+
+    fn assets(&self) -> &'static [&'static str] {
+        self.assets
     }
 
     fn balances(&self) -> Result<BTreeMap<String, u64>, BackendError> {
-        let r = self.wallet_rpc("get_balance", json!({"account_index": 0, "all_assets": true}))?;
+        // `all_assets` is a zephyr-wallet-rpc parameter; monero-wallet-rpc takes none.
+        let params = if self.assets == MONERO_ASSETS {
+            json!({"account_index": 0})
+        } else {
+            json!({"account_index": 0, "all_assets": true})
+        };
+        let r = self.wallet_rpc("get_balance", params)?;
         let mut out = BTreeMap::new();
-        for a in ZEPHYR_ASSETS {
+        for a in self.assets.iter().copied() {
             let b = parse_get_balance_result(&r, a).ok_or_else(|| BackendError::new("get_balance_schema"))?;
             out.insert(a.to_owned(), b);
         }
@@ -596,7 +635,9 @@ mod tests {
     fn wire_assets() {
         assert_eq!(wire_asset("zephyr:ZSD"), Some("ZSD"));
         assert_eq!(wire_asset("zephyr:XMR"), None);
-        assert_eq!(wire_asset("monero:XMR"), None);
+        assert_eq!(wire_asset("monero:ZPH"), None);
+        // monero:XMR maps only where the SDK enables it (devnet builds, stagenet soak).
+        assert_eq!(wire_asset("monero:XMR"), cfg!(feature = "devnet").then_some("XMR"));
     }
 
     #[test]

@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use parnote_walletd::clock::{Clock, SystemClock};
 use parnote_walletd::config::wallet_rpc_target;
-use parnote_walletd::config::{Network, Policy};
+use parnote_walletd::config::{Network, Policy, TargetChain};
 use parnote_walletd::confirmer::{self, Confirmer, HookConfirmer, NoConfirmer, TtyConfirmer};
 use parnote_walletd::daemon::{Daemon, Deps};
 use parnote_walletd::engine::{EngineConfig, FfiSwapEngine};
@@ -51,7 +51,7 @@ use parnote_walletd::receipt;
 use parnote_walletd::telemetry::Telemetry;
 use parnote_walletd::tor::{NetMonitor, NetPolicy, RustlsWrap, TorTransport};
 use parnote_walletd::wal::FileWalStore;
-use parnote_walletd::zephyr::{ZephyrRpcBackend, ZephyrRpcConfig, ZephyrWalletBackend};
+use parnote_walletd::zephyr::{self, ZephyrRpcBackend, ZephyrRpcConfig, ZephyrWalletBackend};
 use parnote_walletd::zephyr_embedded::{self, EmbeddedZephyrBackend};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -421,10 +421,21 @@ fn cmd_serve(mut a: Args) -> Result<(), Failure> {
                     wallet_rpc_url: w.trim_end_matches('/').to_owned(),
                     ephemeral_wallet_rpc_url: e.trim_end_matches('/').to_owned(),
                 };
-                Some(Arc::new(ZephyrRpcBackend::new(http.clone(), cfg).map_err(Failure::Runtime)?))
+                // One chain per instance: monero-wallet-rpc (XMR) or zephyr-wallet-rpc (four assets).
+                let assets: &'static [&'static str] = match policy.target_chain {
+                    TargetChain::Monero => &zephyr::MONERO_ASSETS,
+                    TargetChain::Zephyr => &zephyr::ZEPHYR_ASSETS,
+                };
+                Some(Arc::new(ZephyrRpcBackend::new_for(http.clone(), cfg, assets).map_err(Failure::Runtime)?))
             }
             (Some(_), _, None) => {
                 return Err(Failure::Runtime("zephyr_wallet_rpc needs Zephyr Node A and Node B".into()));
+            }
+            // The embedded wallet is Zephyr-only; a Monero instance fails closed.
+            (None, _, Some(_)) if policy.target_chain == TargetChain::Monero => {
+                return Err(Failure::Runtime(
+                    "target_chain monero needs monero-wallet-rpc (no embedded wallet)".into(),
+                ));
             }
             // The default: the embedded pure-Rust wallet, both nodes over Tor.
             (None, _, Some((na, nb))) => {

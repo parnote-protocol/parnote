@@ -901,20 +901,39 @@ impl MakerConfig {
         Ok(())
     }
 
-    /// Phase 3.5b: every served asset is an enabled Zephyr row of the SDK
-    /// asset table, listed once, with a valid optional feed URL; the
-    /// reserve-ratio policy is ordered, keeps the total spread within
-    /// `500 bps`, and covers only served assets.
+    /// Phase 3.5b: every served asset is an enabled row of the SDK asset
+    /// table, listed once, with a valid optional feed URL; the reserve-ratio
+    /// policy is ordered, keeps the total spread within `500 bps`, and covers
+    /// only served Zephyr assets.
+    ///
+    /// `monero:XMR` (Monero stagenet soak) is served only when all of these
+    /// hold: the SDK enables it (a `devnet` build; never a mainnet build),
+    /// `env == "dev"`, and it is the only served asset (a Monero maker shares
+    /// no wallet RPC or daemon with Zephyr). Every other case fails closed.
     pub fn validate_assets(&self) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for a in &self.assets {
-            let ok = parnote_sdk_core::adapters::escrow_ed25519::enabled_zephyr_assets()
-                .any(|z| z.chain_tag == a.chain_tag);
-            if !ok {
+            let row = parnote_sdk_core::adapters::escrow_ed25519::enabled_assets()
+                .find(|z| z.chain_tag == a.chain_tag);
+            let Some(row) = row else {
                 return Err(MakerError::Config(format!(
-                    "assets entry {:?} is not an enabled Zephyr asset (zephyr:ZPH, zephyr:ZSD, zephyr:ZRS, zephyr:ZYS)",
+                    "assets entry {:?} is not an enabled asset (zephyr:ZPH, zephyr:ZSD, zephyr:ZRS, zephyr:ZYS; monero:XMR only in devnet builds)",
                     a.chain_tag
                 )));
+            };
+            if row.single_asset {
+                if self.env != "dev" {
+                    return Err(MakerError::Config(format!(
+                        "{} is served only with env = \"dev\" (Monero stagenet soak)",
+                        a.chain_tag
+                    )));
+                }
+                if self.assets.len() != 1 {
+                    return Err(MakerError::Config(format!(
+                        "{} must be the only served asset (separate wallet RPC and daemons)",
+                        a.chain_tag
+                    )));
+                }
             }
             if !seen.insert(a.chain_tag.clone()) {
                 return Err(MakerError::Config(format!(
@@ -955,6 +974,11 @@ impl MakerConfig {
                 ));
             }
             for tag in &p.assets {
+                if !tag.starts_with("zephyr:") {
+                    return Err(MakerError::Config(format!(
+                        "reserve_ratio_policy covers {tag:?}, which has no reserve ratio (Zephyr assets only)"
+                    )));
+                }
                 if !self.serves_asset(tag) {
                     return Err(MakerError::Config(format!(
                         "reserve_ratio_policy covers {tag:?}, which this maker does not serve"

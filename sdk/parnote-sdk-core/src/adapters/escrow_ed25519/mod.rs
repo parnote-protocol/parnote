@@ -11,6 +11,16 @@
 //!
 //! The crate root re-exports these three modules as `crate::escrow`,
 //! `crate::swap` and `crate::wallet` for convenience.
+//!
+//! **`monero:XMR` gating.** The row is enabled only in builds with the
+//! `devnet` feature (Solana Devnet with Monero stagenet, standard-address
+//! prefix `24`). A build without `devnet` (every mainnet build) keeps it
+//! disabled with the mainnet prefix `18`, so no configuration can open a
+//! mainnet `SOL <-> XMR` swap before the stagenet soak and the target-chain
+//! verification of `ESCROW_ED25519.md` Section 1. Monero is a single-asset
+//! chain: its outputs, `incoming_transfers` and `get_transfers` entries carry
+//! no `asset_type`, and its `transfer` / `sweep_all` take no asset fields
+//! ([`AssetInfo::single_asset`], [`wallet::lock::asset_field_matches`]).
 
 pub mod escrow;
 pub mod swap;
@@ -33,39 +43,55 @@ pub const KEY_ROLES: [u32; 2] = [1, 2];
 /// predicate matches exactly (`Neg-2`, [`wallet::lock::failures`]). `ZYS` is
 /// not among the Gate 0 reserved tags of `ESCROW_ED25519.md` Section 1; the
 /// escrow program is asset-agnostic and stores any 16-byte tag.
-/// `monero:XMR` stays disabled until its own target-chain verification.
+/// `monero:XMR` is enabled only in `devnet` builds (Monero stagenet).
 pub const ASSETS: &[AssetInfo] = &[
     AssetInfo {
         chain_tag: "zephyr:ZPH",
         wire_asset: "ZPH",
         address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
         enabled: true,
+        single_asset: false,
     },
     AssetInfo {
         chain_tag: "zephyr:ZSD",
         wire_asset: "ZSD",
         address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
         enabled: true,
+        single_asset: false,
     },
     AssetInfo {
         chain_tag: "zephyr:ZRS",
         wire_asset: "ZRS",
         address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
         enabled: true,
+        single_asset: false,
     },
     AssetInfo {
         chain_tag: "zephyr:ZYS",
         wire_asset: "ZYS",
         address_prefix: wallet::cryptonote::ZEPHYR_STD_PREFIX,
         enabled: true,
+        single_asset: false,
     },
     AssetInfo {
         chain_tag: "monero:XMR",
         wire_asset: "XMR",
-        address_prefix: wallet::cryptonote::MONERO_STD_PREFIX,
-        enabled: false,
+        address_prefix: MONERO_XMR_PREFIX,
+        enabled: MONERO_XMR_ENABLED,
+        single_asset: true,
     },
 ];
+
+/// `monero:XMR` is enabled exactly in `devnet` builds (stagenet soak).
+pub const MONERO_XMR_ENABLED: bool = cfg!(feature = "devnet");
+
+/// The `monero:XMR` standard-address prefix of this build: stagenet (`24`)
+/// in `devnet` builds, mainnet (`18`) otherwise.
+pub const MONERO_XMR_PREFIX: u64 = if MONERO_XMR_ENABLED {
+    wallet::cryptonote::MONERO_STAGENET_STD_PREFIX
+} else {
+    wallet::cryptonote::MONERO_STD_PREFIX
+};
 
 /// One row of [`ASSETS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +101,9 @@ pub struct AssetInfo {
     pub wire_asset: &'static str,
     pub address_prefix: u64,
     pub enabled: bool,
+    /// `true` for a single-asset chain (Monero): its wire outputs and wallet
+    /// entries carry no `asset_type`, and wallet RPCs take no asset fields.
+    pub single_asset: bool,
 }
 
 /// Looks up an `asset_chain_tag` in [`ASSETS`].
@@ -86,6 +115,16 @@ pub fn asset_info(chain_tag: &str) -> Option<&'static AssetInfo> {
 /// `wire_asset` (case-sensitive). Every enabled row has a distinct wire asset.
 pub fn enabled_wire_asset(wire_asset: &str) -> Option<&'static AssetInfo> {
     ASSETS.iter().find(|a| a.enabled && a.wire_asset == wire_asset)
+}
+
+/// `true` iff `wire_asset` is an enabled single-asset row (`"XMR"` in `devnet` builds).
+pub fn is_single_asset_wire(wire_asset: &str) -> bool {
+    enabled_wire_asset(wire_asset).is_some_and(|a| a.single_asset)
+}
+
+/// The enabled assets of every chain, in table order.
+pub fn enabled_assets() -> impl Iterator<Item = &'static AssetInfo> {
+    ASSETS.iter().filter(|a| a.enabled)
 }
 
 /// The enabled Zephyr protocol assets, in table order.

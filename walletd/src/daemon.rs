@@ -62,7 +62,7 @@ use crate::quote::{Direction, QuoteRequest, QuoteSource, check_quote, is_hex32};
 use crate::receipt::{EscrowSignatures, NodeView, OriginReceipt, ReceiptStore, SignedReceipt, ZephyrLeg, sign};
 use crate::telemetry::Telemetry;
 use crate::tor::NetMonitor;
-use crate::zephyr::{ZEPHYR_ASSETS, ZephyrWalletBackend};
+use crate::zephyr::ZephyrWalletBackend;
 use zeroize::Zeroizing;
 
 pub const WALLETD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -864,7 +864,7 @@ impl Daemon {
                 Ok(b) => {
                     let mut o = serde_json::Map::new();
                     o.insert("backend".into(), json!(z.name()));
-                    for a in ZEPHYR_ASSETS {
+                    for a in z.assets().iter().copied() {
                         o.insert(a.into(), json!(b.get(a).copied().unwrap_or(0).to_string()));
                     }
                     (Value::Object(o), Value::Null)

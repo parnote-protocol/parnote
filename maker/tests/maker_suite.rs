@@ -7044,15 +7044,44 @@ fn p35b_config_validation() {
     let back: MakerConfig = serde_json::from_value(v).unwrap();
     assert!(back.assets.is_empty() && back.reserve_ratio_policy.is_none());
 
-    for bad in ["monero:XMR", "zephyr:zsd", "ZSD", "zephyr:ZEPH"] {
+    for bad in ["zephyr:zsd", "ZSD", "zephyr:ZEPH", "bitcoin:BTC"] {
         let mut c = base();
         c.assets = p35b_assets_cfg(&[bad]);
         assert!(
             c.validate()
                 .unwrap_err()
                 .to_string()
-                .contains("not an enabled Zephyr asset"),
+                .contains("not an enabled asset"),
             "{bad}"
+        );
+    }
+    // monero:XMR: devnet builds only, env = "dev" only, and alone.
+    let mut c = base();
+    c.assets = p35b_assets_cfg(&["monero:XMR"]);
+    assert_eq!(
+        c.validate().is_ok(),
+        cfg!(feature = "devnet"),
+        "XMR alone on dev"
+    );
+    if cfg!(feature = "devnet") {
+        assert_eq!(c.wire_asset_for("monero:XMR"), Some("XMR"));
+        c.env = "prod".into();
+        assert!(c.validate().unwrap_err().to_string().contains("env"));
+        let mut mixed = base();
+        mixed.assets = p35b_assets_cfg(&["zephyr:ZPH", "monero:XMR"]);
+        assert!(
+            mixed
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("only served asset")
+        );
+    } else {
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("not an enabled asset")
         );
     }
     let mut c = base();
