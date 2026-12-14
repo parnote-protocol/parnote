@@ -4,7 +4,7 @@
 //! | Layout | `kind` | Size | Discovery `memcmp` offsets |
 //! | :--- | ---: | ---: | :--- |
 //! | full | `1` | 400 B | `alice_refund_auth` at 40, `bob_claim_auth` at 72 |
-//! | settled | `2` | 216 B | `alice_refund_auth` at 24, `bob_claim_auth` at 56 |
+//! | settled | `2` | 220 B | `alice_refund_auth` at 24, `bob_claim_auth` at 56 |
 //!
 //! Every offset is asserted at compile time to be gap-free and to sum to the
 //! exact size; `tests/ref_parity.rs` also checks them against the reference
@@ -72,8 +72,8 @@ pub mod full {
     pub const T2: usize = 320;
     /// `claim_window` (`u32`).
     pub const CLAIM_WINDOW: usize = 328;
-    /// reserved, 4 bytes (zero).
-    pub const RESERVED_1: usize = 332;
+    /// `integrator_id` (`u32`, copied from the terms; formerly reserved).
+    pub const INTEGRATOR_ID: usize = 332;
     /// `t_claim_deadline` (`i64`).
     pub const T_CLAIM_DEADLINE: usize = 336;
     /// `revealed_scalar[32]`.
@@ -110,7 +110,7 @@ pub mod full {
         ("t_ready_deadline", T_READY_DEADLINE, 8),
         ("t2", T2, 8),
         ("claim_window", CLAIM_WINDOW, 4),
-        ("reserved_1", RESERVED_1, 4),
+        ("integrator_id", INTEGRATOR_ID, 4),
         ("t_claim_deadline", T_CLAIM_DEADLINE, 8),
         ("revealed_scalar", REVEALED_SCALAR, 32),
         ("settled_at", SETTLED_AT, 8),
@@ -152,9 +152,11 @@ pub mod settled {
     pub const ASSET_CHAIN_TAG: usize = 168;
     /// `counterparty_S[32]`.
     pub const COUNTERPARTY_S: usize = 184;
+    /// `integrator_id` (`u32`, copied from the full layout).
+    pub const INTEGRATOR_ID: usize = 216;
 
     /// `(name, offset, size)` of every field, in order (names as in the reference model).
-    pub const FIELDS: [(&str, usize, usize); 16] = [
+    pub const FIELDS: [(&str, usize, usize); 17] = [
         ("kind", KIND, 1),
         ("version", VERSION, 1),
         ("status", STATUS, 1),
@@ -171,6 +173,7 @@ pub mod settled {
         ("revealed_scalar", REVEALED_SCALAR, 32),
         ("asset_chain_tag", ASSET_CHAIN_TAG, 16),
         ("counterparty_S", COUNTERPARTY_S, 32),
+        ("integrator_id", INTEGRATOR_ID, 4),
     ];
 }
 
@@ -194,6 +197,7 @@ const _: () = {
     assert!(full::ALICE_REFUND_AUTH == 40 && full::BOB_CLAIM_AUTH == 72);
     assert!(settled::ALICE_REFUND_AUTH == 24 && settled::BOB_CLAIM_AUTH == 56);
     assert!(full::ASSET_CHAIN_TAG == 384 && settled::ASSET_CHAIN_TAG == 168 && settled::COUNTERPARTY_S == 184);
+    assert!(full::INTEGRATOR_ID == 332 && settled::INTEGRATOR_ID == 216);
 };
 
 /// Which layout an `EscrowState` account holds (by its `kind` byte and size).
@@ -201,7 +205,7 @@ const _: () = {
 pub enum LayoutKind {
     /// 400 B, `kind = 1`.
     Full,
-    /// 216 B, `kind = 2`.
+    /// 220 B, `kind = 2`.
     Settled,
 }
 
@@ -244,7 +248,7 @@ pub fn decode_full(d: &[u8]) -> Option<EscrowState> {
     if flags & !STATE_FLAGS_DEFINED != 0 || flags & FLAG_VAULT_SETTLED != 0 {
         return None;
     }
-    if d[RESERVED_0..TERMS_HASH].iter().any(|b| *b != 0) || d[RESERVED_1..T_CLAIM_DEADLINE].iter().any(|b| *b != 0) {
+    if d[RESERVED_0..TERMS_HASH].iter().any(|b| *b != 0) {
         return None;
     }
     Some(EscrowState {
@@ -271,6 +275,7 @@ pub fn decode_full(d: &[u8]) -> Option<EscrowState> {
         t_ready_deadline: i64::from_le_bytes(get(d, T_READY_DEADLINE)),
         t2: i64::from_le_bytes(get(d, T2)),
         claim_window: u32::from_le_bytes(get(d, CLAIM_WINDOW)),
+        integrator_id: u32::from_le_bytes(get(d, INTEGRATOR_ID)),
         t_claim_deadline: i64::from_le_bytes(get(d, T_CLAIM_DEADLINE)),
         revealed_scalar: get(d, REVEALED_SCALAR),
         settled_at: i64::from_le_bytes(get(d, SETTLED_AT)),
@@ -310,6 +315,7 @@ pub fn encode_full(s: &EscrowState, d: &mut [u8]) -> bool {
     put(d, T_READY_DEADLINE, &s.t_ready_deadline.to_le_bytes());
     put(d, T2, &s.t2.to_le_bytes());
     put(d, CLAIM_WINDOW, &s.claim_window.to_le_bytes());
+    put(d, INTEGRATOR_ID, &s.integrator_id.to_le_bytes());
     put(d, T_CLAIM_DEADLINE, &s.t_claim_deadline.to_le_bytes());
     put(d, REVEALED_SCALAR, &s.revealed_scalar);
     put(d, SETTLED_AT, &s.settled_at.to_le_bytes());
@@ -317,7 +323,7 @@ pub fn encode_full(s: &EscrowState, d: &mut [u8]) -> bool {
     true
 }
 
-/// Decodes the settled layout. Rejects (`None`) any size other than 216 bytes,
+/// Decodes the settled layout. Rejects (`None`) any size other than 220 bytes,
 /// a wrong `kind` or `version`, a non-terminal status, undefined flag bits, a
 /// clear `vault_settled` bit, and non-zero reserved bytes.
 pub fn decode_settled(d: &[u8]) -> Option<SettledState> {
@@ -348,11 +354,12 @@ pub fn decode_settled(d: &[u8]) -> Option<SettledState> {
         revealed_scalar: get(d, REVEALED_SCALAR),
         asset_chain_tag: get(d, ASSET_CHAIN_TAG),
         counterparty_s: get(d, COUNTERPARTY_S),
+        integrator_id: u32::from_le_bytes(get(d, INTEGRATOR_ID)),
     })
 }
 
-/// Encodes the settled layout into exactly 216 bytes (reserved bytes zero).
-/// Returns `false` (writing nothing) if `d` is not 216 bytes long.
+/// Encodes the settled layout into exactly 220 bytes (reserved bytes zero).
+/// Returns `false` (writing nothing) if `d` is not 220 bytes long.
 pub fn encode_settled(s: &SettledState, d: &mut [u8]) -> bool {
     use settled::*;
     if d.len() != ESCROW_STATE_SETTLED_LEN {
@@ -374,5 +381,6 @@ pub fn encode_settled(s: &SettledState, d: &mut [u8]) -> bool {
     put(d, REVEALED_SCALAR, &s.revealed_scalar);
     put(d, ASSET_CHAIN_TAG, &s.asset_chain_tag);
     put(d, COUNTERPARTY_S, &s.counterparty_s);
+    put(d, INTEGRATOR_ID, &s.integrator_id.to_le_bytes());
     true
 }

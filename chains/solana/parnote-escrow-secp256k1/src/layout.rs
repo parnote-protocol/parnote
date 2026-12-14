@@ -52,10 +52,12 @@ pub mod full {
     pub const TARGET_MIN_CONF: usize = 356;
     pub const ASSET_CHAIN_TAG: usize = 360;
     pub const TARGET_NETWORK_ID: usize = 376;
-    pub const RESERVED: usize = 408;
+    /// `integrator_id` (`u32`, copied from the terms; the first 4 formerly reserved bytes).
+    pub const INTEGRATOR_ID: usize = 408;
+    pub const RESERVED: usize = 412;
 
     /// `(name, offset, size)` of every field, in order.
-    pub const FIELDS: [(&str, usize, usize); 32] = [
+    pub const FIELDS: [(&str, usize, usize); 33] = [
         ("version", VERSION, 1),
         ("kind", KIND, 1),
         ("status", STATUS, 1),
@@ -87,7 +89,8 @@ pub mod full {
         ("target_min_conf", TARGET_MIN_CONF, 4),
         ("asset_chain_tag", ASSET_CHAIN_TAG, 16),
         ("target_network_id", TARGET_NETWORK_ID, 32),
-        ("_reserved", RESERVED, 40),
+        ("integrator_id", INTEGRATOR_ID, 4),
+        ("_reserved", RESERVED, 36),
     ];
 }
 
@@ -111,10 +114,12 @@ pub mod settled {
     pub const REVEALED_SECRET: usize = 216;
     pub const ASSET_CHAIN_TAG: usize = 248;
     pub const TARGET_NETWORK_ID: usize = 264;
-    pub const RESERVED: usize = 296;
+    /// `integrator_id` (`u32`, copied from the full layout; the first 4 formerly reserved bytes).
+    pub const INTEGRATOR_ID: usize = 296;
+    pub const RESERVED: usize = 300;
 
     /// `(name, offset, size)` of every field, in order.
-    pub const FIELDS: [(&str, usize, usize); 19] = [
+    pub const FIELDS: [(&str, usize, usize); 20] = [
         ("version", VERSION, 1),
         ("kind", KIND, 1),
         ("status", STATUS, 1),
@@ -133,7 +138,8 @@ pub mod settled {
         ("revealed_secret", REVEALED_SECRET, 32),
         ("asset_chain_tag", ASSET_CHAIN_TAG, 16),
         ("target_network_id", TARGET_NETWORK_ID, 32),
-        ("_reserved", RESERVED, 16),
+        ("integrator_id", INTEGRATOR_ID, 4),
+        ("_reserved", RESERVED, 12),
     ];
 }
 
@@ -156,6 +162,8 @@ const _: () = {
     // 8-byte alignment of the integer fields.
     assert!(full::PAYOUT_AMOUNT.is_multiple_of(8) && full::T0.is_multiple_of(8) && full::SETTLED_AT.is_multiple_of(8));
     assert!(settled::SETTLED_AT.is_multiple_of(8) && settled::T_TARGET_REFUND.is_multiple_of(8));
+    assert!(full::INTEGRATOR_ID == 408 && settled::INTEGRATOR_ID == 296);
+    assert!(full::INTEGRATOR_ID.is_multiple_of(4) && settled::INTEGRATOR_ID.is_multiple_of(4));
 };
 
 /// Which layout an account holds.
@@ -231,6 +239,7 @@ pub fn decode_full(d: &[u8]) -> Option<EscrowState> {
         target_min_conf: u32::from_le_bytes(arr(d, TARGET_MIN_CONF)),
         asset_chain_tag: arr(d, ASSET_CHAIN_TAG),
         target_network_id: arr(d, TARGET_NETWORK_ID),
+        integrator_id: u32::from_le_bytes(arr(d, INTEGRATOR_ID)),
     })
 }
 
@@ -270,7 +279,8 @@ pub fn encode_full(s: &EscrowState, d: &mut [u8]) -> bool {
     d[CLAIM_WINDOW..TARGET_MIN_CONF].copy_from_slice(&s.claim_window.to_le_bytes());
     d[TARGET_MIN_CONF..ASSET_CHAIN_TAG].copy_from_slice(&s.target_min_conf.to_le_bytes());
     d[ASSET_CHAIN_TAG..TARGET_NETWORK_ID].copy_from_slice(&s.asset_chain_tag);
-    d[TARGET_NETWORK_ID..RESERVED].copy_from_slice(&s.target_network_id);
+    d[TARGET_NETWORK_ID..INTEGRATOR_ID].copy_from_slice(&s.target_network_id);
+    d[INTEGRATOR_ID..RESERVED].copy_from_slice(&s.integrator_id.to_le_bytes());
     true
 }
 
@@ -307,6 +317,7 @@ pub fn decode_settled(d: &[u8]) -> Option<SettledState> {
         revealed_secret: arr(d, REVEALED_SECRET),
         asset_chain_tag: arr(d, ASSET_CHAIN_TAG),
         target_network_id: arr(d, TARGET_NETWORK_ID),
+        integrator_id: u32::from_le_bytes(arr(d, INTEGRATOR_ID)),
     })
 }
 
@@ -333,6 +344,7 @@ pub fn encode_settled(s: &SettledState, d: &mut [u8]) -> bool {
     d[RECOVERY_SALT..REVEALED_SECRET].copy_from_slice(&s.recovery_salt);
     d[REVEALED_SECRET..ASSET_CHAIN_TAG].copy_from_slice(&s.revealed_secret);
     d[ASSET_CHAIN_TAG..TARGET_NETWORK_ID].copy_from_slice(&s.asset_chain_tag);
-    d[TARGET_NETWORK_ID..RESERVED].copy_from_slice(&s.target_network_id);
+    d[TARGET_NETWORK_ID..INTEGRATOR_ID].copy_from_slice(&s.target_network_id);
+    d[INTEGRATOR_ID..RESERVED].copy_from_slice(&s.integrator_id.to_le_bytes());
     true
 }

@@ -64,6 +64,7 @@ fn terms(payout: u64, stipend: u64) -> SwapTerms {
         t2: T0 + 7_200 + 1_800 + MIN_REFUND_WINDOW_S + 100_000,
         claim_window: 1_800,
         target_min_conf: 15,
+        integrator_id: 0,
     }
 }
 
@@ -571,7 +572,6 @@ fn layout_round_trip_and_strict_decoding() {
     reject(&|b| b[full::FLAGS] = 0x04);
     reject(&|b| b[full::FLAGS] = 0x02);
     reject(&|b| b[full::RESERVED_0 + 1] = 1);
-    reject(&|b| b[full::RESERVED_1 + 3] = 1);
     assert_eq!(decode_full(&buf[..399]), None);
     assert!(!encode_full(&e, &mut [0u8; 401]));
 
@@ -585,7 +585,8 @@ fn layout_round_trip_and_strict_decoding() {
     assert_eq!(&sb[settled::BOB_CLAIM_AUTH..settled::BOB_CLAIM_AUTH + 32], &[0xb0; 32]);
     assert_eq!(&sb[settled::RECOVERY_SALT..settled::RECOVERY_SALT + 16], &[0xb5; 16]);
     assert_eq!(&sb[settled::COUNTERPARTY_U..settled::COUNTERPARTY_U + 32], &point(17));
-    assert_eq!(&sb[settled::COUNTERPARTY_S..], &point(11));
+    assert_eq!(&sb[settled::COUNTERPARTY_S..settled::COUNTERPARTY_S + 32], &point(11));
+    assert_eq!(&sb[settled::INTEGRATOR_ID..], &[0u8; 4]);
     assert_eq!(&sb[settled::ASSET_CHAIN_TAG..settled::ASSET_CHAIN_TAG + 16], b"zephyr:ZPH\0\0\0\0\0\0");
     assert_eq!(sb[settled::FLAGS], 0x03);
     // Seed-only recovery from the settled layout alone: revealed * G == counterparty_S.
@@ -601,7 +602,8 @@ fn layout_round_trip_and_strict_decoding() {
     reject_s(&|b| b[settled::STATUS] = Status::Unfunded as u8);
     reject_s(&|b| b[settled::FLAGS] = 0x01);
     reject_s(&|b| b[settled::RESERVED_0] = 9);
-    assert_eq!(layout_kind(&[1u8; 216]), None);
+    assert_eq!(layout_kind(&[1u8; 220]), None);
+    assert_eq!(layout_kind(&[2u8; 216]), None);
     assert_eq!(layout_kind(&[2u8; 400]), None);
     // Claimed keeps alice_salt, U_b and S_b; Punished and Cancelled keep zeros.
     for (terminal, salt, u, s) in [
@@ -760,4 +762,44 @@ fn set_ready_unpayable_sub_rent_and_zero_stipend_flag() {
     assert_eq!(e3.set_ready(T0, RENT, 2 * RENT, false), Ok(RENT));
     assert!(e3.stipend_disbursed);
     assert_eq!(e3.vault_floor_owed(), plan3.vault_required - RENT);
+}
+
+/// `integrator_id` is opaque: every `u32` opens a swap, it is bound in
+/// `terms_hash` (a different value is a different swap), it is stored at
+/// offset 332 of the full layout and offset 216 of the settled layout, and
+/// the shrink keeps it.
+#[test]
+fn integrator_id_is_opaque_bound_and_stored() {
+    use parnote_escrow_ed25519::terms::{offsets, terms_hash};
+    let pid = [0x5e; 32];
+    let base = terms(1_000_000_000, 0);
+    assert_eq!(base.integrator_id, 0);
+    let mut hashes = std::collections::BTreeSet::new();
+    for id in [0u32, 1, 0x0001_e240, 0x8000_0000, u32::MAX] {
+        let t = SwapTerms { integrator_id: id, ..base };
+        let bytes = t.encode();
+        assert_eq!(bytes.len(), 308);
+        assert_eq!(&bytes[offsets::INTEGRATOR_ID..], &id.to_le_bytes());
+        assert_eq!(&bytes[..offsets::INTEGRATOR_ID], &base.encode()[..offsets::INTEGRATOR_ID]);
+        assert_eq!(SwapTerms::parse(&bytes), t);
+        assert!(hashes.insert(terms_hash(&pid, &bytes)), "integrator_id {id} must change terms_hash");
+
+        let plan = validate_open(cached(), &t, T0 - 3_600, 5, RENT).expect("every integrator_id is valid");
+        let mut e = EscrowState::new_unfunded(&t, &[0xd1; 32], 255, 254, T0 - 3_600, &plan);
+        assert_eq!(e.integrator_id, id);
+        let mut buf = [0u8; ESCROW_STATE_FULL_LEN];
+        assert!(encode_full(&e, &mut buf));
+        assert_eq!(&buf[full::INTEGRATOR_ID..full::INTEGRATOR_ID + 4], &id.to_le_bytes());
+        assert_eq!(decode_full(&buf).map(|d| d.integrator_id), Some(id));
+
+        let mut vault = plan.vault_required;
+        drive(&mut e, Status::Claimed, true, &mut vault);
+        e.mark_settled(T0 + 99);
+        let st = e.settled_state();
+        assert_eq!(st.integrator_id, id);
+        let mut sb = [0u8; ESCROW_STATE_SETTLED_LEN];
+        assert!(encode_settled(&st, &mut sb));
+        assert_eq!(&sb[settled::INTEGRATOR_ID..], &id.to_le_bytes());
+        assert_eq!(decode_settled(&sb), Some(st));
+    }
 }

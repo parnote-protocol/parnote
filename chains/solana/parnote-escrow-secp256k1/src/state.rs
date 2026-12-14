@@ -302,6 +302,8 @@ pub struct EscrowState {
     pub target_min_conf: u32,
     pub asset_chain_tag: [u8; 16],
     pub target_network_id: [u8; 32],
+    /// Opaque, copied from the terms (`0` = no integrator).
+    pub integrator_id: u32,
 }
 
 impl EscrowState {
@@ -336,6 +338,7 @@ impl EscrowState {
             target_min_conf: t.target_min_conf,
             asset_chain_tag: t.asset_chain_tag,
             target_network_id: t.target_network_id,
+            integrator_id: t.integrator_id,
         }
     }
 
@@ -653,6 +656,7 @@ impl EscrowState {
             revealed_secret: self.revealed_secret,
             asset_chain_tag: self.asset_chain_tag,
             target_network_id: self.target_network_id,
+            integrator_id: self.integrator_id,
         }
     }
 }
@@ -680,6 +684,8 @@ pub struct SettledState {
     pub revealed_secret: [u8; 32],
     pub asset_chain_tag: [u8; 16],
     pub target_network_id: [u8; 32],
+    /// Kept from the full layout.
+    pub integrator_id: u32,
 }
 
 impl SettledState {

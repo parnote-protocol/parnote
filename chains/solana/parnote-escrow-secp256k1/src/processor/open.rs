@@ -8,7 +8,7 @@
 //! | 2 | `escrow_vault` (w) | System program |
 //! | 3 | System program | |
 //!
-//! Data: discriminator then `SwapTermsSecp256k1` (312 B). Both run the terms
+//! Data: discriminator then `SwapTermsSecp256k1` (316 B). Both run the terms
 //! validation of `ESCROW_SECP256K1.md` Section 4 (no point-check syscall) and
 //! the griefing-immune state creation (rent shortfall from `payer`, `Allocate`
 //! 448 B, `Assign`). `create_swap`

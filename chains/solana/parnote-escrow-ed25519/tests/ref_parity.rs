@@ -494,6 +494,7 @@ impl World {
                 assert_eq!(st.stipend_disbursed, e.stipend_disbursed);
                 let rec = e.settled_record().unwrap();
                 assert_eq!(st.asset_chain_tag, rec.asset_chain_tag);
+                assert_eq!(st.integrator_id, rec.integrator_id);
                 assert_eq!(nz_p(&st.counterparty_s), rec.counterparty_s);
                 assert_eq!(nz_p(&st.counterparty_u), rec.counterparty_u);
                 assert_eq!(nz_s(&st.revealed_scalar), rec.revealed);
@@ -510,7 +511,7 @@ impl World {
                 if let Some(s) = rec.revealed {
                     assert_eq!(ToyBytes.mul_base(&enc_s(s)), Some(st.counterparty_s));
                 }
-                let mut buf = [0u8; 216];
+                let mut buf = [0u8; 220];
                 assert!(encode_settled(st, &mut buf));
                 assert_eq!(decode_settled(&buf).as_ref(), Some(st));
             }
@@ -537,6 +538,7 @@ fn compare_full(s: &EscrowState, e: &E) {
     assert_eq!(s.settled_at, e.settled_at);
     let t = &e.terms;
     assert_eq!(s.asset_chain_tag, t.asset_chain_tag);
+    assert_eq!(s.integrator_id, t.integrator_id);
     assert_eq!((dec_p(&s.s_a), dec_p(&s.s_b), dec_p(&s.u_a), dec_p(&s.u_b)), (t.s_a, t.s_b, t.u_a, t.u_b));
     assert_eq!((s.payout_amount, s.claim_stipend), (t.payout_amount, t.claim_stipend));
     assert_eq!((s.t0, s.t_ready_deadline, s.claim_window, s.t2), (t.t0, t.t_ready_deadline, t.claim_window, t.t2));
@@ -634,6 +636,12 @@ fn gen_world(rng: &mut Rng) -> World {
         3 => 1 + rng.below(rent.max(2) - 1),
         _ => rent + rng.below(100_000_000),
     };
+    // Opaque integrator_id: zero, the extremes and random values are all valid.
+    let integrator_id = match rng.below(4) {
+        0 => 0,
+        1 => u32::MAX,
+        _ => rng.next() as u32,
+    };
     let rterms = r::Terms {
         asset_chain_tag: TAG,
         s_a: pts[0],
@@ -646,6 +654,7 @@ fn gen_world(rng: &mut Rng) -> World {
         t_ready_deadline: trdm,
         claim_window: cwm,
         t2,
+        integrator_id,
     };
     let terms = SwapTerms {
         asset_chain_tag: TAG,
@@ -666,6 +675,7 @@ fn gen_world(rng: &mut Rng) -> World {
         t2,
         claim_window: cwm,
         target_min_conf: 10,
+        integrator_id,
     };
     let required = payout.saturating_add(r::deployer_fee(payout, bps)).saturating_add(stipend);
     let payer = if rng.chance(1, 10) {

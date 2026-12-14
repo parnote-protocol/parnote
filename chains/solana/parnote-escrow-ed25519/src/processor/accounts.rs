@@ -26,7 +26,7 @@ pub const LAST_RESTART_SLOT_SYSVAR: Address = Address::new_from_array(LAST_RESTA
 pub enum Loaded {
     /// The 400-byte full layout (`kind = 1`).
     Full(EscrowState),
-    /// The 216-byte settled layout (`kind = 2`).
+    /// The 220-byte settled layout (`kind = 2`).
     Settled(SettledState),
 }
 

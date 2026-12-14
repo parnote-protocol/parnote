@@ -54,7 +54,7 @@ pub const ESCROW_STATE_SEED: &[u8] = b"escrow-secp-st";
 pub const ESCROW_VAULT_SEED: &[u8] = b"escrow-secp-vt";
 
 /// `SwapTermsSecp256k1` length.
-pub const SWAP_TERMS_LEN: usize = 312;
+pub const SWAP_TERMS_LEN: usize = 316;
 /// `transact` fields after the discriminator.
 pub const TRANSACT_FIELDS_LEN: usize = parnote_cpi::TRANSACT_DATA_LEN - 1;
 /// A revealed scalar (`claim`, `refund`), 32 bytes big-endian.
@@ -87,7 +87,7 @@ pub const SYSVAR_OWNER_ID: [u8; 32] = crate::config::parse_key("Sysvar1111111111
 const _: () = {
     assert!(TERMS_TAG.len() == 16);
     assert!(TRANSACT_FIELDS_LEN == 493);
-    assert!(SWAP_TERMS_LEN == 312);
+    assert!(SWAP_TERMS_LEN == 316);
     assert!(ESCROW_STATE_FULL_LEN == 448);
     assert!(ESCROW_STATE_SETTLED_LEN == 312);
     let mut max = 0;

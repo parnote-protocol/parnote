@@ -98,6 +98,7 @@ fn claimed_settlement_at_compiled_fee() {
         t2: t0 + 3_600 + 1_800 + 86_400,
         claim_window: 1_800,
         target_min_conf: 30,
+        integrator_id: 0,
     };
     let plan = validate_open(&SyscallCurve, &terms, t0 - 900, DEPLOYER_FEE_BPS, RENT).unwrap();
     let fee = deployer_fee(terms.payout_amount, DEPLOYER_FEE_BPS);

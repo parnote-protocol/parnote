@@ -24,7 +24,7 @@
 //! | `claim`, `refund` (with `check_reveal`) | [`EscrowState::claim`], [`EscrowState::refund`] |
 //! | `punish`, `cancel_mutual` | same names |
 //! | `settle` | [`EscrowState::settle_check`], [`EscrowState::settle_flows`] (steps 1 to 3 in one function), [`EscrowState::mark_settled`] |
-//! | `settled_record` | [`EscrowState::settled_state`] (the 216-byte settled layout) |
+//! | `settled_record` | [`EscrowState::settled_state`] (the 220-byte settled layout) |
 //!
 //! Checks that the reference model abstracts (account identity, signers,
 //! writability, PDA derivation, program IDs) are done by the `processor`
@@ -310,6 +310,8 @@ pub struct EscrowState {
     pub t2: i64,
     /// `claim_window`.
     pub claim_window: u32,
+    /// `integrator_id` (opaque, copied from the terms; `0` = no integrator).
+    pub integrator_id: u32,
     /// `t_claim_deadline` (`0` until `Ready`).
     pub t_claim_deadline: i64,
     /// `revealed_scalar` (zero until `Claimed` / `Refunded`; a valid scalar is never zero).
@@ -355,6 +357,7 @@ impl EscrowState {
             t_ready_deadline: terms.t_ready_deadline,
             t2: terms.t2,
             claim_window: terms.claim_window,
+            integrator_id: terms.integrator_id,
             t_claim_deadline: 0,
             revealed_scalar: [0u8; 32],
             settled_at: 0,
@@ -682,7 +685,7 @@ impl EscrowState {
         self.settled_at = now;
     }
 
-    /// The 216-byte settled layout written by the shrink at settlement (Section 8.2).
+    /// The 220-byte settled layout written by the shrink at settlement (Section 8.2).
     pub fn settled_state(&self) -> SettledState {
         let (recovery_salt, counterparty_u, counterparty_s) = match self.status {
             Status::Claimed => (self.alice_salt, self.u_b, self.s_b),
@@ -704,11 +707,12 @@ impl EscrowState {
             revealed_scalar: self.revealed_scalar,
             asset_chain_tag: self.asset_chain_tag,
             counterparty_s,
+            integrator_id: self.integrator_id,
         }
     }
 }
 
-/// The decoded settled `EscrowState` (216 bytes, `kind = 2`, Section 8.2).
+/// The decoded settled `EscrowState` (220 bytes, `kind = 2`, Section 8.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettledState {
     /// The terminal `status`.
@@ -739,6 +743,8 @@ pub struct SettledState {
     pub asset_chain_tag: [u8; 16],
     /// `S_b` if `Claimed`, `S_a` if `Refunded`, zero otherwise.
     pub counterparty_s: [u8; 32],
+    /// `integrator_id` (kept from the full layout).
+    pub integrator_id: u32,
 }
 
 impl SettledState {

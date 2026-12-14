@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `SwapTermsV3` (304 bytes, little-endian) and `terms_hash`
+//! `SwapTermsV3` (308 bytes, little-endian) and `terms_hash`
 //! (`ESCROW_ED25519.md` Sections 3.2 and 3.3).
 
 use parnote_cpi::hash::sha256v;
@@ -44,6 +44,8 @@ pub mod offsets {
     pub const CLAIM_WINDOW: usize = 296;
     /// `target_min_conf` (`u32`).
     pub const TARGET_MIN_CONF: usize = 300;
+    /// `integrator_id` (`u32`, opaque; `0` = no integrator).
+    pub const INTEGRATOR_ID: usize = 304;
 }
 
 const _: () = {
@@ -65,7 +67,8 @@ const _: () = {
     assert!(T2 == T_READY_DEADLINE + 8);
     assert!(CLAIM_WINDOW == T2 + 8);
     assert!(TARGET_MIN_CONF == CLAIM_WINDOW + 4);
-    assert!(TARGET_MIN_CONF + 4 == SWAP_TERMS_LEN);
+    assert!(INTEGRATOR_ID == TARGET_MIN_CONF + 4);
+    assert!(INTEGRATOR_ID + 4 == SWAP_TERMS_LEN);
 };
 
 /// Decoded `SwapTermsV3`.
@@ -107,6 +110,10 @@ pub struct SwapTerms {
     pub claim_window: u32,
     /// Required target-chain confirmations (not stored on chain).
     pub target_min_conf: u32,
+    /// Opaque integrator (affiliate) identifier, bound in `terms_hash` and
+    /// stored in both `EscrowState` layouts. Every value is valid; `0` means
+    /// no integrator. Never interpreted on chain.
+    pub integrator_id: u32,
 }
 
 #[inline]
@@ -117,7 +124,7 @@ fn arr<const N: usize>(b: &[u8; SWAP_TERMS_LEN], at: usize) -> [u8; N] {
 }
 
 impl SwapTerms {
-    /// Decodes the 304-byte encoding. Every byte string is a valid `SwapTermsV3`
+    /// Decodes the 308-byte encoding. Every byte string is a valid `SwapTermsV3`
     /// at the encoding level; semantic checks are done by `state::validate_open`.
     pub fn parse(b: &[u8; SWAP_TERMS_LEN]) -> Self {
         use offsets::*;
@@ -140,10 +147,11 @@ impl SwapTerms {
             t2: i64::from_le_bytes(arr(b, T2)),
             claim_window: u32::from_le_bytes(arr(b, CLAIM_WINDOW)),
             target_min_conf: u32::from_le_bytes(arr(b, TARGET_MIN_CONF)),
+            integrator_id: u32::from_le_bytes(arr(b, INTEGRATOR_ID)),
         }
     }
 
-    /// The 304-byte encoding (inverse of [`SwapTerms::parse`]).
+    /// The 308-byte encoding (inverse of [`SwapTerms::parse`]).
     pub fn encode(&self) -> [u8; SWAP_TERMS_LEN] {
         use offsets::*;
         let mut b = [0u8; SWAP_TERMS_LEN];
@@ -164,12 +172,13 @@ impl SwapTerms {
         b[T_READY_DEADLINE..T2].copy_from_slice(&self.t_ready_deadline.to_le_bytes());
         b[T2..CLAIM_WINDOW].copy_from_slice(&self.t2.to_le_bytes());
         b[CLAIM_WINDOW..TARGET_MIN_CONF].copy_from_slice(&self.claim_window.to_le_bytes());
-        b[TARGET_MIN_CONF..SWAP_TERMS_LEN].copy_from_slice(&self.target_min_conf.to_le_bytes());
+        b[TARGET_MIN_CONF..INTEGRATOR_ID].copy_from_slice(&self.target_min_conf.to_le_bytes());
+        b[INTEGRATOR_ID..SWAP_TERMS_LEN].copy_from_slice(&self.integrator_id.to_le_bytes());
         b
     }
 }
 
-/// `terms_hash = SHA256("parnote-terms-v3" || escrow_program_id[32] || SwapTermsV3[304])`.
+/// `terms_hash = SHA256("parnote-terms-v3" || escrow_program_id[32] || SwapTermsV3[308])`.
 #[inline]
 pub fn terms_hash(escrow_program_id: &[u8; 32], terms: &[u8; SWAP_TERMS_LEN]) -> [u8; 32] {
     sha256v(&[TERMS_TAG, escrow_program_id, terms])

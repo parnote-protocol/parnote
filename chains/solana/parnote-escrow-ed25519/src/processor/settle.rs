@@ -22,7 +22,7 @@
 //! Lamport flows, in this order on live balances ([`EscrowState::settle_flows`]):
 //! (1) winner, (2) deployer fee if rent-payable, (3) the entire remaining vault
 //! balance to `fee_payer`. The vault then holds exactly `0` lamports, the state
-//! records `settled_at` and shrinks to the 216-byte settled layout.
+//! records `settled_at` and shrinks to the 220-byte settled layout.
 
 use parnote_cpi::{FLAG_HAS_ADAPTER_DATA_HASH, TransactAccounts, TransactView, invoke_transact_signed};
 use pinocchio::{AccountView, Address, ProgramResult, Resize, cpi::Signer, error::ProgramError};

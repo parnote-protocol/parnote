@@ -66,6 +66,7 @@ fn to_ref(t: &SwapTerms) -> r::Terms {
         claim_window: t.claim_window,
         target_min_conf: t.target_min_conf,
         target_network_id: t.target_network_id,
+        integrator_id: t.integrator_id,
     }
 }
 
@@ -95,6 +96,8 @@ fn terms(g: &mut Rng, u_a: &[u8; 32], u_b: &[u8; 32]) -> SwapTerms {
         claim_window: cw,
         target_min_conf: 3,
         target_network_id: [0x4c; 32],
+        // Opaque: zero, the extremes and arbitrary values are all valid.
+        integrator_id: [0, 1, 0x0001_e240, u32::MAX][g.below(4) as usize],
     };
     match g.below(24) {
         0 => t.asset_chain_tag[3] = b' ',
@@ -176,6 +179,7 @@ fn compare(m: &r::Escrow, c: &Crate) {
             assert_eq!(m.deployer_fee, s.deployer_fee);
             assert_eq!(m.t_claim_deadline, s.t_claim_deadline);
             assert_eq!(m.revealed_secret, s.revealed_secret);
+            assert_eq!(m.terms.integrator_id, s.integrator_id);
             assert_eq!(m.vault_required(), s.vault_required());
         }
         Crate::Settled(s) => {
@@ -190,6 +194,7 @@ fn compare(m: &r::Escrow, c: &Crate) {
             assert_eq!(rec.t_target_refund, s.t_target_refund);
             assert_eq!(rec.bob_refund_xonly, s.bob_refund_xonly);
             assert_eq!(rec.target_network_id, s.target_network_id);
+            assert_eq!(rec.integrator_id, s.integrator_id);
         }
     }
 }
@@ -286,6 +291,9 @@ fn state_functions_match_the_reference_model() {
                         pool_fee_recipient: pick(&mut g),
                     };
                     let vault_before = ml.get(r::Acct::Vault);
+                    // The pool CPI fails if pool_vault cannot pay public_out + fee (for
+                    // example the u64::MAX payout of corruption 12): mirror it here.
+                    let pool_can_pay = ml.get(r::Acct::PoolVault) >= w.public_out.saturating_add(w.pool_fee);
                     let want = m.fund_swap_from_pool(now, w, &mut ml).map_err(|e| e as u32);
                     let got = match &mut c {
                         Crate::None => Err(SecpEscrowError::InvalidEscrowState as u32),
@@ -298,7 +306,9 @@ fn state_functions_match_the_reference_model() {
                             };
                             match s.fund_check(now, &req) {
                                 Err(e) => Err(e as u32),
-                                Ok(()) if !w.accepted => Err(SecpEscrowError::WithdrawalRejected as u32),
+                                Ok(()) if !w.accepted || !pool_can_pay => {
+                                    Err(SecpEscrowError::WithdrawalRejected as u32)
+                                }
                                 Ok(()) => s.fund_finish(vault_before + w.public_out).map_err(|e| e as u32),
                             }
                         }

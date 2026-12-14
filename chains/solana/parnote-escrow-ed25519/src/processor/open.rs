@@ -8,7 +8,7 @@
 //! | 2 | `escrow_vault` (w) | System program |
 //! | 3 | System program | |
 //!
-//! Data: discriminator then `SwapTermsV3` (304 B). Both run the guards of
+//! Data: discriminator then `SwapTermsV3` (308 B). Both run the guards of
 //! Sections 5.1 and 5.2 and the griefing-immune state creation of Section 5.3
 //! (rent shortfall from `payer`, `Allocate` 400 B, `Assign`). `create_swap`
 //! leaves the state `Unfunded` and never touches the vault; `open_swap_public`

@@ -62,7 +62,7 @@ fn key_handover_vectors() {
     for s in v["swaps"].as_array().unwrap() {
         let name = s["name"].as_str().unwrap();
         let k = &s["key_handover"];
-        let terms_bytes: [u8; 312] = hex(s["terms_hex"].as_str().unwrap()).try_into().unwrap();
+        let terms_bytes: [u8; 316] = hex(s["terms_hex"].as_str().unwrap()).try_into().unwrap();
         let t = SwapTerms::parse(&terms_bytes);
         let (u_a, u_b) = (red(&h32(&k["u_a_hex"])), red(&h32(&k["u_b_hex"])));
         // The revealed shares open the stored keys (the on-chain claim/refund check).

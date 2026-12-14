@@ -11,7 +11,7 @@
 //! | `kani_secp_disjoint_windows_and_monotonicity` | `claim` and `refund(u_a)` are never both open; every transition fires only inside its window and from its source status; terminal statuses are final; a failed transition changes nothing; the window guards equal the Section 4 formula |
 //! | `kani_secp_settlement_zero_dust_and_fee` | settlement pays exactly `winner_amount`, the deployer fee only on `Claimed` (payable, rent-exempt after the credit), sweeps the vault to exactly `0`, conserves lamports, and the settled layout keeps the right counterparty key, salt and secret |
 //! | `kani_secp_mul_mod_n_compositional` | the folding rounds never overflow their widths (`P_1 < 2^386`, `P_2 < 2^260`, `P_3 < 2^256 + 16c`), the conditional subtraction yields a value `< N`, and on the on-chain `G_x` path (`u < N`) the Round-3 257th-bit carry is always `0` (`KS-SECP-F1`); `mul_wide` by `G_x` respects the bound `hi(P_0) <= H0` |
-//! | `kani_secp_layouts_shrink_and_low_s` | full (448 B) and settled (312 B) layouts round-trip for every symbolic state, and any structural byte (version, kind, status, flags, padding, reserved) set to any value is rejected or still canonical; low-S normalization returns `call_s <= N / 2` with `v` and `call_s + sig_s == N` when flipped |
+//! | `kani_secp_layouts_shrink_and_low_s` | full (448 B) and settled (312 B) layouts round-trip for every symbolic state with `integrator_id` at offsets 408 and 296, and any structural byte (version, kind, status, flags, padding, reserved) set to any value is rejected or still canonical; every 316-byte `SwapTermsSecp256k1` round-trips with `integrator_id` at 312 and `create_swap` copies it unchanged; low-S normalization returns `call_s <= N / 2` with `v` and `call_s + sig_s == N` when flipped |
 
 use crate::{
     constants::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN, SECRETLESS_REFUND_MARGIN_S},
@@ -21,7 +21,8 @@ use crate::{
     },
     error::SecpEscrowError,
     layout,
-    state::{EscrowState, SettleChecks, SettleLedger, SettleRoute, SettledState, Status, window_guards},
+    state::{EscrowState, OpenPlan, SettleChecks, SettleLedger, SettleRoute, SettledState, Status, window_guards},
+    terms::SwapTerms,
 };
 
 /// Symbolic `mul_base_eq` (the curve algebra is proven separately).
@@ -74,6 +75,7 @@ fn any_escrow() -> EscrowState {
         target_min_conf: kani::any(),
         asset_chain_tag: kani::any(),
         target_network_id: kani::any(),
+        integrator_id: kani::any(),
     }
 }
 
@@ -276,6 +278,7 @@ fn kani_secp_settlement_zero_dust_and_fee() {
     assert!(st.vault_settled && st.status == e.status && st.revealed_secret == e.revealed_secret);
     assert!(st.terms_hash == e.terms_hash && st.t_target_refund == e.t_target_refund);
     assert!(st.bob_refund_xonly == e.bob_refund_xonly && st.target_network_id == e.target_network_id);
+    assert!(st.integrator_id == e.integrator_id, "the shrink keeps integrator_id");
     if e.status == Status::Claimed {
         assert!(st.counterparty_u == e.u_b && st.recovery_salt == e.alice_salt);
     } else {
@@ -391,6 +394,7 @@ fn kani_secp_layouts_shrink_and_low_s() {
             let mut d = [0u8; ESCROW_STATE_FULL_LEN];
             assert!(layout::encode_full(&s, &mut d));
             assert!(layout::decode_full(&d) == Some(s), "full round trip");
+            assert!(d[408..412] == s.integrator_id.to_le_bytes(), "integrator_id at 408");
             // Canonicity: decoding reads only the structural bytes (version,
             // kind, status, flags, padding, reserved) and copies every data byte
             // verbatim, so any structural byte set to any value is either
@@ -425,10 +429,12 @@ fn kani_secp_layouts_shrink_and_low_s() {
                 revealed_secret: kani::any(),
                 asset_chain_tag: kani::any(),
                 target_network_id: kani::any(),
+                integrator_id: kani::any(),
             };
             let mut d = [0u8; ESCROW_STATE_SETTLED_LEN];
             assert!(layout::encode_settled(&s, &mut d));
             assert!(layout::decode_settled(&d) == Some(s), "settled round trip");
+            assert!(d[296..300] == s.integrator_id.to_le_bytes(), "integrator_id at 296");
             let i: usize = kani::any();
             kani::assume(i < 8 || (193..200).contains(&i) || (296..ESCROW_STATE_SETTLED_LEN).contains(&i));
             let mut raw = d;
@@ -438,6 +444,19 @@ fn kani_secp_layouts_shrink_and_low_s() {
                 assert!(layout::encode_settled(&t, &mut back) && back == raw, "non-canonical settled layout accepted");
                 assert!(t.vault_settled && t.status.is_terminal());
             }
+        }
+        2 => {
+            // `SwapTermsSecp256k1` (316 B): every byte string decodes and
+            // round-trips; `integrator_id` is the trailing little-endian `u32`
+            // and is copied unchanged into the state (no value is rejected).
+            let tb: [u8; 316] = kani::any();
+            let t = SwapTerms::parse(&tb);
+            assert!(t.encode() == tb, "terms round trip");
+            assert!(t.integrator_id.to_le_bytes() == tb[312..316], "integrator_id at 312");
+            let plan = OpenPlan { deployer_fee: kani::any(), vault_required: kani::any() };
+            let s = EscrowState::new_unfunded(&t, &kani::any(), kani::any(), kani::any(), &plan);
+            assert!(s.integrator_id == t.integrator_id, "integrator_id copied from the terms");
+            kani::cover!(t.integrator_id == u32::MAX, "u32::MAX integrator_id");
         }
         _ => {
             // Low-S normalization on every sig_s in 1..N.

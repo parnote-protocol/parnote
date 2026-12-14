@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `SwapTermsSecp256k1` (312 bytes, little-endian, 8-byte aligned) and
+//! `SwapTermsSecp256k1` (316 bytes, little-endian, integer fields naturally aligned) and
 //! `terms_hash` (`ESCROW_SECP256K1.md` Section 4).
 
 use parnote_cpi::hash::sha256v;
@@ -27,9 +27,11 @@ pub mod offsets {
     pub const CLAIM_WINDOW: usize = 272;
     pub const TARGET_MIN_CONF: usize = 276;
     pub const TARGET_NETWORK_ID: usize = 280;
+    /// `integrator_id` (`u32`, opaque; `0` = no integrator).
+    pub const INTEGRATOR_ID: usize = 312;
 
     /// `(name, offset, size)` of every field, in order.
-    pub const FIELDS: [(&str, usize, usize); 19] = [
+    pub const FIELDS: [(&str, usize, usize); 20] = [
         ("asset_chain_tag", ASSET_CHAIN_TAG, 16),
         ("alice_refund_auth", ALICE_REFUND_AUTH, 32),
         ("bob_claim_auth", BOB_CLAIM_AUTH, 32),
@@ -49,6 +51,7 @@ pub mod offsets {
         ("claim_window", CLAIM_WINDOW, 4),
         ("target_min_conf", TARGET_MIN_CONF, 4),
         ("target_network_id", TARGET_NETWORK_ID, 32),
+        ("integrator_id", INTEGRATOR_ID, 4),
     ];
 }
 
@@ -67,6 +70,7 @@ const _: () = {
         offsets::TARGET_HEIGHT_HINT.is_multiple_of(8)
             && offsets::T0.is_multiple_of(8)
             && offsets::CLAIM_WINDOW.is_multiple_of(4)
+            && offsets::INTEGRATOR_ID.is_multiple_of(4)
     );
 };
 
@@ -92,6 +96,10 @@ pub struct SwapTerms {
     pub claim_window: u32,
     pub target_min_conf: u32,
     pub target_network_id: [u8; 32],
+    /// Opaque integrator (affiliate) identifier, bound in `terms_hash` and
+    /// stored in both `EscrowState` layouts. Every value is valid; `0` means
+    /// no integrator. Never interpreted on chain.
+    pub integrator_id: u32,
 }
 
 #[inline]
@@ -102,7 +110,7 @@ fn arr<const N: usize>(b: &[u8; SWAP_TERMS_LEN], at: usize) -> [u8; N] {
 }
 
 impl SwapTerms {
-    /// Decodes the 312-byte encoding (every byte string decodes; semantic
+    /// Decodes the 316-byte encoding (every byte string decodes; semantic
     /// checks are `state::validate_open`).
     pub fn parse(b: &[u8; SWAP_TERMS_LEN]) -> Self {
         use offsets::*;
@@ -126,10 +134,11 @@ impl SwapTerms {
             claim_window: u32::from_le_bytes(arr(b, CLAIM_WINDOW)),
             target_min_conf: u32::from_le_bytes(arr(b, TARGET_MIN_CONF)),
             target_network_id: arr(b, TARGET_NETWORK_ID),
+            integrator_id: u32::from_le_bytes(arr(b, INTEGRATOR_ID)),
         }
     }
 
-    /// The 312-byte encoding (inverse of [`SwapTerms::parse`]).
+    /// The 316-byte encoding (inverse of [`SwapTerms::parse`]).
     pub fn encode(&self) -> [u8; SWAP_TERMS_LEN] {
         use offsets::*;
         let mut b = [0u8; SWAP_TERMS_LEN];
@@ -151,12 +160,13 @@ impl SwapTerms {
         b[T_TARGET_REFUND..CLAIM_WINDOW].copy_from_slice(&self.t_target_refund.to_le_bytes());
         b[CLAIM_WINDOW..TARGET_MIN_CONF].copy_from_slice(&self.claim_window.to_le_bytes());
         b[TARGET_MIN_CONF..TARGET_NETWORK_ID].copy_from_slice(&self.target_min_conf.to_le_bytes());
-        b[TARGET_NETWORK_ID..SWAP_TERMS_LEN].copy_from_slice(&self.target_network_id);
+        b[TARGET_NETWORK_ID..INTEGRATOR_ID].copy_from_slice(&self.target_network_id);
+        b[INTEGRATOR_ID..SWAP_TERMS_LEN].copy_from_slice(&self.integrator_id.to_le_bytes());
         b
     }
 }
 
-/// `terms_hash = SHA256("parnote-secp-v02" || program_id[32] || SwapTermsSecp256k1[312])` (360-byte preimage).
+/// `terms_hash = SHA256("parnote-secp-v02" || program_id[32] || SwapTermsSecp256k1[316])` (364-byte preimage).
 #[inline]
 pub fn terms_hash(program_id: &[u8; 32], terms: &[u8; SWAP_TERMS_LEN]) -> [u8; 32] {
     sha256v(&[TERMS_TAG, program_id, terms])

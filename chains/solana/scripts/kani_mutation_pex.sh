@@ -78,6 +78,10 @@ MUTANTS=(
     "P30|${BOND}|kani_bond_withdraw_check_iff|parnote-bond/src/state.rs|if first_is_pda \|\| c.rent_recipient_is_bond_pda {|if c.rent_recipient_is_bond_pda {|withdraw_check iff|drop the exit_recipient / pool fee_recipient alias check"
     "P31|${BOND}|kani_bond_withdraw_check_iff|parnote-bond/src/state.rs|                \|\| public_in != self.bonded_lamports\n|                \|\| public_in != self.bonded_lamports - 1\n|withdraw_check iff|re-introduce a 1-lamport fee deducted from public_in"
     "P32|${BOND}|kani_bond_withdraw_conservation_and_zero_dust|parnote-bond/src/state.rs|            ledger.deposit_to_pool(public_in)?;|            ledger.deposit_to_pool(public_in.saturating_sub(1))?;|withdraw_to_pool deposits exactly bonded_lamports|deposit 1 lamport less than bonded_lamports to the pool"
+    "P33|${SECP}|kani_secp_settlement_zero_dust_and_fee|parnote-escrow-secp256k1/src/state.rs|            integrator_id: self.integrator_id,|            integrator_id: 0,|the shrink keeps integrator_id|drop integrator_id from the settled layout"
+    "P34|${SECP}|kani_secp_layouts_shrink_and_low_s|parnote-escrow-secp256k1/src/state.rs|            integrator_id: t.integrator_id,|            integrator_id: 0,|integrator_id copied from the terms|create the state with integrator_id = 0 instead of the terms value"
+    "P35|${SECP}|kani_secp_layouts_shrink_and_low_s|parnote-escrow-secp256k1/src/layout.rs|    if !zero(\&d[PAD0..TERMS_HASH]) \|\| !zero(\&d[PAD1..ALICE_SALT]) \|\| !zero(\&d[RESERVED..]) {|    if !zero(\&d[PAD0..TERMS_HASH]) \|\| !zero(\&d[PAD1..ALICE_SALT]) \|\| !zero(\&d[INTEGRATOR_ID..]) {|full round trip|zero-check integrator_id as reserved bytes (reject every non-zero integrator_id)"
+    "P36|${BOND}|kani_bond_transitions_and_monotonicity|parnote-bond/src/state.rs|        self.unlock_requested_slot = 0;\n        self.funded_slot = slot;|        self.unlock_requested_slot = 0;\n        self.funded_slot = slot;\n        self.bonded_lamports = 0;|a transition changed bonded_lamports|cancel_unlock zeroes bonded_lamports"
 )
 
 # Captured first: `grep -q` closing the pipe early would fail it under pipefail.

@@ -378,6 +378,7 @@ fn parse_vector_terms(t: &Value) -> SwapTerms {
         t2: dec_i64(&t["t2"]),
         claim_window: dec_u64(&t["claim_window"]) as u32,
         target_min_conf: dec_u64(&t["target_min_conf"]) as u32,
+        integrator_id: u32::try_from(dec_u64(&t["integrator_id"])).expect("integrator_id is a u32"),
     }
 }
 
@@ -570,7 +571,7 @@ fn deployer_fee_vectors() {
 
 #[test]
 fn swap_terms_layout_constant() {
-    assert_eq!(SWAP_TERMS_LEN, 304);
+    assert_eq!(SWAP_TERMS_LEN, 308);
     let t = sample_terms();
     assert_eq!(SwapTerms::parse(&t.encode()), t);
 }

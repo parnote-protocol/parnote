@@ -295,6 +295,7 @@ fn any_terms() -> SwapTerms {
         t2: kani::any(),
         claim_window: kani::any(),
         target_min_conf: kani::any(),
+        integrator_id: kani::any(),
     }
 }
 
@@ -1011,6 +1012,8 @@ fn kani_ed25519_scalar_and_canonical_point_checks() {
         kani::any(),
         &OpenPlan { deployer_fee: kani::any(), vault_required: kani::any() },
     );
+    // `integrator_id` is copied from the terms unchanged: no value is rejected or rewritten.
+    assert_eq!(base.integrator_id, terms.integrator_id, "integrator_id copied from the terms");
     let mut st = base;
     st.status = Status::Ready;
     st.t_claim_deadline = kani::any();
@@ -1085,6 +1088,7 @@ fn any_full_state() -> EscrowState {
         t_ready_deadline: kani::any(),
         t2: kani::any(),
         claim_window: kani::any(),
+        integrator_id: kani::any(),
         t_claim_deadline: kani::any(),
         revealed_scalar: kani::any(),
         settled_at: kani::any(),
@@ -1104,10 +1108,12 @@ fn slice16(d: &[u8], at: usize) -> [u8; 16] {
     o
 }
 
-/// E-11: the `400 B` full and `216 B` settled layouts round-trip, decoding is
+/// E-11: the `400 B` full and `220 B` settled layouts round-trip, decoding is
 /// strict (every accepted byte string is the encoding of its decoded value),
-/// the discovery `memcmp` offsets hold the authority keys, and the shrink
-/// preserves `asset_chain_tag`, the revealed scalar and `counterparty_S`.
+/// the discovery `memcmp` offsets hold the authority keys, every
+/// `integrator_id` is accepted and stored at offset 332 (full) and 216
+/// (settled), and the shrink preserves `asset_chain_tag`, the revealed
+/// scalar, `counterparty_S` and `integrator_id`.
 #[kani::proof]
 // `memcmp` of the 400-byte buffers loops once per byte.
 #[kani::unwind(401)]
@@ -1126,6 +1132,16 @@ fn kani_escrow_state_layouts_and_shrink() {
     assert_eq!(slice32(&full, 136), st.s_b);
     assert_eq!(slice32(&full, 344), st.revealed_scalar);
     assert_eq!(slice16(&full, 384), st.asset_chain_tag);
+    assert_eq!(u32::from_le_bytes(full[332..336].try_into().unwrap()), st.integrator_id);
+
+    kani::cover!(st.integrator_id != 0, "a non-zero integrator_id round-trips");
+
+    // `SwapTermsV3` (308 B): every byte string decodes, round-trips, and
+    // carries `integrator_id` little-endian at offset 304.
+    let tb: [u8; 308] = kani::any();
+    let terms = SwapTerms::parse(&tb);
+    assert_eq!(terms.encode(), tb);
+    assert_eq!(terms.integrator_id, u32::from_le_bytes(tb[304..308].try_into().unwrap()));
 
     // Strict decoding of an arbitrary 400-byte account.
     let raw: [u8; 400] = kani::any();
@@ -1146,7 +1162,7 @@ fn kani_escrow_state_layouts_and_shrink() {
     };
     t.mark_settled(kani::any());
     let ss = t.settled_state();
-    let mut settled = [0u8; 216];
+    let mut settled = [0u8; 220];
     assert!(encode_settled(&ss, &mut settled));
     assert_eq!(settled.len(), ESCROW_STATE_SETTLED_LEN);
     assert_eq!(decode_settled(&settled), Some(ss));
@@ -1161,6 +1177,8 @@ fn kani_escrow_state_layouts_and_shrink() {
     assert_eq!(slice32(&settled, 56), t.bob_claim_auth);
     assert_eq!(slice32(&settled, 136), t.revealed_scalar);
     assert_eq!(slice16(&settled, 168), t.asset_chain_tag);
+    assert_eq!(u32::from_le_bytes(settled[216..220].try_into().unwrap()), st.integrator_id);
+    assert_eq!(ss.integrator_id, st.integrator_id, "the shrink keeps integrator_id");
     let (salt, cu, cs) = match t.status {
         Status::Claimed => (t.alice_salt, t.u_b, t.s_b),
         Status::Refunded => (t.bob_salt, t.u_a, t.s_a),
@@ -1170,10 +1188,10 @@ fn kani_escrow_state_layouts_and_shrink() {
     assert_eq!(slice32(&settled, 104), cu);
     assert_eq!(slice32(&settled, 184), cs);
 
-    // Strict decoding of an arbitrary 216-byte account.
-    let raw_s: [u8; 216] = kani::any();
+    // Strict decoding of an arbitrary 220-byte account.
+    let raw_s: [u8; 220] = kani::any();
     if let Some(d) = decode_settled(&raw_s) {
-        let mut re = [0u8; 216];
+        let mut re = [0u8; 220];
         assert!(encode_settled(&d, &mut re));
         assert_eq!(re, raw_s);
         assert!(d.vault_settled && d.status.is_terminal());

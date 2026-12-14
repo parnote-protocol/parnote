@@ -10,10 +10,10 @@
 //! | :--- | :--- | :--- |
 //! | [`constants`] | discriminators, seeds, windows, lengths | none |
 //! | [`config`] | compile-time `DEPLOYER_FEE_BPS` (`0..=200`) and `DEPLOYER_FEE_RECIPIENT` (ADR-003) | none |
-//! | [`terms`] | `SwapTermsV3` (304 B) and `terms_hash` | SHA-256 |
+//! | [`terms`] | `SwapTermsV3` (308 B) and `terms_hash` | SHA-256 |
 //! | [`curve`] | canonical-encoding and scalar range checks (pure), [`curve::Ed25519Group`] and its syscall implementation | curve25519 (SBPF; host: the validator's `curve25519-dalek` code) |
 //! | [`state`] | the state machine, 1-for-1 with `spec/ref-state-machine/src/escrow.rs` | none (pure, trait-abstracted) |
-//! | [`layout`] | `EscrowState` full (400 B) and settled (216 B) layouts | none |
+//! | [`layout`] | `EscrowState` full (400 B) and settled (220 B) layouts | none |
 //! | [`pool_args`] | the `transact` arguments of the two `parnote-pool` CPIs | none |
 //! | [`processor`] | account checks, System and `parnote-pool` CPIs, instruction dispatch | yes |
 //!

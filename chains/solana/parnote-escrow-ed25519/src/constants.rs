@@ -66,7 +66,7 @@ pub const ESCROW_STATE_SEED: &[u8] = b"escrow-state";
 pub const ESCROW_VAULT_SEED: &[u8] = b"escrow-vault";
 
 /// `SwapTermsV3` length.
-pub const SWAP_TERMS_LEN: usize = 304;
+pub const SWAP_TERMS_LEN: usize = 308;
 /// `transact` fields after the discriminator (`PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493).
 pub const TRANSACT_FIELDS_LEN: usize = parnote_cpi::TRANSACT_DATA_LEN - 1;
 /// A revealed scalar (`claim`, `refund`), 32 bytes little-endian.
@@ -75,7 +75,7 @@ pub const SCALAR_LEN: usize = 32;
 /// Full `EscrowState` layout length (`kind = 1`).
 pub const ESCROW_STATE_FULL_LEN: usize = 400;
 /// Settled `EscrowState` layout length (`kind = 2`).
-pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
+pub const ESCROW_STATE_SETTLED_LEN: usize = 220;
 /// `EscrowState.kind` of the full layout.
 pub const KIND_FULL: u8 = 1;
 /// `EscrowState.kind` of the settled layout.

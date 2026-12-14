@@ -9,7 +9,7 @@
 //! | :--- | :--- | :--- |
 //! | [`constants`] | discriminators, seeds, windows, lengths | none |
 //! | [`config`] | compile-time `DEPLOYER_FEE_BPS` (`0..=200`) and `DEPLOYER_FEE_RECIPIENT` | none |
-//! | [`terms`] | `SwapTermsSecp256k1` (312 B) and `terms_hash` | SHA-256 |
+//! | [`terms`] | `SwapTermsSecp256k1` (316 B) and `terms_hash` | SHA-256 |
 //! | [`curve`] | secp256k1 scalar algebra (pure) and [`curve::Secp256k1Group`] over `sol_secp256k1_recover` | secp256k1 recover |
 //! | [`state`] | the state machine, 1-for-1 with `spec/ref-state-machine-pex/src/escrow_secp256k1.rs` | none (pure, trait-abstracted) |
 //! | [`layout`] | `EscrowStateFull` (448 B) and `EscrowStateSettled` (312 B) | none |

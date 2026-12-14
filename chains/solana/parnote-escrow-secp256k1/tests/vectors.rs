@@ -51,13 +51,23 @@ fn constants_match() {
     assert_eq!(c["STATE_VERSION"], STATE_VERSION);
     // The 48 h off-chain policy default is strictly above the 24 h on-chain floor.
     assert!(c["SDK_TARGET_REFUND_GAP_POLICY_S"].as_i64().unwrap() > MIN_TARGET_REFUND_GAP_S);
-    // v2.2 full layout: bytes 408..448 are zero-checked reserved bytes.
-    let (ro, rl) = (
-        c["ESCROW_STATE_FULL_RESERVED_OFFSET"].as_u64().unwrap() as usize,
-        c["ESCROW_STATE_FULL_RESERVED_LEN"].as_u64().unwrap() as usize,
+    // v2.3 layouts: `integrator_id` takes the first 4 formerly reserved bytes
+    // (full 408..412, settled 296..300); the rest stays zero-checked reserved.
+    let n = |k: &str| c[k].as_u64().unwrap() as usize;
+    use parnote_escrow_secp256k1::{layout, terms::offsets};
+    assert_eq!(offsets::INTEGRATOR_ID, n("SWAP_TERMS_INTEGRATOR_ID_OFFSET"));
+    assert_eq!(n("SWAP_TERMS_INTEGRATOR_ID_OFFSET") + 4, SWAP_TERMS_LEN);
+    assert_eq!(layout::full::INTEGRATOR_ID, n("ESCROW_STATE_FULL_INTEGRATOR_ID_OFFSET"));
+    assert_eq!(layout::settled::INTEGRATOR_ID, n("ESCROW_STATE_SETTLED_INTEGRATOR_ID_OFFSET"));
+    assert_eq!(layout::full::RESERVED, n("ESCROW_STATE_FULL_RESERVED_OFFSET"));
+    assert_eq!(layout::full::INTEGRATOR_ID + 4, layout::full::RESERVED);
+    assert_eq!(n("ESCROW_STATE_FULL_RESERVED_OFFSET") + n("ESCROW_STATE_FULL_RESERVED_LEN"), ESCROW_STATE_FULL_LEN);
+    assert_eq!(layout::settled::RESERVED, n("ESCROW_STATE_SETTLED_RESERVED_OFFSET"));
+    assert_eq!(layout::settled::INTEGRATOR_ID + 4, layout::settled::RESERVED);
+    assert_eq!(
+        n("ESCROW_STATE_SETTLED_RESERVED_OFFSET") + n("ESCROW_STATE_SETTLED_RESERVED_LEN"),
+        ESCROW_STATE_SETTLED_LEN
     );
-    assert_eq!(parnote_escrow_secp256k1::layout::full::RESERVED, ro);
-    assert_eq!(ro + rl, ESCROW_STATE_FULL_LEN);
     for (name, code) in c["status"].as_object().unwrap() {
         let s = Status::from_u8(code.as_u64().unwrap() as u8).unwrap();
         assert_eq!(format!("{s:?}"), *name);
@@ -143,6 +153,8 @@ fn swaps_terms_hash_pdas_and_plan() {
         let bytes: [u8; SWAP_TERMS_LEN] = hex(s["terms_hex"].as_str().unwrap()).try_into().unwrap();
         let t = SwapTerms::parse(&bytes);
         assert_eq!(t.encode(), bytes, "{name}: encode(parse(x)) == x");
+        assert_eq!(t.integrator_id as u64, s["integrator_id"].as_u64().unwrap(), "{name}: integrator_id");
+        assert_eq!(&bytes[312..], &t.integrator_id.to_le_bytes(), "{name}: integrator_id at 312");
         let th = terms_hash(program_id.as_array(), &bytes);
         assert_eq!(to_hex(&th), s["terms_hash_hex"].as_str().unwrap(), "{name}");
         let (st, sb) = Address::find_program_address(&[ESCROW_STATE_SEED, &th], &program_id);
@@ -167,10 +179,12 @@ fn reserved_layout_and_claim_has_no_restart_gate() {
         layout::{self, full},
         state::{EscrowState, SettleChecks, SettleRoute},
     };
-    // Bytes `408..448` of the 448-byte full layout are zero-checked reserved
-    // bytes (v2.2 layout, `STATE_VERSION = 1`): no `ready_slot` field.
-    assert_eq!(full::RESERVED, 408);
-    assert_eq!(full::FIELDS.last(), Some(&("_reserved", 408, 40)));
+    // Bytes `412..448` of the 448-byte full layout are zero-checked reserved
+    // bytes (v2.3 layout, `STATE_VERSION = 1`): no `ready_slot` field;
+    // `integrator_id` takes `408..412`.
+    assert_eq!(full::RESERVED, 412);
+    assert_eq!(full::FIELDS.last(), Some(&("_reserved", 412, 36)));
+    assert_eq!(full::FIELDS[full::FIELDS.len() - 2], ("integrator_id", 408, 4));
     let v = vectors();
     let s0 = &v["swaps"][0];
     let bytes: [u8; SWAP_TERMS_LEN] = hex(s0["terms_hex"].as_str().unwrap()).try_into().unwrap();
@@ -181,10 +195,19 @@ fn reserved_layout_and_claim_has_no_restart_gate() {
     e.set_ready(t.t0 + 1, 890_880, 890_880, false).unwrap();
     let mut raw = [0u8; ESCROW_STATE_FULL_LEN];
     assert!(layout::encode_full(&e, &mut raw));
-    assert_eq!(&raw[408..448], &[0u8; 40]);
+    assert_eq!(&raw[408..412], &t.integrator_id.to_le_bytes());
+    assert_eq!(&raw[412..448], &[0u8; 36]);
     assert_eq!(layout::decode_full(&raw), Some(e));
-    // A non-zero byte anywhere in `_reserved` (408..448) is rejected.
-    for k in [408usize, 415, 416, 447] {
+    // Every integrator_id byte value decodes (opaque field, no validation).
+    for k in 408usize..412 {
+        for b in [0u8, 1, 0x80, 0xff] {
+            let mut any = raw;
+            any[k] = b;
+            assert!(layout::decode_full(&any).is_some(), "integrator_id byte {k} = {b}");
+        }
+    }
+    // A non-zero byte anywhere in `_reserved` (412..448) is rejected.
+    for k in [412usize, 415, 416, 447] {
         let mut bad = raw;
         bad[k] = 1;
         assert!(layout::decode_full(&bad).is_none(), "reserved byte {k}");
@@ -233,5 +256,52 @@ fn reserved_layout_and_claim_has_no_restart_gate() {
                 assert_eq!(e.settle_check(&bad), Err(SecpEscrowError::ForbiddenAlias));
             }
         }
+    }
+}
+
+/// `integrator_id` is opaque: every `u32` opens a swap, it is bound in
+/// `terms_hash` (a different value is a different swap and different PDAs),
+/// it is stored at offset 408 of the full layout and offset 296 of the
+/// settled layout, and the shrink keeps it.
+#[test]
+fn integrator_id_is_opaque_bound_and_stored() {
+    use parnote_escrow_secp256k1::{
+        layout::{self, full, settled},
+        state::EscrowState,
+        terms::offsets,
+    };
+    let v = vectors();
+    let s0 = &v["swaps"][0];
+    let program_id = h32(&s0["program_id_hex"]);
+    let bytes: [u8; SWAP_TERMS_LEN] = hex(s0["terms_hex"].as_str().unwrap()).try_into().unwrap();
+    let base = SwapTerms::parse(&bytes);
+    assert_eq!(base.integrator_id, 0, "swap 0 has no integrator");
+    let mut hashes = std::collections::BTreeSet::new();
+    for id in [0u32, 1, 0x0001_e240, 0x8000_0000, u32::MAX] {
+        let t = SwapTerms { integrator_id: id, ..base };
+        let tb = t.encode();
+        assert_eq!(&tb[offsets::INTEGRATOR_ID..], &id.to_le_bytes());
+        assert_eq!(&tb[..offsets::INTEGRATOR_ID], &bytes[..offsets::INTEGRATOR_ID]);
+        let th = terms_hash(&program_id, &tb);
+        assert!(hashes.insert(th), "integrator_id {id} must change terms_hash");
+
+        let plan = validate_open(&t, t.t0 - 1, 5, 890_880).expect("every integrator_id is valid");
+        let mut e = EscrowState::new_unfunded(&t, &th, 255, 254, &plan);
+        assert_eq!(e.integrator_id, id);
+        let mut raw = [0u8; ESCROW_STATE_FULL_LEN];
+        assert!(layout::encode_full(&e, &mut raw));
+        assert_eq!(&raw[full::INTEGRATOR_ID..full::RESERVED], &id.to_le_bytes());
+        assert_eq!(layout::decode_full(&raw).map(|d| d.integrator_id), Some(id));
+
+        e.mark_open();
+        e.cancel_mutual().unwrap();
+        e.mark_settled(t.t0 + 10);
+        let st = e.settled_state();
+        assert_eq!(st.integrator_id, id);
+        let mut sd = [0u8; ESCROW_STATE_SETTLED_LEN];
+        assert!(layout::encode_settled(&st, &mut sd));
+        assert_eq!(&sd[settled::INTEGRATOR_ID..settled::RESERVED], &id.to_le_bytes());
+        assert_eq!(&sd[settled::RESERVED..], &[0u8; 12]);
+        assert_eq!(layout::decode_settled(&sd), Some(st));
     }
 }

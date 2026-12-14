@@ -7,7 +7,7 @@
 //!
 //! | Harness | Property |
 //! | :--- | :--- |
-//! | `kani_bond_transitions_and_monotonicity` | every transition moves only along `Unfunded -> Active <-> Unlocking`, changes exactly its fields, bumps `descriptor_rev` by exactly 1, rejects `Unlocking` for update / rotate, preserves `Unfunded` on rotate, keeps `hot != cold`, leaves the state untouched on error, and `create_bond` accepts only on-grid amounts (`>= 0.05 SOL`, multiple of it) |
+//! | `kani_bond_transitions_and_monotonicity` | every transition moves only along `Unfunded -> Active <-> Unlocking`, changes exactly its fields, never changes the fields fixed by `create_bond` (`bonded_lamports`, `cold_authority`, `salt`, both bumps), bumps `descriptor_rev` by exactly 1, rejects `Unlocking` for update / rotate, preserves `Unfunded` on rotate, keeps `hot != cold`, leaves the state untouched on error, and `create_bond` accepts only on-grid amounts (`>= 0.05 SOL`, multiple of it) |
 //! | `kani_bond_withdraw_check_iff` | `withdraw_check` succeeds iff `Unlocking`, cold signer, `slot >= unlock_requested_slot + UNBONDING_DELAY_SLOTS` (saturating), no aliasing (`exit_recipient` or pool `fee_recipient`, and `rent_recipient`, are neither `bond_pda` nor `vault_pda`), and (to pool) `flags & 0x02 == 0`, no reserved bits, `public_in == bonded_lamports` (zero fee), `public_out == 0` |
 //! | `kani_bond_withdraw_conservation_and_zero_dust` | the zero-fee withdrawal flows conserve lamports, deposit exactly `bonded_lamports` to the pool (to pool) or sweep the whole vault to `exit_recipient` (public), and leave exactly `0` in the vault |
 //! | `kani_bond_layout_and_adapter_preimage` | `decode(encode(s)) == s`, every accepted 168-byte layout is canonical (`encode(decode(d)) == d`) and on the `0.05 SOL` grid, and the 220-byte adapter preimage places every field at its offset |
@@ -193,6 +193,14 @@ fn kani_bond_transitions_and_monotonicity() {
         || (before.state == BondStatus::Unlocking && s.state == BondStatus::Active);
     assert!(edge_ok, "illegal state edge");
     assert!(s.hot_pubkey != s.cold_authority, "hot == cold");
+    // Fixed by create_bond for the whole life of the bond: no transition, successful
+    // or not, changes the bond amount, the cold authority, the PDA salt or the bumps.
+    assert!(s.bonded_lamports == before.bonded_lamports, "a transition changed bonded_lamports");
+    assert!(s.cold_authority == before.cold_authority, "a transition changed cold_authority");
+    assert!(
+        s.salt == before.salt && s.bond_bump == before.bond_bump && s.vault_bump == before.vault_bump,
+        "a transition changed the PDA salt or a bump"
+    );
 }
 
 fn any_checks() -> WithdrawChecks {
