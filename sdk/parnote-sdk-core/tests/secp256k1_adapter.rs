@@ -53,6 +53,19 @@ fn v2_vectors_terms_pdas_and_key_handover() {
     assert_eq!(n(c, "SWAP_TERMS_LEN") as usize, secp::terms::SWAP_TERMS_LEN);
     assert_eq!(n(c, "ESCROW_STATE_FULL_LEN") as usize, secp::state::ESCROW_STATE_FULL_LEN);
     assert_eq!(n(c, "ESCROW_STATE_SETTLED_LEN") as usize, secp::state::ESCROW_STATE_SETTLED_LEN);
+    assert_eq!(n(c, "SWAP_TERMS_INTEGRATOR_ID_OFFSET") as usize, secp::terms::SWAP_TERMS_INTEGRATOR_ID_OFFSET);
+    assert_eq!(n(c, "ESCROW_STATE_FULL_INTEGRATOR_ID_OFFSET") as usize, secp::state::FULL_INTEGRATOR_ID_OFFSET);
+    assert_eq!(n(c, "ESCROW_STATE_SETTLED_INTEGRATOR_ID_OFFSET") as usize, secp::state::SETTLED_INTEGRATOR_ID_OFFSET);
+    assert_eq!(n(c, "ESCROW_STATE_FULL_RESERVED_OFFSET") as usize, secp::state::FULL_RESERVED_OFFSET);
+    assert_eq!(n(c, "ESCROW_STATE_SETTLED_RESERVED_OFFSET") as usize, secp::state::SETTLED_RESERVED_OFFSET);
+    assert_eq!(
+        n(c, "ESCROW_STATE_FULL_RESERVED_LEN") as usize,
+        secp::state::ESCROW_STATE_FULL_LEN - secp::state::FULL_RESERVED_OFFSET
+    );
+    assert_eq!(
+        n(c, "ESCROW_STATE_SETTLED_RESERVED_LEN") as usize,
+        secp::state::ESCROW_STATE_SETTLED_LEN - secp::state::SETTLED_RESERVED_OFFSET
+    );
     let ixa: Vec<usize> = c["IX_ACCOUNTS"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
     assert_eq!(ixa, IX_ACCOUNTS);
     assert_eq!(n(c, "SDK_TARGET_REFUND_GAP_POLICY_S") as i64, secp::terms::SDK_TARGET_REFUND_GAP_POLICY_S);
@@ -90,6 +103,7 @@ fn v2_vectors_terms_pdas_and_key_handover() {
         let tb = h(sw, "terms_hex");
         let t = SwapTermsSecp256k1::from_bytes(&tb).unwrap();
         assert_eq!(t.to_bytes().to_vec(), tb, "{name}: round trip");
+        assert_eq!(u64::from(t.integrator_id), n(sw, "integrator_id"), "{name}: integrator_id");
         assert_eq!(hex::encode(&t.terms_hash(&pid)), s(sw, "terms_hash_hex"));
         let a = t.addresses(&pid);
         assert_eq!(
@@ -163,7 +177,64 @@ fn open_validation_matches_on_chain_order() {
     let mut b = base.to_bytes();
     b[180] = 1;
     assert!(SwapTermsSecp256k1::from_bytes(&b).is_err(), "_pad");
-    assert!(SwapTermsSecp256k1::from_bytes(&b[..311]).is_err());
+    assert!(SwapTermsSecp256k1::from_bytes(&b[..315]).is_err());
+    assert!(SwapTermsSecp256k1::from_bytes(&b[..312]).is_err(), "the pre-integrator 312-byte encoding");
+}
+
+/// The opaque `integrator_id` (offset 312) round-trips through the 316-byte
+/// encoding, is bound into `terms_hash` and the PDAs, and is decoded from both
+/// `EscrowState` layouts (full offset 408, settled offset 296) for every value,
+/// while the remaining reserved bytes stay strictly zero-checked.
+#[test]
+fn integrator_id_binds_terms_and_decodes_from_both_layouts() {
+    let d = load("escrow_secp256k1_v2_vectors.json");
+    let sw = d["swaps"].as_array().unwrap().iter().find(|sw| n(sw, "integrator_id") == 123_456).unwrap();
+    let pid = Pubkey(h32(sw, "program_id_hex"));
+    let t = SwapTermsSecp256k1::from_bytes(&h(sw, "terms_hex")).unwrap();
+    assert_eq!(t.integrator_id, 123_456);
+    let b = t.to_bytes();
+    assert_eq!(b[312..316], 123_456u32.to_le_bytes());
+    let a = t.addresses(&pid);
+    for other in [0u32, 1, 0x8001_E240, u32::MAX] {
+        let o = SwapTermsSecp256k1 { integrator_id: other, ..t.clone() };
+        assert_eq!(SwapTermsSecp256k1::from_bytes(&o.to_bytes()).unwrap(), o);
+        let oa = o.addresses(&pid);
+        assert_ne!(oa.terms_hash, a.terms_hash, "integrator_id {other} changes terms_hash");
+        assert!(oa.state != a.state && oa.vault != a.vault, "integrator_id {other} changes the PDAs");
+    }
+    // Layouts: the recovery vectors carry non-zero IDs in their full and settled hex.
+    let r = load("escrow_secp256k1_recovery_v1.json");
+    let mut nonzero = 0;
+    for case in r["cases"].as_array().unwrap() {
+        let id = SwapTermsSecp256k1::from_bytes(&h(case, "terms_hex")).unwrap().integrator_id;
+        let fb = h(case, "escrow_state_full_after_outcome_hex");
+        let sb = h(case, "escrow_state_settled_hex");
+        assert_eq!(fb[408..412], id.to_le_bytes());
+        assert_eq!(sb[296..300], id.to_le_bytes());
+        assert_eq!(EscrowStateSecp::decode_strict(&fb).unwrap().integrator_id(), id);
+        assert_eq!(EscrowStateSecp::decode_strict(&sb).unwrap().integrator_id(), id);
+        nonzero += usize::from(id != 0);
+        // Every integrator_id value decodes; the reserved tail stays zero-checked.
+        for any in [0u32, 1, 0x8000_0000, u32::MAX] {
+            let mut f = fb.clone();
+            f[408..412].copy_from_slice(&any.to_le_bytes());
+            assert_eq!(EscrowStateFull::decode_strict(&f).unwrap().integrator_id, any);
+            let mut s2 = sb.clone();
+            s2[296..300].copy_from_slice(&any.to_le_bytes());
+            assert_eq!(EscrowStateSettled::decode_strict(&s2).unwrap().integrator_id, any);
+        }
+        for at in [412usize, 447] {
+            let mut f = fb.clone();
+            f[at] = 1;
+            assert!(EscrowStateFull::decode_strict(&f).is_err(), "full reserved byte {at}");
+        }
+        for at in [300usize, 311] {
+            let mut x = sb.clone();
+            x[at] = 1;
+            assert!(EscrowStateSettled::decode_strict(&x).is_err(), "settled reserved byte {at}");
+        }
+    }
+    assert!(nonzero >= 2, "the recovery vectors exercise non-zero integrator IDs");
 }
 
 fn sdk_terms_for(case: &Value) -> (Pubkey, SwapTermsSecp256k1) {
@@ -275,6 +346,7 @@ fn recovery_vectors_derivation_pok_layouts_and_sweeps() {
         let settled = EscrowStateSettled::from_full(&full, settled_at).unwrap();
         assert_eq!(settled.encode().to_vec(), h(case, "escrow_state_settled_hex"), "{name}: settled layout");
         assert_eq!(EscrowStateSettled::decode_strict(&h(case, "escrow_state_settled_hex")).unwrap(), settled);
+        assert_eq!((full.integrator_id, settled.integrator_id), (t.integrator_id, t.integrator_id), "{name}");
         // Seed-only recovery from the settled record and from the full layout.
         let sweeper = if s(case, "sweeper") == "alice" { Party::Alice } else { Party::Bob };
         let (own_seed, other_seed) =

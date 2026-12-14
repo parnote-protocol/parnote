@@ -1177,6 +1177,7 @@ fn encode_escrow_full_raw(
     b[312..320].copy_from_slice(&terms.t_ready_deadline.to_le_bytes());
     b[320..328].copy_from_slice(&terms.t2.to_le_bytes());
     b[328..332].copy_from_slice(&terms.claim_window.to_le_bytes());
+    b[332..336].copy_from_slice(&terms.integrator_id.to_le_bytes());
     b[336..344].copy_from_slice(&t_claim_deadline.to_le_bytes());
     b[344..376].copy_from_slice(&revealed);
     b[384..400].copy_from_slice(&terms.asset_chain_tag.0);
@@ -1253,9 +1254,10 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
         t2: 1_900_030_000,
         claim_window: 3_600,
         target_min_conf: 20,
+        integrator_id: 0x8001_E240,
     };
     let addrs_sweep = terms_sweep.addresses(&esc_id);
-    let mut settled = vec![0u8; 216];
+    let mut settled = vec![0u8; 220];
     settled[0] = 2;
     settled[1] = 3;
     settled[2] = Status::Claimed as u8;
@@ -1271,6 +1273,7 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
     settled[136..168].copy_from_slice(&sc_b.s.to_bytes());
     settled[168..184].copy_from_slice(&terms_sweep.asset_chain_tag.0);
     settled[184..216].copy_from_slice(&terms_sweep.S_b);
+    settled[216..220].copy_from_slice(&terms_sweep.integrator_id.to_le_bytes());
 
     let mut accounts = BTreeMap::new();
     for (k, v) in make_program_accounts(pool_id, pool_elf) {
@@ -1356,6 +1359,10 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
     assert_eq!(ro.found_count, 1);
     assert_eq!(ro.items[0].key_index, 2);
     assert_eq!(ro.items[0].planned_action, "sweep");
+    assert_eq!(
+        ro.items[0].integrator_id, 0x8001_E240,
+        "decoded from the settled layout"
+    );
     assert!(!ro.items[0].executed);
     assert!(ro.items[0].tx_hashes.is_empty());
 
@@ -1448,6 +1455,7 @@ fn standalone_seed_only_recovery_url_hardening_real_sweep_real_settle_and_live_e
         t2: 1_900_030_000,
         claim_window: 3_600,
         target_min_conf: 20,
+        integrator_id: 0,
     };
     let addrs_settle = terms_settle.addresses(&esc_id);
     let df = deployer_fee(terms_settle.payout_amount, 50).unwrap();
@@ -2062,9 +2070,10 @@ fn r2_m2_p1_03_finalized_quorum_polling_and_per_item_error_preservation() {
             t2: 1_900_030_000,
             claim_window: 3_600,
             target_min_conf: 20,
+            integrator_id: 0,
         };
         let addrs = terms.addresses(&esc_id);
-        let mut settled = vec![0u8; 216];
+        let mut settled = vec![0u8; 220];
         settled[0] = 2;
         settled[1] = 3;
         settled[2] = Status::Claimed as u8;
@@ -2080,6 +2089,7 @@ fn r2_m2_p1_03_finalized_quorum_polling_and_per_item_error_preservation() {
         settled[136..168].copy_from_slice(&sc_b.s.to_bytes());
         settled[168..184].copy_from_slice(&terms.asset_chain_tag.0);
         settled[184..216].copy_from_slice(&terms.S_b);
+        settled[216..220].copy_from_slice(&terms.integrator_id.to_le_bytes());
         accounts.insert(addrs.state, (esc_id, settled));
     }
 
@@ -2190,6 +2200,7 @@ fn r2_m2_p1_03_n_c1_n_c2_durable_wallet_dir_live_recovery_and_ready_alice_follow
         t2: 1_900_030_000,
         claim_window: 3_600,
         target_min_conf: 20,
+        integrator_id: 0,
     };
     let addrs = terms.addresses(&esc_id);
     let df = deployer_fee(terms.payout_amount, 50).unwrap();
@@ -2400,6 +2411,7 @@ fn r3_n_c1_follow_has_no_step_cap_and_ready_alice_refunds_after_fresh_timer() {
         t2: 1_900_030_000,
         claim_window: 1_800,
         target_min_conf: 20,
+        integrator_id: 0,
     };
     let addrs = terms.addresses(&esc_id);
     let df = deployer_fee(terms.payout_amount, 50).unwrap();
@@ -2707,6 +2719,7 @@ fn p35b_r1_recover_resume_always_adopts_recovered_rules() {
         t2: 1_900_030_000,
         claim_window: 3_600,
         target_min_conf: 20,
+        integrator_id: 0,
     };
     let addrs = terms.addresses(&esc_id);
     let df = deployer_fee(terms.payout_amount, 50).unwrap();

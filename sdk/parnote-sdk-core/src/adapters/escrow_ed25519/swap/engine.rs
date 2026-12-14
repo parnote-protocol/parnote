@@ -875,6 +875,7 @@ impl<W: WalStorage> SwapSession<W> {
             t2: full.t2,
             claim_window: full.claim_window,
             target_min_conf: 0,
+            integrator_id: full.integrator_id,
         };
         Self::open_recovered(storage, wal_key, role, terms, true, addrs, key_index, seed, p, rng)
     }

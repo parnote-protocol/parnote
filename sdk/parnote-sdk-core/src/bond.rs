@@ -279,6 +279,20 @@ impl BondDeployment {
     fn ix(&self, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
         Instruction { program_id: self.program_id, accounts, data }
     }
+
+    /// The pool accounts of a pool CPI builder must target the pool program
+    /// this deployment pins (and binds into `adapter_data_hash`). A mismatch
+    /// would build an instruction the bond program rejects on chain, so it is
+    /// refused here with a typed `Config` error.
+    fn check_pool(&self, pool: &PoolAccounts) -> Result<()> {
+        if pool.program_id != self.pool_program_id {
+            return Err(err!(
+                Config,
+                "PoolProgramMismatch: pool.program_id differs from the bond deployment pool_program_id"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A bond's creation parameters.
@@ -343,6 +357,7 @@ pub fn fund_bond_from_pool(
     args: &TransactArgs,
     pool_fee_recipient: &Pubkey,
 ) -> Result<Instruction> {
+    d.check_pool(pool)?;
     args.validate_static()?;
     let a = b.addresses(d);
     if args.public_in != 0 || args.public_out != b.bonded_lamports {
@@ -473,6 +488,7 @@ pub fn withdraw_to_pool(
     args: &TransactArgs,
     pool_fee_recipient: &Pubkey,
 ) -> Result<Instruction> {
+    d.check_pool(pool)?;
     args.validate_static()?;
     let a = b.addresses(d);
     if args.public_in != b.bonded_lamports || args.public_out != 0 {
@@ -526,6 +542,62 @@ mod tests {
         assert_eq!(bits[34], 0x03);
         let pk: [u8; 32] = bits[..32].try_into().unwrap();
         assert_eq!(onion_v3_address(&pk), alloc::format!("{a}.onion"));
+    }
+
+    fn spec(bonded_lamports: u64) -> BondSpec {
+        BondSpec {
+            bonded_lamports,
+            cold_authority: Pubkey([3; 32]),
+            hot_pubkey: Pubkey([4; 32]),
+            salt: [5; 16],
+            onion_v3_pubkey: [6; 32],
+            supported_assets_bitmask: 1,
+        }
+    }
+
+    fn args(public_in: u64, public_out: u64, adapter_data_hash: Option<[u8; 32]>) -> TransactArgs {
+        TransactArgs {
+            proof: [0; 128],
+            root: [1; 32],
+            nf_0: [2; 32],
+            nf_1: [3; 32],
+            cm_0: [4; 32],
+            cm_1: [5; 32],
+            public_in,
+            public_out,
+            fee: 0,
+            root_index: 0,
+            flags: if adapter_data_hash.is_some() { FLAG_HAS_ADAPTER_DATA_HASH } else { 0 },
+            ct_0: [0; 89],
+            ct_1: [0; 89],
+            adapter_data_hash,
+        }
+    }
+
+    /// `fund_bond_from_pool` and `withdraw_to_pool` refuse pool accounts whose
+    /// `program_id` is not the deployment's pinned `pool_program_id`.
+    #[test]
+    fn pool_cpi_builders_reject_a_foreign_pool_program() {
+        let d = BondDeployment::new(Pubkey([1; 32]), Pubkey([2; 32]), BondCluster::Devnet);
+        let good = PoolAccounts {
+            program_id: Pubkey([2; 32]),
+            pool_state: Pubkey([20; 32]),
+            root_history: Pubkey([21; 32]),
+            pool_vault: Pubkey([22; 32]),
+        };
+        let bad = PoolAccounts { program_id: Pubkey([7; 32]), ..good };
+        let (payer, rent, relayer) = (Pubkey([30; 32]), Pubkey([32; 32]), Pubkey([33; 32]));
+        let b = spec(MIN_BOND_LAMPORTS);
+        let a = b.addresses(&d);
+        let h = d.adapter_data_hash(&a, b.bonded_lamports, &b.cold_authority, &b.hot_pubkey);
+        let fund = args(0, b.bonded_lamports, Some(h));
+        assert!(fund_bond_from_pool(&d, &good, &payer, &b, &fund, &relayer).is_ok());
+        let e = fund_bond_from_pool(&d, &bad, &payer, &b, &fund, &relayer).unwrap_err();
+        assert!(matches!(&e, crate::error::Error::Config(m) if m.starts_with("PoolProgramMismatch")), "{e}");
+        let wd = args(b.bonded_lamports, 0, None);
+        assert!(withdraw_to_pool(&d, &good, &payer, &b, &rent, &wd, &relayer).is_ok());
+        let e = withdraw_to_pool(&d, &bad, &payer, &b, &rent, &wd, &relayer).unwrap_err();
+        assert!(matches!(&e, crate::error::Error::Config(m) if m.starts_with("PoolProgramMismatch")), "{e}");
     }
 
     #[test]

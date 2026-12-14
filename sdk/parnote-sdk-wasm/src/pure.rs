@@ -229,7 +229,9 @@ pub fn verify_oracle(raw: &str, prev_seq: Option<u64>, prev_sha: Option<String>,
 
 // --------------------------------------------------------------- memo ------
 
-/// `CommonSwapTerms` from the JSON field names of `ffi-common`.
+/// `CommonSwapTerms` from the JSON field names of `ffi-common`. The opaque
+/// `integrator_id` is optional and defaults to `0` (no integrator); any `u32`
+/// value is accepted.
 pub fn terms_from_json(v: &Value) -> Result<CommonSwapTerms, String> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(String::from).ok_or(format!("terms.{k} missing"));
     let u = |k: &str| v.get(k).and_then(Value::as_u64).ok_or(format!("terms.{k} missing"));
@@ -253,6 +255,10 @@ pub fn terms_from_json(v: &Value) -> Result<CommonSwapTerms, String> {
         t2: i("t2")?,
         claim_window: u32::try_from(u("claim_window")?).map_err(|_| "claim_window")?,
         target_min_conf: u32::try_from(u("target_min_conf")?).map_err(|_| "target_min_conf")?,
+        integrator_id: match v.get("integrator_id") {
+            None | Some(Value::Null) => 0,
+            Some(x) => x.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("terms.integrator_id must be a u32")?,
+        },
     })
 }
 

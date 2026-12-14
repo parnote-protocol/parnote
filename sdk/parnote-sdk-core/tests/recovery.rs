@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Seed-only recovery (`ESCROW_ED25519.md` Section 11) with zero local WAL:
-//! gap-limit scan over `gpa` endpoints with `dataSize = 400 / 216` and the
+//! gap-limit scan over `gpa` endpoints with `dataSize = 400 / 220` and the
 //! `memcmp` offsets `40 / 72` and `24 / 56`, strict layout decoding (settled
 //! `vault_settled` checked by bitmask with bit 0 preserved), `(role, status)`
 //! dispatch and the full key checks of the sweep branch.
@@ -66,6 +66,7 @@ fn full_layout(t: &SwapTerms, status: u8, flags: u8, tcd: i64, revealed: [u8; 32
     d[312..320].copy_from_slice(&t.t_ready_deadline.to_le_bytes());
     d[320..328].copy_from_slice(&t.t2.to_le_bytes());
     d[328..332].copy_from_slice(&t.claim_window.to_le_bytes());
+    d[332..336].copy_from_slice(&t.integrator_id.to_le_bytes());
     d[336..344].copy_from_slice(&tcd.to_le_bytes());
     d[344..376].copy_from_slice(&revealed);
     d[384..400].copy_from_slice(&t.asset_chain_tag.0);
@@ -74,7 +75,7 @@ fn full_layout(t: &SwapTerms, status: u8, flags: u8, tcd: i64, revealed: [u8; 32
 
 fn settled_layout(t: &SwapTerms, status: u8, flags: u8, revealed: [u8; 32]) -> Vec<u8> {
     let a = t.addresses(&PROGRAM);
-    let mut d = vec![0u8; 216];
+    let mut d = vec![0u8; 220];
     d[0] = 2;
     d[1] = 3;
     d[2] = status;
@@ -91,6 +92,7 @@ fn settled_layout(t: &SwapTerms, status: u8, flags: u8, revealed: [u8; 32]) -> V
     d[136..168].copy_from_slice(&revealed);
     d[168..184].copy_from_slice(&t.asset_chain_tag.0);
     d[184..216].copy_from_slice(&cs);
+    d[216..220].copy_from_slice(&t.integrator_id.to_le_bytes());
     d
 }
 
@@ -116,6 +118,9 @@ fn terms(ra: &WalletRoot, rb: &WalletRoot, ai: u32, bi: u32, n: u8, tag: &str) -
         t2: 1_900_020_000,
         claim_window: 1_800,
         target_min_conf: 30,
+        // Odd swap numbers carry a non-zero opaque integrator id (high bit set),
+        // even ones none: recovery must find and decode both.
+        integrator_id: if n % 2 == 1 { 0x8000_0000 | u32::from(n) } else { 0 },
     }
 }
 
@@ -349,8 +354,12 @@ fn seed_only_recovery_restores_active_and_settled_swaps_without_a_wal() {
     );
     match &found[0].state {
         EscrowState::Settled(s) => assert_eq!(s.flags, 0x03, "bit 0 stipend_disbursed preserved next to vault_settled"),
-        _ => panic!("216-byte layout"),
+        _ => panic!("220-byte layout"),
     }
+    // The opaque integrator_id is decoded from both layouts (settled s1, full s2).
+    assert_eq!(found[0].state.integrator_id(), s1.integrator_id);
+    assert_eq!(found[1].state.integrator_id(), s2.integrator_id);
+    assert!(s1.integrator_id != 0 && s2.integrator_id == 0);
     let mut sweeps = 0;
     for f in &found {
         let plan = recovery::plan(f, &ra, &PROGRAM, "alice-receive");

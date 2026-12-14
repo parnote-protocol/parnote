@@ -515,6 +515,10 @@ pub struct FfiSwapTerms {
     pub t2: i64,
     pub claim_window: u32,
     pub target_min_conf: u32,
+    /// Opaque integrator identifier bound in `terms_hash` (`0` = none, the
+    /// default when omitted; every value is valid).
+    #[uniffi(default = 0)]
+    pub integrator_id: u32,
 }
 
 impl From<FfiSwapTerms> for CommonSwapTerms {
@@ -538,6 +542,7 @@ impl From<FfiSwapTerms> for CommonSwapTerms {
             t2: t.t2,
             claim_window: t.claim_window,
             target_min_conf: t.target_min_conf,
+            integrator_id: t.integrator_id,
         }
     }
 }
@@ -563,6 +568,7 @@ impl From<CommonSwapTerms> for FfiSwapTerms {
             t2: t.t2,
             claim_window: t.claim_window,
             target_min_conf: t.target_min_conf,
+            integrator_id: t.integrator_id,
         }
     }
 }
@@ -1231,6 +1237,9 @@ pub struct FfiFoundSwap {
     pub vault_settled: bool,
     pub asset_chain_tag: String,
     pub zeph_height_hint: u64,
+    /// Opaque `integrator_id` decoded from the full or settled layout.
+    #[uniffi(default = 0)]
+    pub integrator_id: u32,
     pub raw_state_bytes: Vec<u8>,
     pub plan: FfiRecoveryPlan,
 }
@@ -1246,6 +1255,7 @@ impl From<CommonFoundSwap> for FfiFoundSwap {
             vault_settled: f.vault_settled,
             asset_chain_tag: f.asset_chain_tag,
             zeph_height_hint: f.zeph_height_hint,
+            integrator_id: f.integrator_id,
             raw_state_bytes: f.raw_state_bytes,
             plan: f.plan.into(),
         }
@@ -1263,6 +1273,7 @@ impl From<FfiFoundSwap> for CommonFoundSwap {
             vault_settled: f.vault_settled,
             asset_chain_tag: f.asset_chain_tag,
             zeph_height_hint: f.zeph_height_hint,
+            integrator_id: f.integrator_id,
             raw_state_bytes: f.raw_state_bytes,
             plan: f.plan.into(),
         }

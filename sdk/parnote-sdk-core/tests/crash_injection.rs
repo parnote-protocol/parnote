@@ -196,6 +196,7 @@ impl World {
             t2: trd + cw as i64 + 86_400 + 1_800,
             claim_window: cw,
             target_min_conf: 15,
+            integrator_id: 0,
         };
         // Both parties run the full pre-signing check (floors, PoKs, own keys).
         let floors = parnote_sdk_core::escrow::ProfileCheck {
@@ -361,6 +362,7 @@ impl World {
                 revealed_scalar: self.chain.revealed,
                 asset_chain_tag: t.asset_chain_tag,
                 counterparty_s: cs,
+                integrator_id: t.integrator_id,
             }));
         }
         Some(EscrowState::Full(EscrowFull {
@@ -390,6 +392,7 @@ impl World {
             revealed_scalar: self.chain.revealed,
             settled_at: 0,
             asset_chain_tag: t.asset_chain_tag,
+            integrator_id: t.integrator_id,
         }))
     }
 

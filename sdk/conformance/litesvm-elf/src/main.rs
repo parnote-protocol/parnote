@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `parnote-sdk-core` against the Gate 2 ELFs, re-pinned at `39cd766` (embedded `SECURITY.TXT V1`).
+//! `parnote-sdk-core` against the Gate 2 ELFs, re-pinned for the v2.3 `integrator_id` builds (308-byte `SwapTermsV3`).
 //!
-//! 1. Pins the four ELFs by SHA-256 (the `39cd766` `check.sh` build of the Gate 2 programs).
+//! 1. Pins the four ELFs by SHA-256 (the v2.3 `check.sh` builds of the pool and the 0, 5 and 200 bps escrow).
 //! 2. Static wire identity: every SDK instruction encoder equals the
 //!    independent Gate 2 harness encoder (program, every account meta with its
 //!    signer and writable flags, every data byte) for the three fixture swaps
@@ -44,10 +44,10 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 
 const ELF_PINS: [(&str, &str); 4] = [
-    ("deploy/parnote_pool_program.so", "b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97"),
-    ("deploy/parnote_escrow_ed25519_program.so", "8bd2835c3ef58135b236084634520f2fb438af0d22a887c1b88975d27aa89005"),
-    ("escrow-fee-selftest/deploy-5bps/parnote_escrow_ed25519_program.so", "18ed23b0de37a43c6889a71a71ff29e99f1571f1c3efc7b06413ac4afe513a20"),
-    ("escrow-fee-selftest/deploy-200bps/parnote_escrow_ed25519_program.so", "fed94a289f3a3ff3717998a17a75a6e4e476a81e5012b7a6f8ca96b031fe1520"),
+    ("deploy/parnote_pool_program.so", "ac4a73c429f0a5a34fc9cc1ee5bce8846e783f7c76de79abdb8d69828ecd5c73"),
+    ("deploy/parnote_escrow_ed25519_program.so", "47bc095c2911b33aa4389384f2572a4b6dd8287b1d0af968d0aaef2d22b331e6"),
+    ("escrow-fee-selftest/deploy-5bps/parnote_escrow_ed25519_program.so", "8215ee5e22b073e67fd9261b1ac5f502af9ca1bc86d9f10d1689181e2dc09fb0"),
+    ("escrow-fee-selftest/deploy-200bps/parnote_escrow_ed25519_program.so", "84f346564b9cc9dbeec98150f9e9876d66353f9d9a8b64db841db131eeee88bd"),
 ];
 
 fn sp(a: &Address) -> Pubkey {
@@ -363,7 +363,7 @@ fn lifecycles(report: &mut Vec<String>) {
         tc.stipend = 1_000_000;
         tc.t0 = env.now() + 3_600;
         tc.t_ready_deadline = tc.t0 + 7_200;
-        tc.t2 = tc.t_ready_deadline + 1_800 + 7_200 + 600;
+        tc.t2 = tc.t_ready_deadline + 1_800 + 86_400 + 600;
         let st = sdk_terms(&tc);
         let a = st.addresses(&d.program_id);
         run.send(&mut env, "open_swap_public", &[eix::open_swap_public(&d, &payer, &st, &a)]).expect("open_swap_public");
@@ -380,7 +380,7 @@ fn lifecycles(report: &mut Vec<String>) {
         td.alice_salt = [0xd0; 16];
         td.t0 = env.now() + 3_600;
         td.t_ready_deadline = td.t0 + 7_200;
-        td.t2 = td.t_ready_deadline + 1_800 + 7_200 + 600;
+        td.t2 = td.t_ready_deadline + 1_800 + 86_400 + 600;
         let st = sdk_terms(&td);
         let a = st.addresses(&d.program_id);
         let griefer = sp(&key(seed::GRIEFER));
@@ -500,14 +500,14 @@ fn v0_identity(report: &mut Vec<String>) -> Vec<Value> {
     let t = fixture_swap(0);
     let st = sdk_terms(&t);
     let a = st.addresses(&d.program_id);
-    check(&mut env, "create_swap", vec![eix::create_swap(&d, &payer, &st, &a)], seed::PAYER, &[seed::PAYER], 544, false);
+    check(&mut env, "create_swap", vec![eix::create_swap(&d, &payer, &st, &a)], seed::PAYER, &[seed::PAYER], 548, false);
     let fa = sdk_args(&hp::proofs()["fund0"], hp::proofs()["fund0"].flags);
     check(&mut env, "fund_swap_from_pool", vec![eix::fund_swap_from_pool(&d, &pa, &payer, &a, &fa, &sp(&key(seed::RELAYER))).unwrap()], seed::PAYER, &[seed::PAYER], 876, true);
     let mut tp = fixture_swap(1);
     tp.alice_salt = [0x5e; 16];
     let stp = sdk_terms(&tp);
     let ap = stp.addresses(&d.program_id);
-    check(&mut env, "open_swap_public", vec![eix::open_swap_public(&d, &payer, &stp, &ap)], seed::PAYER, &[seed::PAYER], 577, false);
+    check(&mut env, "open_swap_public", vec![eix::open_swap_public(&d, &payer, &stp, &ap)], seed::PAYER, &[seed::PAYER], 581, false);
     // settle_to_pool row: fixture swap 1 (its stipend funds Bob, who is winner and fee payer).
     let t1 = fixture_swap(1);
     let st1 = sdk_terms(&t1);
@@ -530,7 +530,7 @@ fn v0_identity(report: &mut Vec<String>) -> Vec<Value> {
         879,
         true,
     );
-    report.push("Tx v0: create_swap 544 B and open_swap_public 577 B (no table), fund_swap_from_pool 876 B and settle_to_pool 879 B (frozen table); byte-identical to the harness, all landed".to_string());
+    report.push("Tx v0: create_swap 548 B and open_swap_public 581 B (no table), fund_swap_from_pool 876 B and settle_to_pool 879 B (frozen table); byte-identical to the harness, all landed".to_string());
     rows
 }
 
@@ -582,7 +582,7 @@ fn measure_memo_cu(report: &mut Vec<String>) {
         t.stipend = 5_000_000;
         t.t0 = env.now() + 3_600;
         t.t_ready_deadline = t.t0 + 7_200;
-        t.t2 = t.t_ready_deadline + 1_800 + 7_200 + 600;
+        t.t2 = t.t_ready_deadline + 1_800 + 86_400 + 600;
         let st = sdk_terms(&t);
         let a = st.addresses(&d.program_id);
         if a.state.to_base58().len() == 44 && a.vault_bump <= 250 && a.state_bump <= 250 {
@@ -814,7 +814,7 @@ fn main() {
     for (rel, want) in ELF_PINS {
         let b = std::fs::read(target.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         let got = sdk::hex::encode(&Sha256::digest(&b));
-        assert_eq!(got, want, "{rel}: ELF is not the pinned `39cd766` build");
+        assert_eq!(got, want, "{rel}: ELF is not the pinned v2.3 build");
         // C-P1-1: the SDK pin check over a ProgramData account holding this exact
         // .so (which ends in zero bytes) plus --max-len slack equals the file hash.
         let mut pd = 3u32.to_le_bytes().to_vec();

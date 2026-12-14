@@ -370,6 +370,7 @@ fn terms_from(t: &serde_json::Value) -> SwapTerms {
         t2: i64s(t, "t2"),
         claim_window: s(t, "claim_window").parse().unwrap(),
         target_min_conf: s(t, "target_min_conf").parse().unwrap(),
+        integrator_id: s(t, "integrator_id").parse().unwrap(),
     }
 }
 
@@ -380,6 +381,8 @@ fn terms_hash_pdas_fees_and_fund_binding() {
         let terms = terms_from(&i["terms"]);
         let pid = Pubkey(b32(i, "program_id_hex"));
         assert_eq!(hx(&terms.to_bytes()), s(e, "terms_serialized_hex"));
+        assert_eq!(e["terms_len"].as_u64().unwrap() as usize, parnote_sdk_core::consts::SWAP_TERMS_LEN);
+        assert_eq!(terms.to_bytes()[304..308], terms.integrator_id.to_le_bytes());
         assert_eq!(SwapTerms::from_bytes(&terms.to_bytes()).unwrap(), terms, "round trip");
         let a = terms.addresses(&pid);
         assert_eq!(hx(&a.terms_hash), s(e, "terms_hash_hex"));
@@ -431,6 +434,71 @@ fn terms_hash_pdas_fees_and_fund_binding() {
             s(fl, "ready_deadline_floor")
         );
         let _ = TransactArgs::decode_fields;
+    }
+}
+
+/// The opaque `integrator_id` (offset 304) round-trips through the 308-byte
+/// encoding, is bound into `terms_hash` and the PDAs, and is decoded from both
+/// `EscrowState` layouts (full offset 332, settled offset 216) for every value,
+/// while the remaining reserved bytes stay strictly zero-checked.
+#[test]
+fn integrator_id_binds_terms_and_decodes_from_both_layouts() {
+    use parnote_sdk_core::escrow::{Status, state::EscrowState};
+    let v = family("terms_hash").into_iter().find(|v| s(&v["input"]["terms"], "integrator_id") != "0").unwrap();
+    let pid = Pubkey(b32(&v["input"], "program_id_hex"));
+    let t = terms_from(&v["input"]["terms"]);
+    assert_eq!(t.integrator_id, 2_147_607_104);
+    let b = t.to_bytes();
+    assert_eq!(b.len(), 308);
+    assert_eq!(b[304..308], 2_147_607_104u32.to_le_bytes());
+    assert_eq!(SwapTerms::from_bytes(&b).unwrap(), t);
+    assert!(SwapTerms::from_bytes(&b[..304]).is_err(), "the pre-integrator 304-byte encoding is refused");
+    let a = t.addresses(&pid);
+    for other in [0u32, 1, u32::MAX] {
+        let o = SwapTerms { integrator_id: other, ..t.clone() };
+        let oa = o.addresses(&pid);
+        assert_ne!(oa.terms_hash, a.terms_hash, "integrator_id {other} changes terms_hash");
+        assert!(oa.state != a.state && oa.vault != a.vault, "integrator_id {other} changes the PDAs");
+        assert_eq!(SwapTerms::from_bytes(&o.to_bytes()).unwrap().integrator_id, other);
+    }
+    for id in [0u32, 1, 0x8000_0000, t.integrator_id, u32::MAX] {
+        // Full layout (`Open`), written from Section 8.1.
+        let mut f = vec![0u8; 400];
+        f[0] = 1;
+        f[1] = 3;
+        f[2] = 1;
+        f[8..40].copy_from_slice(&a.terms_hash);
+        f[40..72].copy_from_slice(&t.alice_refund_auth.0);
+        f[72..104].copy_from_slice(&t.bob_claim_auth.0);
+        f[272..280].copy_from_slice(&t.payout_amount.to_le_bytes());
+        f[304..312].copy_from_slice(&t.t0.to_le_bytes());
+        f[328..332].copy_from_slice(&t.claim_window.to_le_bytes());
+        f[332..336].copy_from_slice(&id.to_le_bytes());
+        f[384..400].copy_from_slice(&t.asset_chain_tag.0);
+        let st = EscrowState::decode(&f).unwrap();
+        assert_eq!((st.status(), st.integrator_id()), (Status::Open, id));
+        let mut bad = f.clone();
+        bad[6] = 1;
+        assert!(EscrowState::decode(&bad).is_err(), "reserved bytes 6..8 stay zero-checked");
+        // Settled layout (`Claimed`, `vault_settled`), written from Section 8.2.
+        let mut d = vec![0u8; 220];
+        d[0] = 2;
+        d[1] = 3;
+        d[2] = 3;
+        d[3] = 0x02;
+        d[8..16].copy_from_slice(&1_900_000_000i64.to_le_bytes());
+        d[24..56].copy_from_slice(&t.alice_refund_auth.0);
+        d[56..88].copy_from_slice(&t.bob_claim_auth.0);
+        d[136..168].copy_from_slice(&[7; 32]);
+        d[168..184].copy_from_slice(&t.asset_chain_tag.0);
+        d[184..216].copy_from_slice(&t.S_b);
+        d[216..220].copy_from_slice(&id.to_le_bytes());
+        let st = EscrowState::decode(&d).unwrap();
+        assert_eq!((st.status(), st.integrator_id(), st.vault_settled()), (Status::Claimed, id, true));
+        let mut bad = d.clone();
+        bad[7] = 1;
+        assert!(EscrowState::decode(&bad).is_err(), "reserved bytes 6..8 stay zero-checked");
+        assert!(EscrowState::decode(&d[..216]).is_err(), "the pre-integrator 216-byte settled layout is refused");
     }
 }
 

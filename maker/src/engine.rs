@@ -2611,6 +2611,8 @@ impl MakerDaemon {
             t2,
             claim_window,
             target_min_conf: min_conf,
+            // `MAKER_API.md` negotiates no integrator: the maker opens with none.
+            integrator_id: 0,
         };
 
         let core_terms: SwapTerms = match ffi_terms.to_core() {

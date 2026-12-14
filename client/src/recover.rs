@@ -149,6 +149,9 @@ pub struct RecoveryItemReport {
     pub state_address: String,
     pub status: String,
     pub asset_chain_tag: String,
+    /// Opaque `integrator_id` decoded from the escrow account (`0` = none).
+    #[serde(default)]
+    pub integrator_id: u32,
     pub planned_action: String,
     pub executed: bool,
     pub tx_hashes: Vec<String>,
@@ -2191,6 +2194,7 @@ pub fn run_seed_only_recovery_with_wallet(
             state_address: item.state_address,
             status: format!("{:?}", item.status),
             asset_chain_tag: item.asset_chain_tag,
+            integrator_id: item.integrator_id,
             planned_action,
             executed,
             tx_hashes,

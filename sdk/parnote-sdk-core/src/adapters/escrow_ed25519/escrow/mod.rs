@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `parnote-escrow-ed25519` client (`ESCROW_ED25519.md` frozen at `66ba674`):
 //! `SwapTermsV3`, `terms_hash`, PDAs, on-chain and SDK guards, the 12
-//! instruction encoders (Section 12) and the 400-byte / 216-byte
+//! instruction encoders (Section 12) and the 400-byte / 220-byte
 //! `EscrowState` decoders (Section 8).
 
 pub mod ix;
@@ -64,7 +64,7 @@ impl core::fmt::Debug for AssetChainTag {
     }
 }
 
-/// `SwapTermsV3` (304 bytes, little-endian).
+/// `SwapTermsV3` (308 bytes, little-endian).
 #[allow(non_snake_case)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwapTerms {
@@ -86,6 +86,10 @@ pub struct SwapTerms {
     pub t2: i64,
     pub claim_window: u32,
     pub target_min_conf: u32,
+    /// Opaque integrator (affiliate) identifier at offset 304, bound in
+    /// `terms_hash` and stored in both `EscrowState` layouts. Every value is
+    /// valid; `0` means no integrator. Never validated on chain or by the SDK.
+    pub integrator_id: u32,
 }
 
 impl SwapTerms {
@@ -109,12 +113,13 @@ impl SwapTerms {
         t[288..296].copy_from_slice(&self.t2.to_le_bytes());
         t[296..300].copy_from_slice(&self.claim_window.to_le_bytes());
         t[300..304].copy_from_slice(&self.target_min_conf.to_le_bytes());
+        t[304..308].copy_from_slice(&self.integrator_id.to_le_bytes());
         t
     }
 
     pub fn from_bytes(t: &[u8]) -> Result<Self> {
         if t.len() != SWAP_TERMS_LEN {
-            return Err(err!(Encoding, "SwapTermsV3 must be 304 bytes"));
+            return Err(err!(Encoding, "SwapTermsV3 must be 308 bytes"));
         }
         let b32 = |o: usize| -> [u8; 32] { t[o..o + 32].try_into().expect("32") };
         let b16 = |o: usize| -> [u8; 16] { t[o..o + 16].try_into().expect("16") };
@@ -139,6 +144,7 @@ impl SwapTerms {
             t2: u(288) as i64,
             claim_window: w(296),
             target_min_conf: w(300),
+            integrator_id: w(304),
         })
     }
 

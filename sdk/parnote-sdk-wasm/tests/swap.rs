@@ -365,6 +365,7 @@ fn terms_for(p: &Parties, asset: &str, direction: &str) -> CommonSwapTerms {
         t2: NEGOTIATED_AT + policy_t2_offset(direction) + 60,
         claim_window: 1800,
         target_min_conf: 10,
+        integrator_id: 0,
     }
 }
 
@@ -429,6 +430,23 @@ fn init_check_binds_terms_to_the_quote_and_the_takers_own_offer_in_both_directio
         assert_eq!(ok["role"], role);
         assert_eq!(ok["terms"]["asset_chain_tag"], "zephyr:ZYS");
         assert_eq!(ok["terms"]["target_amount"], json!(4_966_224_481_000u64));
+        assert_eq!(ok["terms"]["integrator_id"], json!(0));
+
+        // A maker-chosen opaque integrator_id is carried, never validated: it
+        // is bound in the terms hash and survives the terms JSON round trip.
+        for id in [1u32, 0x8001_E240, u32::MAX] {
+            let ti = CommonSwapTerms { integrator_id: id, ..t.clone() };
+            let ok = negotiate::check_init(&init_for(&ti), &q, &offer).unwrap();
+            assert_eq!(ok["terms"]["integrator_id"], json!(id));
+            assert_ne!(init_for(&ti)["swap_id_hex"], init_for(&t)["swap_id_hex"], "integrator_id is in terms_hash");
+            assert_eq!(parnote_sdk_wasm::pure::terms_from_json(&ok["terms"]).unwrap(), ti);
+        }
+        // Terms JSON without the field (pre-integrator callers) means no integrator.
+        let mut legacy = ok["terms"].clone();
+        legacy.as_object_mut().unwrap().remove("integrator_id");
+        assert_eq!(parnote_sdk_wasm::pure::terms_from_json(&legacy).unwrap().integrator_id, 0);
+        legacy["integrator_id"] = json!(u64::from(u32::MAX) + 1);
+        assert!(parnote_sdk_wasm::pure::terms_from_json(&legacy).is_err(), "not a u32");
 
         // Another asset (Neg-2), other amounts, another taker key, a foreign
         // swap id or state PDA, a memo the taker refused: all refused.

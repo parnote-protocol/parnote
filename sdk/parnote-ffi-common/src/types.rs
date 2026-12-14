@@ -767,6 +767,9 @@ pub struct CommonSwapTerms {
     pub t2: i64,
     pub claim_window: u32,
     pub target_min_conf: u32,
+    /// Opaque integrator identifier bound in `terms_hash` (`0` = none; every
+    /// value is valid and never validated).
+    pub integrator_id: u32,
 }
 
 impl CommonSwapTerms {
@@ -790,6 +793,7 @@ impl CommonSwapTerms {
             t2: self.t2,
             claim_window: self.claim_window,
             target_min_conf: self.target_min_conf,
+            integrator_id: self.integrator_id,
         })
     }
 
@@ -813,6 +817,7 @@ impl CommonSwapTerms {
             t2: t.t2,
             claim_window: t.claim_window,
             target_min_conf: t.target_min_conf,
+            integrator_id: t.integrator_id,
         }
     }
 }
@@ -1397,6 +1402,8 @@ pub struct CommonFoundSwap {
     pub vault_settled: bool,
     pub asset_chain_tag: String,
     pub zeph_height_hint: u64,
+    /// Opaque `integrator_id` decoded from the full or settled layout.
+    pub integrator_id: u32,
     pub raw_state_bytes: Vec<u8>,
     pub plan: CommonRecoveryPlan,
 }
@@ -1417,6 +1424,7 @@ impl CommonFoundSwap {
             vault_settled: f.state.vault_settled(),
             asset_chain_tag: f.state.asset_chain_tag().as_str().into(),
             zeph_height_hint: hint,
+            integrator_id: f.state.integrator_id(),
             raw_state_bytes,
             plan,
         }

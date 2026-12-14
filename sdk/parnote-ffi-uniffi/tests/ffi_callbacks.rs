@@ -380,6 +380,7 @@ fn or_01_uniffi_oracle_memo_helpers_default_on() {
         t2: 1_900_020_000,
         claim_window: 1_800,
         target_min_conf: 10,
+        integrator_id: 0,
     };
     let realized =
         compute_realized_price_e8("zephyr:ZPH".into(), terms.target_amount, terms.payout_amount, 50).unwrap();
@@ -515,6 +516,7 @@ mod devnet_e2e {
         d[312..320].copy_from_slice(&(terms.t_ready_deadline as u64).to_le_bytes());
         d[320..328].copy_from_slice(&(terms.t2 as u64).to_le_bytes());
         d[328..332].copy_from_slice(&terms.claim_window.to_le_bytes());
+        d[332..336].copy_from_slice(&terms.integrator_id.to_le_bytes());
         d[336..344].copy_from_slice(&(t_claim_deadline as u64).to_le_bytes());
         d[344..376].copy_from_slice(&revealed_scalar);
         // settled_at [376..384] == 0
@@ -530,7 +532,7 @@ mod devnet_e2e {
         revealed_scalar: [u8; 32],
     ) -> Vec<u8> {
         let addrs = terms.addresses(escrow_prog);
-        let mut d = vec![0u8; 216];
+        let mut d = vec![0u8; 220];
         d[0] = 2; // kind = settled
         d[1] = 3; // version = 3
         d[2] = status as u8;
@@ -546,6 +548,7 @@ mod devnet_e2e {
         d[136..168].copy_from_slice(&revealed_scalar);
         d[168..184].copy_from_slice(&terms.asset_chain_tag.0);
         d[184..216].copy_from_slice(&terms.S_b);
+        d[216..220].copy_from_slice(&terms.integrator_id.to_le_bytes());
         d
     }
 
@@ -724,7 +727,7 @@ mod devnet_e2e {
                         );
                         st.accounts.insert(state_addr, (st.escrow_prog, raw));
                     }
-                    // SettlePublic (discriminant 0x06) or SettleToPool (discriminant 0x07): shrinks EscrowState to 216-byte Settled layout
+                    // SettlePublic (discriminant 0x06) or SettleToPool (discriminant 0x07): shrinks EscrowState to 220-byte Settled layout
                     0x06 | 0x07 => {
                         st.active_settled_at = now;
                         let status = st.active_status.unwrap_or(Status::Claimed);
@@ -1465,6 +1468,7 @@ mod devnet_e2e {
             t2: START_TS + 3_600 + 7_200 + 1_800 + 7_200 + 1_800,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let pok_a = alice.prove_swap_keys(FfiRole::Alice, ffi_terms.clone()).unwrap();
         let pok_b = bob.prove_swap_keys(FfiRole::Bob, ffi_terms.clone()).unwrap();
@@ -1493,6 +1497,7 @@ mod devnet_e2e {
             t2: ffi_terms.t2,
             claim_window: ffi_terms.claim_window,
             target_min_conf: ffi_terms.target_min_conf,
+            integrator_id: 0,
         };
         rpc.state.lock().unwrap().active_terms = Some(core_terms);
 
@@ -1635,7 +1640,7 @@ mod devnet_e2e {
         let b2 = bob_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap();
         assert_eq!(b2.action, FfiSwapAction::Escrow { kind: FfiEscrowIxKind::Claim });
 
-        // 7. Bob settles vault (SettlePublic -> 216-byte Settled state) and finishes.
+        // 7. Bob settles vault (SettlePublic -> 220-byte Settled state) and finishes.
         clock.advance(5);
         let b3 = bob_sess.step(target_wallet.clone(), Some(target_wallet.clone())).unwrap();
         assert_eq!(b3.action, FfiSwapAction::Escrow { kind: FfiEscrowIxKind::SettlePublic });
@@ -1726,6 +1731,7 @@ mod devnet_e2e {
             t2: START_TS + 3_600 + 7_200 + 1_800 + 7_200 + 1_800,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let tok_a = checked_token_for(&alice, &alice, FfiRole::Alice, &terms, FfiT0Profile::Standard, 100);
 
@@ -1858,6 +1864,7 @@ mod devnet_e2e {
             t2: START_TS + 3_600 + 7_200 + 1_800 + 7_200 + 1_800,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -1878,6 +1885,7 @@ mod devnet_e2e {
             t2: ffi_terms.t2,
             claim_window: ffi_terms.claim_window,
             target_min_conf: ffi_terms.target_min_conf,
+            integrator_id: 0,
         };
         let addrs = core_terms.addresses(&esc_id);
         rpc.state.lock().unwrap().active_terms = Some(core_terms);
@@ -2183,6 +2191,7 @@ mod devnet_e2e {
             t2: now_utc + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -2203,6 +2212,7 @@ mod devnet_e2e {
             t2: ffi_terms.t2,
             claim_window: ffi_terms.claim_window,
             target_min_conf: ffi_terms.target_min_conf,
+            integrator_id: 0,
         };
         let state_addr = core_terms.addresses(&esc_id).state;
         // Put escrow directly into Ready state on chain.
@@ -2331,6 +2341,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -2351,6 +2362,7 @@ mod devnet_e2e {
             t2: ffi_terms.t2,
             claim_window: ffi_terms.claim_window,
             target_min_conf: ffi_terms.target_min_conf,
+            integrator_id: 0,
         };
         let state_addr = core_terms.addresses(&esc_id).state;
         let open_raw = encode_escrow_full(&core_terms, &esc_id, 0, Status::Open, 0, START_TS, 0, [0u8; 32]);
@@ -2656,6 +2668,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let bad_addr = bad_tag_terms.addresses(&esc_id).state;
         let bad_raw = encode_escrow_full(&bad_tag_terms, &esc_id, 0, Status::Open, 0, START_TS, 0, [0u8; 32]);
@@ -2829,6 +2842,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let tok_b = checked_token_for(&client, &client, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
         let sess = client
@@ -2957,6 +2971,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -2977,6 +2992,7 @@ mod devnet_e2e {
             t2: terms.t2,
             claim_window: terms.claim_window,
             target_min_conf: terms.target_min_conf,
+            integrator_id: 0,
         };
         rpc.state.lock().unwrap().active_terms = Some(core_terms);
         let tok = checked_token_for(&alice1, &bob, FfiRole::Alice, &terms, FfiT0Profile::Standard, 100);
@@ -3119,6 +3135,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let tok = checked_token_for(&client, &client, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
         let sess = client
@@ -3201,6 +3218,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let valid_tok = checked_token_for(&client, &client, FfiRole::Bob, &terms, FfiT0Profile::Standard, 100);
         // P32-F-P2-08: forged signature must be refused.
@@ -3322,6 +3340,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms0 = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -3342,6 +3361,7 @@ mod devnet_e2e {
             t2: terms0.t2,
             claim_window: terms0.claim_window,
             target_min_conf: terms0.target_min_conf,
+            integrator_id: 0,
         };
         let state_addr0 = core_terms0.addresses(&esc_id).state;
         let tok0 = checked_token_for(&alice, &bob, FfiRole::Alice, &terms0, FfiT0Profile::Standard, 100);
@@ -3579,6 +3599,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let peer_pok = client.prove_swap_keys(FfiRole::Bob, terms.clone()).unwrap();
 
@@ -3720,6 +3741,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -3740,6 +3762,7 @@ mod devnet_e2e {
             t2: terms.t2,
             claim_window: terms.claim_window,
             target_min_conf: terms.target_min_conf,
+            integrator_id: 0,
         };
         let state_addr = core_terms.addresses(&esc_id).state;
         {
@@ -3888,6 +3911,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -3908,6 +3932,7 @@ mod devnet_e2e {
             t2: terms.t2,
             claim_window: terms.claim_window,
             target_min_conf: terms.target_min_conf,
+            integrator_id: 0,
         };
         let swap_id = core_terms.addresses(&esc_id).terms_hash;
         let swap_id_hex = hex::encode(&swap_id);
@@ -4034,6 +4059,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let core_terms = SwapTerms {
             asset_chain_tag: AssetChainTag::new(AssetChainTag::ZEPHYR_ZPH).unwrap(),
@@ -4054,6 +4080,7 @@ mod devnet_e2e {
             t2: terms.t2,
             claim_window: terms.claim_window,
             target_min_conf: terms.target_min_conf,
+            integrator_id: 0,
         };
         let state_addr = core_terms.addresses(&esc_id).state;
         rpc.state.lock().unwrap().accounts.insert(
@@ -4150,6 +4177,7 @@ mod devnet_e2e {
             t2: START_TS + 20_000,
             claim_window: 1_800,
             target_min_conf: 20,
+            integrator_id: 0,
         };
         let esc_b58 = esc_id.to_base58();
         let realized =

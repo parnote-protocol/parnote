@@ -318,6 +318,7 @@ fn or_01_frb_oracle_memo_helpers_and_default_on() {
         t2: 1_900_020_000,
         claim_window: 1_800,
         target_min_conf: 10,
+        integrator_id: 0,
     };
     let realized =
         compute_realized_price_e8("zephyr:ZPH".into(), terms.target_amount, terms.payout_amount, 50).unwrap();
@@ -453,6 +454,7 @@ mod devnet_e2e {
         d[312..320].copy_from_slice(&(terms.t_ready_deadline as u64).to_le_bytes());
         d[320..328].copy_from_slice(&(terms.t2 as u64).to_le_bytes());
         d[328..332].copy_from_slice(&terms.claim_window.to_le_bytes());
+        d[332..336].copy_from_slice(&terms.integrator_id.to_le_bytes());
         d[336..344].copy_from_slice(&(t_claim_deadline as u64).to_le_bytes());
         d[344..376].copy_from_slice(&revealed_scalar);
         d[384..400].copy_from_slice(&terms.asset_chain_tag.0);
@@ -467,7 +469,7 @@ mod devnet_e2e {
         revealed_scalar: [u8; 32],
     ) -> Vec<u8> {
         let addrs = terms.addresses(escrow_prog);
-        let mut d = vec![0u8; 216];
+        let mut d = vec![0u8; 220];
         d[0] = 2;
         d[1] = 3;
         d[2] = status as u8;
@@ -483,6 +485,7 @@ mod devnet_e2e {
         d[136..168].copy_from_slice(&revealed_scalar);
         d[168..184].copy_from_slice(&terms.asset_chain_tag.0);
         d[184..216].copy_from_slice(&terms.S_b);
+        d[216..220].copy_from_slice(&terms.integrator_id.to_le_bytes());
         d
     }
 
@@ -1111,6 +1114,7 @@ mod devnet_e2e {
             t2: START_TS + 3_600 + 7_200 + 1_800 + 7_200 + 1_800,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let pok_a = alice.prove_swap_keys(FfiRole::Alice, ffi_terms.clone()).unwrap();
         let pok_b = bob.prove_swap_keys(FfiRole::Bob, ffi_terms.clone()).unwrap();
@@ -1138,6 +1142,7 @@ mod devnet_e2e {
             t2: ffi_terms.t2,
             claim_window: ffi_terms.claim_window,
             target_min_conf: ffi_terms.target_min_conf,
+            integrator_id: 0,
         };
         rpc.state.lock().unwrap().active_terms = Some(core_terms);
 
@@ -1505,6 +1510,7 @@ mod devnet_e2e {
             t2: START_TS + 21_600,
             claim_window: 1_800,
             target_min_conf: 30,
+            integrator_id: 0,
         };
         let peer_pok = client.prove_swap_keys(FfiRole::Alice, terms.clone()).unwrap();
         let tok =

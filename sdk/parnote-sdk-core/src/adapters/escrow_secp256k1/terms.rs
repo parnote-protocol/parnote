@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `SwapTermsSecp256k1` (312 bytes, `ESCROW_SECP256K1.md` Section 4),
+//! `SwapTermsSecp256k1` (316 bytes, `ESCROW_SECP256K1.md` Section 4),
 //! `terms_hash`, the PDAs, the on-chain open guards (Sections 4 and 6.1, in
 //! the reference order of `validate_open`) and the off-chain SDK policy
 //! (Section 8.1 rule 1, Section 8.7).
@@ -13,7 +13,9 @@ use crate::{
 pub const TERMS_TAG: &[u8; 16] = b"parnote-secp-v02";
 pub const ESCROW_STATE_SEED: &[u8] = b"escrow-secp-st";
 pub const ESCROW_VAULT_SEED: &[u8] = b"escrow-secp-vt";
-pub const SWAP_TERMS_LEN: usize = 312;
+pub const SWAP_TERMS_LEN: usize = 316;
+/// Offset of the opaque `integrator_id` (`u32`) in `SwapTermsSecp256k1`.
+pub const SWAP_TERMS_INTEGRATOR_ID_OFFSET: usize = 312;
 pub const MIN_CLAIM_WINDOW_S: i64 = 1_200;
 pub const MIN_TARGET_REFUND_GAP_S: i64 = 86_400;
 pub const SECRETLESS_REFUND_MARGIN_S: i64 = 3_600;
@@ -89,6 +91,10 @@ pub struct SwapTermsSecp256k1 {
     pub claim_window: u32,
     pub target_min_conf: u32,
     pub target_network_id: [u8; 32],
+    /// Opaque integrator (affiliate) identifier at offset 312, bound in
+    /// `terms_hash` and stored in both `EscrowState` layouts. Every value is
+    /// valid; `0` means no integrator. Never validated on chain or by the SDK.
+    pub integrator_id: u32,
 }
 
 /// The swap's two PDAs and their canonical bumps.
@@ -159,13 +165,15 @@ impl SwapTermsSecp256k1 {
         t[272..276].copy_from_slice(&self.claim_window.to_le_bytes());
         t[276..280].copy_from_slice(&self.target_min_conf.to_le_bytes());
         t[280..312].copy_from_slice(&self.target_network_id);
+        t[312..316].copy_from_slice(&self.integrator_id.to_le_bytes());
         t
     }
 
-    /// Strict decoding: exactly 312 bytes, a valid tag and a zero `_pad`.
+    /// Strict decoding: exactly 316 bytes, a valid tag and a zero `_pad`.
+    /// Every `integrator_id` value is accepted.
     pub fn from_bytes(t: &[u8]) -> Result<Self> {
         if t.len() != SWAP_TERMS_LEN {
-            return Err(err!(Encoding, "SwapTermsSecp256k1 must be 312 bytes"));
+            return Err(err!(Encoding, "SwapTermsSecp256k1 must be 316 bytes"));
         }
         if t[178..184] != [0u8; 6] {
             return Err(err!(Encoding, "SwapTermsSecp256k1 _pad must be zero"));
@@ -191,10 +199,11 @@ impl SwapTermsSecp256k1 {
             claim_window: u32_at(272),
             target_min_conf: u32_at(276),
             target_network_id: t[280..312].try_into().expect("32"),
+            integrator_id: u32_at(312),
         })
     }
 
-    /// `SHA256("parnote-secp-v02" || program_id || terms)` (a 360-byte preimage).
+    /// `SHA256("parnote-secp-v02" || program_id || terms)` (a 364-byte preimage).
     pub fn terms_hash(&self, program_id: &Pubkey) -> [u8; 32] {
         curve::sha256(&[TERMS_TAG, &program_id.0, &self.to_bytes()])
     }

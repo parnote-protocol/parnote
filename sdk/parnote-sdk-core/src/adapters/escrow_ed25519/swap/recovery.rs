@@ -5,7 +5,7 @@
 //! 1. Derive `alice_refund_auth` / `bob_claim_auth` keys from index `0`.
 //! 2. For every candidate index, query `getProgramAccounts` on up to two
 //!    distinct user-configured `gpa` operators (registry nodes never serve
-//!    `gpa`) with `dataSize = 400` (`memcmp` at 40 / 72) and `dataSize = 216`
+//!    `gpa`) with `dataSize = 400` (`memcmp` at 40 / 72) and `dataSize = 220`
 //!    (`memcmp` at 24 / 56), take the deduplicated candidate pubkey union, and
 //!    re-read every candidate through the `>= 2` distinct-operator,
 //!    distinct-host quorum before decoding: only agreed bytes owned by the
@@ -252,6 +252,7 @@ pub fn recover_terms(
         t2: full.t2,
         claim_window: full.claim_window,
         target_min_conf: 0,
+        integrator_id: full.integrator_id,
     };
     for conf in 1..=max_conf {
         t.target_min_conf = conf;

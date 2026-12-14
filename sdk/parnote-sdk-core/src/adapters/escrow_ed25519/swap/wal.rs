@@ -88,7 +88,7 @@ pub enum UserConfirmation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Ed25519WalRecord {
-    /// First record: agreed terms (304 bytes, hex), role and auth key index.
+    /// First record: agreed terms (308 bytes, hex), role and auth key index.
     Negotiated {
         role: Role,
         terms_hex: String,

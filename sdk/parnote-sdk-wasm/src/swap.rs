@@ -172,6 +172,7 @@ pub fn terms_json(t: &CommonSwapTerms) -> Value {
         "t2": t.t2,
         "claim_window": t.claim_window,
         "target_min_conf": t.target_min_conf,
+        "integrator_id": t.integrator_id,
     })
 }
 

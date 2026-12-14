@@ -9,7 +9,7 @@ Platform-agnostic client core of Parnote v3 (`MIT OR Apache-2.0`, Rust `edition 
 | `crypto` | BN254 helpers, Poseidon (circomlib `x5`), Merkle tree and `RootHistory` replay, Ed25519 point and scalar rules, `H_s`, swap scalars, View-ECDH, 255-byte Schnorr PoK | `PROTOCOL_POOL.md` 2, 9, 10; `ESCROW_ED25519.md` 4, 9 |
 | `pool` | `transact` encoding (494 / 526 B), `ext_hash`, account list and aliasing rules, `PoolState`, sync accumulator, TVL cap, SIMD-0392 payee guards | `PROTOCOL_POOL.md` 4 to 12; `CPI_INTERFACE.md` |
 | `adapters::escrow_ed25519` | the `parnote-escrow-ed25519` adapter namespace (re-exported at the crate root as `escrow`, `swap`, `wallet`), its asset table and reserved key roles; a future adapter (for example `adapters::escrow_secp256k1`) lives beside it | `ESCROW_ED25519.md` |
-| `escrow` | `SwapTermsV3`, `terms_hash`, PDAs, window guards, profile floors, the 12 instruction encoders, 400 B / 216 B `EscrowState` decoders, fee disclosure | `ESCROW_ED25519.md` 3, 5, 7, 8, 12 |
+| `escrow` | `SwapTermsV3`, `terms_hash`, PDAs, window guards, profile floors, the 12 instruction encoders, 400 B / 220 B `EscrowState` decoders, fee disclosure | `ESCROW_ED25519.md` 3, 5, 7, 8, 12 |
 | `note` | commitments and nullifiers, `89 B` note encryption, shielded addresses, note scanning, burned key indices, Read-Only Origin Receipt | `MIRROR_AND_REGISTRY.md` 7, 9 |
 | `keys` | BIP-39 / SLIP-0010 derivation, view accounts (personas), external-wallet root (network- and pool-bound, scrypt passphrase) | `MIRROR_AND_REGISTRY.md` 8 |
 | `solana` | addresses and PDAs, legacy and v0 message compilation with lookup tables, signing and strict external signatures, legacy / v0 / v1 wire decoders, compute budget with deadline-aware fees, rent rules | |

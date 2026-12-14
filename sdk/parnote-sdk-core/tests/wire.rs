@@ -165,9 +165,9 @@ fn every_golden_instruction_is_rebuilt_byte_identically() {
     assert_eq!(kinds, want, "all 12 escrow instructions plus top-level transact");
     // The fixture records the ELF pins it was produced against.
     let pins: Vec<&str> = g["elf_sha256"].as_array().unwrap().iter().map(|p| s(p, "sha256")).collect();
-    assert!(pins.contains(&"b7fc96662a4839a55c60bb00aa6312af337f380af013a71903d31b042a6f6a97"));
+    assert!(pins.contains(&"ac4a73c429f0a5a34fc9cc1ee5bce8846e783f7c76de79abdb8d69828ecd5c73"));
     let sizes: Vec<u64> = g["v0_sizes"].as_array().unwrap().iter().map(|r| r["bytes"].as_u64().unwrap()).collect();
-    assert_eq!(sizes, vec![544, 876, 577, 879], "CPI_INTERFACE.md Section 7 rows");
+    assert_eq!(sizes, vec![548, 876, 581, 879], "CPI_INTERFACE.md Section 7 rows (308 B terms)");
 }
 
 #[test]

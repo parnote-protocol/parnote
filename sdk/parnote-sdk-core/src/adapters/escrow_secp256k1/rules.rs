@@ -385,6 +385,7 @@ mod tests {
             target_min_conf: 2,
             asset_chain_tag: SecpAssetTag::new("litecoin:tLTC").unwrap(),
             target_network_id: [9; 32],
+            integrator_id: 0,
         }
     }
 

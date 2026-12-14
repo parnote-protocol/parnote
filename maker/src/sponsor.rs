@@ -24,7 +24,7 @@ use ark_groth16::{Groth16, PreparedVerifyingKey, VerifyingKey, prepare_verifying
 use ark_serialize::CanonicalDeserialize;
 use ed25519_dalek::SigningKey;
 use parnote_sdk_core::{
-    consts::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH},
+    consts::{FLAG_BIND_FEE_RECIPIENT, FLAG_HAS_ADAPTER_DATA_HASH, SWAP_TERMS_LEN},
     crypto::bn254::{fr_from_be, pack_amounts},
     escrow::{
         SwapTerms, deployer_fee,
@@ -972,12 +972,12 @@ impl SponsorController {
                         "multiple escrow instructions in create_swap_wire",
                     ));
                 }
-                if ix.data.len() != 305
+                if ix.data.len() != 1 + SWAP_TERMS_LEN
                     || EscrowIxKind::from_disc(ix.data[0]) != Some(EscrowIxKind::CreateSwap)
                 {
                     return Err(MakerError::http(
                         HttpErrorCode::InvalidRequest,
-                        "tx 1 escrow instruction must be create_swap (0x09, 305 bytes)",
+                        "tx 1 escrow instruction must be create_swap (0x09, 309 bytes)",
                     ));
                 }
                 let terms = SwapTerms::from_bytes(&ix.data[1..]).map_err(|e| {

@@ -89,7 +89,7 @@ fn check_secret(s: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// `open_swap_public` (`0x00`, 313 B): `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System.
+/// `open_swap_public` (`0x00`, 317 B): `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System.
 pub fn open_swap_public(d: &SecpDeployment, payer: &Pubkey, t: &SwapTermsSecp256k1) -> Instruction {
     let a = d.addresses(t);
     d.ix(
@@ -103,7 +103,7 @@ pub fn open_swap_public(d: &SecpDeployment, payer: &Pubkey, t: &SwapTermsSecp256
     )
 }
 
-/// `create_swap` (`0x09`, 313 B): `payer` (w, s), `escrow_state` (w), System.
+/// `create_swap` (`0x09`, 317 B): `payer` (w, s), `escrow_state` (w), System.
 pub fn create_swap(d: &SecpDeployment, payer: &Pubkey, t: &SwapTermsSecp256k1) -> Instruction {
     let a = d.addresses(t);
     d.ix(
@@ -348,7 +348,7 @@ impl SecpIxKind {
     pub fn from_data(data: &[u8]) -> Option<Self> {
         use SecpIxKind::*;
         Some(match (data.first()?, data.len()) {
-            (0x00, 313) => OpenSwapPublic,
+            (0x00, 317) => OpenSwapPublic,
             (0x01, 1) => SetReady,
             (0x02, 33) => Claim,
             (0x03, 33) => Refund,
@@ -357,7 +357,7 @@ impl SecpIxKind {
             (0x06, 1) => SettlePublic,
             (0x07, 494) => SettleToPool,
             (0x08, 1) => CloseSettledState,
-            (0x09, 313) => CreateSwap,
+            (0x09, 317) => CreateSwap,
             (0x0a, 494) => FundSwapFromPool,
             (0x0b, 1) => CloseUnfunded,
             _ => return None,

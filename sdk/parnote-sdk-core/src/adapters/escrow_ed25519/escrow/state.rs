@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `EscrowState` decoders (`ESCROW_ED25519.md` Section 8). Both decoders
 //! validate kind, version, reserved bytes and status/flag invariants and fail
-//! closed on anything unexpected.
+//! closed on anything unexpected. The opaque `integrator_id` (full offset 332,
+//! settled offset 216) is decoded as is: every value is accepted.
 
 use crate::{
     consts::{ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN},
@@ -39,6 +40,8 @@ pub struct EscrowFull {
     pub t_ready_deadline: i64,
     pub t2: i64,
     pub claim_window: u32,
+    /// Opaque `integrator_id` copied from the terms (offset 332, any value).
+    pub integrator_id: u32,
     pub t_claim_deadline: i64,
     pub revealed_scalar: [u8; 32],
     pub settled_at: i64,
@@ -51,7 +54,7 @@ impl EscrowFull {
     }
 }
 
-/// The 216-byte settled layout (`kind = 2`).
+/// The 220-byte settled layout (`kind = 2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EscrowSettled {
     pub status: Status,
@@ -67,6 +70,8 @@ pub struct EscrowSettled {
     pub revealed_scalar: [u8; 32],
     pub asset_chain_tag: AssetChainTag,
     pub counterparty_s: [u8; 32],
+    /// Opaque `integrator_id` kept from the full layout (offset 216, any value).
+    pub integrator_id: u32,
 }
 
 /// Either layout.
@@ -82,7 +87,7 @@ impl EscrowState {
         match d.len() {
             ESCROW_STATE_FULL_LEN => decode_full(d).map(EscrowState::Full),
             ESCROW_STATE_SETTLED_LEN => decode_settled(d).map(EscrowState::Settled),
-            n => Err(err!(Encoding, "EscrowState must be 400 or 216 bytes, got {n}")),
+            n => Err(err!(Encoding, "EscrowState must be 400 or 220 bytes, got {n}")),
         }
     }
 
@@ -117,6 +122,18 @@ impl EscrowState {
             EscrowState::Settled(s) => s.revealed_scalar,
         }
     }
+
+    /// The opaque `integrator_id` stored in either layout.
+    pub fn integrator_id(&self) -> u32 {
+        match self {
+            EscrowState::Full(f) => f.integrator_id,
+            EscrowState::Settled(s) => s.integrator_id,
+        }
+    }
+}
+
+fn u32_at(d: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(d[o..o + 4].try_into().expect("4"))
 }
 
 fn u64_at(d: &[u8], o: usize) -> u64 {
@@ -139,7 +156,8 @@ pub fn decode_full(d: &[u8]) -> Result<EscrowFull> {
     if d[0] != 1 || d[1] != 3 {
         return Err(err!(Encoding, "full EscrowState kind/version mismatch ({}, {})", d[0], d[1]));
     }
-    if d[6..8] != [0, 0] || d[332..336] != [0; 4] {
+    // Bytes 332..336 hold `integrator_id` (formerly reserved): never zero-checked.
+    if d[6..8] != [0, 0] {
         return Err(err!(Encoding, "full EscrowState reserved bytes are not zero"));
     }
     let status = Status::from_u8(d[2])?;
@@ -170,7 +188,8 @@ pub fn decode_full(d: &[u8]) -> Result<EscrowFull> {
         t0: u64_at(d, 304) as i64,
         t_ready_deadline: u64_at(d, 312) as i64,
         t2: u64_at(d, 320) as i64,
-        claim_window: u32::from_le_bytes(d[328..332].try_into().expect("4")),
+        claim_window: u32_at(d, 328),
+        integrator_id: u32_at(d, 332),
         t_claim_deadline: u64_at(d, 336) as i64,
         revealed_scalar: b32(d, 344),
         settled_at: u64_at(d, 376) as i64,
@@ -194,7 +213,7 @@ pub fn decode_full(d: &[u8]) -> Result<EscrowFull> {
 /// bitmask: bit 0 (`stipend_disbursed`) is preserved by the shrink (Gate 2 O-3).
 pub fn decode_settled(d: &[u8]) -> Result<EscrowSettled> {
     if d.len() != ESCROW_STATE_SETTLED_LEN {
-        return Err(err!(Encoding, "settled EscrowState is 216 bytes"));
+        return Err(err!(Encoding, "settled EscrowState is 220 bytes"));
     }
     if d[0] != 2 || d[1] != 3 {
         return Err(err!(Encoding, "settled EscrowState kind/version mismatch ({}, {})", d[0], d[1]));
@@ -224,6 +243,7 @@ pub fn decode_settled(d: &[u8]) -> Result<EscrowSettled> {
         revealed_scalar: b32(d, 136),
         asset_chain_tag: AssetChainTag::from_bytes(b16(d, 168))?,
         counterparty_s: b32(d, 184),
+        integrator_id: u32_at(d, 216),
     };
     let zeroed = s.recovery_salt == [0u8; 16] && s.counterparty_u == [0u8; 32] && s.counterparty_s == [0u8; 32];
     let ok = match status {

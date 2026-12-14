@@ -74,6 +74,7 @@ fn setup_pair(deployer_fee_bps: u16) -> (WalletRoot, WalletRoot, EscrowDeploymen
         t2: T_START + 20_000,
         claim_window: 1_800,
         target_min_conf: 10,
+        integrator_id: 0,
     };
     let state_pda = terms.addresses(&program_id).state;
     (alice_root, bob_root, deployment, terms, state_pda)
@@ -108,6 +109,7 @@ fn make_full_state(terms: &SwapTerms, program: &Pubkey, status: Status, t_claim_
         flags: 0,
         state_bump: addrs.state_bump,
         vault_bump: addrs.vault_bump,
+        integrator_id: terms.integrator_id,
     })
 }
 

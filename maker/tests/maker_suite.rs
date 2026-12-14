@@ -213,6 +213,7 @@ fn encode_escrow_full_raw(
     b[312..320].copy_from_slice(&terms.t_ready_deadline.to_le_bytes());
     b[320..328].copy_from_slice(&terms.t2.to_le_bytes());
     b[328..332].copy_from_slice(&terms.claim_window.to_le_bytes());
+    b[332..336].copy_from_slice(&terms.integrator_id.to_le_bytes());
     b[336..344].copy_from_slice(&t_claim_deadline.to_le_bytes());
     b[344..376].copy_from_slice(&revealed);
     b[384..400].copy_from_slice(&terms.asset_chain_tag.0);
@@ -220,7 +221,7 @@ fn encode_escrow_full_raw(
 }
 
 fn shrink_full_to_settled(full: &[u8], settled_at: i64) -> Vec<u8> {
-    let mut s = vec![0u8; 216];
+    let mut s = vec![0u8; 220];
     let status = full[2];
     s[0] = 2; // kind = Settled
     s[1] = 3; // version = 3
@@ -246,6 +247,7 @@ fn shrink_full_to_settled(full: &[u8], settled_at: i64) -> Vec<u8> {
         s[184..216].copy_from_slice(&full[104..136]); // S_a
     }
     s[168..184].copy_from_slice(&full[384..400]); // asset_chain_tag
+    s[216..220].copy_from_slice(&full[332..336]); // integrator_id
     s
 }
 
@@ -310,8 +312,8 @@ impl SimRpc {
                 continue;
             }
             match EscrowIxKind::from_disc(ix.data[0]) {
-                Some(EscrowIxKind::OpenSwapPublic) if ix.data.len() >= 305 => {
-                    if let Ok(terms) = SwapTerms::from_bytes(&ix.data[1..305]) {
+                Some(EscrowIxKind::OpenSwapPublic) if ix.data.len() >= 309 => {
+                    if let Ok(terms) = SwapTerms::from_bytes(&ix.data[1..309]) {
                         let addrs = terms.addresses(&esc_prog);
                         let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, bps)
                             .unwrap_or(0);
@@ -328,8 +330,8 @@ impl SimRpc {
                         st.accounts.insert(addrs.state, (esc_prog, raw));
                     }
                 }
-                Some(EscrowIxKind::CreateSwap) if ix.data.len() >= 305 => {
-                    if let Ok(terms) = SwapTerms::from_bytes(&ix.data[1..305]) {
+                Some(EscrowIxKind::CreateSwap) if ix.data.len() >= 309 => {
+                    if let Ok(terms) = SwapTerms::from_bytes(&ix.data[1..309]) {
                         let addrs = terms.addresses(&esc_prog);
                         let df = parnote_sdk_core::escrow::deployer_fee(terms.payout_amount, bps)
                             .unwrap_or(0);
@@ -3364,9 +3366,9 @@ fn r1_m2_p1_06_gt_12_completed_swaps_capacity_sub60_cap_and_retention_close() {
                 env.clock.target_tip(),
             )
             .unwrap();
-        // Put state directly into Settled 216-byte layout (Cancelled + vault_settled=0x02) so step hits Done!
+        // Put state directly into Settled 220-byte layout (Cancelled + vault_settled=0x02) so step hits Done!
         let addrs = terms.addresses(&env.esc_id);
-        let mut settled_raw = vec![0u8; 216];
+        let mut settled_raw = vec![0u8; 220];
         settled_raw[0] = 2; // kind = Settled
         settled_raw[1] = 3; // version = 3
         settled_raw[2] = Status::Cancelled as u8;
@@ -7971,7 +7973,7 @@ fn track2_t2_4_slowloris_health_cosign_replay_and_unclosed_retention_state() {
         )
         .unwrap();
     let addrs_z = terms_z.addresses(&env.esc_id);
-    let mut settled_raw = vec![0u8; 216];
+    let mut settled_raw = vec![0u8; 220];
     settled_raw[0] = 2;
     settled_raw[1] = 3;
     settled_raw[2] = Status::Cancelled as u8;

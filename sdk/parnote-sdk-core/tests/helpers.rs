@@ -45,6 +45,7 @@ fn terms() -> SwapTerms {
         t2: 30,
         claim_window: 1_800,
         target_min_conf: 30,
+        integrator_id: 0,
     }
 }
 

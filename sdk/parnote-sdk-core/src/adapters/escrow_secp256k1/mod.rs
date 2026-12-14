@@ -5,7 +5,7 @@
 //!
 //! | Module | Content | Spec |
 //! | :--- | :--- | :--- |
-//! | [`terms`] | `SwapTermsSecp256k1` (312 B), `terms_hash`, PDAs, open guards | 3, 4, 6.1 |
+//! | [`terms`] | `SwapTermsSecp256k1` (316 B), `terms_hash`, PDAs, open guards | 3, 4, 6.1 |
 //! | [`state`] | `EscrowStateFull` (448 B) and `EscrowStateSettled` (312 B) strict codecs | 5 |
 //! | [`ix`] | the 12 instruction builders | 6 |
 //! | [`curve`] | points, BIP340, BIP327 `KeyAgg`, Tapleaf, tweak, `d_Q`, PoK | 4, 8, 8.2, 8.6 |

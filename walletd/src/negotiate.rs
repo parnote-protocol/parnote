@@ -668,6 +668,7 @@ pub(crate) mod tests {
             t2: t_ready + 1800 + 604_800 + 60,
             claim_window: 1800,
             target_min_conf: 10,
+            integrator_id: 0,
         }
     }
 
@@ -702,6 +703,10 @@ pub(crate) mod tests {
         let q = quote_with_offsets(3600, 3600 + 3600 + 1800 + 604_800);
         let a = check_init(&init_answer(&terms()), &q, &offer(), NOW).unwrap();
         assert_eq!(a.terms.t2, terms().t2);
+        assert_eq!(a.terms.integrator_id, 0);
+        // A maker-chosen opaque integrator_id is carried as agreed, never validated.
+        let ti = SwapTerms { integrator_id: u32::MAX, ..terms() };
+        assert_eq!(check_init(&init_answer(&ti), &q, &offer(), NOW).unwrap().terms.integrator_id, u32::MAX);
         // Each timelock pushed past the slack (locking funds longer than
         // confirmed) or pulled before the skew is refused before signing.
         for (field, delta, want) in [

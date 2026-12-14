@@ -79,8 +79,8 @@ pub const POLICY_CLAIM_WINDOW_TAKER_ALICE_S: u32 = 1_800;
 pub const RETENTION: i64 = 2_592_000;
 pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 pub const ESCROW_STATE_FULL_LEN: usize = 400;
-pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
-pub const SWAP_TERMS_LEN: usize = 304;
+pub const ESCROW_STATE_SETTLED_LEN: usize = 220;
+pub const SWAP_TERMS_LEN: usize = 308;
 
 /// Initial `claim(s_b)` cutoff: the first `claim` is signed only while both
 /// `now_hi <= tcd - 600` and `local_wall_utc < tcd - 600` (Section 6.4 item 3).

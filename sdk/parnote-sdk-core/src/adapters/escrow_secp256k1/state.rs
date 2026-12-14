@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `EscrowStateFull` (448 bytes, `kind = 1`) and `EscrowStateSettled` (312
 //! bytes, `kind = 2`) strict codecs (`ESCROW_SECP256K1.md` Section 5),
-//! byte-identical to `parnote-escrow-secp256k1::layout`.
+//! byte-identical to `parnote-escrow-secp256k1::layout`. The opaque
+//! `integrator_id` (full offset 408, settled offset 296) is decoded as is:
+//! every value is accepted; only the remaining reserved bytes are zero-checked.
 
 use super::terms::SecpAssetTag;
 use crate::{
@@ -22,6 +24,12 @@ pub const FULL_ALICE_OFFSET: usize = 40;
 pub const FULL_BOB_OFFSET: usize = 72;
 pub const SETTLED_ALICE_OFFSET: usize = 24;
 pub const SETTLED_BOB_OFFSET: usize = 56;
+/// `integrator_id` offsets (`u32`, the first 4 formerly reserved bytes).
+pub const FULL_INTEGRATOR_ID_OFFSET: usize = 408;
+pub const SETTLED_INTEGRATOR_ID_OFFSET: usize = 296;
+/// Remaining zero-checked reserved ranges after `integrator_id`.
+pub const FULL_RESERVED_OFFSET: usize = 412;
+pub const SETTLED_RESERVED_OFFSET: usize = 300;
 
 /// `EscrowState.status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
@@ -92,6 +100,8 @@ pub struct EscrowStateFull {
     pub target_min_conf: u32,
     pub asset_chain_tag: SecpAssetTag,
     pub target_network_id: [u8; 32],
+    /// Opaque `integrator_id` copied from the terms (offset 408, any value).
+    pub integrator_id: u32,
 }
 
 impl EscrowStateFull {
@@ -106,7 +116,7 @@ impl EscrowStateFull {
         if flags & !STATE_FLAGS_DEFINED != 0 || flags & FLAG_VAULT_SETTLED != 0 {
             return Err(err!(Encoding, "EscrowStateFull flags invalid"));
         }
-        if !zero(&d[6..8]) || !zero(&d[202..208]) || !zero(&d[408..448]) {
+        if !zero(&d[6..8]) || !zero(&d[202..208]) || !zero(&d[FULL_RESERVED_OFFSET..ESCROW_STATE_FULL_LEN]) {
             return Err(err!(Encoding, "EscrowStateFull padding or reserved bytes are non-zero"));
         }
         let u64_at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
@@ -140,6 +150,7 @@ impl EscrowStateFull {
             target_min_conf: u32_at(356),
             asset_chain_tag: SecpAssetTag::from_bytes(d[360..376].try_into().expect("16"))?,
             target_network_id: d[376..408].try_into().expect("32"),
+            integrator_id: u32_at(FULL_INTEGRATOR_ID_OFFSET),
         })
     }
 
@@ -174,6 +185,7 @@ impl EscrowStateFull {
         d[356..360].copy_from_slice(&self.target_min_conf.to_le_bytes());
         d[360..376].copy_from_slice(&self.asset_chain_tag.0);
         d[376..408].copy_from_slice(&self.target_network_id);
+        d[408..412].copy_from_slice(&self.integrator_id.to_le_bytes());
         d
     }
 
@@ -210,6 +222,8 @@ pub struct EscrowStateSettled {
     pub revealed_secret: [u8; 32],
     pub asset_chain_tag: SecpAssetTag,
     pub target_network_id: [u8; 32],
+    /// Opaque `integrator_id` kept from the full layout (offset 296, any value).
+    pub integrator_id: u32,
 }
 
 impl EscrowStateSettled {
@@ -224,7 +238,7 @@ impl EscrowStateSettled {
         if flags & !STATE_FLAGS_DEFINED != 0 || flags & FLAG_VAULT_SETTLED == 0 {
             return Err(err!(Encoding, "EscrowStateSettled flags invalid"));
         }
-        if !zero(&d[4..8]) || !zero(&d[193..200]) || !zero(&d[296..312]) {
+        if !zero(&d[4..8]) || !zero(&d[193..200]) || !zero(&d[SETTLED_RESERVED_OFFSET..ESCROW_STATE_SETTLED_LEN]) {
             return Err(err!(Encoding, "EscrowStateSettled padding or reserved bytes are non-zero"));
         }
         let status = Status::from_u8(d[2])?;
@@ -246,6 +260,9 @@ impl EscrowStateSettled {
             revealed_secret: d[216..248].try_into().expect("32"),
             asset_chain_tag: SecpAssetTag::from_bytes(d[248..264].try_into().expect("16"))?,
             target_network_id: d[264..296].try_into().expect("32"),
+            integrator_id: u32::from_le_bytes(
+                d[SETTLED_INTEGRATOR_ID_OFFSET..SETTLED_RESERVED_OFFSET].try_into().expect("4"),
+            ),
         })
     }
 
@@ -267,6 +284,7 @@ impl EscrowStateSettled {
         d[216..248].copy_from_slice(&self.revealed_secret);
         d[248..264].copy_from_slice(&self.asset_chain_tag.0);
         d[264..296].copy_from_slice(&self.target_network_id);
+        d[296..300].copy_from_slice(&self.integrator_id.to_le_bytes());
         d
     }
 
@@ -293,6 +311,7 @@ impl EscrowStateSettled {
             revealed_secret: f.revealed_secret,
             asset_chain_tag: f.asset_chain_tag,
             target_network_id: f.target_network_id,
+            integrator_id: f.integrator_id,
         })
     }
 }
@@ -338,6 +357,14 @@ impl EscrowStateSecp {
     pub fn vault_settled(&self) -> bool {
         matches!(self, EscrowStateSecp::Settled(_))
     }
+
+    /// The opaque `integrator_id` stored in either layout.
+    pub fn integrator_id(&self) -> u32 {
+        match self {
+            EscrowStateSecp::Full(f) => f.integrator_id,
+            EscrowStateSecp::Settled(s) => s.integrator_id,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +404,7 @@ mod tests {
             target_min_conf: 11,
             asset_chain_tag: SecpAssetTag::new("bitcoin:tBTC").unwrap(),
             target_network_id: [12; 32],
+            integrator_id: 0x8001_E240,
         }
     }
 
@@ -385,7 +413,10 @@ mod tests {
         let f = full();
         let b = f.encode();
         assert_eq!(EscrowStateFull::decode_strict(&b).unwrap(), f);
-        for (at, v) in [(0usize, 2u8), (1, 2), (2, 4), (3, 0x02), (3, 0x04), (6, 1), (202, 1), (447, 1), (360, 0)] {
+        assert_eq!(u32::from_le_bytes(b[408..412].try_into().unwrap()), 0x8001_E240);
+        for (at, v) in
+            [(0usize, 2u8), (1, 2), (2, 4), (3, 0x02), (3, 0x04), (6, 1), (202, 1), (412, 1), (447, 1), (360, 0)]
+        {
             let mut x = b;
             x[at] = v;
             assert!(EscrowStateFull::decode_strict(&x).is_err(), "byte {at} = {v}");
@@ -396,7 +427,9 @@ mod tests {
         assert_eq!(sb[3], FLAG_VAULT_SETTLED | FLAG_STIPEND_DISBURSED);
         assert_eq!(EscrowStateSettled::decode_strict(&sb).unwrap(), s);
         assert_eq!(EscrowStateSecp::decode_strict(&sb).unwrap().status(), Status::Claimed);
-        for (at, v) in [(1usize, 1u8), (2, 1), (3, 0x01), (4, 1), (193, 1), (311, 1)] {
+        assert_eq!(s.integrator_id, f.integrator_id);
+        assert_eq!(u32::from_le_bytes(sb[296..300].try_into().unwrap()), 0x8001_E240);
+        for (at, v) in [(1usize, 1u8), (2, 1), (3, 0x01), (4, 1), (193, 1), (300, 1), (311, 1)] {
             let mut x = sb;
             x[at] = v;
             assert!(EscrowStateSettled::decode_strict(&x).is_err(), "byte {at} = {v}");

@@ -202,6 +202,9 @@ fn fixture_swap(i: u8) -> (SwapTermsSecp256k1, [u8; 32], [u8; 32]) {
         claim_window: cw,
         target_min_conf: 2,
         target_network_id: sha(&[b"genesis", tag.as_bytes()]),
+        // As `pex::secp_swap`: swap 0 has no integrator, the others carry a
+        // non-zero opaque ID with the top bit set.
+        integrator_id: if i == 0 { 0 } else { 0x8001_E240 },
     };
     (t, u_a, u_b)
 }
@@ -255,6 +258,7 @@ fn seed_terms(w: &Wallets, label: &str, tag: &str, network_hex: &str, payout: u6
         claim_window: cw,
         target_min_conf: 2,
         target_network_id: network_id,
+        integrator_id: 0,
     };
     // Both parties' SDK policy accepts the terms at the litesvm clock (after the pool prefix).
     t.check_policy(&secp_id(), NOW0 + 6, 0, RENT_MIN_0).unwrap();
@@ -298,6 +302,7 @@ fn predict_open(t: &SwapTermsSecp256k1, bps: u16) -> EscrowStateFull {
         target_min_conf: t.target_min_conf,
         asset_chain_tag: t.asset_chain_tag,
         target_network_id: t.target_network_id,
+        integrator_id: t.integrator_id,
     }
 }
 

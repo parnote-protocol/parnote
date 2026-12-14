@@ -324,6 +324,7 @@ pub fn build_swap_preview(
         t2: 1_900_030_000,
         claim_window: 3_600,
         target_min_conf: 20,
+        integrator_id: 0,
     };
 
     let user_opt_in = !no_oracle_memo;
@@ -555,6 +556,7 @@ pub fn build_relay_example(
         t2: 1_900_030_000,
         claim_window: 3_600,
         target_min_conf: 20,
+        integrator_id: 0,
     };
     let addrs = terms.addresses(&esc_pk);
     let bind_flag = match mode {
