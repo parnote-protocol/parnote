@@ -3,7 +3,7 @@
 - **Status:** DRAFT (Phase 5 PEX, v2.3 pre-freeze; daytime audit input, not frozen)
 - **License:** CC0-1.0
 - **Programs:** `parnote-escrow-secp256k1` (host-testable `rlib`, Kani target) and `parnote-escrow-secp256k1-program` (thin SBPF `cdylib` entrypoint), Pinocchio, SBPFv3, deployed `--final`
-- **Reference:** [`ref-state-machine-pex/src/escrow_secp256k1.rs`](ref-state-machine-pex/src/escrow_secp256k1.rs); **Vectors:** [`vectors/escrow_secp256k1_v2_vectors.json`](vectors/escrow_secp256k1_v2_vectors.json)
+- **Reference:** [`ref-state-machine-pex/src/escrow_secp256k1.rs`](ref-state-machine-pex/src/escrow_secp256k1.rs); **Vectors:** [`vectors/escrow_secp256k1_v2_vectors.json`](vectors/escrow_secp256k1_v2_vectors.json) and the seed-only Taproot recovery vectors [`vectors/escrow_secp256k1_recovery_v1.json`](vectors/escrow_secp256k1_recovery_v1.json) (Section 10)
 - **Changes to `parnote-pool`, `parnote-cpi` or `circuits`:** none (byte-identical to `main`). `parnote-escrow-ed25519` received the separate v2.3 clock-halt hardening ([`ESCROW_ED25519.md`](ESCROW_ED25519.md)); this program shares no code or account with it.
 - **Target chains:** `litecoin:LTC`, `litecoin:tLTC`, `bitcoin:BTC`, `bitcoin:tBTC`, `bitcoin:sBTC`, and any future secp256k1 Taproot chain
 
@@ -22,7 +22,7 @@
    - Bob locks LTC or BTC to a P2TR output whose internal key is BIP327 `KeyAgg([U_a, U_b])` (fixed order `[U_a, U_b]`), with the single Tapleaf `<terms_hash> OP_DROP <t_target_refund> OP_CHECKLOCKTIMEVERIFY OP_DROP <bob_refund_xonly> OP_CHECKSIG`.
    - `claim(u_b)` reveals Bob's key share `u_b` in `EscrowState.revealed_secret`. Alice then computes the full tweaked Taproot private key `d_Q` and signs (and RBFs) her key-path sweep freely.
    - `refund(u_a)` reveals Alice's key share `u_a` in `EscrowState.revealed_secret`. Bob then recovers his LTC or BTC immediately through the key path with full RBF freedom (no wait for the CLTV).
-   - **Secretless post-CLTV fallback (`refund` with 1 byte of data).** Once `now >= t_target_refund.saturating_add(3_600)` (one hour after Bob's CLTV Tapleaf is live), Alice may call `refund` without `u_a`, so a lost ephemeral `u_a` or an off-curve `U_a` can never lock Alice's `SOL` permanently.
+   - **Secretless post-CLTV fallback (`refund` with 1 byte of data).** Once the Solana clock satisfies `now >= t_target_refund.saturating_add(3_600)`, Alice may call `refund` without `u_a`, so a lost ephemeral `u_a` or an off-curve `U_a` can never lock Alice's `SOL` permanently. The margin is a Solana-clock condition only: it is not an on-chain proof that Bob's CLTV Tapleaf is already spendable on the target chain, which is governed by that chain's median time past (Section 8.4).
 3. **Cluster features and deployer fee.** Identical to `parnote-bond` ([`BOND.md`](BOND.md) Sections 3 and 4): `devnet = ["parnote-cpi/devnet-test-id"]`, `mainnet = []` (tested with `expect_failure` against `parnote-cpi`'s unprovisioned-mainnet guard), and the exact `parnote-escrow-ed25519/src/config.rs` port (`PARNOTE_DEPLOYER_FEE_BPS` in `0..=200`, `PARNOTE_DEPLOYER_FEE_RECIPIENT`, the denylist, `is_unpayable` and the `rent_min` rule). The fee is escrowed on top, `vault_required = payout_amount + deployer_fee + claim_stipend`, and is paid ONLY on `Claimed` (`0` on `Refunded` and `Cancelled`).
 
 ## 3. Constants and Domain Separation
@@ -38,6 +38,13 @@
 | `SDK_TARGET_REFUND_GAP_POLICY_S` (off chain) | `172_800` (48 h SDK and maker policy default for LTC and BTC, Section 8.1) |
 | `SECRETLESS_REFUND_MARGIN_S` | `3_600` (1 h after `t_target_refund`) |
 | `RETENTION_S` | `2_592_000` (30 days after `settled_at`) |
+| `ADAPTER_ID` (off chain) | `"escrow-secp256k1"` (16 bytes; WAL headers, key derivation) |
+| Key-derivation roles (off chain) | `5` (`alice_refund_auth`, `u_a`), `6` (`bob_claim_auth`, `u_b`, `bob_refund_sk`) (Section 8.2) |
+| `SECP_KEY_TAG` (off chain) | `b"parnote-secp-key-v1"` (19 bytes, Section 8.2) |
+| `SECP_POK_TAG` (off chain) | `"parnote-secp-pok-v1"` (BIP340 tagged-hash tag, Section 8.6) |
+| `SDK_CLAIM_CUTOFF_S` / `SDK_CLAIM_RETRY_CUTOFF_S` (off chain) | `600` / `120` (Section 8.1 rule 4) |
+| `SDK_REFUND_START_DELAY_S` (off chain) | `60` (Section 8.3) |
+| `SDK_MTP_FUTURE_MARGIN_S` (off chain) | `7_200` (2 h; Alice's latest target-chain sweep confirmation is `t_target_refund - 7_200` wall clock, Section 8.4) |
 | `MAX_DEPLOYER_FEE_BPS` | `200` (2.00%) |
 
 ## 4. `SwapTermsSecp256k1` (312 Bytes, 8-Byte Aligned)
@@ -195,7 +202,7 @@ With `z = 0` and `r = G_x`, recovery returns `r^-1 * (s * R)`, where `R = G` for
    - Output key: the BIP341 Taproot tweak `Q = P_even + H_TapTweak(P_x || tapleaf_hash) * G`.
    - Alice reconstructs the exact P2TR `scriptPubKey`, checks Bob's confirmed UTXO (`>= target_min_conf`, exact `target_amount`, non-duplicate `(txid, vout)`), then calls `set_ready`.
 2. **Happy path (`claim(u_b)`):** Bob calls `claim(u_b)` on Solana while `now < t_claim_deadline` under the signing rules of Section 8.1. Alice reads `u_b` from `EscrowState.revealed_secret` (Full or Settled), reconstructs `d_Q`, and broadcasts a BIP340 Schnorr key-path sweep with full RBF freedom (minimum on-chain margin 24 h on LTC and BTC).
-3. **Timeout path (`refund(u_a)`):** Alice's SDK gates `refund(u_a)` strictly on the **on-chain Solana `Clock` at finalized commitment plus a state re-read** (`status == Ready && clock.unix_timestamp >= t_claim_deadline`, never the local wall clock), which prevents a premature `u_a` leak. Bob reads `u_a` from `EscrowState.revealed_secret` and sweeps his LTC or BTC back immediately through the key path with full RBF freedom. Only if Alice disappears completely does Bob use the `OP_CHECKLOCKTIMEVERIFY` Tapleaf at `t_target_refund` (`nLockTime = t_target_refund`, `nSequence = 0xFFFFFFFE`).
+3. **Timeout path (`refund(u_a)`):** Alice's SDK gates `refund(u_a)` strictly on the **on-chain Solana `Clock` at finalized commitment plus a state re-read** (`status == Ready && clock.unix_timestamp >= t_claim_deadline`, never the local wall clock), which prevents a premature `u_a` leak. Bob reads `u_a` from `EscrowState.revealed_secret` and sweeps his LTC or BTC back immediately through the key path with full RBF freedom. Only if Alice disappears completely does Bob use the `OP_CHECKLOCKTIMEVERIFY` Tapleaf (`nLockTime = t_target_refund`, `nSequence = 0xFFFFFFFE`), which a target-chain block accepts only once that chain's median time past exceeds `t_target_refund` (Section 8.4).
 
 ### 8.1 Normative SDK Signing Rules (Clock Halts and Cluster Restarts)
 
@@ -210,6 +217,156 @@ Every SDK, wallet daemon and maker that drives this program MUST implement these
    - Rebroadcast of the identical already-signed bytes: `< t_claim_deadline`.
 5. **`u_b` is public from the first broadcast.** A `claim(u_b)` that fails, expires, is dropped, or is rolled back by a cluster restart has still exposed `u_b` (RPC nodes, leaders, logs). From the first broadcast Bob's SDK MUST treat `u_b` as leaked: it keeps re-claiming within rule 4 until the `claim` is finalized (the program has no restart gate, so a rolled-back `claim` can always be re-submitted while `now < t_claim_deadline`), and it MUST re-read `escrow_state` at finalized commitment after any `LastRestartSlot` change. Alice can sweep the target-chain output with `u_b` as soon as she observes it, so a `claim` that never lands before `t_claim_deadline` loses Bob's LTC or BTC; rules 1 to 4 bound that window.
 6. **Alice's timeout path.** Alice's SDK gates `refund(u_a)` on the finalized on-chain `Clock` plus a state re-read (Section 8, step 3), never on the local wall clock, and never reveals `u_a` while the state is `Ready` with `clock.unix_timestamp < t_claim_deadline`.
+
+### 8.2 Deterministic Seed-Only Key Derivation (Adapter `"escrow-secp256k1"`, Roles `5` and `6`)
+
+This section assigns the key-derivation roles `5` and `6` that `MIRROR_AND_REGISTRY.md` Section 8.2 reserves for the next swap adapter. Every key below is a pure function of the 64-byte wallet root and public on-chain data, so a party that lost its device rebuilds all of them from its seed and the live or settled `EscrowState` (Section 8.5).
+
+**Solana authorities.** SLIP-0010 Ed25519, exactly as `MIRROR_AND_REGISTRY.md` Section 8.2 (same account `20558'`, same gap limit and allocation rule of Section 8.3 there):
+
+| Key | Derivation |
+| :--- | :--- |
+| `alice_refund_auth` index `i` | `m/44'/501'/20558'/5'/i'` |
+| `bob_claim_auth` index `i` | `m/44'/501'/20558'/6'/i'` |
+
+Recovery discovery uses `getProgramAccounts` on this program with `dataSize = 448` and `memcmp` at `40` (Alice) or `72` (Bob), and `dataSize = 312` with `memcmp` at `24` or `56`.
+
+**Target-chain secrets.** With `seed_X = HMAC-SHA512(key = "parnote-swap-seed-v3", data = root)[0..32]` (`MIRROR_AND_REGISTRY.md` Section 8.2, the same value for both roles):
+
+```text
+ctx(role, label, salt) = "parnote-secp-key-v1"                 (19 bytes, SECP_KEY_TAG)
+                      || u8(16) || "escrow-secp256k1"          (17 bytes, ADAPTER_ID)
+                      || u32_be(role)                          ( 4 bytes)
+                      || u8(len(label)) || label               (ASCII, no NUL)
+                      || escrow_program_id[32]
+                      || asset_chain_tag[16]                   (the 16-byte NUL-padded terms field)
+                      || target_network_id[32]                 (the terms field, Section 8.7)
+                      || salt[16]
+k_ctr = HMAC-SHA256(key = seed_X, data = ctx(role, label, salt) || u8(ctr))      for ctr = 0, 1, 2, ..., 255
+x     = the first k_ctr that, read as a 256-bit big-endian integer, satisfies 1 <= k_ctr < N
+```
+
+| Secret | `role` | `label` | `salt` | Public value in the terms |
+| :--- | :--- | :--- | :--- | :--- |
+| `u_a` | `5` | `"u_a"` | `alice_salt` | `U_a = u_a * G` (SEC1 compressed) |
+| `u_b` | `6` | `"u_b"` | `bob_salt` | `U_b = u_b * G` (SEC1 compressed) |
+| `bob_refund_sk` | `6` | `"bob_refund"` | `bob_salt` | `bob_refund_xonly = x(bob_refund_sk * G)` (BIP340 x-only) |
+
+- **Rejection.** A candidate `0` or `>= N` (probability about `2^-128` per draw) is rejected and the counter byte is replaced (never accumulated) by `ctr + 1`. Exhausting all `256` counters is unreachable in practice; the SDK then aborts and draws a fresh salt. The counter is not stored: recovery repeats the same deterministic search.
+- **Binding.** `ADAPTER_ID` separates these keys from every other adapter; `role` and `label` separate Alice's share, Bob's share and Bob's CLTV key; `escrow_program_id` separates deployments; `asset_chain_tag` and `target_network_id` separate chains and networks (a testnet swap never shares a key with a mainnet swap); the per-swap 16-byte CSPRNG salt makes every key single-use, even when two devices share a seed. A party never reuses a salt; a fresh negotiation always draws fresh salts.
+- **Terms checks.** Before signing any terms the deriving party checks its own public value against the terms field byte for byte, that `U_a` and `U_b` are canonical compressed points on the curve, `x(U_a) != x(U_b)` (`U_a != +/- U_b`, `SECP-D7`), and `bob_refund_xonly` differs from both x-coordinates (the on-chain open rules of Section 4).
+
+**Taproot key reconstruction.** With `[U_a, U_b]` in this fixed order:
+
+1. `P = KeyAgg([U_a, U_b]) = a_1 * U_a + a_2 * U_b` (BIP327, no tweaks; `a_2 = 1` because `U_b != U_a`), and `P != O`.
+2. `g = 1` if `P` has an even `y`, else `g = N - 1` (BIP341 uses `P_even = lift_x(x(P))`, that is `g * P`).
+3. `t = int(H_TapTweak(x(P) || tapleaf_hash))` with `t < N` (else the output is invalid and the swap is refused), and `Q = P_even + t * G != O`.
+4. `d_Q = (g * (a_1 * u_a + a_2 * u_b) + t) mod N`, `d_Q != 0`, and `x(d_Q * G) == x(Q)`.
+5. BIP340 signing with `d_Q` applies the BIP340 rule itself: the signer negates `d_Q` when `Q` has an odd `y`. The tweak parity is therefore never applied twice: `g` corrects the parity of `P` only, and BIP340 corrects the parity of `Q` only.
+
+**Recovery-time validation.** Before any target-chain signature, the recovering party checks, failing closed on the first violation:
+
+1. `U_self == u_self * G` against the stored own key (full layout), or, in the settled layout (which stores only `counterparty_U`), that the rebuilt `scriptPubKey` equals the `scriptPubKey` of the target-chain output it is about to spend.
+2. `counterparty_U` is a canonical SEC1 compressed encoding of a point on the curve, and `x(U_a) != x(U_b)`.
+3. A non-zero `revealed_secret` is a canonical scalar (`1 <= r < N`) with `r * G == counterparty_U` exactly (compressed equality, so the parity matches).
+4. `P != O`, `t < N`, `Q != O`, `d_Q != 0`, and `x(d_Q * G) == x(Q)`.
+5. For a CLTV sweep: `x(bob_refund_sk * G) == bob_refund_xonly` and the control block commits to `Q` (Section 8.7).
+
+### 8.3 Off-Chain Lifecycle of the Secret-Bearing Transitions
+
+The shared SDK rules of `ESCROW_ED25519.md` Section 6.4 apply to this adapter unchanged where they concern Solana transactions: item 1 (`recent_blockhash` only, never a durable nonce), item 2 (`"finalized"` view across `>= 2` independent RPC legs with byte-identical `EscrowState`, `SDK_RPC_CLOCK_SPREAD_MAX = 30` s, `now_lo` / `now_hi`, `SDK_CLOCK_SKEW_MAX = 120` s vetoing new risk entry only), and item 5 (the `SECRET_BROADCAST(kind)` WAL record appended and `fsync`ed **before** the first network send; in-flight tracking from signing until the transaction is observed `"finalized"` or the `"finalized"` tip passes its `lastValidBlockHeight`; at most one escrow instruction kind in flight; retries never vetoed early). This program has no `t2` and no `punish`, so every `t2` bound of that section is void here.
+
+**Alice: `refund(u_a)`.**
+
+| Step | Rule |
+| :--- | :--- |
+| From `Open` | Initial broadcast iff the quorum view shows `Open`, `t0 <= now_lo`, and the clock-spread veto passes. While `now_lo <= t_ready_deadline` and a lock output that matches the terms (exact `scriptPubKey` of Section 8, exact `target_amount`) is visible in the target-chain mempool or chain, Alice MUST NOT refund automatically: she waits for `target_min_conf` confirmations and signs `set_ready` instead (the analogue of `ESCROW_ED25519.md` Section 6.4 item 9). |
+| From `Ready` | Initial broadcast iff the quorum view shows `Ready` and `t_claim_deadline + SDK_REFUND_START_DELAY_S <= now_lo` (`60` s), with a `"finalized"` state re-read immediately before signing, and the monotonic timer of `ESCROW_ED25519.md` Section 6.4 item 2 (`claim_window + 60` s since this process observed `Ready`, or a fresh timer after a restart). The local wall clock never allows the broadcast. Since `claim` requires `now < t_claim_deadline` on chain and the `"finalized"` clock already passed it, no `claim(u_b)` can land after this point. There is no upper bound: the timer always completes, so no interactive confirmation is ever needed. |
+| WAL | `SECRET_BROADCAST(refund)` holds the signed bytes, the `recent_blockhash` and `lastValidBlockHeight`. After it exists Alice MUST NEVER sign `set_ready` for this swap (Bob would hold `u_a` and `u_b`). |
+| Retry | Re-sign with a fresh `"finalized"` `recent_blockhash` from any reachable RPC, and rebroadcast identical bytes, until `>= 2` RPCs report a terminal state at `"finalized"`. No deadline applies (no `t2`, no `punish`). |
+| Recovered, no WAL | Alice assumes `u_a` may already be public: she never signs `set_ready`, and her first `refund` is an initial broadcast under the rows above (fresh timer from `Ready`). |
+
+**Bob: `claim(u_b)`.** Section 8.1 rules 2 to 5 apply. In addition, after broadcasting `claim(u_b)` Bob MUST NEVER co-sign `cancel_mutual` for this swap (Alice could recover her `SOL` while holding `u_b`); a recovered Bob without a WAL never co-signs `cancel_mutual` either, and his first `claim` is an initial broadcast (`< t_claim_deadline - 600` s on both clocks).
+
+**`refund_secretless` and Alice's WAL.** The 1-byte form carries no secret and creates no `SECRET_BROADCAST` record, but it is an escrow transaction subject to in-flight tracking. Alice signs it only if all of the following hold:
+
+1. the quorum view shows `Open` or `Ready` and `t_target_refund + SECRETLESS_REFUND_MARGIN_S <= now_lo`;
+2. no `SECRET_BROADCAST(refund)` record exists for the swap. Once `u_a` was broadcast, Alice keeps using the 33-byte form: `u_a` is already public, and landing it on chain gives Bob the key-path sweep with full RBF freedom;
+3. `u_a` is unavailable (the re-derived `U_a` of Section 8.2 does not match the stored key, or the terms were not made by this wallet) or Alice chooses not to reveal it (for example because Bob never locked).
+
+Both forms end in `Refunded`; the settled layout then carries `revealed_secret = u_a` or `[0; 32]` (`SECP-D12`).
+
+### 8.4 Cross-Chain Clocks and CLTV Timing
+
+Three independent conditions are involved; none implies another.
+
+1. **Solana eligibility (on chain).** `refund_secretless` is valid when the Solana `Clock::unix_timestamp >= t_target_refund + 3_600`. It is evaluated by the program on the Solana clock alone.
+2. **Target-chain CLTV validity (consensus of the target chain).** Bob's script-path spend carries `nLockTime = t_target_refund` and `nSequence = 0xFFFFFFFE`. `OP_CHECKLOCKTIMEVERIFY` requires a time-based `nLockTime >= t_target_refund` and a non-final `nSequence`; BIP113 then admits the transaction into a block only when the median time past (MTP) of the previous 11 blocks is strictly greater than `nLockTime` (`IsFinalTx`), that is `MTP > t_target_refund`. MTP lags UTC by about `6` block intervals: about `1` h on BTC (`600` s blocks) and about `15` min on LTC (`150` s blocks). Bob's SDK reads the target node's tip `mediantime` and broadcasts the CLTV sweep only once `mediantime > t_target_refund`.
+3. **Target-chain finality.** A sweep counts as done only after `target_min_conf` confirmations (reorg exposure, as for the lock).
+
+**Two-clock assumption.** The ordering of 1 and 2 relies on the Solana clock tracking UTC (its stake-weighted timestamp stays within the cluster's drift bounds) and on the target-chain MTP tracking UTC minus the lag above, with independent stalls: a Solana halt freezes condition 1 while the target chain keeps advancing, and a target-chain hash-rate stall freezes condition 2. Hence `now >= t_target_refund + 3_600` on Solana does **not** prove that the CLTV leaf is spendable; it only makes that likely under normal operation. The safety argument never relies on this ordering: after any `Refunded` transition Alice holds no path to the target-chain output (the key path needs `u_b`, the script path needs `bob_refund_sk`), so a lag only delays Bob.
+
+**Alice's sweep deadline on `Claimed`.** The CLTV leaf stays a live alternative for Bob after `Claimed`. Block timestamps may run up to `2` h ahead of network time, so in the adversarial worst case MTP can lead UTC. Alice's SDK therefore MUST get her key-path sweep confirmed before the wall clock reaches `t_target_refund - SDK_MTP_FUTURE_MARGIN_S` (`7_200` s); `SDK_TARGET_REFUND_GAP_POLICY_S = 172_800` s leaves her at least `165_600` s after `t_claim_deadline` for that sweep, including RBF fee bumps.
+
+### 8.5 Seed-Only Recovery and the Retention Period
+
+Dispatch on `(role, status)` from the strictly decoded full (`448 B`) or settled (`312 B`) layout; `asset_chain_tag` and `target_network_id` MUST map to a supported row of Section 8.7, otherwise the SDK aborts and never guesses a chain.
+
+| Party and state | Seed + on-chain account alone | Needs `SwapTermsSecp256k1` |
+| :--- | :--- | :--- |
+| (Alice, `Claimed`): key-path sweep with `d_Q` | Complete: own salt (`alice_salt` or `recovery_salt`), `u_a` (Section 8.2), `U_b` or `counterparty_U`, `revealed_secret = u_b`, `terms_hash`, `t_target_refund`, `bob_refund_xonly`, `target_height_hint` | Nothing |
+| (Bob, `Refunded` with `u_a`): key-path sweep with `d_Q` | Complete: own salt, `u_b`, `U_a` or `counterparty_U`, `revealed_secret = u_a`, and the Tapleaf fields | Nothing |
+| (Bob, `Refunded` secretless or `Cancelled`): CLTV script-path sweep | Complete: own salt, `u_b` (for `P`), `bob_refund_sk`, `U_a` or `counterparty_U`, `terms_hash`, `t_target_refund` | Nothing |
+| `SOL` settlement, `close_settled_state` | Complete | Nothing |
+| (Alice, `Open` or `Ready`): lock check, `refund(u_a)` | Complete: the full layout stores `target_amount`, `target_min_conf`, both keys and `terms_hash` | Nothing |
+| (Bob, `Open` or `Ready`): own-lock check, `claim(u_b)` | Complete (full layout) | Nothing |
+
+The `312 B` settled layout is retained until at least `settled_at + RETENTION_S` (30 days); afterwards anyone may close it to `alice_refund_auth`. The target-chain obligations relate to it as follows:
+
+- **(Alice, `Claimed`)**: the binding deadline is `t_target_refund - SDK_MTP_FUTURE_MARGIN_S` (Section 8.4), not the retention period. Bob may settle at once, so the settled record outlives this deadline by construction (`RETENTION_S` is far above `SDK_TARGET_REFUND_GAP_POLICY_S`).
+- **(Bob, `Refunded` or `Cancelled`)**: Alice holds no path to the output, so there is no race; the only deadline is the record itself. Bob MUST complete his sweep (`target_min_conf` confirmations) before `settled_at + RETENTION_S`. After a close, `bob_salt` and `u_a` survive only in archival `open_swap_public` / `create_swap` and `refund` calldata, which RPC operators may prune.
+- A live (unsettled) full layout has no retention limit. Settlement is deadline-free, so a sweeper that recovers late can still find the full layout if nobody settled.
+- The early `close_settled_state` co-signing rule of `ESCROW_ED25519.md` Section 6.4 item 12 applies: the sweeper co-signs an early close only after its sweep has `target_min_conf` confirmations.
+
+### 8.6 Negotiation Proof of Knowledge (`"parnote-secp-pok-v1"`)
+
+Each party proves knowledge of the secret behind its key share before the counterparty signs any terms or locks funds:
+
+```text
+ctx = asset_chain_tag[16] || target_network_id[32] || escrow_program_id[32] || alice_salt[16] || bob_salt[16]
+   || U_a[33] || U_b[33] || bob_refund_xonly[32]                                                      (210 bytes)
+msg = H_tag("parnote-secp-pok-v1", role[1] || ctx)          (BIP340 tagged hash; role 0x01 = Alice proves U_a, 0x02 = Bob proves U_b)
+pok = BIP340_sign(u_self, msg, aux_rand)                    (64 bytes)
+valid iff BIP340_verify(x(U_self), msg, pok) and U_self is a canonical compressed point on the curve
+```
+
+The proof binds the deployment, both salts and every key that enters the Taproot output, so it cannot be replayed into another swap or into a key set substituted after seeing it. BIP327 `KeyAgg` coefficients already defeat rogue-key aggregation; the proof additionally refuses counterparties that cannot sign for their share. Any other role byte is invalid.
+
+### 8.7 Target Networks, Addresses and Sweep Transactions
+
+`target_network_id` is the target chain's genesis block hash in the byte order displayed by `getblockhash 0` (big-endian display order). The SDK supports exactly these rows; mainnet rows stay disabled in SDK releases until this adapter is frozen and audited:
+
+| `asset_chain_tag` | Network | `target_network_id` (display order) | Segwit HRP | Enabled |
+| :--- | :--- | :--- | :--- | :--- |
+| `bitcoin:BTC` | mainnet | `000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f` | `bc` | no |
+| `bitcoin:tBTC` | testnet3 | `000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943` | `tb` | yes |
+| `bitcoin:tBTC` | testnet4 | `00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043` | `tb` | yes |
+| `bitcoin:tBTC` | regtest | `0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206` | `bcrt` | yes |
+| `bitcoin:sBTC` | signet | `00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6` | `tb` | yes |
+| `litecoin:LTC` | mainnet | `12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2` | `ltc` | no |
+| `litecoin:tLTC` | testnet4 | `4966625a4b2851d9fdee139e56211a0d88575f59ed816ff5e6a63deb4e3e29a0` | `tltc` | yes |
+| `litecoin:tLTC` | regtest | `530827f38f93b43ed12af0b3ad25a288dc02ed74d6d7857862df51fc56c416f9` | `rltc` | yes |
+
+**Lock output.** `scriptPubKey = 0x51 0x20 || x(Q)` (P2TR, witness version 1), shown as a BIP350 Bech32m address with the row's HRP. Bob's lock pays exactly `target_amount >= 10_000` units to it.
+
+**Sweep transaction.** Version `2`, exactly one input (the lock outpoint), exactly one output (a P2TR destination `0x51 0x20 || x32`, or a P2WPKH destination `0x00 0x14 || h20` from a BIP173 Bech32 address), no annex:
+
+| Path | `nSequence` | `nLockTime` | Witness | Weight units | `vsize` (P2TR / P2WPKH output) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Key path (`d_Q`) | `0xFFFFFFFD` | `0` | `[sig64]` | `4 * base + 68` | `111` / `99` |
+| Script path (CLTV) | `0xFFFFFFFE` | `t_target_refund` | `[sig64, leaf_script, control_block]` | `4 * base + 178` (4-byte `CScriptNum`) or `+ 179` (5-byte) | `139` / `127` (4-byte), `139` / `127` (5-byte) |
+
+with `base = 94` (P2TR output) or `82` (P2WPKH output) non-witness bytes and `vsize = ceil(weight / 4)`. Signatures use `SIGHASH_DEFAULT` (`0x00`, 64-byte BIP340 signature, no sighash byte) over the BIP341 `TapSighash` of the single input (`spend_type = 0` key path; `spend_type = 2` script path with `tapleaf_hash`, `key_version = 0x00`, `codesep_pos = 0xFFFFFFFF`). The control block is `(0xc0 | parity(Q)) || x(P)` (33 bytes: a single leaf, empty Merkle path). The SDK refuses a sweep unless `1 <= fee_rate` (sat/vB), `fee = fee_rate * vsize`, and the output stays at or above the dust floor (`330` for P2TR, `294` for P2WPKH). Production signing uses fresh `aux_rand`; vectors use `aux_rand = [0; 32]`.
 
 ## 9. Draft Resolutions (Daytime Audit Input)
 
@@ -228,7 +385,14 @@ The v2.2 source leaves the following points open. The draft implementation resol
 | `SECP-D9` | Reachability of the Round-3 257th-bit carry (`KS_SECP256K1_REPORT.md` finding `KS-SECP-F1`). | Unreachable on the on-chain path (`u < N`, multiplicand `G_x`): `P_2 < 2^257 - c`. The check stays mandatory for `mul_mod_n` in general; vectors exercise it with general operands. |
 | `SECP-D10` | Time bound of `cancel_mutual`. | None (`Open || Ready` only), since the design has no `t2`. |
 | `SECP-D11` | `flags` of the settled layout. | `VAULT_SETTLED` plus the `STIPEND_DISBURSED` bit kept from the full layout. |
-| `SECP-D12` | Settlement of a `Refunded` swap by the secretless fallback. | `counterparty_U = U_a`, `recovery_salt = bob_salt`, `revealed_secret = [0; 32]` (Bob uses the CLTV Tapleaf, already live). |
+| `SECP-D12` | Settlement of a `Refunded` swap by the secretless fallback. | `counterparty_U = U_a`, `recovery_salt = bob_salt`, `revealed_secret = [0; 32]`. Bob sweeps through the CLTV Tapleaf (Section 8.7) once the target-chain condition `MTP > t_target_refund` holds. Under normal operation it already holds when the Solana clock reaches `t_target_refund + 3_600` (BTC MTP lags UTC by about 1 h, LTC by about 15 min), but this is a two-clock assumption, not an on-chain guarantee (Section 8.4): Bob's SDK checks the target-chain MTP and waits if necessary, which delays but never endangers his sweep. |
 | `SECP-D13` | `is_unpayable` for `DEPLOYER_FEE_RECIPIENT` (`settle_*`) vs `bob_claim_auth` (`set_ready`). | Unified onto `BOND-D7` for `DEPLOYER_FEE_RECIPIENT`: `dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)`, applied strictly to `deployer_fee_recipient` and never to winner payout recipients. `set_ready` stipend disbursement keeps `bob.executable() || bob.is_owned_by(&SYSVAR_OWNER)`. |
 | `SECP-D14` | Disambiguation of the two `refund` forms. | By exact data length: `33` bytes is `refund(u_a)`, `1` byte is the secretless form; any other length is `InvalidInstructionData`. |
 | `SECP-D15` | Cluster-restart gate on `claim` (the v2.3 draft `ready_slot` and `RestartDetected` `0x7026`). | Removed. `ready_slot` was never re-anchored after `set_ready`, so any restart that rolled back an unfinalized `claim(u_b)` after Alice observed `u_b` blocked Bob's re-claim permanently and let Alice take both the target-chain output (with `u_b`) and the `SOL` (with `refund(u_a)`). Bytes `408..448` are zero-checked reserved bytes again (v2.2 layout, `STATE_VERSION = 1`); restart safety relies on the `86_400` s on-chain gap and Section 8.1. |
+
+## 10. Test Vectors
+
+- [`vectors/escrow_secp256k1_v2_vectors.json`](vectors/escrow_secp256k1_v2_vectors.json): `mul_base_eq`, `mul_mod_n`, `CScriptNum`, `asset_chain_tag`, terms, `terms_hash`, PDAs and Key-Handover vectors of Sections 4 to 8.
+- [`vectors/escrow_secp256k1_recovery_v1.json`](vectors/escrow_secp256k1_recovery_v1.json): seed-only Taproot recovery of Sections 8.2 to 8.7 for `bitcoin:*` and `litecoin:*` (mainnet, testnet and regtest rows) across the `Claimed` key-path sweep (Alice), the `Refunded` key-path sweep with `u_a` (Bob) and the secretless `Refunded` CLTV script-path sweep (Bob, 4-byte and 5-byte `CScriptNum`): wallet root, `seed_X`, the SLIP-0010 role `5` / `6` authority seeds, every derived secret with its counter, the terms, the full and settled layouts, `KeyAgg`, Tapleaf, tweak, output key, addresses for every network row, the lock and sweep transactions with their BIP341 sighash, BIP340 signature (`aux_rand = [0; 32]`), `vsize`, `fee` and `txid`, the negotiation proofs of Section 8.6, and negative Bech32 / Bech32m cases.
+
+Both files are generated by [`vectors/gen/gen_pex_vectors.py`](vectors/gen/gen_pex_vectors.py) from plain Python big integers and `hashlib` (self-checked against published BIP340, BIP327, BIP341 and BIP350 vectors), verified independently by [`ref-vectors/tests/secp_recovery.rs`](ref-vectors/tests/secp_recovery.rs) (`num-bigint` arithmetic) and consumed by `sdk/parnote-sdk-core` (`k256`). `python3 -I vectors/gen/gen_pex_vectors.py --check` fails if a committed file differs from a fresh generation.

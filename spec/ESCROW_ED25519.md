@@ -279,6 +279,21 @@ The pre-v2.3 property `!(can_refund && can_punish)` is **intentionally removed**
 
     A party that is not the sweeper (the `SOL` winner, or either party on `Punished` / `Cancelled`) needs only (a) and (c). Declining is always safe: after the retention period anyone can close the state.
 
+#### 6.4.1 Refund-Eligibility Decision Table (Alice, normative summary)
+
+This table composes items 2, 4 and 5 for an automatic `refund(s_a)`. It adds no rule: where it and the items above could be read differently, the items above govern. Every row uses the chain view of item 2 (`"finalized"`, `>= 2` RPC legs with byte-identical `EscrowState`, `now_lo` / `now_hi`). `grace_active` means a non-zero quorum `last_restart_slot` with `slot + SDK_PUNISH_GRACE_SLOT_MARGIN < last_restart_slot + RESTART_PUNISH_GRACE_SLOTS`; `grace_unknown` means the legs disagree on `LastRestartSlot`, or its account is missing, not Sysvar-owned or not exactly `8` bytes.
+
+| Case | Normal (this process observed its own `set_ready` at `"finalized"`) | Recovered or restarted, no monotonic history, no `SECRET_BROADCAST(refund)` | `SECRET_BROADCAST(refund)` present in the WAL (retry) |
+| :--- | :--- | :--- | :--- |
+| From `Open` | Initial broadcast iff `t0 <= now_lo`, `now_hi <= t2 - 900`, the clock-spread veto of item 2(b) passes and item 9 does not apply | Same as normal (no timer is needed in `Open`) | Re-sign with a fresh `recent_blockhash` while `now_hi < t2 - 120`; rebroadcast the identical bytes while `now_lo < t2`; no veto of item 2(b) or 2(c) applies |
+| From `Ready`, nominal window | Initial broadcast iff `tcd + 60 <= now_lo`, `now_hi <= t2 - 900`, the item 2(b) veto passes, and the in-process monotonic timer started at the own `set_ready` shows `>= claim_window + 60` s | Initial broadcast iff `tcd + 60 <= now_lo`, `now_hi <= t2 - 900`, the item 2(b) veto passes, and a **fresh** monotonic timer started at the first `"finalized"` `Ready` observation shows `>= claim_window + 60` s | As in the `Open` row: re-sign while `now_hi < t2 - 120`, rebroadcast while `now_lo < t2`; no timer, no spread veto |
+| Interactive user confirmation | Never required | Required (after showing both clocks) iff `now_hi + claim_window + 60 > t2 - 900` at the first `"finalized"` `Ready` observation; recomputed on every tick and never latched | Never required |
+| Past `t2 - 900`, `grace_active` | Initial broadcast allowed (the post-restart grace blocks `punish` on chain) | Initial broadcast allowed, with the fresh timer of this column still required from `Ready` | Re-sign allowed while `grace_active` holds, even at or past `t2 - 120` |
+| Past `t2 - 900`, `grace_unknown` | Wait for the next observation; never latch a confirmation request | Wait for the next observation; never latch a confirmation request | Re-sign only under the `t2 - 120` bound (the grace is not assumed) |
+| Past `t2 - 900`, no grace (`last_restart_slot == 0` or expired) | No automatic `refund` | No automatic `refund` | Re-sign stops at `t2 - 120`; identical-bytes rebroadcast stops when `now_lo >= t2` |
+
+Every row also requires the one-kind-in-flight rule of item 5 (never `set_ready` and `refund` in flight together, and never `set_ready` after `SECRET_BROADCAST(refund)`), and a recovered Alice never signs `set_ready`.
+
 ### 6.5 `set_ready` Stipend Disbursement and Unpayable Account Predicate
 
 Define two unpayable predicates:
@@ -516,6 +531,25 @@ A party that lost its device recovers from its seed alone:
 6. A recovered party has no WAL and follows Section 6.4 item 5 (last bullet). An `Unfunded` state needs no recovery: no funds were ever in it, and anyone can `close_unfunded` from `t0`.
 
 The 30-day retention of the settled layout is what makes step 2 possible after the counterparty has already settled; TLC shows that closing the state at settlement strands a crashed party's target-chain funds (`model/mutations/mut_no_retention.cfg`). A party that recovers later than `settled_at + 30 days` may find the state closed (assumption A5, Section 13.1).
+
+### 11.1 Recovery Input Matrix
+
+What a party can do from its **seed plus the live or settled on-chain `EscrowState` alone** (`400 B` full or `216 B` settled layout, read through the quorum of Section 6.4 item 2), and what additionally needs the `304 B` `SwapTermsV3` from the local WAL, the maker quote record, or archival `open_swap_public` / `create_swap` transaction calldata:
+
+| Party and state | Seed + on-chain account alone | Additionally needs `SwapTermsV3` |
+| :--- | :--- | :--- |
+| (Alice, `Claimed`) target-chain sweep | Complete: `alice_salt` (or `recovery_salt`), `S_b` / `counterparty_S`, `U_b` / `counterparty_U`, `revealed_scalar = s_b`, `zeph_height_hint` and `asset_chain_tag` rebuild `(S, V)`, `v` and the sweep key (step 5) | Nothing |
+| (Bob, `Refunded`) target-chain sweep | Complete: `bob_salt` (or `recovery_salt`), `S_a` / `counterparty_S`, `U_a` / `counterparty_U`, `revealed_scalar = s_a`, `zeph_height_hint` and `asset_chain_tag` (step 5) | Nothing |
+| `SOL` settlement of any terminal state (`settle_public`, `settle_to_pool`) | Complete: the program computes `winner_amount` from the stored layout; the winner signs with its derived authority key | Nothing |
+| `close_settled_state` after `settled_at + RETENTION` | Complete | Nothing |
+| (Alice, `Open` or `Ready`): `refund(s_a)` | Complete: `s_a` from `seed_A` and `alice_salt`; the windows use stored `t0`, `t_claim_deadline` and `t2` | Nothing |
+| (Bob, `Ready`): `claim(s_b)`; (Bob, `Open` or `Ready`): `punish` from `t2` | Complete for the Solana transition: `s_b` from `seed_B` and `bob_salt`; stored `t_claim_deadline` and `t2` | Nothing for the transition itself |
+| (Bob, `Open` or `Ready`): `check_lock_output` on his own lock before `claim` | Partial: `(S, V)` and `zeph_height_hint` only | `target_amount` and `target_min_conf` (the `400 B` layout stores `terms_hash`, not these target-chain fields) |
+| (Bob, `Open`): first target-chain lock after recovery | Never: a recovered Bob without a WAL record of his lock does not lock (item 6 requires the agreed terms) | Not applicable |
+| (Alice, `Open`): `set_ready` after recovery | Never: a recovered Alice never signs `set_ready` (Section 6.4 item 5) | Not applicable |
+| (Alice, `Punished`), (Bob, `Cancelled`) | No on-chain action and no sweep | Nothing |
+
+The archival calldata is not guaranteed: RPC operators prune transaction history, so a recovering Bob in a live state SHOULD keep `SwapTermsV3` in a second backup (for example the maker quote record) and otherwise waits for the counterparty's terminal transition, which never requires those fields.
 
 ## 12. Instruction Encoding
 
