@@ -312,7 +312,7 @@ fn build_raw_solana_swap_fixtures(
     let state_pda = decoded.expected_state_pda_b58.clone();
     let memo_str = format!("PNQ1:ZPH:{state_pda}:{bid_e8}:{ask_e8}");
 
-    let mut open_data = Vec::with_capacity(305);
+    let mut open_data = Vec::with_capacity(309);
     open_data.push(0x00);
     open_data.extend_from_slice(&terms_bytes);
 
@@ -1125,4 +1125,41 @@ fn t3_1_closed_program_data_sol_usd_commit_multi_escrow_and_redaction() {
     // Cap = 2 evicted sigInit7, so re-querying it fetches again (proving bounded eviction).
     let _ = cached.get_transaction_raw("sigInit7").unwrap();
     assert_eq!(counting.tx_calls.get(), 4);
+}
+
+/// `SwapTermsV3` is 308 bytes with the opaque `integrator_id` at offset 304:
+/// the decoder exposes it, a different value derives a different `terms_hash`
+/// and `EscrowState` PDA, and the 304-byte pre-v2.3 encoding is rejected.
+#[test]
+fn swap_terms_v3_integrator_id_is_decoded_and_bound() {
+    let adapter_pid = "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2";
+    let alice = bs58::encode([0xa1u8; 32]).into_string();
+    let bob = bs58::encode([0xb0u8; 32]).into_string();
+    let base = encode_swap_terms_v3_minimal(
+        "zephyr:ZPH",
+        &alice,
+        &bob,
+        1_000_000_000,
+        0,
+        5_000_000_000_000,
+        7,
+    )
+    .unwrap();
+    assert_eq!(base.len(), 308);
+    let d0 = decode_swap_terms_v3(&base, adapter_pid).unwrap();
+    assert_eq!(d0.integrator_id, 0);
+    let mut tagged = base;
+    tagged[304..308].copy_from_slice(&0x8001_e240u32.to_le_bytes());
+    let d1 = decode_swap_terms_v3(&tagged, adapter_pid).unwrap();
+    assert_eq!(d1.integrator_id, 0x8001_e240);
+    assert_ne!(d1.terms_hash, d0.terms_hash);
+    assert_ne!(d1.expected_state_pda_b58, d0.expected_state_pda_b58);
+    assert_eq!(
+        (d1.payout_amount, d1.target_amount),
+        (d0.payout_amount, d0.target_amount)
+    );
+    assert!(
+        decode_swap_terms_v3(&base[..304], adapter_pid).is_err(),
+        "pre-v2.3 304-byte terms"
+    );
 }

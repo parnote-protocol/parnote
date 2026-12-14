@@ -17,7 +17,7 @@ pub const COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget1111111111111111111111
 pub const BPF_LOADER_UPGRADEABLE_ID: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 pub const TERMS_TAG: &[u8] = b"parnote-terms-v3";
 pub const ESCROW_STATE_SEED: &[u8] = b"escrow-state";
-pub const SWAP_TERMS_V3_LEN: usize = 304;
+pub const SWAP_TERMS_V3_LEN: usize = 308;
 pub const PROGRAM_DATA_META_LEN: usize = 45;
 pub const MIN_CLAIM_DELAY_SLOTS: u64 = 150;
 
@@ -305,11 +305,14 @@ pub struct DecodedSwapTermsV3 {
     pub payout_amount: u64,
     pub claim_stipend: u64,
     pub target_amount: u64,
+    /// Opaque integrator (affiliate) attribution tag at offset 304 (`0` = none);
+    /// bound in `terms_hash`, never validated.
+    pub integrator_id: u32,
     pub terms_hash: [u8; 32],
     pub expected_state_pda_b58: String,
 }
 
-/// Strictly decodes a 304-byte `SwapTermsV3` payload and derives its
+/// Strictly decodes a 308-byte `SwapTermsV3` payload and derives its
 /// `terms_hash` and `EscrowState` PDA under `adapter_program_id_b58`.
 pub fn decode_swap_terms_v3(
     terms_bytes: &[u8],
@@ -341,6 +344,7 @@ pub fn decode_swap_terms_v3(
     let payout_amount = u64::from_le_bytes(terms_bytes[248..256].try_into().expect("8"));
     let claim_stipend = u64::from_le_bytes(terms_bytes[256..264].try_into().expect("8"));
     let target_amount = u64::from_le_bytes(terms_bytes[264..272].try_into().expect("8"));
+    let integrator_id = u32::from_le_bytes(terms_bytes[304..308].try_into().expect("4"));
 
     let prog_bytes = decode_pubkey32(adapter_program_id_b58)?;
     let terms_hash: [u8; 32] = Sha256::new()
@@ -358,12 +362,13 @@ pub fn decode_swap_terms_v3(
         payout_amount,
         claim_stipend,
         target_amount,
+        integrator_id,
         terms_hash,
         expected_state_pda_b58: bs58::encode(state_pda).into_string(),
     })
 }
 
-/// Helper encoding a wire-valid 304-byte `SwapTermsV3` payload for deterministic
+/// Helper encoding a wire-valid 308-byte `SwapTermsV3` payload (`integrator_id = 0`) for deterministic
 /// fixture generation and round-trip tests.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_swap_terms_v3_minimal(
@@ -616,7 +621,7 @@ pub fn parse_raw_solana_tx_json(
             continue;
         };
         let event = match disc {
-            // open_swap_public (0x00) or create_swap (0x09): [1B disc || 304B SwapTermsV3]
+            // open_swap_public (0x00) or create_swap (0x09): [1B disc || 308B SwapTermsV3]
             0x00 | 0x09 if ix.data.len() == 1 + SWAP_TERMS_V3_LEN && ix.accounts.len() >= 2 => {
                 let decoded = decode_swap_terms_v3(&ix.data[1..], &ix.program_id)?;
                 // Verify the instruction's state account matches the derived PDA!

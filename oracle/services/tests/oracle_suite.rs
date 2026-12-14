@@ -1258,7 +1258,7 @@ fn o02_end_to_end_collector_pipeline_with_raw_solana_json_and_replay() {
         }],
     };
 
-    // Build real 304-byte SwapTermsV3 + derived off-curve Ed25519 PDA!
+    // Build real 308-byte SwapTermsV3 + derived off-curve Ed25519 PDA!
     let terms_raw = encode_swap_terms_v3_minimal(
         "zephyr:ZPH",
         &alice,
