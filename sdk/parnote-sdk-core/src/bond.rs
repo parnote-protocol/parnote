@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `parnote-bond` client (`BOND.md`, v2.3 pre-freeze draft): the 168-byte
 //! `BondState` strict codec, the Tor v3 onion address of the advertised key,
-//! the PDAs, the 220-byte `adapter_data_hash` preimage, the deployer fee rule
-//! and the 9 instruction builders (`0x00..=0x08`), byte-identical to the
-//! on-chain processor.
+//! the PDAs, the 220-byte `adapter_data_hash` preimage and the 9 instruction
+//! builders (`0x00..=0x08`), byte-identical to the on-chain processor.
+//! `parnote-bond` is zero-fee (`BOND-D12`): no builder takes a deployer fee
+//! recipient, and `withdraw_to_pool` deposits the full `bonded_lamports`.
 
 use alloc::{string::String, vec::Vec};
 
@@ -31,10 +32,9 @@ pub const CREATE_BOND_DATA_LEN: usize = 65;
 pub const UPDATE_DESCRIPTOR_DATA_LEN: usize = 41;
 /// On-chain floor and rounding step of `bonded_lamports` (0.05 SOL).
 pub const MIN_BOND_LAMPORTS: u64 = 50_000_000;
-pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 /// Account counts of `0x00..=0x08`.
-pub const IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 7, 14];
-pub const MAX_IX_ACCOUNTS: usize = 14;
+pub const IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 6, 13];
+pub const MAX_IX_ACCOUNTS: usize = 13;
 /// `transact` flag bit 0 (`bind_fee_recipient`) and the defined flags.
 pub const FLAG_BIND_FEE_RECIPIENT: u8 = 0x01;
 pub const FLAGS_DEFINED: u8 = 0x03;
@@ -237,46 +237,18 @@ impl BondAddresses {
     }
 }
 
-/// One `parnote-bond` deployment as pinned by the SDK.
+/// One `parnote-bond` deployment as pinned by the SDK (zero-fee, `BOND-D12`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BondDeployment {
     pub program_id: Pubkey,
     /// `parnote_cpi::POOL_PROGRAM_ID` of the cluster (bound into `adapter_data_hash`).
     pub pool_program_id: Pubkey,
-    pub deployer_fee_bps: u16,
-    pub deployer_fee_recipient: Pubkey,
     pub cluster: BondCluster,
 }
 
 impl BondDeployment {
-    pub fn new(
-        program_id: Pubkey,
-        pool_program_id: Pubkey,
-        deployer_fee_bps: u16,
-        deployer_fee_recipient: Pubkey,
-        cluster: BondCluster,
-    ) -> Result<Self> {
-        if deployer_fee_bps > MAX_DEPLOYER_FEE_BPS {
-            return Err(err!(Config, "DEPLOYER_FEE_BPS {deployer_fee_bps} exceeds 200"));
-        }
-        if (deployer_fee_bps == 0) != (deployer_fee_recipient == SYSTEM_PROGRAM) {
-            return Err(err!(Config, "a 0-bps build, and only it, uses the System program as DEPLOYER_FEE_RECIPIENT"));
-        }
-        Ok(BondDeployment { program_id, pool_program_id, deployer_fee_bps, deployer_fee_recipient, cluster })
-    }
-
-    /// `floor(bonded_lamports * DEPLOYER_FEE_BPS / 10_000)` (`BOND-D10`, `u128`).
-    pub fn deployer_fee(&self, bonded_lamports: u64) -> u64 {
-        (bonded_lamports as u128 * self.deployer_fee_bps as u128 / 10_000) as u64
-    }
-
-    /// Writable iff `fee > 0 && !is_unpayable(dfr)` (Section 4 rule 3).
-    pub fn deployer_fee_recipient_meta(&self, bonded_lamports: u64, dfr_unpayable: bool) -> AccountMeta {
-        if self.deployer_fee(bonded_lamports) > 0 && !dfr_unpayable {
-            AccountMeta::writable(self.deployer_fee_recipient, false)
-        } else {
-            AccountMeta::readonly(self.deployer_fee_recipient, false)
-        }
+    pub const fn new(program_id: Pubkey, pool_program_id: Pubkey, cluster: BondCluster) -> Self {
+        BondDeployment { program_id, pool_program_id, cluster }
     }
 
     /// The 220-byte `adapter_data_hash` preimage (Section 6).
@@ -461,17 +433,17 @@ pub fn cancel_unlock(d: &BondDeployment, cold: &Pubkey, bond: &Pubkey) -> Instru
     d.ix(alloc::vec![0x06], alloc::vec![AccountMeta::readonly(*cold, true), AccountMeta::writable(*bond, false)])
 }
 
-/// `withdraw_public` (`0x07`): `cold_authority` (s), `bond_pda` (w), `vault_pda` (w),
-/// `exit_recipient` (w), `rent_recipient` (w), `deployer_fee_recipient`, System.
+/// `withdraw_public` (`0x07`, 6 accounts): `cold_authority` (s), `bond_pda` (w),
+/// `vault_pda` (w), `exit_recipient` (w), `rent_recipient` (w), System. The whole
+/// vault goes to `exit_recipient` (zero fee).
 pub fn withdraw_public(
     d: &BondDeployment,
     b: &BondSpec,
     exit_recipient: &Pubkey,
     rent_recipient: &Pubkey,
-    dfr_unpayable: bool,
 ) -> Result<Instruction> {
     let a = b.addresses(d);
-    for k in [exit_recipient, rent_recipient, &d.deployer_fee_recipient] {
+    for k in [exit_recipient, rent_recipient] {
         if k == &a.bond || k == &a.vault {
             return Err(err!(Refused, "AliasedRecipient"));
         }
@@ -484,30 +456,27 @@ pub fn withdraw_public(
             AccountMeta::writable(a.vault, false),
             AccountMeta::writable(*exit_recipient, false),
             AccountMeta::writable(*rent_recipient, false),
-            d.deployer_fee_recipient_meta(b.bonded_lamports, dfr_unpayable),
             AccountMeta::readonly(SYSTEM_PROGRAM, false),
         ],
     ))
 }
 
-/// `withdraw_to_pool` (`0x08`, 494 B, 14 accounts): a pool deposit with
-/// `public_in == bonded_lamports - fee`, `public_out == 0` and flags bit 1 clear.
-#[allow(clippy::too_many_arguments)]
+/// `withdraw_to_pool` (`0x08`, 494 B, 13 accounts): a pool deposit of the full
+/// bond (`public_in == bonded_lamports`, zero fee), `public_out == 0` and flags
+/// bit 1 clear.
 pub fn withdraw_to_pool(
     d: &BondDeployment,
     pool: &PoolAccounts,
     payer: &Pubkey,
     b: &BondSpec,
     rent_recipient: &Pubkey,
-    dfr_unpayable: bool,
     args: &TransactArgs,
     pool_fee_recipient: &Pubkey,
 ) -> Result<Instruction> {
     args.validate_static()?;
     let a = b.addresses(d);
-    let fee = d.deployer_fee(b.bonded_lamports);
-    if args.public_in != b.bonded_lamports - fee || args.public_out != 0 {
-        return Err(err!(Refused, "InvalidTransactArgs: public_in == bonded_lamports - fee, public_out == 0"));
+    if args.public_in != b.bonded_lamports || args.public_out != 0 {
+        return Err(err!(Refused, "InvalidTransactArgs: public_in == bonded_lamports, public_out == 0"));
     }
     if args.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0
         || args.flags & !FLAGS_DEFINED != 0
@@ -515,7 +484,7 @@ pub fn withdraw_to_pool(
     {
         return Err(err!(Refused, "InvalidTransactArgs: withdraw_to_pool flags"));
     }
-    for k in [rent_recipient, &d.deployer_fee_recipient, pool_fee_recipient] {
+    for k in [rent_recipient, pool_fee_recipient] {
         if k == &a.bond || k == &a.vault {
             return Err(err!(Refused, "AliasedRecipient"));
         }
@@ -526,7 +495,6 @@ pub fn withdraw_to_pool(
         AccountMeta::writable(a.bond, false),
         AccountMeta::writable(a.vault, false),
         AccountMeta::writable(*rent_recipient, false),
-        d.deployer_fee_recipient_meta(b.bonded_lamports, dfr_unpayable),
         AccountMeta::readonly(SYSTEM_PROGRAM, false),
         AccountMeta::readonly(pool.program_id, false),
     ];

@@ -2,11 +2,12 @@
 //! `parnote-bond` client parity with `spec/vectors/bond_v1_vectors.json`
 //! (independent Python provenance): PDAs, the 220-byte adapter preimage,
 //! the 168-byte `BondState`, the onion address, instruction data and the
-//! deployer fee table.
+//! zero-fee withdrawal amounts (`BOND-D12`).
 
 use parnote_sdk_core::{
     bond::{self, BondCluster, BondDeployment, BondSpec, BondState, BondStatus},
     hex,
+    pool::{PoolAccounts, TransactArgs},
     solana::pubkey::{Pubkey, well_known::SYSTEM_PROGRAM},
 };
 use serde_json::Value;
@@ -42,11 +43,8 @@ fn bond_vectors_match_the_sdk_client() {
         let dep = BondDeployment::new(
             Pubkey(h32(v, "program_id_hex")),
             Pubkey(h32(v, "pool_program_id_hex")),
-            0,
-            SYSTEM_PROGRAM,
             BondCluster::Devnet,
-        )
-        .unwrap();
+        );
         let spec = BondSpec {
             bonded_lamports: n(v, "bonded_lamports"),
             cold_authority: Pubkey(h32(v, "cold_authority_hex")),
@@ -111,22 +109,12 @@ fn bond_vectors_match_the_sdk_client() {
         let paused = BondState { supported_assets_bitmask: 0, ..st.clone() };
         assert!(!paused.serves(tag, u64::MAX, BondCluster::Devnet), "BOND-D11 soft-pause hides the maker");
     }
-    for f in d["deployer_fee"].as_array().unwrap() {
-        let bps = n(f, "bps") as u16;
-        let dfr = if bps == 0 { SYSTEM_PROGRAM } else { Pubkey([7; 32]) };
-        let dep = BondDeployment::new(Pubkey([1; 32]), Pubkey([2; 32]), bps, dfr, BondCluster::Mainnet).unwrap();
-        assert_eq!(dep.deployer_fee(n(f, "bonded_lamports")), n(f, "fee"));
-        assert_eq!(n(f, "bonded_lamports") - dep.deployer_fee(n(f, "bonded_lamports")), n(f, "public_in_to_pool"));
-    }
     let v0 = &d["bonds"][0];
     let dep = BondDeployment::new(
         Pubkey(h32(v0, "program_id_hex")),
         Pubkey(h32(v0, "pool_program_id_hex")),
-        0,
-        SYSTEM_PROGRAM,
         BondCluster::Devnet,
-    )
-    .unwrap();
+    );
     let base = BondSpec {
         bonded_lamports: bond::MIN_BOND_LAMPORTS,
         cold_authority: Pubkey([3; 32]),
@@ -159,5 +147,89 @@ fn bond_vectors_match_the_sdk_client() {
             .is_ok()
         );
     }
-    assert!(BondDeployment::new(Pubkey([1; 32]), Pubkey([2; 32]), 5, SYSTEM_PROGRAM, BondCluster::Devnet).is_err());
+}
+
+/// Zero-fee withdrawals (`BOND-D12`): exact 6- and 13-account layouts matching
+/// `spec/BOND.md` Sections 7.8 and 7.9, and `public_in == bonded_lamports`.
+#[test]
+fn zero_fee_withdrawal_builders() {
+    let d = doc();
+    let dep = BondDeployment::new(Pubkey([1; 32]), Pubkey([2; 32]), BondCluster::Devnet);
+    let pool = PoolAccounts {
+        program_id: Pubkey([2; 32]),
+        pool_state: Pubkey([20; 32]),
+        root_history: Pubkey([21; 32]),
+        pool_vault: Pubkey([22; 32]),
+    };
+    let (payer, exit, rent, relayer) = (Pubkey([30; 32]), Pubkey([31; 32]), Pubkey([32; 32]), Pubkey([33; 32]));
+    for w in d["withdraw_zero_fee"].as_array().unwrap() {
+        let bonded = n(w, "bonded_lamports");
+        assert_eq!((n(w, "public_in_to_pool"), n(w, "public_exit_lamports")), (bonded, bonded));
+        let spec = BondSpec {
+            bonded_lamports: bonded,
+            cold_authority: Pubkey([3; 32]),
+            hot_pubkey: Pubkey([4; 32]),
+            salt: [5; 16],
+            onion_v3_pubkey: [6; 32],
+            supported_assets_bitmask: 1,
+        };
+        let a = spec.addresses(&dep);
+
+        let ix = bond::withdraw_public(&dep, &spec, &exit, &rent).unwrap();
+        assert_eq!((ix.data.as_slice(), ix.accounts.len()), (&[0x07u8][..], bond::IX_ACCOUNTS[7]));
+        assert_eq!(ix.accounts.len(), 6);
+        let want = [
+            (spec.cold_authority, true, false),
+            (a.bond, false, true),
+            (a.vault, false, true),
+            (exit, false, true),
+            (rent, false, true),
+            (SYSTEM_PROGRAM, false, false),
+        ];
+        for (m, (k, s, w)) in ix.accounts.iter().zip(want) {
+            assert_eq!((m.pubkey, m.is_signer, m.is_writable), (k, s, w));
+        }
+        assert!(bond::withdraw_public(&dep, &spec, &a.vault, &rent).is_err(), "exit_recipient aliases vault_pda");
+        assert!(bond::withdraw_public(&dep, &spec, &exit, &a.bond).is_err(), "rent_recipient aliases bond_pda");
+
+        let args = TransactArgs {
+            proof: [0; 128],
+            root: [1; 32],
+            nf_0: [2; 32],
+            nf_1: [3; 32],
+            cm_0: [4; 32],
+            cm_1: [5; 32],
+            public_in: bonded,
+            public_out: 0,
+            fee: 0,
+            root_index: 0,
+            flags: 0,
+            ct_0: [0; 89],
+            ct_1: [0; 89],
+            adapter_data_hash: None,
+        };
+        let ix = bond::withdraw_to_pool(&dep, &pool, &payer, &spec, &rent, &args, &relayer).unwrap();
+        assert_eq!((ix.data.len(), ix.data[0], ix.accounts.len()), (494, 0x08, bond::IX_ACCOUNTS[8]));
+        assert_eq!(ix.accounts.len(), 13);
+        let head = [
+            (payer, true, true),
+            (spec.cold_authority, true, false),
+            (a.bond, false, true),
+            (a.vault, false, true),
+            (rent, false, true),
+            (SYSTEM_PROGRAM, false, false),
+            (pool.program_id, false, false),
+            (pool.pool_state, false, true),
+            (pool.root_history, false, true),
+            (pool.pool_vault, false, true),
+        ];
+        for (m, (k, s, w)) in ix.accounts.iter().zip(head) {
+            assert_eq!((m.pubkey, m.is_signer, m.is_writable), (k, s, w));
+        }
+        assert_eq!(ix.accounts[12].pubkey, relayer);
+        // No fee is ever deducted: one lamport short of the bond is refused.
+        let short = TransactArgs { public_in: bonded - 1, ..args.clone() };
+        assert!(bond::withdraw_to_pool(&dep, &pool, &payer, &spec, &rent, &short, &relayer).is_err());
+        assert!(bond::withdraw_to_pool(&dep, &pool, &payer, &spec, &rent, &args, &a.vault).is_err());
+    }
 }
