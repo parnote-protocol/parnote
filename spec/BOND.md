@@ -1,7 +1,7 @@
 # Parnote v3: `parnote-bond` Specification
 
 - **Status:** DRAFT (Phase 5 PEX, v2.3 pre-freeze; daytime audit input, not frozen)
-- **Revision:** v2.3 accepts every `u64` `supported_assets_bitmask` on chain (`0` is the maker discovery soft-pause, bits `7..=63` are forward-compatible future assets; `BOND-D11`) and unifies `is_unpayable(dfr)` (`BOND-D7`) across `parnote-bond`, `parnote-escrow-secp256k1`, and `parnote-escrow-ed25519`. Flexible `bonded_lamports` sizing (`MIN_BOND_LAMPORTS` floor and rounding step), `BondState` with `bonded_lamports` at offset 8, 220-byte adapter preimage, 65-byte `create_bond`, and `0x100A InvalidBondAmount` carry forward unchanged.
+- **Revision:** v2.3 accepts every `u64` `supported_assets_bitmask` on chain (`0` is the maker discovery soft-pause, bits `7..=63` are forward-compatible future assets; `BOND-D11`) and removes the deployer fee entirely: `parnote-bond` is a zero-fee bond registry (`BOND-D12`), `withdraw_public` takes `6` accounts and `withdraw_to_pool` takes `13`. Flexible `bonded_lamports` sizing (`MIN_BOND_LAMPORTS` floor and rounding step), `BondState` with `bonded_lamports` at offset 8, 220-byte adapter preimage, 65-byte `create_bond`, and `0x100A InvalidBondAmount` carry forward unchanged.
 - **License:** CC0-1.0
 - **Programs:** `parnote-bond` (host-testable `rlib`, Kani target) and `parnote-bond-program` (thin SBPF `cdylib` entrypoint), Pinocchio, SBPFv3, deployed `--final`
 - **Reference:** [`ref-state-machine-pex/src/bond.rs`](ref-state-machine-pex/src/bond.rs); **Vectors:** [`vectors/bond_v1_vectors.json`](vectors/bond_v1_vectors.json)
@@ -16,12 +16,12 @@
 | `cold_authority` | Capital, rotation, unlock and withdraw authority. Signs `create_bond`, `close_unfunded`, `rotate_hot_key`, `request_unlock`, `cancel_unlock`, `withdraw_public`, `withdraw_to_pool`. |
 | `hot_pubkey` | Signs maker snapshots and quotes off chain. Signs `create_bond` and may sign `update_descriptor`. Never signs a cold-only instruction. |
 
-The program has no admin key, no pause switch, no upgrade hook and no fee other than the optional compile-time deployer fee of Section 4.
+The program has no admin key, no pause switch, no upgrade hook and no fee of any kind (Section 4).
 
 ### 1.1 Dual-Crate Layout and Dependencies
 
 - `chains/solana/parnote-bond`: host-testable `rlib` with all logic and the Kani harnesses.
-- `chains/solana/parnote-bond-program`: thin SBPF `cdylib` with `no_allocator!`, `program_entrypoint!({ MAX_IX_ACCOUNTS + 1 })` (`= 15`) and a `SECURITY.TXT V1` `.rodata` marker.
+- `chains/solana/parnote-bond-program`: thin SBPF `cdylib` with `no_allocator!`, `program_entrypoint!({ MAX_IX_ACCOUNTS + 1 })` (`= 14`) and a `SECURITY.TXT V1` `.rodata` marker.
 - Dependencies: `parnote-cpi` (frozen) and `pinocchio` (`edition = "2024"`, `no_std`, `#![forbid(unsafe_code)]`, zero heap allocation).
 
 ## 2. Compatibility with `parnote-cpi` and `parnote-escrow-ed25519`
@@ -49,23 +49,15 @@ compile_error!("select either feature \"devnet\" or \"mainnet\"");
 - `devnet = ["parnote-cpi/devnet-test-id"]`: calls `parnote_cpi::retain_devnet_sentinel()`. It does NOT require `POOL_PROGRAM_ID_IS_PLACEHOLDER == true`, which allows a real Devnet `PARNOTE_POOL_PROGRAM_ID` override.
 - `mainnet = []`: enforces `assert!(!parnote_cpi::POOL_PROGRAM_ID_IS_PLACEHOLDER)`, and `cargo tree -e features` MUST show that `devnet-test-id` is absent. While `parnote-cpi` stays frozen with its unprovisioned-mainnet `compile_error!`, a `--features mainnet` build is verified with `expect_failure`, as in `scripts/check_escrow_fee_config.sh`.
 
-## 4. Compile-Time Deployer Fee
+## 4. Zero-Fee Design
 
-The configuration is a 1-for-1 port of `chains/solana/parnote-escrow-ed25519/src/config.rs`:
+`parnote-bond` is strictly and unconditionally zero-fee (`BOND-D12`). It has no build-time fee configuration, no deployer fee recipient account, and no fee arithmetic:
 
-- `PARNOTE_DEPLOYER_FEE_BPS` (`0..=200`, default `0`), with the compile-time assertion `DEPLOYER_FEE_BPS <= MAX_DEPLOYER_FEE_BPS`.
-- `PARNOTE_DEPLOYER_FEE_RECIPIENT` (base58 or 64 hex characters, default `SYSTEM_PROGRAM_ID = [0u8; 32]`), with the compile-time assertion `(DEPLOYER_FEE_BPS == 0) == is_zero(DEPLOYER_FEE_RECIPIENT)`.
-- Compile-time denylist when `DEPLOYER_FEE_BPS > 0`: `POOL_PROGRAM_ID`, `PLACEHOLDER_POOL_PROGRAM_ID`, the BPF loaders (upgradeable, v2, `LoaderV4`), `ComputeBudget`, `AddressLookupTable`, and the `Clock`, `Rent` and `Instructions` sysvars.
+- `withdraw_public` sweeps 100% of `vault_pda` to `exit_recipient`.
+- `withdraw_to_pool` deposits the full `bonded_lamports` into the pool (`public_in == bonded_lamports`) and sweeps any remaining `vault_pda` dust to `rent_recipient`.
+- `close_unfunded`, `update_descriptor`, `rotate_hot_key`, `request_unlock` and `cancel_unlock` move no lamports other than the rent and dust of Section 7.
 
-Runtime payment rule (it prevents `InsufficientFundsForRent`, for example on a `1 SOL` bond at `5` bps, where the fee is `500_000` lamports `< rent_min(0)`):
-
-1. `fee = floor(bonded_lamports * DEPLOYER_FEE_BPS / 10_000)`.
-2. `is_unpayable(dfr) = dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)` (`BOND-D7`, applied strictly to `deployer_fee_recipient`, never to user/winner payouts; unified across `parnote-bond`, `parnote-escrow-secp256k1`, and `parnote-escrow-ed25519`).
-3. `deployer_fee_recipient` MUST be writable iff `fee > 0 && !is_unpayable(dfr)`.
-4. `fee` moves from `vault_pda` to `deployer_fee_recipient` iff `fee > 0 && !is_unpayable(dfr) && dfr.lamports().saturating_add(fee) >= rent_min(dfr.data_len())`.
-5. A skipped fee (unpayable or sub-rent) stays in `vault_pda` and sweeps to `exit_recipient` (`withdraw_public`) or to `rent_recipient` (`withdraw_to_pool`, which keeps `public_in == bonded_lamports - fee` for the pre-built Groth16 proof).
-
-The fee is charged ONLY on `withdraw_public` and `withdraw_to_pool`. `close_unfunded`, `update_descriptor` and `rotate_hot_key` charge `0`.
+The only lamports that leave `vault_pda` other than to the bond owner's chosen recipients are the `parnote-pool` relayer fee that the owner's own `withdraw_to_pool` proof pays out of `public_in`. Protocol deployer fees exist only on settled swaps in the escrow adapters ([`ESCROW_ED25519.md`](ESCROW_ED25519.md), [`ESCROW_SECP256K1.md`](ESCROW_SECP256K1.md)).
 
 ## 5. Accounts
 
@@ -116,7 +108,7 @@ Exact length: `20 + 32 * 4 + 8 + 32 * 2 = 220` bytes (`assert!(ADAPTER_HASH_PREI
 
 ## 7. Instructions
 
-`IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 7, 14]`; `MAX_IX_ACCOUNTS = 14`; `program_entrypoint!({ MAX_IX_ACCOUNTS + 1 })` `= 15`. Every instruction validates the exact `data.len()` and the exact `accounts.len()`.
+`IX_ACCOUNTS: [usize; 9] = [5, 11, 5, 2, 3, 2, 2, 6, 13]`; `MAX_IX_ACCOUNTS = 13`; `program_entrypoint!({ MAX_IX_ACCOUNTS + 1 })` `= 14`. Every instruction validates the exact `data.len()` and the exact `accounts.len()`.
 
 ### 7.1 `0x00` `create_bond`
 
@@ -161,17 +153,17 @@ Exact length: `20 + 32 * 4 + 8 + 32 * 2 = 220` bytes (`assert!(ADAPTER_HASH_PREI
 
 ### 7.8 `0x07` `withdraw_public`
 
-- Data (`1` B). Accounts (`7`): `#0 cold_authority (s)`, `#1 bond_pda (w)`, `#2 vault_pda (w)`, `#3 exit_recipient (w)`, `#4 rent_recipient (w)`, `#5 deployer_fee_recipient (w iff fee > 0 && !is_unpayable)`, `#6 system_program`.
-- Checks: `state == Unlocking`, `cold_authority` match, `slot >= unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS)`, `deployer_fee_recipient == DEPLOYER_FEE_RECIPIENT`, and non-aliasing (`exit_recipient`, `rent_recipient` and `deployer_fee_recipient` are neither `bond_pda` nor `vault_pda`).
-- Effect: pays `fee = floor(bonded_lamports * DEPLOYER_FEE_BPS / 10_000)` per Section 4, sweeps the remaining `vault_pda` balance to `exit_recipient`, asserts `vault_pda.lamports() == 0`, then `close_state_to(bond_pda, rent_recipient)`.
+- Data (`1` B). Accounts (`6`): `#0 cold_authority (s)`, `#1 bond_pda (w)`, `#2 vault_pda (w)`, `#3 exit_recipient (w)`, `#4 rent_recipient (w)`, `#5 system_program`.
+- Checks: `state == Unlocking`, `cold_authority` match, `slot >= unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS)`, and non-aliasing (`exit_recipient` and `rent_recipient` are neither `bond_pda` nor `vault_pda`).
+- Effect: sweeps 100% of the `vault_pda` balance to `exit_recipient` (zero fee, Section 4), asserts `vault_pda.lamports() == 0`, then `close_state_to(bond_pda, rent_recipient)`.
 
 ### 7.9 `0x08` `withdraw_to_pool`
 
 - Data (`494` B): `[0x08, transact_fields(493)]`.
-- Accounts (`14`): `#0 payer (w, s)`, `#1 cold_authority (s)`, `#2 bond_pda (w)`, `#3 vault_pda (w)`, `#4 rent_recipient (w)`, `#5 deployer_fee_recipient (w iff fee > 0 && !is_unpayable)`, `#6 system_program`, `#7 pool_program (== POOL_PROGRAM_ID)`, `#8 pool_state (w)`, `#9 root_history (w)`, `#10 pool_vault (w)`, `#11 nf_0 (w)`, `#12 nf_1 (w)`, `#13 fee_recipient (w if pool relayer fee > 0)`.
-- Checks: `state == Unlocking`, `cold_authority` match, `slot >= unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS)`, `deployer_fee_recipient == DEPLOYER_FEE_RECIPIENT`, non-aliasing (`rent_recipient`, `deployer_fee_recipient` and `fee_recipient` are neither `bond_pda` nor `vault_pda`), `public_in == bond.bonded_lamports - fee`, `public_out == 0`, `(flags & FLAG_HAS_ADAPTER_DATA_HASH) == 0`, `(flags & !FLAGS_DEFINED) == 0`.
-- Effect: pays `fee` per Section 4, invokes `parnote-pool` via `invoke_transact_signed` (`depositor = vault_pda`, unused `recipient = payer`), sweeps the remaining dust and any unpaid fee in `vault_pda` to `rent_recipient`, asserts `vault_pda.lamports() == 0`, then `close_state_to(bond_pda, rent_recipient)`.
-- Packet size: the worst case of 14 distinct accounts in a legacy transaction with `ComputeBudget` is about `1,210 B < 1,232 B` (about `1,027 B` with a Tx v0 address lookup table).
+- Accounts (`13`): `#0 payer (w, s)`, `#1 cold_authority (s)`, `#2 bond_pda (w)`, `#3 vault_pda (w)`, `#4 rent_recipient (w)`, `#5 system_program`, `#6 pool_program (== POOL_PROGRAM_ID)`, `#7 pool_state (w)`, `#8 root_history (w)`, `#9 pool_vault (w)`, `#10 nf_0 (w)`, `#11 nf_1 (w)`, `#12 fee_recipient (w if pool relayer fee > 0)`.
+- Checks: `state == Unlocking`, `cold_authority` match, `slot >= unlock_requested_slot.saturating_add(UNBONDING_DELAY_SLOTS)`, non-aliasing (`fee_recipient` and `rent_recipient` are neither `bond_pda` nor `vault_pda`), `public_in == bond.bonded_lamports` (the full bonded amount, zero fee deducted), `public_out == 0`, `(flags & FLAG_HAS_ADAPTER_DATA_HASH) == 0`, `(flags & !FLAGS_DEFINED) == 0`.
+- Effect: invokes `parnote-pool` via `invoke_transact_signed` (`depositor = vault_pda`, unused `recipient = payer`), sweeps any remaining dust in `vault_pda` to `rent_recipient`, asserts `vault_pda.lamports() == 0`, then `close_state_to(bond_pda, rent_recipient)`.
+- Packet size: the worst case of 13 distinct accounts in a legacy transaction with `ComputeBudget` (separate fee payer, writable pool relayer `fee_recipient`) is `1,177 B < 1,232 B` (measured in `tests/litesvm`), one 32-byte key smaller than the v2.2 14-account layout.
 
 ## 8. Errors
 
@@ -206,7 +198,6 @@ Exact length: `20 + 32 * 4 + 8 + 32 * 2 = 220` bytes (`assert!(ADAPTER_HASH_PREI
 | `MIN_BOND_LAMPORTS` | `50_000_000` (0.05 SOL) | `50_000_000` (0.05 SOL) | On-chain floor and rounding step (`bonded_lamports >= MIN && % MIN == 0`) |
 | `ACTIVATION_DELAY_SLOTS` | `150` (about 1 min) | `216_000` (about 24 hours) | Shared constant enforced off chain by discovery clients |
 | `UNBONDING_DELAY_SLOTS` | `600` (about 4 min) | `1_512_000` (about 7 days) | On chain (`const_assert!(UNBONDING_DELAY_SLOTS > 300 + 150 + 32)`) |
-| `MAX_DEPLOYER_FEE_BPS` | `200` (2.00%) | `200` (2.00%) | On chain (`const_assert!(DEPLOYER_FEE_BPS <= 200)`) |
 
 Bond CLI subcommands live in `client/` under `AGPL-3.0-or-later` and are scheduled with the Phase 2/3 integration, separately from the on-chain contract build.
 
@@ -216,14 +207,15 @@ The v2.2 source leaves the following points open. The draft implementation resol
 
 | ID | Point | Draft resolution |
 | :--- | :--- | :--- |
-| `BOND-D1` | Error for a `deployer_fee_recipient` that is not `DEPLOYER_FEE_RECIPIENT` (no dedicated code in Section 8). | `InvalidAuthority` (`0x100B`). |
+| `BOND-D1` | Error for a `deployer_fee_recipient` that is not `DEPLOYER_FEE_RECIPIENT` (no dedicated code in Section 8). | Withdrawn by `BOND-D12`: there is no deployer fee recipient. `InvalidAuthority` (`0x100B`) keeps its other uses (cold or hot authority mismatch, `cold == hot`, invalid new hot key). |
 | `BOND-D2` | Error for a `bond_pda` owned by this program whose data is not a valid `BondState` (wrong length, `version` or `state`, `bonded_lamports` below the floor or not a multiple of it, or non-zero reserved bytes). | `InvalidState` (`0x1009`). |
 | `BOND-D3` | `descriptor_updated_slot` at `create_bond` (Section 5.2 lists only the three setters). | `0` until the first setter runs. |
 | `BOND-D4` | Order of the vault delta check in `fund_bond_from_pool` when `vault_pda` holds griefer dust before funding. | The check compares the live balance after the CPI with the live balance before it (`after - before == bonded_lamports`); pre-existing dust is kept and swept at withdrawal. |
 | `BOND-D5` | A `bond_pda` or `vault_pda` that does not match the stored-bump derivation, or a `vault_pda` that is not a zero-data System account. | `InvalidPda` (`0x1006`) for an address mismatch, `InvalidOwner` (`0x1007`) for a wrong owner or non-empty data. |
 | `BOND-D6` | `create_bond` on an address that is System-owned with non-zero data length. | `AccountAlreadyInitialized` (`0x1008`); a program-owned `bond_pda` is `AccountAlreadyInitialized` as well. |
-| `BOND-D7` | `is_unpayable(dfr)` definition for `deployer_fee_recipient`. | `is_unpayable(dfr) = dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)`, applied strictly to `deployer_fee_recipient` (never to user or winner payouts). A program-owned fee recipient is skipped and the fee sweeps to the exit or rent recipient instead of requiring writability. Unified across `parnote-bond`, `parnote-escrow-secp256k1`, and `parnote-escrow-ed25519`. |
+| `BOND-D7` | `is_unpayable(dfr)` definition for `deployer_fee_recipient`. | Withdrawn for `parnote-bond` by `BOND-D12` (no deployer fee recipient). The definition `is_unpayable(dfr) = dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)`, applied strictly to `deployer_fee_recipient` and never to user or winner payouts, stays normative for `parnote-escrow-secp256k1` and `parnote-escrow-ed25519`, which reference this ID. |
 | `BOND-D8` | Spec helper names (`is_owned_by`). | Pinocchio 0.12 spells the safe owner check `AccountView::owned_by`; it is used everywhere. |
 | `BOND-D9` | Order of the `create_bond` checks (Section 7.1 lists the amount checks first). | `bonded_lamports >= MIN_BOND_LAMPORTS` and `% MIN_BOND_LAMPORTS == 0` (both `InvalidBondAmount`), then `cold != hot`, onion, alias, uninitialized `bond_pda` (no assets check, `BOND-D11`). |
-| `BOND-D10` | Overflow of `bonded_lamports * DEPLOYER_FEE_BPS`. | Computed in `u128`; `fee <= bonded_lamports / 50` for every `u64` amount, so `bonded_lamports - fee` never underflows. |
+| `BOND-D10` | Overflow of `bonded_lamports * DEPLOYER_FEE_BPS`. | Withdrawn by `BOND-D12`: there is no fee arithmetic. |
 | `BOND-D11` | Maintenance pause of maker discovery without a fresh `ACTIVATION_DELAY_SLOTS` penalty (`request_unlock -> cancel_unlock` resets `funded_slot`). | `supported_assets_bitmask == 0` is accepted on `create_bond` and `update_descriptor` (all values `0..=u64::MAX`). Discovery clients MUST NOT route quotes to a bond whose bitmask has no bit for the requested asset (so `0` hides the maker). `update_descriptor` never changes `state` or `funded_slot`, so the bond keeps its activation age and stays `Active` with its SOL still locked under `UNBONDING_DELAY_SLOTS`; a later non-zero update resumes discovery immediately. `0x100D InvalidAssetsBitmask` stays reserved and is never returned. |
+| `BOND-D12` | Deployer fee on bond withdrawals (v2.2 carried an optional compile-time `DEPLOYER_FEE_BPS` of `0..=200` on `withdraw_public` and `withdraw_to_pool`). | Removed: `parnote-bond` is strictly zero-fee by design. A bond is maker collateral, not a trade, and the `UNBONDING_DELAY_SLOTS` (about 7 days on mainnet) already prevents bond churn, so a fee adds no Sybil resistance. Protocol deployer fees exist only on settled swaps in the escrow adapters. `withdraw_public` drops `deployer_fee_recipient` (`7 -> 6` accounts), `withdraw_to_pool` drops it (`14 -> 13` accounts) and requires `public_in == bonded_lamports`. No `BondError` code was ever dedicated to the fee, so no code is reserved or renumbered. |

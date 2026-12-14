@@ -3,7 +3,7 @@
 //! xorshift generator, fixed seeds, so every run is reproducible).
 
 use parnote_spec_ref_state_machine_pex::{
-    bond::{self, AccountId, Bond, BondStatus, CreateArgs, FeeRecipient, Params, PoolDeposit, WithdrawRoute},
+    bond::{self, AccountId, Bond, BondStatus, CreateArgs, Params, PoolDeposit, WithdrawRoute},
     escrow_secp256k1::{self as esc, Acct, Escrow, SecpGroup, SettleAccounts, Settlement, Status},
 };
 
@@ -30,12 +30,11 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
     let accounts = AccountId::ALL;
     for seed in 1..=400u64 {
         let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let bps = [0u16, 5, 200][r.below(3) as usize];
-        let p = Params { cluster: bond::DEVNET, deployer_fee_bps: bps, rent_min_state: 2_060_160 };
+        let p = Params { cluster: bond::DEVNET, rent_min_state: 2_060_160 };
         let mut l = bond::Ledger::default()
             .with(AccountId::FeePayer, 50_000_000_000)
             .with(AccountId::PoolVault, 1_000_000_000_000)
-            .with(AccountId::DeployerFeeRecipient, [0, 1, RENT0][r.below(3) as usize])
+            .with(AccountId::VaultPda, [0, 1, 7][r.below(3) as usize])
             .with(AccountId::BondPda, [0, 1, 9_000_000][r.below(3) as usize]);
         let total = l.total();
         let cold = [1u8; 32];
@@ -86,14 +85,13 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
                 6 => b.cancel_unlock(slot, r.below(6) != 0),
                 7 | 8 => {
                     let tier = b.bonded_lamports;
-                    let fee = bond::deployer_fee(tier, bps);
                     let route = if r.coin() {
                         WithdrawRoute::Public { exit_recipient: pick(&mut r) }
                     } else {
                         WithdrawRoute::ToPool {
                             deposit: PoolDeposit {
                                 accepted: r.below(8) != 0,
-                                public_in: tier - fee + if r.below(8) == 0 { 1 } else { 0 },
+                                public_in: tier + if r.below(8) == 0 { 1 } else { 0 },
                                 public_out: 0,
                                 pool_fee: r.below(2) * 5_000,
                                 flags: [0, 1, 2][r.below(3) as usize],
@@ -101,21 +99,18 @@ fn bond_random_sequences_conserve_lamports_and_keep_the_vault_floor() {
                             },
                         }
                     };
-                    let dfr = FeeRecipient {
-                        matches: r.below(8) != 0,
-                        writable: r.below(4) != 0,
-                        unpayable: r.below(5) == 0,
-                        rent_min: RENT0,
-                    };
-                    let fee_before = l.get(AccountId::DeployerFeeRecipient);
-                    let res = b.withdraw(&p, slot, r.below(6) != 0, route, pick(&mut r), dfr, &mut l);
+                    let vault_before = l.get(AccountId::VaultPda);
+                    let res = b.withdraw(&p, slot, r.below(6) != 0, route, pick(&mut r), &mut l);
                     if let Ok(out) = res {
                         assert_eq!(l.get(AccountId::VaultPda), 0, "zero-dust sweep");
                         assert_eq!(l.get(AccountId::BondPda), 0, "bond_pda closed");
                         assert!(!b.exists);
-                        let paid = l.get(AccountId::DeployerFeeRecipient) - fee_before;
-                        if out.fee_paid {
-                            assert!(paid >= fee);
+                        // Zero fee: the vault leaves only as the full deposit plus the sweep.
+                        let deposited =
+                            if let WithdrawRoute::ToPool { deposit } = route { deposit.public_in } else { 0 };
+                        assert_eq!(deposited.checked_add(out.swept), Some(vault_before), "zero-fee conservation");
+                        if deposited > 0 {
+                            assert_eq!(deposited, tier, "full bonded amount to the pool");
                         }
                     }
                     res.map(|_| ())

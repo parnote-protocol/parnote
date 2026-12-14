@@ -52,8 +52,6 @@ pub const FLAG_BIND_FEE_RECIPIENT: u8 = 0x01;
 pub const FLAG_HAS_ADAPTER_DATA_HASH: u8 = 0x02;
 /// All defined `transact` flag bits.
 pub const FLAGS_DEFINED: u8 = 0x03;
-/// Upper bound of the compile-time deployer fee.
-pub const MAX_DEPLOYER_FEE_BPS: u16 = 200;
 /// `BondState` length.
 pub const BOND_STATE_LEN: usize = 168;
 
@@ -77,11 +75,6 @@ impl Cluster {
     }
 }
 
-/// `floor(bonded_lamports * bps / 10_000)` (`BOND.md` Section 4).
-pub fn deployer_fee(bonded_lamports: u64, bps: u16) -> u64 {
-    ((bonded_lamports as u128 * bps as u128) / 10_000) as u64
-}
-
 /// Every account a bond instruction can move lamports between. Caller-chosen
 /// accounts (`exit_recipient`, `rent_recipient`, `fee_recipient`, ...) may
 /// alias one another; only the rules of `BOND.md` Section 7 forbid aliases.
@@ -94,14 +87,13 @@ pub enum AccountId {
     FeePayer = 4,
     WalletA = 5,
     WalletB = 6,
-    DeployerFeeRecipient = 7,
-    PoolVault = 8,
-    Relayer = 9,
-    Griefer = 10,
+    PoolVault = 7,
+    Relayer = 8,
+    Griefer = 9,
 }
 
 impl AccountId {
-    pub const ALL: [AccountId; 11] = [
+    pub const ALL: [AccountId; 10] = [
         AccountId::BondPda,
         AccountId::VaultPda,
         AccountId::ColdAuthority,
@@ -109,7 +101,6 @@ impl AccountId {
         AccountId::FeePayer,
         AccountId::WalletA,
         AccountId::WalletB,
-        AccountId::DeployerFeeRecipient,
         AccountId::PoolVault,
         AccountId::Relayer,
         AccountId::Griefer,
@@ -122,7 +113,7 @@ impl AccountId {
 /// Lamport ledger indexed by [`AccountId`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ledger {
-    pub lamports: [u64; 11],
+    pub lamports: [u64; 10],
 }
 
 impl Ledger {
@@ -151,11 +142,10 @@ impl Ledger {
     }
 }
 
-/// Static facts of one deployment.
+/// Static facts of one deployment (`parnote-bond` is zero-fee, `BOND-D12`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
     pub cluster: Cluster,
-    pub deployer_fee_bps: u16,
     /// `Rent::minimum_balance(168)`.
     pub rent_min_state: u64,
 }
@@ -200,22 +190,10 @@ pub struct PoolWithdrawal {
     pub fee_recipient: AccountId,
 }
 
-/// The deployer fee recipient as seen by a withdrawal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FeeRecipient {
-    /// The account passed equals the compile-time `DEPLOYER_FEE_RECIPIENT`.
-    pub matches: bool,
-    pub writable: bool,
-    /// Executable or not System-owned.
-    pub unpayable: bool,
-    /// `rent_min(data_len)` of the account.
-    pub rent_min: u64,
-}
-
 /// How a withdrawal leaves the vault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WithdrawRoute {
-    /// `withdraw_public`: everything left after the fee goes to `exit_recipient`.
+    /// `withdraw_public`: the entire vault goes to `exit_recipient`.
     Public { exit_recipient: AccountId },
     /// `withdraw_to_pool`: a `transact` deposit from the vault.
     ToPool { deposit: PoolDeposit },
@@ -235,7 +213,6 @@ pub struct PoolDeposit {
 /// What a withdrawal did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WithdrawOutcome {
-    pub fee_paid: bool,
     /// The final sweep to `exit_recipient` (public) or `rent_recipient` (to pool).
     pub swept: u64,
 }
@@ -443,12 +420,11 @@ impl Bond {
     }
 
     /// `withdraw_public` / `withdraw_to_pool` (`BOND.md` Sections 4, 7.8 and
-    /// 7.9). Check order: state, cold authority, unbonding delay,
-    /// `deployer_fee_recipient` identity, aliasing (`exit_recipient` or the pool
-    /// `fee_recipient`, then `rent_recipient`, then `deployer_fee_recipient`),
-    /// `deployer_fee_recipient` writability, then (to pool) the `transact`
-    /// arguments. Flows on live balances: fee, deposit (to pool), sweep, close.
-    #[allow(clippy::too_many_arguments)]
+    /// 7.9, zero fee). Check order: state, cold authority, unbonding delay,
+    /// aliasing (`exit_recipient` or the pool `fee_recipient`, then
+    /// `rent_recipient`), then (to pool) the `transact` arguments with
+    /// `public_in == bonded_lamports`. Flows on live balances: deposit (to
+    /// pool), sweep to exactly `0`, close.
     pub fn withdraw(
         &mut self,
         p: &Params,
@@ -456,7 +432,6 @@ impl Bond {
         cold_matches: bool,
         route: WithdrawRoute,
         rent_recipient: AccountId,
-        dfr: FeeRecipient,
         l: &mut Ledger,
     ) -> Result<WithdrawOutcome, BondError> {
         if !self.exists {
@@ -471,9 +446,6 @@ impl Bond {
         if slot < self.unlock_requested_slot.saturating_add(p.cluster.unbonding_delay_slots) {
             return Err(BondError::UnbondingNotElapsed);
         }
-        if !dfr.matches {
-            return Err(BondError::InvalidAuthority);
-        }
         let first = match route {
             WithdrawRoute::Public { exit_recipient } => exit_recipient,
             WithdrawRoute::ToPool { deposit } => deposit.fee_recipient,
@@ -481,17 +453,11 @@ impl Bond {
         if first.is_bond_pda() || rent_recipient.is_bond_pda() {
             return Err(BondError::AliasedRecipient);
         }
-        // The deployer fee recipient is a compile-time key; it can equal a bond PDA
-        // only in a misconfigured build, which the aliasing rule still rejects.
         let bonded = self.bonded_lamports;
-        let fee = deployer_fee(bonded, p.deployer_fee_bps);
-        if fee > 0 && !dfr.unpayable && !dfr.writable {
-            return Err(BondError::AccountNotWritable);
-        }
         if let WithdrawRoute::ToPool { deposit } = route {
             if deposit.flags & FLAG_HAS_ADAPTER_DATA_HASH != 0
                 || deposit.flags & !FLAGS_DEFINED != 0
-                || deposit.public_in != bonded - fee
+                || deposit.public_in != bonded
                 || deposit.public_out != 0
             {
                 return Err(BondError::InvalidTransactArgs);
@@ -500,14 +466,7 @@ impl Bond {
                 return Err(BondError::InvalidTransactArgs);
             }
         }
-        // (1) Deployer fee on the live balance of the recipient.
-        let fee_paid = fee > 0
-            && !dfr.unpayable
-            && (l.get(AccountId::DeployerFeeRecipient) as u128) + (fee as u128) >= dfr.rent_min as u128;
-        if fee_paid {
-            assert!(l.transfer(AccountId::VaultPda, AccountId::DeployerFeeRecipient, fee), "vault >= bonded");
-        }
-        // (2) Route, (3) sweep to exactly 0.
+        // (1) Route, (2) sweep to exactly 0.
         let sweep_to = match route {
             WithdrawRoute::Public { exit_recipient } => exit_recipient,
             WithdrawRoute::ToPool { deposit } => {
@@ -518,11 +477,11 @@ impl Bond {
         };
         let swept = l.get(AccountId::VaultPda);
         assert!(l.transfer(AccountId::VaultPda, sweep_to, swept));
-        // (4) Close `bond_pda` to `rent_recipient`.
+        // (3) Close `bond_pda` to `rent_recipient`.
         let rent = l.get(AccountId::BondPda);
         assert!(l.transfer(AccountId::BondPda, rent_recipient, rent));
         *self = Bond::absent();
-        Ok(WithdrawOutcome { fee_paid, swept })
+        Ok(WithdrawOutcome { swept })
     }
 }
 
@@ -561,7 +520,7 @@ pub fn fund_cpi_flags(caller_flags: u8) -> u8 {
 mod tests {
     use super::*;
 
-    const P: Params = Params { cluster: DEVNET, deployer_fee_bps: 5, rent_min_state: 2_060_160 };
+    const P: Params = Params { cluster: DEVNET, rent_min_state: 2_060_160 };
     const COLD: [u8; 32] = [1; 32];
     const HOT: [u8; 32] = [2; 32];
     const ONION: [u8; 32] = [3; 32];
@@ -617,7 +576,6 @@ mod tests {
                 true,
                 WithdrawRoute::Public { exit_recipient: AccountId::WalletA },
                 AccountId::WalletB,
-                FeeRecipient { matches: true, writable: true, unpayable: false, rent_min: 890_880 },
                 &mut l
             ),
             Err(BondError::UnbondingNotElapsed)
@@ -629,12 +587,11 @@ mod tests {
                 true,
                 WithdrawRoute::Public { exit_recipient: AccountId::WalletA },
                 AccountId::WalletB,
-                FeeRecipient { matches: true, writable: true, unpayable: false, rent_min: 890_880 },
                 &mut l,
             )
             .unwrap();
-        // 5 bps of 1 SOL = 500,000 < rent_min(0): skipped and swept to the exit recipient.
-        assert!(!out.fee_paid);
+        // Zero fee: the whole bond goes to the exit recipient.
+        assert_eq!(out.swept, 1_000_000_000);
         assert_eq!(l.get(AccountId::WalletA), 1_000_000_000);
         assert_eq!(l.get(AccountId::VaultPda), 0);
         assert_eq!(l.get(AccountId::BondPda), 0);
@@ -644,9 +601,9 @@ mod tests {
     }
 
     #[test]
-    fn fee_paid_when_recipient_is_funded() {
+    fn public_sweeps_griefer_dust_to_the_exit_recipient() {
         let (mut b, mut l) = create();
-        l = l.with(AccountId::DeployerFeeRecipient, 1_000_000);
+        l = l.with(AccountId::VaultPda, 7);
         fund(&mut b, &mut l, 10);
         b.request_unlock(20, true).unwrap();
         let out = b
@@ -656,13 +613,12 @@ mod tests {
                 true,
                 WithdrawRoute::Public { exit_recipient: AccountId::WalletA },
                 AccountId::WalletA,
-                FeeRecipient { matches: true, writable: true, unpayable: false, rent_min: 890_880 },
                 &mut l,
             )
             .unwrap();
-        assert!(out.fee_paid);
-        assert_eq!(l.get(AccountId::DeployerFeeRecipient), 1_500_000);
-        assert_eq!(l.get(AccountId::WalletA), 1_000_000_000 - 500_000 + P.rent_min_state);
+        assert_eq!(out.swept, 1_000_000_007);
+        assert_eq!(l.get(AccountId::WalletA), 1_000_000_007 + P.rent_min_state);
+        assert_eq!(l.get(AccountId::VaultPda), 0);
     }
 
     #[test]
@@ -738,26 +694,29 @@ mod tests {
     }
 
     #[test]
-    fn to_pool_keeps_public_in_and_sweeps_unpaid_fee() {
-        let p = Params { deployer_fee_bps: 200, ..P };
+    fn to_pool_requires_the_full_bond_and_sweeps_dust() {
         let (mut b, mut l) = create();
+        l = l.with(AccountId::VaultPda, 3);
         fund(&mut b, &mut l, 10);
         b.request_unlock(20, true).unwrap();
-        let fee = deployer_fee(1_000_000_000, 200);
         let dep = PoolDeposit {
             accepted: true,
-            public_in: 1_000_000_000 - fee,
+            public_in: 1_000_000_000,
             public_out: 0,
             pool_fee: 0,
             flags: 0,
             fee_recipient: AccountId::Relayer,
         };
-        let unpayable = FeeRecipient { matches: true, writable: false, unpayable: true, rent_min: 0 };
-        let out = b
-            .withdraw(&p, 700, true, WithdrawRoute::ToPool { deposit: dep }, AccountId::WalletB, unpayable, &mut l)
-            .unwrap();
-        assert!(!out.fee_paid);
-        assert_eq!(out.swept, fee);
-        assert_eq!(l.get(AccountId::WalletB), fee + P.rent_min_state);
+        // A deposit short of the full bonded amount is rejected (no fee is ever deducted).
+        let short = PoolDeposit { public_in: 1_000_000_000 - 1, ..dep };
+        assert_eq!(
+            b.withdraw(&P, 700, true, WithdrawRoute::ToPool { deposit: short }, AccountId::WalletB, &mut l),
+            Err(BondError::InvalidTransactArgs)
+        );
+        let out =
+            b.withdraw(&P, 700, true, WithdrawRoute::ToPool { deposit: dep }, AccountId::WalletB, &mut l).unwrap();
+        assert_eq!(out.swept, 3);
+        assert_eq!(l.get(AccountId::WalletB), 3 + P.rent_min_state);
+        assert_eq!(l.get(AccountId::VaultPda), 0);
     }
 }
