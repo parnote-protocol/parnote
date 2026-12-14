@@ -721,7 +721,7 @@ fn escrow_vault_program_system_writability_and_count_guards() {
         ("status = 8", |a| a.data[2] = 8),
         ("undefined flag bit 2", |a| a.data[3] |= 0x04),
         ("non-zero reserved byte 6", |a| a.data[6] = 1),
-        ("non-zero reserved byte 332", |a| a.data[332] = 1),
+        ("non-zero reserved byte 7", |a| a.data[7] = 1),
         ("399 bytes", |a| a.data.truncate(399)),
         ("owned by the System program", |a| a.owner = SYSTEM),
         ("owned by parnote-pool", |a| a.owner = pool_id()),
@@ -799,10 +799,10 @@ fn escrow_vault_program_system_writability_and_count_guards() {
     // Corrupt settled layouts reject close_settled_state.
     let st_orig = env.account(&st);
     let corrupt_settled: [Surgery; 4] = [
-        ("settled kind = 1 on 216 bytes", |a| a.data[0] = 1),
+        ("settled kind = 1 on 220 bytes", |a| a.data[0] = 1),
         ("settled status = 2 (Ready)", |a| a.data[2] = 2),
         ("settled without the vault_settled flag", |a| a.data[3] &= !0x02),
-        ("settled 217 bytes", |a| a.data.push(0)),
+        ("settled 221 bytes", |a| a.data.push(0)),
     ];
     for (label, f) in corrupt_settled {
         let mut a = st_orig.clone().expect("settled escrow_state");

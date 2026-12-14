@@ -142,6 +142,7 @@ fn to_ref(s: &SecpSwap) -> r::Terms {
         claim_window: t.claim_window,
         target_min_conf: t.conf,
         target_network_id: t.network_id,
+        integrator_id: t.integrator,
     }
 }
 

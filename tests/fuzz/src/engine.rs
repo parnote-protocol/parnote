@@ -525,6 +525,7 @@ fn ref_terms(t: &Terms) -> re::Terms<P> {
         t_ready_deadline: t.t_ready_deadline,
         claim_window: t.claim_window,
         t2: t.t2,
+        integrator_id: t.integrator,
     }
 }
 
@@ -2234,6 +2235,8 @@ fn custom_template(n: u16) -> Terms {
     t.t_ready_deadline = NOW0 + 1_800 + 3_600;
     t.claim_window = 1_800;
     t.t2 = NOW0 + 1_800 + 3_600 + 1_800 + esc::MIN_REFUND_WINDOW + 600;
+    // Opaque integrator_id: zero for template 0, a distinct non-zero value otherwise.
+    t.integrator = (n as u32).wrapping_mul(0x9e37_79b9);
     t
 }
 

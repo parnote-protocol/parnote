@@ -705,7 +705,7 @@ fn create_swap_frontrun_of_open_swap_public_recovers() {
         "duplicate open_swap_public on Open",
     );
 
-    // 4. After settlement (216-byte SettledEscrow tombstone), open_swap_public fails with STATE_ALREADY_EXISTS.
+    // 4. After settlement (220-byte SettledEscrow tombstone), open_swap_public fails with STATE_ALREADY_EXISTS.
     env.send(&[escrow::cancel(&t)]).expect("cancel_mutual");
     env.send(&[escrow::settle_public(
         &t,

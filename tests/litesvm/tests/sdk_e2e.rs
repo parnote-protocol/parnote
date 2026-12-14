@@ -98,9 +98,9 @@ fn advance_slots(env: &mut Env, n: u64) {
     env.svm.set_sysvar(&c);
 }
 
-/// The 312-byte terms as this crate's own `SecpTerms`.
+/// The 316-byte terms as this crate's own `SecpTerms`.
 fn terms_of(b: &[u8]) -> SecpTerms {
-    assert_eq!(b.len(), 312);
+    assert_eq!(b.len(), 316);
     let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
     let t = SecpTerms {
         tag: b[0..16].try_into().unwrap(),
@@ -121,6 +121,7 @@ fn terms_of(b: &[u8]) -> SecpTerms {
         claim_window: u32::from_le_bytes(b[272..276].try_into().unwrap()),
         conf: u32::from_le_bytes(b[276..280].try_into().unwrap()),
         network_id: b[280..312].try_into().unwrap(),
+        integrator: u32::from_le_bytes(b[312..316].try_into().unwrap()),
     };
     assert_eq!(t.bytes().to_vec(), b, "terms round trip through the harness encoder");
     t

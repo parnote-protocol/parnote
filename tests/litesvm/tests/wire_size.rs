@@ -165,8 +165,9 @@ fn gate0_wire_sizes_and_compute() {
         // DEPLOYER_FEE_BPS = 0 the recipient is the System program, already in the
         // table, so settle_to_pool is one lookup byte smaller).
         let dfr_lookup = (build != FeeBuild::Bps0) as usize;
-        assert_eq!(get("create_swap").size, 544);
-        assert_eq!(get("open_swap_public").size, 577);
+        // 308 B of terms (the opaque integrator_id adds 4 B to the 304 B Gate 0 terms).
+        assert_eq!(get("create_swap").size, 548);
+        assert_eq!(get("open_swap_public").size, 581);
         assert_eq!(get("fund_swap_from_pool").size, 876);
         assert_eq!(get("settle_to_pool (winner").size, 878 + dfr_lookup);
         assert_eq!(get("settle_to_pool (separate").size, 974 + dfr_lookup);

@@ -4,8 +4,8 @@
 //! are driven into live, terminal and settled states on the compiled ELF; then
 //! all local state is dropped and each party recovers from its seed alone:
 //! `getProgramAccounts` discovery with the `dataSize` / `memcmp` filters (400 B
-//! at offsets 40 / 72, 216 B at offsets 24 / 56) over a gap-limit scan of its
-//! authority keys, the recovery tuple read from the 400-byte and 216-byte
+//! at offsets 40 / 72, 220 B at offsets 24 / 56) over a gap-limit scan of its
+//! authority keys, the recovery tuple read from the 400-byte and 220-byte
 //! layouts (`asset_chain_tag`, own salt, `counterparty_U`, `counterparty_S`,
 //! `zeph_height_hint`, `status`, `revealed_scalar`), and the role / status
 //! dispatch, ending in a verified sweep key `s = s_self + revealed mod l` with
@@ -98,6 +98,8 @@ fn seeded_terms(i: u8, alice: &Address, bob: &Address, asset: &str) -> Terms {
         t2: NOW0 + 4_500 + 1_800 + 86_400 + 600,
         claim_window: 1_800,
         conf: 15,
+        // Opaque integrator_id: zero for the first swap, non-zero for the others.
+        integrator: (i as u32) * 0x0101_0101,
     }
 }
 
@@ -112,6 +114,8 @@ struct Found {
     own_salt: [u8; 16],
     hint: u64,
     revealed: [u8; 32],
+    /// `integrator_id` (offset 332 full, 216 settled).
+    integrator: u32,
     /// Full layout only: the four keys.
     keys: Option<[[u8; 32]; 4]>,
     /// Settled layout only: counterparty U and S.
@@ -142,13 +146,14 @@ fn discover(env: &Env, seed: &[u8; 32]) -> Vec<Found> {
                         own_salt: if alice_role { b16(232) } else { b16(248) },
                         hint: escrow::u64_at(d, 264),
                         revealed: b32(344),
+                        integrator: u32::from_le_bytes(d[332..336].try_into().unwrap()),
                         keys: Some([b32(104), b32(136), b32(168), b32(200)]),
                         counterparty: None,
                         auth: pk,
                     });
                 }
-                // dataSize = 216, memcmp at 24 (Alice) or 56 (Bob).
-                216 if d[24..56] == *pk.as_ref() || d[56..88] == *pk.as_ref() => {
+                // dataSize = 220, memcmp at 24 (Alice) or 56 (Bob).
+                220 if d[24..56] == *pk.as_ref() || d[56..88] == *pk.as_ref() => {
                     let alice_role = d[24..56] == *pk.as_ref();
                     out.push(Found {
                         state: *addr,
@@ -159,6 +164,7 @@ fn discover(env: &Env, seed: &[u8; 32]) -> Vec<Found> {
                         own_salt: b16(88),
                         hint: escrow::u64_at(d, 16),
                         revealed: b32(136),
+                        integrator: u32::from_le_bytes(d[216..220].try_into().unwrap()),
                         keys: None,
                         counterparty: Some((b32(104), b32(184))),
                         auth: pk,
@@ -311,6 +317,7 @@ fn phone_loss_recovery_from_seed_alone() {
             assert_eq!(f.alice_role, alice_role, "the matching offset gives the role");
             assert_eq!(f.tag, t.tag, "asset_chain_tag");
             assert_eq!(f.hint, t.hint, "zeph_height_hint (scan from hint - 10)");
+            assert_eq!(f.integrator, t.integrator, "{}: integrator_id in both layouts", names[i]);
             // The recovered Alice settles the cancelled swap during her pass, before Bob's.
             assert_eq!(f.settled, [2usize, 3, 5].contains(&i) || (!alice_role && i == 6), "{}: layout", names[i]);
             assert_eq!(f.auth, auth(seed, if alice_role { 3 } else { 7 }).pubkey(), "found at gap index 3 / 7");
@@ -332,7 +339,7 @@ fn phone_loss_recovery_from_seed_alone() {
                 "{:<20} {:<5} {:<6} status {} -> {shown}",
                 names[i],
                 if alice_role { "Alice" } else { "Bob" },
-                if f.settled { "216 B" } else { "400 B" },
+                if f.settled { "220 B" } else { "400 B" },
                 f.status
             );
         }

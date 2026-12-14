@@ -4,7 +4,7 @@
 //!
 //! Like the rest of this crate, everything here is an independent
 //! re-implementation against the draft specs (instruction encoders, PDAs, the
-//! 221-byte adapter preimage, the 312-byte terms and `terms_hash`, the 168,
+//! 221-byte adapter preimage, the 316-byte terms and `terms_hash`, the 168,
 //! 448 and 312-byte layouts, BIP327 / BIP341 Taproot reconstruction), never a
 //! call into the production crates.
 
@@ -463,7 +463,7 @@ pub fn compressed(s: &Scalar) -> [u8; 33] {
     (ProjectivePoint::GENERATOR * s).to_affine().to_encoded_point(true).as_bytes().try_into().unwrap()
 }
 
-/// `SwapTermsSecp256k1` (312 bytes).
+/// `SwapTermsSecp256k1` (316 bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecpTerms {
     pub tag: [u8; 16],
@@ -484,6 +484,8 @@ pub struct SecpTerms {
     pub claim_window: u32,
     pub conf: u32,
     pub network_id: [u8; 32],
+    /// Opaque `integrator_id` (offset 312; `0` = no integrator).
+    pub integrator: u32,
 }
 
 /// A fixture swap with its two secret key shares.
@@ -532,6 +534,8 @@ pub fn secp_swap(i: usize) -> SecpSwap {
             claim_window: cw,
             conf: 2,
             network_id: sha(&[b"genesis", tag.as_bytes()]),
+            // S0 has no integrator; S1 carries a non-zero opaque ID with the top bit set.
+            integrator: if i == 0 { 0 } else { 0x8001_e240 },
         },
         u_a: scalar_bytes(&scalar(&u_a)),
         u_b: scalar_bytes(&scalar(&u_b)),
@@ -539,8 +543,8 @@ pub fn secp_swap(i: usize) -> SecpSwap {
 }
 
 impl SecpTerms {
-    pub fn bytes(&self) -> [u8; 312] {
-        let mut t = Vec::with_capacity(312);
+    pub fn bytes(&self) -> [u8; 316] {
+        let mut t = Vec::with_capacity(316);
         t.extend_from_slice(&self.tag);
         t.extend_from_slice(self.alice.as_ref());
         t.extend_from_slice(self.bob.as_ref());
@@ -560,7 +564,8 @@ impl SecpTerms {
         t.extend_from_slice(&self.claim_window.to_le_bytes());
         t.extend_from_slice(&self.conf.to_le_bytes());
         t.extend_from_slice(&self.network_id);
-        t.try_into().expect("312 bytes")
+        t.extend_from_slice(&self.integrator.to_le_bytes());
+        t.try_into().expect("316 bytes")
     }
     pub fn hash(&self) -> [u8; 32] {
         sha(&[b"parnote-secp-v02", secp_id().as_ref(), &self.bytes()])
@@ -775,13 +780,14 @@ pub struct SecpFullView {
     pub deployer_fee: u64,
     pub t_claim_deadline: i64,
     pub settled_at: i64,
+    pub integrator: u32,
 }
 
 impl SecpFullView {
     pub fn parse(d: &[u8]) -> Self {
         assert_eq!(d.len(), SECP_FULL_LEN);
         assert_eq!((d[0], d[1]), (1, 1), "version 1, kind Full");
-        assert_eq!(&d[408..448], &[0u8; 40], "reserved (v2.2 layout: no ready_slot)");
+        assert_eq!(&d[412..448], &[0u8; 36], "reserved (no ready_slot; integrator_id at 408..412)");
         let i = |o: usize| i64::from_le_bytes(d[o..o + 8].try_into().unwrap());
         SecpFullView {
             status: d[2],
@@ -791,6 +797,7 @@ impl SecpFullView {
             deployer_fee: u64::from_le_bytes(d[280..288].try_into().unwrap()),
             t_claim_deadline: i(328),
             settled_at: i(344),
+            integrator: u32::from_le_bytes(d[408..412].try_into().unwrap()),
         }
     }
 }
@@ -812,6 +819,7 @@ pub struct SecpSettledView {
     pub revealed_secret: [u8; 32],
     pub tag: [u8; 16],
     pub network_id: [u8; 32],
+    pub integrator: u32,
 }
 
 impl SecpSettledView {
@@ -820,7 +828,7 @@ impl SecpSettledView {
         assert_eq!((d[0], d[1]), (1, 2), "version 1, kind Settled");
         assert_eq!(&d[4..8], &[0u8; 4]);
         assert_eq!(&d[193..200], &[0u8; 7]);
-        assert_eq!(&d[296..312], &[0u8; 16]);
+        assert_eq!(&d[300..312], &[0u8; 12]);
         SecpSettledView {
             status: d[2],
             flags: d[3],
@@ -836,6 +844,7 @@ impl SecpSettledView {
             revealed_secret: d[216..248].try_into().unwrap(),
             tag: d[248..264].try_into().unwrap(),
             network_id: d[264..296].try_into().unwrap(),
+            integrator: u32::from_le_bytes(d[296..300].try_into().unwrap()),
         }
     }
 }

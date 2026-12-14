@@ -21,7 +21,7 @@ pub const CANCELLED: u8 = 6;
 pub const UNFUNDED: u8 = 7;
 
 pub const FULL_LEN: usize = 400;
-pub const SETTLED_LEN: usize = 216;
+pub const SETTLED_LEN: usize = 220;
 pub const RETENTION: i64 = 2_592_000;
 pub const MIN_CLAIM_WINDOW: i64 = 1_200;
 pub const MIN_REFUND_WINDOW: i64 = 86_400;
@@ -33,7 +33,7 @@ pub fn tag(s: &str) -> [u8; 16] {
     t
 }
 
-/// `SwapTermsV3` (304 bytes, little-endian).
+/// `SwapTermsV3` (308 bytes, little-endian).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terms {
     pub tag: [u8; 16],
@@ -54,11 +54,13 @@ pub struct Terms {
     pub t2: i64,
     pub claim_window: u32,
     pub conf: u32,
+    /// Opaque `integrator_id` (offset 304; `0` = no integrator).
+    pub integrator: u32,
 }
 
 impl Terms {
-    pub fn bytes(&self) -> [u8; 304] {
-        let mut t = Vec::with_capacity(304);
+    pub fn bytes(&self) -> [u8; 308] {
+        let mut t = Vec::with_capacity(308);
         t.extend_from_slice(&self.tag);
         t.extend_from_slice(self.alice.as_ref());
         t.extend_from_slice(self.bob.as_ref());
@@ -76,7 +78,8 @@ impl Terms {
         t.extend_from_slice(&self.t2.to_le_bytes());
         t.extend_from_slice(&self.claim_window.to_le_bytes());
         t.extend_from_slice(&self.conf.to_le_bytes());
-        t.try_into().expect("304 bytes")
+        t.extend_from_slice(&self.integrator.to_le_bytes());
+        t.try_into().expect("308 bytes")
     }
 
     /// `SHA256("parnote-terms-v3" || escrow_program_id || SwapTermsV3)`.
@@ -160,6 +163,8 @@ pub fn fixture_swap(i: usize) -> Terms {
         t2: p.t2,
         claim_window: p.claim_window,
         conf: p.conf,
+        // sw0 has no integrator; sw1 and sw2 carry non-zero opaque IDs (u32::MAX included).
+        integrator: [0, 0x0001_e240, u32::MAX][i],
     }
 }
 
@@ -429,6 +434,7 @@ pub fn encode_full(t: &Terms, f: &FullFields) -> [u8; FULL_LEN] {
     d[312..320].copy_from_slice(&t.t_ready_deadline.to_le_bytes());
     d[320..328].copy_from_slice(&t.t2.to_le_bytes());
     d[328..332].copy_from_slice(&t.claim_window.to_le_bytes());
+    d[332..336].copy_from_slice(&t.integrator.to_le_bytes());
     d[336..344].copy_from_slice(&f.t_claim_deadline.to_le_bytes());
     d[344..376].copy_from_slice(&f.revealed);
     d[376..384].copy_from_slice(&f.settled_at.to_le_bytes());
@@ -465,6 +471,7 @@ pub fn encode_settled(
     d[136..168].copy_from_slice(revealed);
     d[168..184].copy_from_slice(&t.tag);
     d[184..216].copy_from_slice(&cs);
+    d[216..220].copy_from_slice(&t.integrator.to_le_bytes());
     d
 }
 

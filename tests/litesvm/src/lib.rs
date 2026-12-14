@@ -16,7 +16,7 @@
 //! - [`pool`]: `parnote-pool` instruction builders, the `DEVNET_TEST_ONLY` proof
 //!   fixtures, `ext_hash`, the sync accumulator and the `PoolState` view.
 //! - [`escrow`]: `SwapTermsV3`, `parnote-escrow-ed25519` instruction builders and
-//!   the 400-byte and 216-byte `EscrowState` layouts.
+//!   the 400-byte and 220-byte `EscrowState` layouts.
 //! - [`curve`]: Ed25519 helpers (`escrow_point_check`, `H_s`, Section 9 keys).
 //! - [`wire`]: Tx v0 with the frozen address lookup table and exact sizes.
 //! - [`pex`]: Phase 5 PEX `parnote-bond` and `parnote-escrow-secp256k1` builders,
