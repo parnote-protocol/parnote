@@ -17,7 +17,8 @@
 //! | :--- | :--- |
 //! | [`crypto`] | `PROTOCOL_POOL.md` 2, 9, 10; `ESCROW_ED25519.md` 4, 9 |
 //! | [`pool`] | `PROTOCOL_POOL.md` 4 to 12; `CPI_INTERFACE.md` |
-//! | [`adapters`] | per-adapter namespaces (`adapters::escrow_ed25519`) |
+//! | [`adapters`] | per-adapter namespaces (`adapters::escrow_ed25519`, `adapters::escrow_secp256k1`) |
+//! | [`bond`] | `BOND.md` (`parnote-bond` client) |
 //! | [`escrow`] | `ESCROW_ED25519.md` 3, 5, 7, 8, 12 (re-export) |
 //! | [`note`] | `PROTOCOL_POOL.md` 13, 14; `MIRROR_AND_REGISTRY.md` 7, 9 |
 //! | [`keys`] | `MIRROR_AND_REGISTRY.md` 8 (`ND-24`) |
@@ -33,6 +34,7 @@
 extern crate alloc;
 
 pub mod adapters;
+pub mod bond;
 pub mod consts;
 pub mod crypto;
 pub mod error;
