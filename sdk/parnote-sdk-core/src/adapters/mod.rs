@@ -23,6 +23,7 @@
 //! | next adapter (reserved) | assigned at release | `5`, `6` |
 
 pub mod escrow_ed25519;
+pub mod escrow_secp256k1;
 
 /// Identifies an adapter in WAL headers and pins.
 pub trait AdapterId {
