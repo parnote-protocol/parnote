@@ -317,7 +317,8 @@ fn check_target_chain(name: &str, t: &SecpTerms, sc: &Value) {
 
 fn run_scenario(sc: &Value) -> BTreeMap<String, String> {
     let name = sc["name"].as_str().unwrap();
-    let b = build(sc["fee_bps"].as_u64().unwrap());
+    // Secp scenarios name their fee build; the zero-fee bond scenario has none.
+    let b = sc.get("fee_bps").map_or(FeeBuild::Bps0, |v| build(v.as_u64().unwrap()));
     let mut env = pex::env(b);
     let signers: Vec<Keypair> = sc["signers"]
         .as_object()
@@ -411,7 +412,7 @@ fn run_scenario(sc: &Value) -> BTreeMap<String, String> {
             assert_eq!(observed["withdraw_to_pool"], "", "bond_pda closed");
             assert_eq!((env.lamports(&bond_pda), env.lamports(&vault)), (0, 0));
             assert_eq!(pool_delta["fund_bond_from_pool"], -(bonded as i128), "the bond leaves the pool");
-            assert_eq!(pool_delta["withdraw_to_pool"], bonded as i128, "0 bps: the whole bond returns to the pool");
+            assert_eq!(pool_delta["withdraw_to_pool"], bonded as i128, "zero fee: the whole bond returns to the pool");
         }
     }
     println!("{name}: SDK lifecycle OK ({} recorded states)", observed.len());

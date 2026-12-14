@@ -3,11 +3,6 @@
     "adapter_data_hash_hex": "53c22be9a919b41f5e3bbeb75ac9133f3dabbceef88bdb9d509a22f06f18315d",
     "bond_pda_hex": "6b928bbeccfd2ac663b9b161e51ca8d5532644b00fcfd2d8ff9ef06ff84a9a0b",
     "bonded_lamports": "1000000000",
-    "fee": {
-      "0": "0",
-      "200": "20000000",
-      "5": "500000"
-    },
     "tampered": {
       "bond_pda": "0a5eda30ed5b9df332dbf2fd024a7d9bae0383271837663ba71a5fad75858340",
       "bonded_lamports": "0b3a5de5827f0eb82a373ea72fff4e938d1e4f1e1a1c23e040c25ba1dd528774",
@@ -24,11 +19,6 @@
     "adapter_data_hash_hex": "97166cd61068a7d292d9ed9376e9b6659754a8dd8b241f9a6d09f0cf0ddb0a16",
     "bond_pda_hex": "e4df6aa97744e3d257fd40326ae701a2850c350c9b5568db491c60c37f407562",
     "bonded_lamports": "5000000000",
-    "fee": {
-      "0": "0",
-      "200": "100000000",
-      "5": "2500000"
-    },
     "tampered": {
       "bond_pda": "ab3c038d638562bc2900ac0b0fc46c9b62b34f874886aca4453d54028be33e52",
       "bonded_lamports": "21fa45890d3c2ebf764e890732c9ec4d91848e0476ac49071ad09dabef221a5c",
@@ -45,11 +35,6 @@
     "adapter_data_hash_hex": "509a13687c139692d7c887c71e7efac7e7dd73f095a107c2a08b421a41608af3",
     "bond_pda_hex": "4a47c7804ac6202a9130d5777b9bc1e770b305a51299d7cb7330c3762af898dc",
     "bonded_lamports": "50000000",
-    "fee": {
-      "0": "0",
-      "200": "1000000",
-      "5": "25000"
-    },
     "tampered": {
       "bond_pda": "761888aee1b0d95acd5a85a19e5fc0cd3fa8b967fb9fcc26773513f413de0877",
       "bonded_lamports": "2b7c626b99b99e9e832fb3e48ae1d6d94a103877d8daec37becb7ddd5f808e5b",

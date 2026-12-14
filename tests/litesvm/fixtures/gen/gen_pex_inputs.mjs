@@ -56,6 +56,15 @@ const SOL = 1_000_000_000n;
 mkdirSync(outDir, { recursive: true });
 const manifest = [];
 let ctSeed = 9_000;
+// Fixture slots retired from the set (each held one manifest index and two
+// ciphertext seeds): skipping them keeps every later input, and so every
+// committed proof, unchanged.
+let retired = 0;
+const slot = () => BigInt(manifest.length + retired);
+const retire = (n) => {
+  retired += n;
+  ctSeed += 2 * n;
+};
 const toJson = (v) => (Array.isArray(v) ? v.map(toJson) : BigInt(v).toString());
 
 function emit(name, kind, note, s, ext, rootIndex) {
@@ -108,7 +117,7 @@ function withdraw(name, kind, note, j, o) {
   const e = ext(o);
   const change = na.amount + nb.amount - e.publicOut - e.fee;
   if (change < 0n) throw new Error(`${name}: overdraft`);
-  const sk = 0x9000n + BigInt(manifest.length);
+  const sk = 0x9000n + slot();
   const s = buildTransact({
     tree: preTrees[j - 1],
     inputs: [{ note: na, leafIndex: 2 * (j - 1) }, { note: nb, leafIndex: 2 * (j - 1) + 1 }],
@@ -122,7 +131,7 @@ function withdraw(name, kind, note, j, o) {
 function deposit(name, kind, note, nonces, o) {
   const e = ext(o);
   if (e.fee > e.publicIn) throw new Error(`${name}: fee above the deposit`);
-  const sk = 0xa000n + BigInt(manifest.length);
+  const sk = 0xa000n + slot();
   const s = buildTransact({
     tree: new SparseMerkleTree(),
     inputs: [{ dummyNonce: nonces[0] }, { dummyNonce: nonces[1] }],
@@ -152,12 +161,13 @@ withdraw("bfund_b", "bond-fund", "fund_bond_from_pool bond B: public_out = 5 SOL
   { flags: 2, recipient: hex(B.vault_pda_hex), adapterDataHash: hex(B.adapter_data_hash_hex), publicOut: BigInt(B.bonded_lamports) });
 withdraw("bfund_c", "bond-fund", "fund_bond_from_pool bond C: public_out = the 0.05 SOL floor", 6,
   { flags: 2, recipient: hex(C.vault_pda_hex), adapterDataHash: hex(C.adapter_data_hash_hex), publicOut: BigInt(C.bonded_lamports) });
-for (const bps of ["0", "5", "200"]) {
-  deposit(`bdep_a_${bps}`, "bond-deposit", `withdraw_to_pool bond A at ${bps} bps: public_in = bonded_lamports - fee from vault_pda`, [0x700n, 0x701n],
-    { depositor: vaultA, publicIn: bondedA - BigInt(A.fee[bps]) });
-}
-deposit("bdep_a_200_fee", "bond-deposit", "withdraw_to_pool bond A at 200 bps with an open 5,000 pool relayer fee", [0x700n, 0x701n],
-  { depositor: vaultA, publicIn: bondedA - BigInt(A.fee["200"]), fee: 5_000n });
+// parnote-bond is zero-fee (BOND-D12): every withdraw_to_pool deposits the full bond.
+deposit("bdep_a_0", "bond-deposit", "withdraw_to_pool bond A (zero-fee bond): public_in = bonded_lamports from vault_pda", [0x700n, 0x701n],
+  { depositor: vaultA, publicIn: bondedA });
+deposit("bdep_a_0_fee", "bond-deposit", "withdraw_to_pool bond A (zero-fee bond): public_in = bonded_lamports with an open 5,000 pool relayer fee", [0x700n, 0x701n],
+  { depositor: vaultA, publicIn: bondedA, fee: 5_000n });
+// The v2.2 fee builds had two more bond deposits here (bdep_a_200 and bdep_a_200_fee).
+retire(2);
 
 // ---------------------------------------------------------------------------
 // parnote-escrow-secp256k1.

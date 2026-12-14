@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Phase 5 PEX stateful differential fuzzer for `parnote-bond`.
 //!
-//! Each input is a configuration byte (fee build) followed by actions. Every
-//! action runs on the compiled SBPFv3 ELF in `LiteSVM` (mainnet-parity runtime,
+//! Each input is a sequence of actions (`parnote-bond` is zero-fee, `BOND-D12`,
+//! so there is a single ELF and no build byte). Every action runs on the compiled SBPFv3 ELF in `LiteSVM` (mainnet-parity runtime,
 //! real `parnote-pool` CPIs with the `fixtures/pex_proofs.json` proofs) and on
 //! `spec/ref-state-machine-pex/src/bond.rs`. After every step the engine
 //! asserts: the same success or the exact same `BondError` code (pool-level
 //! rejections, which carry `parnote-pool` codes, must fail on both sides); the
 //! decoded `BondState` equals the model; and every lamport balance the model
-//! determines (bond PDA, vault, the recipients, the deployer fee recipient,
-//! the pool vault, the relayer, the griefer) is identical.
+//! determines (bond PDA, vault, the recipients, the pool vault, the relayer,
+//! the griefer) is identical.
 
 use std::{cell::RefCell, collections::BTreeSet};
 
@@ -32,8 +32,8 @@ pub enum Act {
     Update { auth: u8, onion_zero: bool, assets: u8 },
     Rotate { hot_signs: bool, new_hot: u8 },
     Unlock { request: bool, hot_signs: bool },
-    WithdrawPublic { hot_signs: bool, exit: u8, rent: u8, dfr_ok: bool, dfr_w: bool },
-    WithdrawToPool { hot_signs: bool, rent: u8, proof: u8, flags: u8, fee_rcpt: u8, dfr_ok: bool, dfr_w: bool },
+    WithdrawPublic { hot_signs: bool, exit: u8, rent: u8 },
+    WithdrawToPool { hot_signs: bool, rent: u8, proof: u8, flags: u8, fee_rcpt: u8 },
     Slots(u16),
     Donate { target: u8, amount: u8 },
 }
@@ -57,10 +57,9 @@ impl Act {
 }
 
 /// Total decoding: every byte string is a valid input.
-pub fn decode(data: &[u8]) -> (FeeBuild, Vec<Act>) {
-    let build = FeeBuild::ALL[data.first().copied().unwrap_or(0) as usize % 3];
+pub fn decode(data: &[u8]) -> Vec<Act> {
     let mut acts = Vec::new();
-    let mut i = 1;
+    let mut i = 0;
     let b = |i: &mut usize| {
         let v = data.get(*i).copied().unwrap_or(0);
         *i += 1;
@@ -75,27 +74,19 @@ pub fn decode(data: &[u8]) -> (FeeBuild, Vec<Act>) {
             3 => Act::Update { auth: b(&mut i), onion_zero: b(&mut i) % 8 == 0, assets: b(&mut i) },
             4 => Act::Rotate { hot_signs: b(&mut i) % 6 == 0, new_hot: b(&mut i) },
             5 => Act::Unlock { request: b(&mut i) % 3 != 0, hot_signs: b(&mut i) % 6 == 0 },
-            6 => Act::WithdrawPublic {
-                hot_signs: b(&mut i) % 6 == 0,
-                exit: b(&mut i),
-                rent: b(&mut i),
-                dfr_ok: b(&mut i) % 8 != 0,
-                dfr_w: b(&mut i) % 6 != 0,
-            },
+            6 => Act::WithdrawPublic { hot_signs: b(&mut i) % 6 == 0, exit: b(&mut i), rent: b(&mut i) },
             7 => Act::WithdrawToPool {
                 hot_signs: b(&mut i) % 6 == 0,
                 rent: b(&mut i),
                 proof: b(&mut i),
                 flags: b(&mut i),
                 fee_rcpt: b(&mut i),
-                dfr_ok: b(&mut i) % 8 != 0,
-                dfr_w: b(&mut i) % 6 != 0,
             },
             8 => Act::Slots(u16::from_le_bytes([b(&mut i), b(&mut i)])),
             _ => Act::Donate { target: b(&mut i), amount: b(&mut i) },
         });
     }
-    (build, acts)
+    acts
 }
 
 const HOTS: [u8; 4] = [pseed::HOT, pseed::NEWHOT, pseed::HOT2, pseed::COLD];
@@ -104,18 +95,27 @@ const FUND_PROOFS: [&str; 5] =
 /// `create_bond` amounts: bond A's 1 SOL (the funding proofs bind it), other on-grid amounts, and off-grid ones.
 const AMOUNTS: [u64; 8] =
     [1_000_000_000, 1_000_000_000, 1_000_000_000, 50_000_000, 2_000_000_000, 0, 49_999_999, 75_000_000];
-const DEP_PROOFS: [&str; 4] = ["bdep_a_0", "bdep_a_5", "bdep_a_200", "bdep_a_200_fee"];
+/// `withdraw_to_pool` proofs: bond A's full 1 SOL, without and with a 5,000 pool relayer fee.
+const DEP_PROOFS: [&str; 2] = ["bdep_a_0", "bdep_a_0_fee"];
+/// `public_in` perturbations of the deposit (zero fee: only the exact bonded amount passes);
+/// `-500_000` and `-20_000_000` are the v2.2 5 and 200 bps fee deductions on 1 SOL.
+const DEP_DELTAS: [i64; 6] = [0, 0, 0, -500_000, -20_000_000, 1];
 
 /// The engine: the runtime, the model and the address map.
 pub struct Engine {
     pub env: Env,
-    pub build: FeeBuild,
     pub model: r::Bond,
     pub ledger: r::Ledger,
     pub params: r::Params,
     pub spent: BTreeSet<[u8; 32]>,
     pub steps: usize,
     pub kind: usize,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn clone_env(e: &Env) -> Env {
@@ -133,7 +133,6 @@ impl Engine {
             r::AccountId::FeePayer => key(seed::PAYER),
             r::AccountId::WalletA => key(pseed::EXIT),
             r::AccountId::WalletB => key(pseed::RENT),
-            r::AccountId::DeployerFeeRecipient => self.build.deployer_fee_recipient(),
             r::AccountId::PoolVault => pool::pool_vault(),
             r::AccountId::Relayer => key(seed::RELAYER),
             r::AccountId::Griefer => key(seed::GRIEFER),
@@ -141,8 +140,8 @@ impl Engine {
     }
 
     /// Accounts whose balance the model fully determines.
-    fn compared(&self) -> Vec<r::AccountId> {
-        let mut v = vec![
+    fn compared(&self) -> [r::AccountId; 7] {
+        [
             r::AccountId::BondPda,
             r::AccountId::VaultPda,
             r::AccountId::WalletA,
@@ -150,20 +149,13 @@ impl Engine {
             r::AccountId::PoolVault,
             r::AccountId::Relayer,
             r::AccountId::Griefer,
-        ];
-        if self.build != FeeBuild::Bps0 {
-            v.push(r::AccountId::DeployerFeeRecipient);
-        }
-        v
+        ]
     }
 
     fn recipient(&self, sel: u8) -> r::AccountId {
         let mut c = vec![r::AccountId::WalletA, r::AccountId::WalletB, r::AccountId::Relayer, r::AccountId::Griefer];
         if sel.is_multiple_of(9) {
             c = vec![r::AccountId::BondPda, r::AccountId::VaultPda];
-        }
-        if self.build != FeeBuild::Bps0 && sel.is_multiple_of(7) {
-            c.push(r::AccountId::DeployerFeeRecipient);
         }
         c[sel as usize % c.len()]
     }
@@ -176,14 +168,14 @@ impl Engine {
         [r::AccountId::Relayer, r::AccountId::Griefer, r::AccountId::WalletA, r::AccountId::WalletB][sel as usize % 4]
     }
 
-    pub fn new(build: FeeBuild) -> Engine {
-        let env = pex::env_with(build, Opts::fuzz());
+    pub fn new() -> Engine {
+        // The pool and escrow ELFs of the 0-bps build; the bond ELF is the same on every build.
+        let env = pex::env_with(FeeBuild::Bps0, Opts::fuzz());
         let mut e = Engine {
             env,
-            build,
             model: r::Bond::absent(),
             ledger: r::Ledger::default(),
-            params: r::Params { cluster: r::DEVNET, deployer_fee_bps: build.bps(), rent_min_state: 0 },
+            params: r::Params { cluster: r::DEVNET, rent_min_state: 0 },
             spent: BTreeSet::new(),
             steps: 0,
             kind: 0,
@@ -396,9 +388,8 @@ impl Engine {
                     self.model = model;
                 }
             }
-            Act::WithdrawPublic { hot_signs, exit, rent, dfr_ok, dfr_w } => {
+            Act::WithdrawPublic { hot_signs, exit, rent } => {
                 let (ex, rr) = (self.recipient(exit), self.recipient(rent));
-                let dfr = self.dfr(dfr_ok, dfr_w);
                 let mut model = self.model;
                 let mut ledger = self.ledger;
                 let want = model
@@ -408,13 +399,11 @@ impl Engine {
                         !hot_signs,
                         r::WithdrawRoute::Public { exit_recipient: ex },
                         rr,
-                        dfr,
                         &mut ledger,
                     )
                     .map(|_| ())
                     .map_err(|e| Some(e as u32));
-                let dfr_addr = if dfr_ok { self.build.deployer_fee_recipient() } else { key(seed::WALLET) };
-                let mut ix = pex::withdraw_public(&a, &self.addr(ex), &self.addr(rr), &dfr_addr, dfr_w);
+                let mut ix = pex::withdraw_public(&a, &self.addr(ex), &self.addr(rr));
                 if hot_signs {
                     Self::hot_as_cold(&mut ix, 0);
                 }
@@ -424,17 +413,21 @@ impl Engine {
                     self.ledger = ledger;
                 }
             }
-            Act::WithdrawToPool { hot_signs, rent, proof, flags, fee_rcpt, dfr_ok, dfr_w } => {
+            Act::WithdrawToPool { hot_signs, rent, proof, flags, fee_rcpt } => {
                 let rr = self.recipient(rent);
                 let name = DEP_PROOFS[proof as usize % DEP_PROOFS.len()];
-                let p = pex_proof(name);
+                let delta = DEP_DELTAS[proof as usize / DEP_PROOFS.len() % DEP_DELTAS.len()];
+                let p = &pool::Proof {
+                    public_in: pex_proof(name).public_in.saturating_add_signed(delta),
+                    ..pex_proof(name).clone()
+                };
                 let fl = [0u8, 0, 1, 2, 4][flags as usize % 5];
                 let fr = self.pool_fee_recipient(fee_rcpt);
-                let dfr = self.dfr(dfr_ok, dfr_w);
                 let fresh = !self.spent.contains(p.nf0()) && !self.spent.contains(p.nf1());
                 let dep = r::PoolDeposit {
-                    // The deposit proofs bind only depositor = vault_A (flags 0: no fee recipient binding).
-                    accepted: fresh && fl == 0,
+                    // The deposit proofs bind only depositor = vault_A (flags 0: no fee recipient
+                    // binding) and their own public_in (a perturbed amount fails the Groth16 check).
+                    accepted: fresh && fl == 0 && delta == 0,
                     public_in: p.public_in,
                     public_out: p.public_out,
                     pool_fee: p.fee,
@@ -449,7 +442,6 @@ impl Engine {
                     !hot_signs,
                     r::WithdrawRoute::ToPool { deposit: dep },
                     rr,
-                    dfr,
                     &mut ledger,
                 );
                 let want = match res {
@@ -457,17 +449,7 @@ impl Engine {
                     Err(r::BondError::InvalidTransactArgs) if self.deposit_args_ok(&dep) => Err(None),
                     Err(e) => Err(Some(e as u32)),
                 };
-                let dfr_addr = if dfr_ok { self.build.deployer_fee_recipient() } else { key(seed::WALLET) };
-                let mut ix = pex::withdraw_to_pool(
-                    &key(seed::PAYER),
-                    &a,
-                    &self.addr(rr),
-                    &dfr_addr,
-                    dfr_w,
-                    p,
-                    fl,
-                    &self.addr(fr),
-                );
+                let mut ix = pex::withdraw_to_pool(&key(seed::PAYER), &a, &self.addr(rr), p, fl, &self.addr(fr));
                 if hot_signs {
                     Self::hot_as_cold(&mut ix, 1);
                 }
@@ -519,25 +501,10 @@ impl Engine {
         if !m.exists {
             return false;
         }
-        let tier = m.bonded_lamports;
-        let fee = r::deployer_fee(tier, self.params.deployer_fee_bps);
         d.flags & r::FLAG_HAS_ADAPTER_DATA_HASH == 0
             && d.flags & !r::FLAGS_DEFINED == 0
-            && d.public_in == tier - fee
+            && d.public_in == m.bonded_lamports
             && d.public_out == 0
-    }
-
-    fn dfr(&self, ok: bool, writable: bool) -> r::FeeRecipient {
-        let addr = if ok { self.build.deployer_fee_recipient() } else { key(seed::WALLET) };
-        let acc = self.env.account(&addr);
-        let unpayable = acc.as_ref().is_some_and(|x| x.executable || x.owner != parnote_litesvm_tests::consts::SYSTEM);
-        let data_len = acc.as_ref().map_or(0, |x| x.data.len());
-        r::FeeRecipient {
-            matches: ok,
-            writable,
-            unpayable,
-            rent_min: self.env.svm.minimum_balance_for_rent_exemption(data_len),
-        }
     }
 }
 
@@ -561,29 +528,16 @@ fn count_ok(kind: usize) {
 }
 
 thread_local! {
-    static SNAPSHOTS: RefCell<Vec<Option<Engine>>> = const { RefCell::new(Vec::new()) };
+    static SNAPSHOT: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
 
-/// The engine snapshot of a build (built once per thread, cloned per input).
-pub fn snapshot(build: FeeBuild) -> Engine {
-    SNAPSHOTS.with(|s| {
+/// The engine snapshot (built once per thread, cloned per input).
+pub fn snapshot() -> Engine {
+    SNAPSHOT.with(|s| {
         let mut s = s.borrow_mut();
-        if s.is_empty() {
-            *s = vec![None, None, None];
-        }
-        let i = match build {
-            FeeBuild::Bps0 => 0,
-            FeeBuild::Bps5 => 1,
-            FeeBuild::Bps200 => 2,
-        };
-        let slot = &mut s[i];
-        if slot.is_none() {
-            *slot = Some(Engine::new(build));
-        }
-        let e = slot.as_ref().expect("snapshot");
+        let e = s.get_or_insert_with(Engine::new);
         Engine {
             env: clone_env(&e.env),
-            build: e.build,
             model: e.model,
             ledger: e.ledger,
             params: e.params,
@@ -596,8 +550,8 @@ pub fn snapshot(build: FeeBuild) -> Engine {
 
 /// Runs one fuzz input; panics on any divergence. Returns the number of actions.
 pub fn run(data: &[u8]) -> usize {
-    let (build, acts) = decode(data);
-    let mut e = snapshot(build);
+    let acts = decode(data);
+    let mut e = snapshot();
     for a in &acts {
         e.step(a);
     }

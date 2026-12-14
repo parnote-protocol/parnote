@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic replay of the Phase 5 PEX differential engines (no libFuzzer):
-//! hand-written seeds that walk every happy path on all three fee builds, then
-//! seeded pseudo-random inputs. Any divergence panics.
+//! hand-written seeds that walk every happy path (the zero-fee bond ELF, and the
+//! secp ELFs on all three fee builds), then seeded pseudo-random inputs. Any
+//! divergence panics.
 
 use parnote_fuzz_pex::{pex_bond, pex_secp};
 
@@ -38,22 +39,22 @@ fn slots_600() -> Vec<u8> {
     vec![8, 0x58, 0x02]
 }
 fn withdraw_public() -> Vec<u8> {
-    vec![6, 1, 1, 2, 1, 1]
+    vec![6, 1, 1, 2]
 }
+/// `proof`: 0 = `bdep_a_0`, 1 = `bdep_a_0_fee` (relayer 4 = relayer), 6 = `bdep_a_0` short by the v2.2 5 bps fee.
 fn withdraw_to_pool(proof: u8) -> Vec<u8> {
-    vec![7, 1, 2, proof, 0, 1, 1, 1]
+    vec![7, 1, 2, proof, 0, 4]
 }
 fn donate_vault(amount: u8) -> Vec<u8> {
     vec![9, 1, amount]
 }
 
-/// Bond seeds: every transition on every build.
+/// Bond seeds: every transition on the single zero-fee ELF.
 pub fn bond_seeds() -> Vec<Vec<u8>> {
-    let mut v = Vec::new();
-    for build in 0u8..3 {
-        let parts = |p: &[Vec<u8>]| -> Vec<u8> { std::iter::once(build).chain(p.iter().flatten().copied()).collect() };
-        v.push(parts(&[create(), fund(0, 0, 1), update_by_hot(), unlock(true), slots_600(), withdraw_public()]));
-        v.push(parts(&[
+    let parts = |p: &[Vec<u8>]| -> Vec<u8> { p.concat() };
+    vec![
+        parts(&[create(), fund(0, 0, 1), update_by_hot(), unlock(true), slots_600(), withdraw_public()]),
+        parts(&[
             create(),
             donate_vault(3),
             fund(0, 0, 1),
@@ -61,9 +62,9 @@ pub fn bond_seeds() -> Vec<Vec<u8>> {
             unlock(false),
             unlock(true),
             slots_600(),
-            withdraw_to_pool(build),
-        ]));
-        v.push(parts(&[
+            withdraw_to_pool(0),
+        ]),
+        parts(&[
             donate_vault(5),
             create(),
             close_unfunded(),
@@ -72,10 +73,11 @@ pub fn bond_seeds() -> Vec<Vec<u8>> {
             unlock(true),
             slots_600(),
             withdraw_public(),
-        ]));
-        v.push(parts(&[create(), rotate(1), rotate(0), fund(0, 0, 1), unlock(true), slots_600(), withdraw_to_pool(3)]));
-    }
-    v
+        ]),
+        parts(&[create(), rotate(1), rotate(0), fund(0, 0, 1), unlock(true), slots_600(), withdraw_to_pool(1)]),
+        // A v2.2 fee-deducted deposit is rejected (InvalidTransactArgs), then the full one lands.
+        parts(&[create(), fund(0, 0, 1), unlock(true), slots_600(), withdraw_to_pool(6), withdraw_to_pool(0)]),
+    ]
 }
 
 /// Secp seeds: open, set_ready, claim / refund / cancel, settle, close.

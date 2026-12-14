@@ -98,7 +98,7 @@ fn secp_dep(bps: u16) -> SecpDeployment {
     SecpDeployment::new(secp_id(), bps, dfr(bps)).unwrap()
 }
 fn bond_dep() -> BondDeployment {
-    BondDeployment::new(bond_id(), pool_id(), 0, SYSTEM_PROGRAM, BondCluster::Devnet).unwrap()
+    BondDeployment::new(bond_id(), pool_id(), BondCluster::Devnet)
 }
 
 /// A `pex_proofs.json` fixture proof as `TransactArgs`.
@@ -622,7 +622,7 @@ fn bond_a() -> BondSpec {
     }
 }
 
-/// Scenario D: `parnote-bond` lifecycle on the 0-bps build.
+/// Scenario D: the zero-fee `parnote-bond` lifecycle (`BOND-D12`).
 fn scenario_d() -> Value {
     let d = bond_dep();
     let b = bond_a();
@@ -662,7 +662,6 @@ fn scenario_d() -> Value {
                 &actor(seed::PAYER),
                 &b,
                 &actor(seed::RENT),
-                false,
                 &dep,
                 &actor(seed::RELAYER),
             )
@@ -680,7 +679,6 @@ fn scenario_d() -> Value {
                 &actor(seed::PAYER),
                 &b,
                 &actor(seed::RENT),
-                false,
                 &dep,
                 &actor(seed::RELAYER),
             )
@@ -690,9 +688,8 @@ fn scenario_d() -> Value {
         ),
     ];
     json!({
-        "name": "D_bond_lifecycle_0bps",
+        "name": "D_bond_lifecycle",
         "kind": "bond",
-        "fee_bps": 0,
         "signers": {},
         "bond": {
             "bond_pda_hex": hex::encode(&a.bond.0), "vault_pda_hex": hex::encode(&a.vault.0),

@@ -58,15 +58,17 @@ pub mod pseed {
     pub const NEWHOT: u8 = 27;
 }
 
-pub fn bond_elf_path(b: FeeBuild) -> PathBuf {
-    solana_target().join(format!("deploy-bond-{}/parnote_bond_program.so", b.bps()))
+/// The single zero-fee `parnote-bond` ELF (`BOND.md` `BOND-D12`), the same on every fee build.
+pub fn bond_elf_path() -> PathBuf {
+    solana_target().join("deploy-bond/parnote_bond_program.so")
 }
 
 pub fn secp_elf_path(b: FeeBuild) -> PathBuf {
     solana_target().join(format!("deploy-secp-{}/parnote_escrow_secp256k1_program.so", b.bps()))
 }
 
-/// [`Env::prefixed`] with both PEX programs of build `b` loaded and the PEX
+/// [`Env::prefixed`] with both PEX programs loaded (`parnote-escrow-secp256k1` of
+/// build `b`, the zero-fee `parnote-bond`) and the PEX
 /// actors funded (cold keys hold SOL for fees they never pay: `GAS` pays).
 pub fn env(b: FeeBuild) -> Env {
     env_with(b, Opts::default())
@@ -74,7 +76,7 @@ pub fn env(b: FeeBuild) -> Env {
 
 pub fn env_with(b: FeeBuild, opts: Opts) -> Env {
     let mut e = Env::prefixed(b, opts);
-    e.svm.add_program(bond_id(), &read_elf(&bond_elf_path(b))).expect("load parnote-bond ELF");
+    e.svm.add_program(bond_id(), &read_elf(&bond_elf_path())).expect("load parnote-bond ELF");
     e.svm.add_program(secp_id(), &read_elf(&secp_elf_path(b))).expect("load parnote-escrow-secp256k1 ELF");
     for s in [pseed::COLD, pseed::COLD2] {
         e.set_lamports(&key(s), LAMPORTS_PER_SOL);
@@ -358,8 +360,8 @@ pub fn unlock(cold: &Address, b: &BondSpec, request: bool) -> Instruction {
     )
 }
 
-/// `withdraw_public` (`0x07`). `dfr` is passed writable iff `dfr_writable`.
-pub fn withdraw_public(b: &BondSpec, exit: &Address, rent: &Address, dfr: &Address, dfr_writable: bool) -> Instruction {
+/// `withdraw_public` (`0x07`, 6 accounts, zero fee).
+pub fn withdraw_public(b: &BondSpec, exit: &Address, rent: &Address) -> Instruction {
     bix(
         vec![0x07],
         vec![
@@ -368,20 +370,16 @@ pub fn withdraw_public(b: &BondSpec, exit: &Address, rent: &Address, dfr: &Addre
             AccountMeta::new(b.vault(), false),
             AccountMeta::new(*exit, false),
             AccountMeta::new(*rent, false),
-            AccountMeta { pubkey: *dfr, is_signer: false, is_writable: dfr_writable },
             AccountMeta::new_readonly(SYSTEM, false),
         ],
     )
 }
 
-/// `withdraw_to_pool` (`0x08`): `0x08 || fields(flags)` (494 B).
-#[allow(clippy::too_many_arguments)]
+/// `withdraw_to_pool` (`0x08`, 13 accounts, zero fee): `0x08 || fields(flags)` (494 B).
 pub fn withdraw_to_pool(
     payer: &Address,
     b: &BondSpec,
     rent: &Address,
-    dfr: &Address,
-    dfr_writable: bool,
     p: &Proof,
     flags: u8,
     fee_recipient: &Address,
@@ -397,7 +395,6 @@ pub fn withdraw_to_pool(
             AccountMeta::new(b.pda(), false),
             AccountMeta::new(b.vault(), false),
             AccountMeta::new(*rent, false),
-            AccountMeta { pubkey: *dfr, is_signer: false, is_writable: dfr_writable },
             AccountMeta::new_readonly(SYSTEM, false),
             AccountMeta::new_readonly(pool_id(), false),
             AccountMeta::new(pool::pool_state(), false),

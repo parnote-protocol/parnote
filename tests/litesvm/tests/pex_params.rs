@@ -51,7 +51,6 @@ fn bond_json(b: &BondSpec) -> Value {
             "cold_authority": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, amount, &flip(&cold), &hot),
             "hot_pubkey": base(b"parnote-bond-fund-v1", &pid, &pool, &bond, &vault, amount, &cold, &flip(&hot)),
         },
-        "fee": {"0": "0", "5": (amount * 5 / 10_000).to_string(), "200": (amount * 200 / 10_000).to_string()},
     })
 }
 

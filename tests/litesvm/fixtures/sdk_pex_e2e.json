@@ -1103,9 +1103,8 @@
         "paused_onion_address": "bugq2dinbugq2dinbugq2dinbugq2dinbugq2dinbugq2dinbug2atid.onion",
         "vault_pda_hex": "434342e33b3e25f624d8414d0f9bf70bbf910a1023b0a69a3b065e4a4ba55087"
       },
-      "fee_bps": 0,
       "kind": "bond",
-      "name": "D_bond_lifecycle_0bps",
+      "name": "D_bond_lifecycle",
       "signers": {},
       "steps": [
         {
@@ -1299,11 +1298,6 @@
               {
                 "is_signer": false,
                 "is_writable": false,
-                "pubkey": "0000000000000000000000000000000000000000000000000000000000000000"
-              },
-              {
-                "is_signer": false,
-                "is_writable": false,
                 "pubkey": "7061726e6f74652d706f6f6c2d554e5345542d5048415345352d4445504c4f59"
               },
               {
@@ -1373,11 +1367,6 @@
                 "is_signer": false,
                 "is_writable": true,
                 "pubkey": "64c30815ff26d5c4aff8e11274a38ed6dd0553049da4c10372a9575b7a776909"
-              },
-              {
-                "is_signer": false,
-                "is_writable": false,
-                "pubkey": "0000000000000000000000000000000000000000000000000000000000000000"
               },
               {
                 "is_signer": false,
