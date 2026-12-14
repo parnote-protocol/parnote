@@ -396,7 +396,7 @@ fn kani_secp_layouts_shrink_and_low_s() {
             // verbatim, so any structural byte set to any value is either
             // rejected or still re-encodes to exactly the same bytes.
             let i: usize = kani::any();
-            kani::assume(i < 8 || (202..208).contains(&i) || (416..ESCROW_STATE_FULL_LEN).contains(&i));
+            kani::assume(i < 8 || (202..208).contains(&i) || (408..ESCROW_STATE_FULL_LEN).contains(&i));
             let mut raw = d;
             raw[i] = kani::any();
             if let Some(t) = layout::decode_full(&raw) {
