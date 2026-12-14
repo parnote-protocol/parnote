@@ -255,7 +255,7 @@ Verified by `spec/vectors/gen/xcheck_oracle_memo.py`:
   "session_token": "<opaque base64url token>",
   "state_pda": "<base58>",
   "swap_id_hex": "<64-char hex>",
-  "terms_hex": "<608-char hex (304 bytes)>"
+  "terms_hex": "<616-char hex (308 bytes)>"
 }
 ```
 

@@ -692,8 +692,9 @@ def terms_bytes(t):
         + t["target"].to_bytes(8, "little") + t["t0"].to_bytes(8, "little", signed=True)
         + t["t_ready_deadline"].to_bytes(8, "little", signed=True) + t["t_target_refund"].to_bytes(8, "little", signed=True)
         + t["claim_window"].to_bytes(4, "little") + t["conf"].to_bytes(4, "little") + t["network_id"]
+        + t["integrator_id"].to_bytes(4, "little")
     )
-    assert len(b) == 312
+    assert len(b) == 316
     return b
 
 
@@ -783,6 +784,7 @@ def escrow_vectors():
             "hint": 2_900_000 + i, "payout": [2_000_000_000, 1_500_000_000, 1_300_480][i], "stipend": [0, 3_000_000, 890_880][i],
             "target": [50_000_000, 100_000, 10_000][i], "t0": t0 + i, "t_ready_deadline": t_rd, "t_target_refund": t_ref,
             "claim_window": cw, "conf": [6, 2, 1][i], "network_id": label32(f"genesis-{tag}"),
+            "integrator_id": [0, 0x0001E240, 0xFFFFFFFF][i],
         }
         tb = terms_bytes(terms)
         th = sha256(b"parnote-secp-v02" + program_id + tb)
@@ -794,6 +796,7 @@ def escrow_vectors():
             "program_id_hex": program_id.hex(),
             "terms_hex": tb.hex(),
             "terms_hash_hex": th.hex(),
+            "integrator_id": terms["integrator_id"],
             "state_pda_hex": state_pda.hex(), "state_bump": state_bump,
             "vault_pda_hex": vault_pda.hex(), "vault_bump": vault_bump,
             "deployer_fee": {str(bps): terms["payout"] * bps // 10_000 for bps in (0, 5, 200)},
@@ -812,11 +815,14 @@ def escrow_vectors():
         "constants": {
             "N_hex": b32(N).hex(), "HALF_N_hex": b32(HALF_N).hex(), "P_hex": b32(P).hex(), "G_X_hex": b32(GX).hex(), "C_hex": b32(C).hex(),
             "TERMS_TAG": "parnote-secp-v02", "ESCROW_STATE_SEED": "escrow-secp-st", "ESCROW_VAULT_SEED": "escrow-secp-vt",
-            "SWAP_TERMS_LEN": 312, "ESCROW_STATE_FULL_LEN": 448, "ESCROW_STATE_SETTLED_LEN": 312,
+            "SWAP_TERMS_LEN": 316, "ESCROW_STATE_FULL_LEN": 448, "ESCROW_STATE_SETTLED_LEN": 312,
+            "SWAP_TERMS_INTEGRATOR_ID_OFFSET": 312, "ESCROW_STATE_FULL_INTEGRATOR_ID_OFFSET": 408,
+            "ESCROW_STATE_SETTLED_INTEGRATOR_ID_OFFSET": 296,
             "IX_ACCOUNTS": [4, 5, 2, 2, 0, 3, 7, 13, 3, 3, 11, 4], "MAX_IX_ACCOUNTS": 13, "ENTRYPOINT_MAX_ACCOUNTS": 14,
             "MIN_CLAIM_WINDOW_S": 1_200, "MIN_TARGET_REFUND_GAP_S": 86_400, "SECRETLESS_REFUND_MARGIN_S": 3_600, "RETENTION_S": 2_592_000,
             "SDK_TARGET_REFUND_GAP_POLICY_S": 172_800, "STATE_VERSION": 1,
-            "ESCROW_STATE_FULL_RESERVED_OFFSET": 408, "ESCROW_STATE_FULL_RESERVED_LEN": 40,
+            "ESCROW_STATE_FULL_RESERVED_OFFSET": 412, "ESCROW_STATE_FULL_RESERVED_LEN": 36,
+            "ESCROW_STATE_SETTLED_RESERVED_OFFSET": 300, "ESCROW_STATE_SETTLED_RESERVED_LEN": 12,
             "status": {"Open": 0, "Ready": 1, "Claimed": 2, "Refunded": 3, "Cancelled": 5, "Unfunded": 7},
         },
         "mul_base_eq": mb,
@@ -870,7 +876,7 @@ def secp_full_state(t, th, state_bump, vault_bump, status, flags, revealed, depl
         + t["t_ready_deadline"].to_bytes(8, "little", signed=True) + tcd.to_bytes(8, "little", signed=True)
         + t["t_target_refund"].to_bytes(8, "little", signed=True) + settled_at.to_bytes(8, "little", signed=True)
         + t["claim_window"].to_bytes(4, "little") + t["conf"].to_bytes(4, "little") + tag16(t["tag"]) + t["network_id"]
-        + b"\x00" * 40
+        + t["integrator_id"].to_bytes(4, "little") + b"\x00" * 36
     )
     assert len(b) == 448
     return b
@@ -880,7 +886,8 @@ def secp_settled_state(t, th, status, flags, settled_at, counterparty_u, recover
     b = (
         bytes([1, 2, status, flags, 0, 0, 0, 0]) + settled_at.to_bytes(8, "little", signed=True) + t["hint"].to_bytes(8, "little")
         + t["alice"] + t["bob"] + th + t["bob_refund_xonly"] + t["t_target_refund"].to_bytes(8, "little", signed=True)
-        + counterparty_u + b"\x00" * 7 + recovery_salt + revealed + tag16(t["tag"]) + t["network_id"] + b"\x00" * 16
+        + counterparty_u + b"\x00" * 7 + recovery_salt + revealed + tag16(t["tag"]) + t["network_id"]
+        + t["integrator_id"].to_bytes(4, "little") + b"\x00" * 12
     )
     assert len(b) == 312
     return b
@@ -930,7 +937,7 @@ def recovery_case(program_id, i, net_idx, five, variant, name=None, outcome=None
         "alice_salt": alice_salt, "bob_salt": bob_salt, "hint": (2_500_000 if btc else 2_900_000) + i,
         "payout": 1_000_000_000 + 1_000_000 * i, "stipend": 0, "target": [100_000, 250_000, 10_000, 5_000_000, 75_000, 12_345][i],
         "t0": t0, "t_ready_deadline": t_rd, "t_target_refund": t_ref, "claim_window": cw, "conf": 2 if btc else 6,
-        "network_id": network_id,
+        "network_id": network_id, "integrator_id": [0, 0x8001E240, 0, 7, 0, 0xFFFFFFFF][i],
     }
     tb = terms_bytes(terms)
     th = sha256(b"parnote-secp-v02" + program_id + tb)

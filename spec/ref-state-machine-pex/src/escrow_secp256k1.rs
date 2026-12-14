@@ -160,6 +160,9 @@ pub struct Terms {
     pub claim_window: u32,
     pub target_min_conf: u32,
     pub target_network_id: [u8; 32],
+    /// Opaque integrator (affiliate) identifier: bound in `terms_hash`, copied to both
+    /// `EscrowState` layouts, never validated (`0` = no integrator).
+    pub integrator_id: u32,
 }
 
 /// Amounts fixed by a successful [`validate_open`].
@@ -361,6 +364,7 @@ pub struct SettledRecord {
     pub revealed_secret: [u8; 32],
     pub asset_chain_tag: [u8; 16],
     pub target_network_id: [u8; 32],
+    pub integrator_id: u32,
 }
 
 impl Escrow {
@@ -724,6 +728,7 @@ impl Escrow {
             revealed_secret: self.revealed_secret,
             asset_chain_tag: t.asset_chain_tag,
             target_network_id: t.target_network_id,
+            integrator_id: t.integrator_id,
         })
     }
 
@@ -793,6 +798,7 @@ mod tests {
             claim_window: 1_800,
             target_min_conf: 3,
             target_network_id: [0x4c; 32],
+            integrator_id: 0,
         }
     }
 

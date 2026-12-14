@@ -64,6 +64,9 @@ pub struct Terms<P> {
     pub t_ready_deadline: i64,
     pub claim_window: u32,
     pub t2: i64,
+    /// Opaque integrator (affiliate) identifier: bound in `terms_hash`, copied to both
+    /// `EscrowState` layouts, never validated (`0` = no integrator).
+    pub integrator_id: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +221,7 @@ pub struct Escrow<P, S> {
 
 /// Byte lengths of the two `EscrowState` layouts (ESCROW_ED25519.md Section 8).
 pub const ESCROW_STATE_FULL_LEN: usize = 400;
-pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
+pub const ESCROW_STATE_SETTLED_LEN: usize = 220;
 
 /// `(name, offset, size)` of every field of the full layout (`kind = 1`).
 pub const FULL_LAYOUT: [(&str, usize, usize); 30] = [
@@ -227,16 +230,16 @@ pub const FULL_LAYOUT: [(&str, usize, usize); 30] = [
     ("S_a", 104, 32), ("S_b", 136, 32), ("U_a", 168, 32), ("U_b", 200, 32), ("alice_salt", 232, 16), ("bob_salt", 248, 16),
     ("zeph_height_hint", 264, 8), ("payout_amount", 272, 8), ("deployer_fee", 280, 8), ("claim_stipend", 288, 8),
     ("open_ts", 296, 8), ("t0", 304, 8), ("t_ready_deadline", 312, 8), ("t2", 320, 8), ("claim_window", 328, 4),
-    ("reserved_1", 332, 4), ("t_claim_deadline", 336, 8), ("revealed_scalar", 344, 32), ("settled_at", 376, 8),
+    ("integrator_id", 332, 4), ("t_claim_deadline", 336, 8), ("revealed_scalar", 344, 32), ("settled_at", 376, 8),
     ("asset_chain_tag", 384, 16),
 ];
 
 /// `(name, offset, size)` of every field of the settled layout (`kind = 2`).
-pub const SETTLED_LAYOUT: [(&str, usize, usize); 16] = [
+pub const SETTLED_LAYOUT: [(&str, usize, usize); 17] = [
     ("kind", 0, 1), ("version", 1, 1), ("status", 2, 1), ("flags", 3, 1), ("state_bump", 4, 1), ("vault_bump", 5, 1),
     ("reserved_0", 6, 2), ("settled_at", 8, 8), ("zeph_height_hint", 16, 8), ("alice_refund_auth", 24, 32),
     ("bob_claim_auth", 56, 32), ("recovery_salt", 88, 16), ("counterparty_U", 104, 32), ("revealed_scalar", 136, 32),
-    ("asset_chain_tag", 168, 16), ("counterparty_S", 184, 32),
+    ("asset_chain_tag", 168, 16), ("counterparty_S", 184, 32), ("integrator_id", 216, 4),
 ];
 
 /// What the settled layout keeps for seed-only recovery (ESCROW_ED25519.md Sections 8.2 and 11).
@@ -244,6 +247,8 @@ pub const SETTLED_LAYOUT: [(&str, usize, usize); 16] = [
 pub struct SettledRecord<P, S> {
     pub status: Status,
     pub asset_chain_tag: [u8; 16],
+    /// `integrator_id` of the terms, unchanged.
+    pub integrator_id: u32,
     /// `S_b` on `Claimed`, `S_a` on `Refunded`, `None` (zero bytes) otherwise.
     pub counterparty_s: Option<P>,
     /// `U_b` on `Claimed`, `U_a` on `Refunded`, `None` (zero bytes) otherwise.
@@ -641,7 +646,7 @@ impl<P: Copy + Eq + std::fmt::Debug, S: Copy + Eq + std::fmt::Debug> Escrow<P, S
             Status::Refunded => (Some(t.s_a), Some(t.u_a)),
             _ => (None, None),
         };
-        Some(SettledRecord { status: self.status, asset_chain_tag: t.asset_chain_tag, counterparty_s: cs, counterparty_u: cu, revealed: self.revealed })
+        Some(SettledRecord { status: self.status, asset_chain_tag: t.asset_chain_tag, integrator_id: t.integrator_id, counterparty_s: cs, counterparty_u: cu, revealed: self.revealed })
     }
 
     /// `close_settled_state`: returns the state rent to `alice_refund_auth`. It does not touch the

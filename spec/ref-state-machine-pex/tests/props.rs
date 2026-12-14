@@ -179,6 +179,7 @@ fn base_terms(t0: i64) -> esc::Terms {
         claim_window: 3_600,
         target_min_conf: 2,
         target_network_id: [0x6f; 32],
+        integrator_id: 0x0001_e240,
     }
 }
 
@@ -254,6 +255,7 @@ fn escrow_random_sequences_conserve_lamports_and_terminal_states_are_final() {
                         assert_eq!(rec.counterparty_u, want);
                         assert_eq!(rec.t_target_refund, terms.t_target_refund);
                         assert_eq!(rec.bob_refund_xonly, terms.bob_refund_xonly);
+                        assert_eq!(rec.integrator_id, terms.integrator_id, "integrator_id kept by the shrink");
                     }
                     res
                 }

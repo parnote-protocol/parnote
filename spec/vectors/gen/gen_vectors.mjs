@@ -146,9 +146,9 @@ function serializeTerms(t) {
     u64le(t.zeph_height_hint), u64le(t.payout_amount), u64le(t.claim_stipend),
     u64le(t.target_amount),
     i64le(t.t0), i64le(t.t_ready_deadline), i64le(t.t2),
-    u32le(t.claim_window), u32le(t.target_min_conf),
+    u32le(t.claim_window), u32le(t.target_min_conf), u32le(t.integrator_id),
   );
-  assert(out.length === 304, 'SwapTermsV3 is 304 bytes');
+  assert(out.length === 308, 'SwapTermsV3 is 308 bytes');
   return out;
 }
 
@@ -818,11 +818,11 @@ function openSwapGuards(t, openTs) {
   };
   const OPEN = 1_830_000_000n;
   const profiles = [
-    { name: 'maker_alice_zeph_to_sol', payout: 2_000_000_000n, stipend: 0n, conf: 30, t0: OPEN + 900n, trd: OPEN + 8_100n, cw: 7_200, t2: OPEN + 259_200n, set_ready_ts: OPEN + 5_400n },
-    { name: 'mobile_taker_alice_sol_to_zeph', payout: 1_000_000_000n, stipend: 3_000_000n, conf: 15, t0: OPEN + 3_600n, trd: OPEN + 10_800n, cw: 1_800, t2: OPEN + 604_800n, set_ready_ts: OPEN + 5_400n },
+    { name: 'maker_alice_zeph_to_sol', payout: 2_000_000_000n, stipend: 0n, conf: 30, t0: OPEN + 900n, trd: OPEN + 8_100n, cw: 7_200, t2: OPEN + 259_200n, set_ready_ts: OPEN + 5_400n, integrator: 0 },
+    { name: 'mobile_taker_alice_sol_to_zeph', payout: 1_000_000_000n, stipend: 3_000_000n, conf: 15, t0: OPEN + 3_600n, trd: OPEN + 10_800n, cw: 1_800, t2: OPEN + 604_800n, set_ready_ts: OPEN + 5_400n, integrator: 0x8001e240 },
   ];
   for (const pr of profiles) {
-    const t = { ...base, target_min_conf: pr.conf, payout_amount: pr.payout, claim_stipend: pr.stipend, t0: pr.t0, t_ready_deadline: pr.trd, claim_window: pr.cw, t2: pr.t2 };
+    const t = { ...base, target_min_conf: pr.conf, payout_amount: pr.payout, claim_stipend: pr.stipend, t0: pr.t0, t_ready_deadline: pr.trd, claim_window: pr.cw, t2: pr.t2, integrator_id: pr.integrator };
     const ser = serializeTerms(t);
     const th = sha256(cat(ascii('parnote-terms-v3'), ESCROW_PID_TEST, ser));
     const pidB58 = new PublicKey(ESCROW_PID_TEST).toBase58();
@@ -841,7 +841,7 @@ function openSwapGuards(t, openTs) {
     push({
       id: `terms_hash.${pr.name}`,
       family: 'terms_hash',
-      description: 'terms_hash = SHA256("parnote-terms-v3" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA(["escrow-state", terms_hash]), escrow_vault = PDA(["escrow-vault", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).',
+      description: 'terms_hash = SHA256("parnote-terms-v3" || program_id[32] || SwapTermsV3[308]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds, the opaque integrator_id (u32, 0 = no integrator, never validated on chain) at offset 304; escrow_state = PDA(["escrow-state", terms_hash]), escrow_vault = PDA(["escrow-vault", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).',
       provenance: [NODE(['@noble/hashes', '@solana/web3.js']), PY],
       input: {
         program_id_hex: hex(ESCROW_PID_TEST), program_id_b58: pidB58,
@@ -850,14 +850,14 @@ function openSwapGuards(t, openTs) {
           S_a_hex: p.S_a_hex, S_b_hex: p.S_b_hex, U_a_hex: p.U_a_hex, U_b_hex: p.U_b_hex, alice_salt_hex: p.alice_salt_hex, bob_salt_hex: p.bob_salt_hex,
           zeph_height_hint: t.zeph_height_hint.toString(), payout_amount: t.payout_amount.toString(), claim_stipend: t.claim_stipend.toString(),
           target_amount: t.target_amount.toString(), t0: t.t0.toString(), t_ready_deadline: t.t_ready_deadline.toString(), t2: t.t2.toString(),
-          claim_window: String(t.claim_window), target_min_conf: String(t.target_min_conf),
+          claim_window: String(t.claim_window), target_min_conf: String(t.target_min_conf), integrator_id: String(t.integrator_id),
         },
         open_ts: OPEN.toString(), set_ready_ts: pr.set_ready_ts.toString(),
       },
       expected: {
         terms_serialized_hex: hex(ser), terms_len: ser.length, terms_hash_hex: hex(th),
         escrow_state_pda: st, escrow_vault_pda: vt,
-        timelock_encoding: { t0: 'absolute i64 LE at offset 272', t_ready_deadline: 'absolute i64 LE at offset 280', t2: 'absolute i64 LE at offset 288', claim_window: 'relative u32 LE at offset 296 (seconds after set_ready)' },
+        timelock_encoding: { t0: 'absolute i64 LE at offset 272', t_ready_deadline: 'absolute i64 LE at offset 280', t2: 'absolute i64 LE at offset 288', claim_window: 'relative u32 LE at offset 296 (seconds after set_ready)', integrator_id: 'opaque u32 LE at offset 304' },
         open_swap_guards_pass: true, sdk_profile_floors: floors,
         fund_swap_from_pool_binding: {
           note: 'Tx 2 of a shielded opening at DEPLOYER_FEE_BPS = 5: the escrow invokes transact with flags | 0x02, adapter_data_hash = terms_hash and recipient = escrow_vault_pda (signer via invoke_signed). Instruction data to the escrow is 0x0a || 493 B; the CPI data is 0x01 || 493 B || terms_hash = 526 B.',
@@ -965,7 +965,7 @@ const doc = {
     ed25519_l_dec: L.toString(), ed25519_l_le_hex: hex(le32(L)), ed25519_p_dec: P25519.toString(),
     tvl_start_lamports: TVL_START.toString(), tvl_end_lamports: TVL_END.toString(), tvl_ramp_seconds: TVL_RAMP_S.toString(),
     min_claim_window_s: MIN_CLAIM_WINDOW.toString(), min_refund_window_s: MIN_REFUND_WINDOW.toString(),
-    escrow_retention_s: '2592000', escrow_state_full_len: 400, escrow_state_settled_len: 216, sdk_t0_floor_s: SDK_T0_FLOOR.toString(), sdk_claim_window_floor_s: SDK_CLAIM_WINDOW_FLOOR.toString(), ct_len: 89, root_history_len: 4096, tree_depth: 32,
+    escrow_retention_s: '2592000', escrow_state_full_len: 400, escrow_state_settled_len: 220, sdk_t0_floor_s: SDK_T0_FLOOR.toString(), sdk_claim_window_floor_s: SDK_CLAIM_WINDOW_FLOOR.toString(), ct_len: 89, root_history_len: 4096, tree_depth: 32,
     test_pool_program_id_rule: 'SHA256("parnote-gate0-test-pool-program-id-v3")', test_pool_program_id_hex: hex(POOL_PID_TEST),
     test_escrow_program_id_rule: 'SHA256("parnote-gate0-test-escrow-program-id-v3")', test_escrow_program_id_hex: hex(ESCROW_PID_TEST),
     test_key_rule: 'Test account keys are SHA256(ascii(label)) for the labels "parnote-gate0-test-*"; they are test constants, not real accounts.',

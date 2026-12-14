@@ -527,6 +527,7 @@ fn terms_hash_vectors() {
             t2: i64s(t, "t2"),
             claim_window: s(t, "claim_window").parse().unwrap(),
             target_min_conf: s(t, "target_min_conf").parse().unwrap(),
+            integrator_id: s(t, "integrator_id").parse().unwrap(),
         };
         let pid = b32(i, "program_id_hex");
         let ser = terms.serialize();
@@ -537,6 +538,8 @@ fn terms_hash_vectors() {
         assert_eq!(i64::from_le_bytes(ser[280..288].try_into().unwrap()), terms.t_ready_deadline);
         assert_eq!(i64::from_le_bytes(ser[288..296].try_into().unwrap()), terms.t2);
         assert_eq!(u32::from_le_bytes(ser[296..300].try_into().unwrap()), terms.claim_window);
+        // The opaque integrator_id is the trailing u32 at 304.
+        assert_eq!(u32::from_le_bytes(ser[304..308].try_into().unwrap()), terms.integrator_id);
         let th = terms.terms_hash(&pid);
         assert_eq!(hx(&th), s(e, "terms_hash_hex"));
         for (seed, key) in [(&b"escrow-state"[..], "escrow_state_pda"), (&b"escrow-vault"[..], "escrow_vault_pda")] {

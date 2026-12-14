@@ -11,6 +11,8 @@ const RENT: u64 = 890_880;
 /// Rent-exempt minimum of a 400-byte account at the current rent parameters.
 const STATE_RENT: u64 = 3_674_880;
 const TAG: [u8; 16] = *b"zephyr:ZPH\0\0\0\0\0\0";
+/// A non-zero opaque `integrator_id` (every value is valid; `0` = no integrator).
+const INTEGRATOR: u32 = 0x0001_e240;
 
 #[derive(Clone, Copy, Debug)]
 struct Win {
@@ -43,7 +45,7 @@ fn keys(sa: u64, sb: u64) -> (u64, u64, ToyPoint, ToyPoint, ToyPoint, ToyPoint) 
 }
 
 fn terms(w: Win, sa: ToyPoint, sb: ToyPoint, ua: ToyPoint, ub: ToyPoint, payout: u64, stipend: u64) -> Terms<ToyPoint> {
-    Terms { asset_chain_tag: TAG, s_a: sa, s_b: sb, u_a: ua, u_b: ub, payout_amount: payout, claim_stipend: stipend, t0: w.t0, t_ready_deadline: w.trd, claim_window: w.cw, t2: w.t2 }
+    Terms { asset_chain_tag: TAG, s_a: sa, s_b: sb, u_a: ua, u_b: ub, payout_amount: payout, claim_stipend: stipend, t0: w.t0, t_ready_deadline: w.trd, claim_window: w.cw, t2: w.t2, integrator_id: INTEGRATOR }
 }
 
 fn rich() -> Ledger {
@@ -439,9 +441,11 @@ proptest! {
         // No double settlement.
         prop_assert_eq!(e.settle(w.t2 + 20, PUBLIC, acc, dfr_rent_min, &mut l), Err(EscrowError::AlreadySettled));
 
-        // Settled layout (216 B): counterparty_S matches the revealed scalar, chain tag retained.
+        // Settled layout (220 B): counterparty_S matches the revealed scalar, chain tag and
+        // integrator_id retained.
         let rec = e.settled_record().unwrap();
         prop_assert_eq!(rec.asset_chain_tag, TAG);
+        prop_assert_eq!(rec.integrator_id, INTEGRATOR);
         match path {
             Path::Claim => {
                 prop_assert_eq!(rec.counterparty_s, Some(sb_p));
@@ -649,7 +653,7 @@ fn escrow_state_layouts() {
     }
     check(&FULL_LAYOUT, ESCROW_STATE_FULL_LEN);
     check(&SETTLED_LAYOUT, ESCROW_STATE_SETTLED_LEN);
-    assert_eq!((ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN), (400, 216));
+    assert_eq!((ESCROW_STATE_FULL_LEN, ESCROW_STATE_SETTLED_LEN), (400, 220));
     let at = |l: &[(&str, usize, usize)], n: &str| l.iter().find(|f| f.0 == n).map(|f| (f.1, f.2)).unwrap();
     assert_eq!(at(&FULL_LAYOUT, "alice_refund_auth"), (40, 32));
     assert_eq!(at(&FULL_LAYOUT, "bob_claim_auth"), (72, 32));
@@ -658,8 +662,13 @@ fn escrow_state_layouts() {
     assert_eq!(at(&SETTLED_LAYOUT, "bob_claim_auth"), (56, 32));
     assert_eq!(at(&SETTLED_LAYOUT, "asset_chain_tag"), (168, 16));
     assert_eq!(at(&SETTLED_LAYOUT, "counterparty_S"), (184, 32));
-    // The settled layout is the previous 168 B layout plus the two new fields.
-    assert_eq!(216, 168 + 16 + 32);
+    // integrator_id takes the former 4 reserved bytes of the full layout and is appended to the
+    // settled layout; every other offset is unchanged.
+    assert_eq!(at(&FULL_LAYOUT, "integrator_id"), (332, 4));
+    assert_eq!(at(&SETTLED_LAYOUT, "integrator_id"), (216, 4));
+    assert!(FULL_LAYOUT.iter().all(|f| f.0 != "reserved_1"));
+    // The settled layout is the previous 168 B layout plus the three appended fields.
+    assert_eq!(220, 168 + 16 + 32 + 4);
     assert_eq!(400, 384 + 16);
 }
 

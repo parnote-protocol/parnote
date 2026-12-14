@@ -370,7 +370,7 @@ fn recovery_vectors_verify_independently() {
         let name = s(c, "name");
         let pid = h(c, "program_id_hex");
         let terms = h(c, "terms_hex");
-        assert_eq!(terms.len(), 312);
+        assert_eq!(terms.len(), 316);
         let tag16 = &terms[0..16];
         let network_id = &terms[280..312];
         // seed_X and the Section 8.2 derivation of every secret.
@@ -510,6 +510,10 @@ fn recovery_vectors_verify_independently() {
         assert_eq!(&st[160..193], cp);
         assert_eq!(&st[200..216], salt);
         let revealed = &st[216..248];
+        // The opaque integrator_id (terms offset 312) is kept at settled offset 296;
+        // the remaining 12 reserved bytes stay zero.
+        assert_eq!(st[296..300], terms[312..316]);
+        assert_eq!(st[300..312], [0u8; 12]);
         match outcome {
             "claimed" => assert_eq!(revealed, be32(u_b)),
             "refunded" => assert_eq!(revealed, be32(u_a)),

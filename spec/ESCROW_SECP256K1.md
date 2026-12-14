@@ -47,7 +47,7 @@
 | `SDK_MTP_FUTURE_MARGIN_S` (off chain) | `7_200` (2 h; Alice's latest target-chain sweep confirmation is `t_target_refund - 7_200` wall clock, Section 8.4) |
 | `MAX_DEPLOYER_FEE_BPS` | `200` (2.00%) |
 
-## 4. `SwapTermsSecp256k1` (312 Bytes, 8-Byte Aligned)
+## 4. `SwapTermsSecp256k1` (316 Bytes, Naturally Aligned)
 
 Parsed strictly with `from_le_bytes`.
 
@@ -72,10 +72,13 @@ Parsed strictly with `from_le_bytes`.
 | `272` | `4` | `claim_window` | `u32` LE | `>= MIN_CLAIM_WINDOW_S` (`1_200`). |
 | `276` | `4` | `target_min_conf` | `u32` LE | `>= 1`. |
 | `280` | `32` | `target_network_id` | `[u8; 32]` | Non-zero (the target-chain genesis block hash). |
+| `312` | `4` | `integrator_id` | `u32` LE | None: every value is valid (`0` = no integrator). |
 
-`assert!(SWAP_TERMS_LEN == 312);`
+`assert!(SWAP_TERMS_LEN == 316);`
 
-`terms_hash = SHA256(b"parnote-secp-v02" || program_id[32] || swap_terms_bytes[312])` (a 360-byte preimage that binds the runtime `program_id`, exactly like `parnote-escrow-ed25519`).
+`terms_hash = SHA256(b"parnote-secp-v02" || program_id[32] || swap_terms_bytes[316])` (a 364-byte preimage that binds the runtime `program_id`, exactly like `parnote-escrow-ed25519`).
+
+`integrator_id` is an opaque attribution tag for off-chain integrator and affiliate accounting (`SECP-D16`). The program applies no validation rule to it and reads it only to copy it into both `EscrowState` layouts (Section 5), so indexers can read it from live and settled accounts without transaction history. It is a term rather than instruction data because `fund_swap_from_pool` is permissionless and relayer-submittable: inside the terms it is bound in `terms_hash`, hence in both PDAs, the Tapleaf and the pool proof's `adapter_data_hash`, so no relayer or third party can change it after the parties agreed on the terms. It moves no lamports and never affects authorization, timing or amounts.
 
 ## 5. `EscrowState` Layouts (Full `448 B`, Settled `312 B`, 8-Byte Aligned)
 
@@ -116,7 +119,8 @@ Both layouts keep every field that seed-only Taproot Key-Handover recovery needs
 | `356` | `4` | `target_min_conf` | `u32` LE |
 | `360` | `16` | `asset_chain_tag` | `[u8; 16]` |
 | `376` | `32` | `target_network_id` | `[u8; 32]` |
-| `408` | `40` | `_reserved` (`[0; 40]`, zero-checked on decode; identical to v2.2, `STATE_VERSION = 1`) | `[u8; 40]` |
+| `408` | `4` | `integrator_id` (copied from the terms; every value decodes) | `u32` LE |
+| `412` | `36` | `_reserved` (`[0; 36]`, zero-checked on decode; `STATE_VERSION = 1`) | `[u8; 36]` |
 
 ### 5.2 `EscrowStateSettled` (`312` Bytes, `kind = 2`, Written by `settle_public` and `settle_to_pool`)
 
@@ -140,7 +144,8 @@ Both layouts keep every field that seed-only Taproot Key-Handover recovery needs
 | `216` | `32` | `revealed_secret` (`u_b` on `Claimed`, `u_a` or `[0; 32]` on `Refunded`, `[0; 32]` on `Cancelled`) | `[u8; 32]` |
 | `248` | `16` | `asset_chain_tag` | `[u8; 16]` |
 | `264` | `32` | `target_network_id` | `[u8; 32]` |
-| `296` | `16` | `_reserved` (`[0; 16]`) | `[u8; 16]` |
+| `296` | `4` | `integrator_id` (copied from the full layout) | `u32` LE |
+| `300` | `12` | `_reserved` (`[0; 12]`) | `[u8; 12]` |
 
 Compile-time assertions: `assert!(ESCROW_STATE_FULL_LEN == 448);` and `assert!(ESCROW_STATE_SETTLED_LEN == 312);`
 
@@ -150,7 +155,7 @@ Compile-time assertions: `assert!(ESCROW_STATE_FULL_LEN == 448);` and `assert!(E
 
 | Disc | Instruction | Data | Accounts |
 | :--- | :--- | :--- | :--- |
-| `0x00` | `open_swap_public` | `313 B`: `[0x00, terms(312)]` | `#0 payer (w, s)`, `#1 escrow_state (w)`, `#2 escrow_vault (w)`, `#3 system_program` |
+| `0x00` | `open_swap_public` | `317 B`: `[0x00, terms(316)]` | `#0 payer (w, s)`, `#1 escrow_state (w)`, `#2 escrow_vault (w)`, `#3 system_program` |
 | `0x01` | `set_ready` | `1 B` | `#0 escrow_state (w)`, `#1 escrow_vault (w)`, `#2 alice_refund_auth (s)`, `#3 bob_claim_auth (w if stipend > 0)`, `#4 system_program` |
 | `0x02` | `claim` | `33 B`: `[0x02, u_b(32)]` | exactly `#0 escrow_state (w)`, `#1 bob_claim_auth (s)` |
 | `0x03` | `refund` | `33 B`: `[0x03, u_a(32)]`, or `1 B`: `[0x03]` | exactly `#0 escrow_state (w)`, `#1 alice_refund_auth (s)` |
@@ -158,7 +163,7 @@ Compile-time assertions: `assert!(ESCROW_STATE_FULL_LEN == 448);` and `assert!(E
 | `0x06` | `settle_public` | `1 B` | 7 accounts mirroring `parnote-escrow-ed25519`: `#0 escrow_state (w)`, `#1 winner auth (s)`, `#2 escrow_vault (w)`, `#3 destination (w, System-owned)`, `#4 deployer_fee_recipient`, `#5 fee_payer (w, s)`, `#6 system_program` |
 | `0x07` | `settle_to_pool` | `494 B`: `[0x07, transact_fields(493)]` | 13 accounts mirroring `parnote-escrow-ed25519`: `#0 escrow_state (w)`, `#1 winner auth (s)`, `#2 escrow_vault (w)`, `#3 deployer_fee_recipient`, `#4 fee_payer (w, s)`, `#5 system_program`, `#6 pool_program`, `#7 pool_state`, `#8 root_history`, `#9 pool_vault`, `#10 nf_0`, `#11 nf_1`, `#12 fee_recipient` |
 | `0x08` | `close_settled_state` | `1 B` | 3 accounts mirroring `parnote-escrow-ed25519`: `#0 escrow_state (w)`, `#1 alice_refund_auth (w; signer for an early close)`, `#2 bob_claim_auth (signer for an early close)` |
-| `0x09` | `create_swap` | `313 B`: `[0x09, terms(312)]` | `#0 payer (w, s)`, `#1 escrow_state (w)`, `#2 system_program` |
+| `0x09` | `create_swap` | `317 B`: `[0x09, terms(316)]` | `#0 payer (w, s)`, `#1 escrow_state (w)`, `#2 system_program` |
 | `0x0a` | `fund_swap_from_pool` | `494 B` (`526 B` CPI with `adapter_data_hash = terms_hash`) | 11 accounts mirroring `parnote-escrow-ed25519::fund_swap_from_pool`: `#0 payer (w, s)`, `#1 escrow_state (w)`, `#2 escrow_vault (w)`, `#3 system_program`, `#4 pool_program`, `#5 pool_state`, `#6 root_history`, `#7 pool_vault`, `#8 nf_0`, `#9 nf_1`, `#10 fee_recipient` |
 | `0x0b` | `close_unfunded` | `1 B` | 4 accounts mirroring `parnote-escrow-ed25519::close_unfunded`: `#0 escrow_state (w)`, `#1 escrow_vault (w)`, `#2 alice_refund_auth (w)`, `#3 system_program` |
 
@@ -388,7 +393,8 @@ The v2.2 source leaves the following points open. The draft implementation resol
 | `SECP-D12` | Settlement of a `Refunded` swap by the secretless fallback. | `counterparty_U = U_a`, `recovery_salt = bob_salt`, `revealed_secret = [0; 32]`. Bob sweeps through the CLTV Tapleaf (Section 8.7) once the target-chain condition `MTP > t_target_refund` holds. Under normal operation it already holds when the Solana clock reaches `t_target_refund + 3_600` (BTC MTP lags UTC by about 1 h, LTC by about 15 min), but this is a two-clock assumption, not an on-chain guarantee (Section 8.4): Bob's SDK checks the target-chain MTP and waits if necessary, which delays but never endangers his sweep. |
 | `SECP-D13` | `is_unpayable` for `DEPLOYER_FEE_RECIPIENT` (`settle_*`) vs `bob_claim_auth` (`set_ready`). | Unified onto `BOND-D7` for `DEPLOYER_FEE_RECIPIENT`: `dfr.executable() || !dfr.is_owned_by(&SYSTEM_PROGRAM_ID)`, applied strictly to `deployer_fee_recipient` and never to winner payout recipients. `set_ready` stipend disbursement keeps `bob.executable() || bob.is_owned_by(&SYSVAR_OWNER)`. |
 | `SECP-D14` | Disambiguation of the two `refund` forms. | By exact data length: `33` bytes is `refund(u_a)`, `1` byte is the secretless form; any other length is `InvalidInstructionData`. |
-| `SECP-D15` | Cluster-restart gate on `claim` (the v2.3 draft `ready_slot` and `RestartDetected` `0x7026`). | Removed. `ready_slot` was never re-anchored after `set_ready`, so any restart that rolled back an unfinalized `claim(u_b)` after Alice observed `u_b` blocked Bob's re-claim permanently and let Alice take both the target-chain output (with `u_b`) and the `SOL` (with `refund(u_a)`). Bytes `408..448` are zero-checked reserved bytes again (v2.2 layout, `STATE_VERSION = 1`); restart safety relies on the `86_400` s on-chain gap and Section 8.1. |
+| `SECP-D15` | Cluster-restart gate on `claim` (the v2.3 draft `ready_slot` and `RestartDetected` `0x7026`). | Removed. `ready_slot` was never re-anchored after `set_ready`, so any restart that rolled back an unfinalized `claim(u_b)` after Alice observed `u_b` blocked Bob's re-claim permanently and let Alice take both the target-chain output (with `u_b`) and the `SOL` (with `refund(u_a)`). Bytes `408..448` became zero-checked reserved bytes again (v2.2 layout, `STATE_VERSION = 1`); `SECP-D16` later assigns `408..412` to `integrator_id`. Restart safety relies on the `86_400` s on-chain gap and Section 8.1. |
+| `SECP-D16` | Integrator (affiliate) attribution for relayer-submitted openings. | Opaque `integrator_id: u32` appended to the terms at offset `312` (`SWAP_TERMS_LEN = 316`), bound in `terms_hash` and therefore in the `fund_swap_from_pool` proof, and copied into the first 4 formerly reserved bytes of both layouts (full `408`, settled `296`; both sizes and `STATE_VERSION = 1` unchanged). No on-chain rule reads it; `0` means no integrator. The SDK defaults it to `0` unless the caller sets it. |
 
 ## 10. Test Vectors
 

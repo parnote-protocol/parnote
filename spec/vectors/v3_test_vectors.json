@@ -29,7 +29,7 @@
     "min_refund_window_s": "86400",
     "escrow_retention_s": "2592000",
     "escrow_state_full_len": 400,
-    "escrow_state_settled_len": 216,
+    "escrow_state_settled_len": 220,
     "sdk_t0_floor_s": "900",
     "sdk_claim_window_floor_s": "1800",
     "ct_len": 89,
@@ -3939,7 +3939,7 @@
     {
       "id": "terms_hash.maker_alice_zeph_to_sol",
       "family": "terms_hash",
-      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).",
+      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[308]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds, the opaque integrator_id (u32, 0 = no integrator, never validated on chain) at offset 304; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).",
       "provenance": [
         {
           "kind": "node-script",
@@ -3971,30 +3971,32 @@
           "t_ready_deadline": "1830008100",
           "t2": "1830259200",
           "claim_window": "7200",
-          "target_min_conf": "30"
+          "target_min_conf": "30",
+          "integrator_id": "0"
         },
         "open_ts": "1830000000",
         "set_ready_ts": "1830005400"
       },
       "expected": {
-        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000943577000000000000000000000000005039278c0400000499136d0000000024b5136d00000000008a176d00000000201c00001e000000",
-        "terms_len": 304,
-        "terms_hash_hex": "b87b32c4c472b9fc63f98bf9a4bcbff708c44519bb2ee74c0ab467f7f1e0a3fd",
+        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000943577000000000000000000000000005039278c0400000499136d0000000024b5136d00000000008a176d00000000201c00001e00000000000000",
+        "terms_len": 308,
+        "terms_hash_hex": "3c8c59c68dee6fda83ef968ac5ce19587f5cd7f965b2b47c5d1dc57f332e126e",
         "escrow_state_pda": {
-          "address_b58": "AyCf7ZdJSFGEEiz2svuG5rMNta7p3bmM2Sw9Erpea5Uz",
-          "address_hex": "941ee36df5feb616a9e7dc4ada65edea13937a345921a94406141853a84a807f",
-          "bump": 255
+          "address_b58": "EomYSsHqrHFjGcmNN1VEpNpGnWr37ZBz29RBu67Uq3FU",
+          "address_hex": "cd2302e1956a457f8a12d410206bd53bee3a4cb30df753d20ba15d555efdbabf",
+          "bump": 254
         },
         "escrow_vault_pda": {
-          "address_b58": "4rBCFqxcBKS1psjB9LPk2RTYb28HbFLm9SWnctq6PUdm",
-          "address_hex": "392c0c012d3c0bb7ea59f52c33440623618d62c60118c38e59c7011c9645cb20",
+          "address_b58": "7gPdJBr9E9xzYZkzgUmec98NMGJ1fb2LAy77A31vKZ27",
+          "address_hex": "633d5b2ee435e6be9d689eb7dc0d0df23ad4dac3022c42a4980e96d4ccc994e0",
           "bump": 254
         },
         "timelock_encoding": {
           "t0": "absolute i64 LE at offset 272",
           "t_ready_deadline": "absolute i64 LE at offset 280",
           "t2": "absolute i64 LE at offset 288",
-          "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)"
+          "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)",
+          "integrator_id": "opaque u32 LE at offset 304"
         },
         "open_swap_guards_pass": true,
         "sdk_profile_floors": {
@@ -4010,8 +4012,8 @@
           "note": "Tx 2 of a shielded opening at DEPLOYER_FEE_BPS = 5: the escrow invokes transact with flags | 0x02, adapter_data_hash = terms_hash and recipient = escrow_vault_pda (signer via invoke_signed). Instruction data to the escrow is 0x0a || 493 B; the CPI data is 0x01 || 493 B || terms_hash = 526 B.",
           "pool_program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
           "flags": 2,
-          "recipient_hex": "392c0c012d3c0bb7ea59f52c33440623618d62c60118c38e59c7011c9645cb20",
-          "adapter_data_hash_hex": "b87b32c4c472b9fc63f98bf9a4bcbff708c44519bb2ee74c0ab467f7f1e0a3fd",
+          "recipient_hex": "633d5b2ee435e6be9d689eb7dc0d0df23ad4dac3022c42a4980e96d4ccc994e0",
+          "adapter_data_hash_hex": "3c8c59c68dee6fda83ef968ac5ce19587f5cd7f965b2b47c5d1dc57f332e126e",
           "public_in": "0",
           "public_out": "2001000000",
           "fee": "0",
@@ -4020,8 +4022,8 @@
           "escrow_instruction_data_len": 494,
           "pool_cpi_data_len": 526,
           "recipient_signer_required": true,
-          "ext_preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16020000000000000000000000000000000000000000000000000000000000000000392c0c012d3c0bb7ea59f52c33440623618d62c60118c38e59c7011c9645cb200000000000000000000000000000000000000000000000000000000000000000b87b32c4c472b9fc63f98bf9a4bcbff708c44519bb2ee74c0ab467f7f1e0a3fd000000000000000040d644770000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
-          "ext_hash_be_hex": "006ec6160a1157528a60d5ec4f68f374bdb838ac780e58b2db3a73f208c7253a"
+          "ext_preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16020000000000000000000000000000000000000000000000000000000000000000633d5b2ee435e6be9d689eb7dc0d0df23ad4dac3022c42a4980e96d4ccc994e000000000000000000000000000000000000000000000000000000000000000003c8c59c68dee6fda83ef968ac5ce19587f5cd7f965b2b47c5d1dc57f332e126e000000000000000040d644770000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+          "ext_hash_be_hex": "00b5c2d68a11929887a78224968ebfac2d8cc74eeb51c751de0a0cf30f450daa"
         },
         "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830012600",
         "fees_by_deployer_fee_bps": {
@@ -4047,7 +4049,7 @@
     {
       "id": "terms_hash.mobile_taker_alice_sol_to_zeph",
       "family": "terms_hash",
-      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[304]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).",
+      "description": "terms_hash = SHA256(\"parnote-terms-v3\" || program_id[32] || SwapTermsV3[308]); SwapTermsV3 little-endian, absolute timestamps (t0, t_ready_deadline, t2) as i64 unix seconds, relative durations (claim_window) as u32 seconds, the opaque integrator_id (u32, 0 = no integrator, never validated on chain) at offset 304; escrow_state = PDA([\"escrow-state\", terms_hash]), escrow_vault = PDA([\"escrow-vault\", terms_hash]). sdk_profile_floors are the normative SDK checks of ESCROW_ED25519.md Section 6.4 (t0 >= open_ts + 900; target_min_conf >= tier(payout_amount); t_ready_deadline >= t0 + max(3600, target_min_conf * 240); claim_window >= 1800).",
       "provenance": [
         {
           "kind": "node-script",
@@ -4079,30 +4081,32 @@
           "t_ready_deadline": "1830010800",
           "t2": "1830604800",
           "claim_window": "1800",
-          "target_min_conf": "15"
+          "target_min_conf": "15",
+          "integrator_id": "2147607104"
         },
         "open_ts": "1830000000",
         "set_ready_ts": "1830005400"
       },
       "expected": {
-        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000ca9a3b00000000c0c62d0000000000005039278c04000090a3136d00000000b0bf136d0000000000d01c6d00000000080700000f000000",
-        "terms_len": 304,
-        "terms_hash_hex": "f193166bb55055a4b39cbc2c74c74788e456fee07be570691965f730df777c9c",
+        "terms_serialized_hex": "7a65706879723a5a50480000000000009835c36c9581d3bb1bbb8a3532da28b9b7048e09285f4e5be7412da14c186a49cb19dd9a809effe7b69187cfc7e0b97b5a39364df96ce38b31c81b9f6ccb34fd54265faa772cf0afa48ef9a8035023205a2642a845035def12a5897fc90bbe5705b7bfba62a32320922ccbaa4f635212ad963b2843037da66ac0f5f61418e9ceac62095c2a766c204ad10c787283200905ae18334adf18d0746c372466aea0562eba38f681350946ff523179bac03c1083c41c06eb29f91f26bd68cdf6bea9d765a3417ff12850571697c810f9ad7aa9bea4ebd523fc2ea453f18828f11f0708c65a07000000000000ca9a3b00000000c0c62d0000000000005039278c04000090a3136d00000000b0bf136d0000000000d01c6d00000000080700000f00000040e20180",
+        "terms_len": 308,
+        "terms_hash_hex": "35d2e167f2f0f2fc386c55568f2b74f00f3d3627594cfa29114a80ade86fa0cf",
         "escrow_state_pda": {
-          "address_b58": "8jiHLf4WZRVNM3JYvHbsBgQVzoAVzgswsG56gvGdBLgb",
-          "address_hex": "72f2e13d1816ea5e72f8d64019d580f01330d2028e67e480fd4a584812e98094",
-          "bump": 254
+          "address_b58": "6b2AvjvBhy72AeD3M4nGrzNoqurkdKzg6nuWAbmfvhxq",
+          "address_hex": "530181a0deba21ddde41bbcd1a73ae2d3e6190d11556cf4968ad2cee52ce106e",
+          "bump": 255
         },
         "escrow_vault_pda": {
-          "address_b58": "7jDtBJ6Vgbis1d7sJigABEdZycf1FswHtRy5TjRNweAZ",
-          "address_hex": "63f714e91f23c0dbaaa51965ad9e659637abbd4b56fd549b1359934fec87499e",
+          "address_b58": "jE84kB7hAoCMoTffxcpAW3xQ5xDE3XmDfB3DtXaTpFj",
+          "address_hex": "0ad13b1909bcb041cccb9332ca0ff7cbbf680d81c859495ce4927c16b4f8c792",
           "bump": 254
         },
         "timelock_encoding": {
           "t0": "absolute i64 LE at offset 272",
           "t_ready_deadline": "absolute i64 LE at offset 280",
           "t2": "absolute i64 LE at offset 288",
-          "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)"
+          "claim_window": "relative u32 LE at offset 296 (seconds after set_ready)",
+          "integrator_id": "opaque u32 LE at offset 304"
         },
         "open_swap_guards_pass": true,
         "sdk_profile_floors": {
@@ -4118,8 +4122,8 @@
           "note": "Tx 2 of a shielded opening at DEPLOYER_FEE_BPS = 5: the escrow invokes transact with flags | 0x02, adapter_data_hash = terms_hash and recipient = escrow_vault_pda (signer via invoke_signed). Instruction data to the escrow is 0x0a || 493 B; the CPI data is 0x01 || 493 B || terms_hash = 526 B.",
           "pool_program_id_hex": "fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a16",
           "flags": 2,
-          "recipient_hex": "63f714e91f23c0dbaaa51965ad9e659637abbd4b56fd549b1359934fec87499e",
-          "adapter_data_hash_hex": "f193166bb55055a4b39cbc2c74c74788e456fee07be570691965f730df777c9c",
+          "recipient_hex": "0ad13b1909bcb041cccb9332ca0ff7cbbf680d81c859495ce4927c16b4f8c792",
+          "adapter_data_hash_hex": "35d2e167f2f0f2fc386c55568f2b74f00f3d3627594cfa29114a80ade86fa0cf",
           "public_in": "0",
           "public_out": "1003500000",
           "fee": "0",
@@ -4128,8 +4132,8 @@
           "escrow_instruction_data_len": 494,
           "pool_cpi_data_len": 526,
           "recipient_signer_required": true,
-          "ext_preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a1602000000000000000000000000000000000000000000000000000000000000000063f714e91f23c0dbaaa51965ad9e659637abbd4b56fd549b1359934fec87499e0000000000000000000000000000000000000000000000000000000000000000f193166bb55055a4b39cbc2c74c74788e456fee07be570691965f730df777c9c0000000000000000e031d03b0000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
-          "ext_hash_be_hex": "00aa1716dd16675d224af80d5eb84f92e0ced0fc9fb825d05453ef18ab70a583"
+          "ext_preimage_hex": "7061726e6f74652d6578742d7633fcfaeed2eb20906e7611b63b4024cbd05b517827fb97fda2c798a532f8396a160200000000000000000000000000000000000000000000000000000000000000000ad13b1909bcb041cccb9332ca0ff7cbbf680d81c859495ce4927c16b4f8c792000000000000000000000000000000000000000000000000000000000000000035d2e167f2f0f2fc386c55568f2b74f00f3d3627594cfa29114a80ade86fa0cf0000000000000000e031d03b0000000000000000000000000cc78f67aab4388003dae239af7075425e368d9756d8942625a9e507fd3a8ca9",
+          "ext_hash_be_hex": "001628be76e071724467133fb150957cef813a19e2d95a04b27d2813be86b6f2"
         },
         "t_claim_deadline_if_set_ready_at_set_ready_ts": "1830007200",
         "fees_by_deployer_fee_bps": {

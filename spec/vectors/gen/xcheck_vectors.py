@@ -283,8 +283,9 @@ def serialize_terms(t):
            + u64le(t["zeph_height_hint"]) + u64le(t["payout_amount"]) + u64le(t["claim_stipend"])
            + u64le(t["target_amount"])
            + i64le(int(t["t0"])) + i64le(int(t["t_ready_deadline"])) + i64le(int(t["t2"]))
-           + int(t["claim_window"]).to_bytes(4, "little") + int(t["target_min_conf"]).to_bytes(4, "little"))
-    assert len(out) == 304
+           + int(t["claim_window"]).to_bytes(4, "little") + int(t["target_min_conf"]).to_bytes(4, "little")
+           + int(t["integrator_id"]).to_bytes(4, "little"))
+    assert len(out) == 308
     return out
 
 

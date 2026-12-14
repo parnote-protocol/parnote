@@ -32,7 +32,7 @@ pub const SDK_CLAIM_WINDOW_FLOOR_S: u32 = 1_800;
 pub const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 /// `EscrowState` layout lengths (ESCROW_ED25519.md Section 8).
 pub const ESCROW_STATE_FULL_LEN: usize = 400;
-pub const ESCROW_STATE_SETTLED_LEN: usize = 216;
+pub const ESCROW_STATE_SETTLED_LEN: usize = 220;
 /// TVL ramp, PROTOCOL_POOL.md Section 8.
 pub const TVL_START: u64 = 100 * 1_000_000_000;
 pub const TVL_END: u64 = 10_000 * 1_000_000_000;
@@ -297,7 +297,7 @@ pub fn pok_verify(role: u8, ctx: &PokContext, k: &[u8; 32], z_le: &[u8; 32]) -> 
     EdwardsPoint::mul_base(&z) == kk + c * pp
 }
 
-/// `SwapTermsV3` (ESCROW_ED25519.md Section 3), 304 bytes little-endian.
+/// `SwapTermsV3` (ESCROW_ED25519.md Section 3), 308 bytes little-endian.
 #[allow(non_snake_case)]
 pub struct SwapTermsV3 {
     pub asset_chain_tag: [u8; 16],
@@ -318,9 +318,10 @@ pub struct SwapTermsV3 {
     pub t2: i64,
     pub claim_window: u32,
     pub target_min_conf: u32,
+    pub integrator_id: u32,
 }
 
-pub const TERMS_LEN: usize = 304;
+pub const TERMS_LEN: usize = 308;
 
 impl SwapTermsV3 {
     pub fn serialize(&self) -> [u8; TERMS_LEN] {
@@ -348,6 +349,7 @@ impl SwapTermsV3 {
         put(&self.t2.to_le_bytes());
         put(&self.claim_window.to_le_bytes());
         put(&self.target_min_conf.to_le_bytes());
+        put(&self.integrator_id.to_le_bytes());
         assert_eq!(w, TERMS_LEN);
         o
     }

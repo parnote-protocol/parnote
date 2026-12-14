@@ -1,6 +1,6 @@
 # Parnote v3: `parnote-escrow-ed25519` Specification
 
-- **Status:** Pre-freeze v2.3 draft (halt hardening and unified `BOND-D7` `is_unpayable`)
+- **Status:** Pre-freeze v2.3 draft (halt hardening, unified `BOND-D7` `is_unpayable`, opaque `integrator_id`)
 - **License:** CC0-1.0
 - **Program:** `parnote-escrow-ed25519` (Pinocchio, SBPFv3, deployed `--final`, independently of `parnote-pool`)
 - **Vectors:** [`vectors/v3_test_vectors.json`](vectors/v3_test_vectors.json); **Model:** [`model/escrow_two_chain.tla`](model/escrow_two_chain.tla); **Reference:** [`ref-state-machine/`](ref-state-machine/)
@@ -64,7 +64,7 @@ This vocabulary replaces the single `amount` of the architecture document everyw
 | `griefer_dust` | Any lamports anyone sends to `escrow_vault_pda` at any time. Never owed to anyone; swept to `fee_payer` at settlement (Section 7.4), or to `alice_refund_auth` by `close_unfunded` (Section 5.4). Lamports sent to the vault after its settlement are never swept: `close_settled_state` does not touch the vault, and they are treated as burned (Section 8.3). |
 | `winner_amount` | What the winner's chosen destination receives at settlement (Section 7.2). |
 
-### 3.2 `SwapTermsV3` (304 bytes, little-endian)
+### 3.2 `SwapTermsV3` (308 bytes, little-endian)
 
 | Offset | Size | Field | Encoding |
 | ---: | ---: | :--- | :--- |
@@ -86,13 +86,16 @@ This vocabulary replaces the single `amount` of the architecture document everyw
 | 288 | 8 | `t2` | `i64`, **absolute** unix time |
 | 296 | 4 | `claim_window` | `u32`, **relative** seconds after `set_ready` |
 | 300 | 4 | `target_min_conf` | `u32`, required target-chain confirmations |
+| 304 | 4 | `integrator_id` | `u32`, opaque integrator (affiliate) identifier; `0` = no integrator |
 
 Absolute timestamps are `i64` like `Clock::unix_timestamp`; the single relative duration is `u32`. `t_claim_deadline` is not a term: it is fixed on chain at `set_ready` as `now + claim_window`. `deployer_fee` is not a term: it is derived from `payout_amount` and the compile-time `DEPLOYER_FEE_BPS` (bound through `program_id`).
+
+`integrator_id` is an opaque attribution tag for off-chain integrator and affiliate accounting. The program applies no validation rule to it: every `u32` value is valid, `0` means no integrator, and no instruction reads it except to copy it into `EscrowState` (Sections 8.1 and 8.2), so indexers can read it from live and settled accounts without transaction history. It is a term, not instruction data, because `fund_swap_from_pool` is permissionless and relayer-submittable: inside `SwapTermsV3` it is bound in `terms_hash`, hence in both PDAs and in the pool proof's `adapter_data_hash`, so no relayer or third party can change it after the parties agreed on the terms. Changing it yields a different swap. It moves no lamports and never affects authorization, timing or amounts.
 
 ### 3.3 `terms_hash` and PDAs
 
 ```text
-terms_hash        = SHA256("parnote-terms-v3" || escrow_program_id[32] || SwapTermsV3[304])
+terms_hash        = SHA256("parnote-terms-v3" || escrow_program_id[32] || SwapTermsV3[308])
 escrow_state_pda  = find_program_address(["escrow-state", terms_hash], escrow_program_id)
 escrow_vault_pda  = find_program_address(["escrow-vault", terms_hash], escrow_program_id)
 ```
@@ -347,7 +350,7 @@ On `Claimed` with `deployer_fee > 0`, the fee is paid to `DEPLOYER_FEE_RECIPIENT
 
 ### 7.4 Zero-Dust Sweep and Shrink
 
-Settlement executes in this order, each step on live balances: (1) pay the winner (`settle_public` transfer, or the `settle_to_pool` CPI); (2) pay the deployer fee if Section 7.3 allows; (3) transfer the **entire remaining** vault balance (`griefer_dust` plus any unpaid fee) to `fee_payer`, so `escrow_vault_pda.lamports() == 0` at the end of every settlement for every `griefer_dust >= 0`; (4) set `vault_settled`, record `settled_at = now`, and reallocate `EscrowState` down to the 216-byte settled layout (Section 8.2). Excess rent stays in the account until `close_settled_state`. A second settlement is rejected.
+Settlement executes in this order, each step on live balances: (1) pay the winner (`settle_public` transfer, or the `settle_to_pool` CPI); (2) pay the deployer fee if Section 7.3 allows; (3) transfer the **entire remaining** vault balance (`griefer_dust` plus any unpaid fee) to `fee_payer`, so `escrow_vault_pda.lamports() == 0` at the end of every settlement for every `griefer_dust >= 0`; (4) set `vault_settled`, record `settled_at = now`, and reallocate `EscrowState` down to the 220-byte settled layout (Section 8.2). Excess rent stays in the account until `close_settled_state`. A second settlement is rejected.
 
 ## 8. `EscrowState`
 
@@ -380,15 +383,15 @@ Settlement executes in this order, each step on live balances: (1) pay the winne
 | 312 | 8 | `t_ready_deadline` |
 | 320 | 8 | `t2` |
 | 328 | 4 | `claim_window` |
-| 332 | 4 | reserved (zero) |
+| 332 | 4 | `integrator_id` (copied from `SwapTermsV3`) |
 | 336 | 8 | `t_claim_deadline` (`0` until `Ready`) |
 | 344 | 32 | `revealed_scalar` (zero until `Claimed` / `Refunded`) |
 | 376 | 8 | `settled_at` (`0` until settled) |
 | 384 | 16 | `asset_chain_tag` (copied from `SwapTermsV3`) |
 
-Size check: `8 + 3 * 32 + 4 * 32 + 2 * 16 + 8 * 8 + 4 + 4 + 8 + 32 + 8 + 16 = 400`. Offsets `0..384` are unchanged from the 384-byte layout of the first Gate 0 freeze; `asset_chain_tag` is appended.
+Size check: `8 + 3 * 32 + 4 * 32 + 2 * 16 + 8 * 8 + 4 + 4 + 8 + 32 + 8 + 16 = 400`. Offsets `0..384` are unchanged from the 384-byte layout of the first Gate 0 freeze; `asset_chain_tag` is appended. `integrator_id` occupies the 4 bytes at offset 332 that were zero-checked reserved bytes before v2.3; every value decodes.
 
-### 8.2 Settled Layout (216 bytes, `kind = 2`)
+### 8.2 Settled Layout (220 bytes, `kind = 2`)
 
 Retained for 30 days after settlement so seed-only recovery can read everything the target-chain sweep needs.
 
@@ -410,10 +413,11 @@ Retained for 30 days after settlement so seed-only recovery can read everything 
 | 136 | 32 | `revealed_scalar` |
 | 168 | 16 | `asset_chain_tag` |
 | 184 | 32 | `counterparty_S`: `S_b` if `Claimed`, `S_a` if `Refunded`, zero otherwise |
+| 216 | 4 | `integrator_id` (copied from the full layout) |
 
-Size check: `8 + 8 + 8 + 32 + 32 + 16 + 32 + 32 + 16 + 32 = 216`. Offsets `0..168` are unchanged from the 168-byte layout of the first Gate 0 freeze; `asset_chain_tag` and `counterparty_S` are appended.
+Size check: `8 + 8 + 8 + 32 + 32 + 16 + 32 + 32 + 16 + 32 + 4 = 220`. Offsets `0..168` are unchanged from the 168-byte layout of the first Gate 0 freeze; `asset_chain_tag` and `counterparty_S` are appended, and `integrator_id` is appended in v2.3 (offsets `0..216` unchanged).
 
-The recovering party is Alice after `Claimed` (she sweeps with `s_b`) and Bob after `Refunded` (he sweeps back with `s_a`). In both cases `counterparty_S` is the public key of the revealed scalar, so recovery can check `revealed_scalar * G == counterparty_S` from the settled layout alone, and `asset_chain_tag` tells it which chain, daemon and asset the sweep belongs to. Both authority keys are kept for `getProgramAccounts` discovery (`dataSize = 216` with `memcmp` at offset 24 or 56; `dataSize = 400` with `memcmp` at offset 40 or 72 before settlement).
+The recovering party is Alice after `Claimed` (she sweeps with `s_b`) and Bob after `Refunded` (he sweeps back with `s_a`). In both cases `counterparty_S` is the public key of the revealed scalar, so recovery can check `revealed_scalar * G == counterparty_S` from the settled layout alone, and `asset_chain_tag` tells it which chain, daemon and asset the sweep belongs to. Both authority keys are kept for `getProgramAccounts` discovery (`dataSize = 220` with `memcmp` at offset 24 or 56; `dataSize = 400` with `memcmp` at offset 40 or 72 before settlement). Indexers attribute a swap to an integrator by reading `integrator_id` at offset 332 (`dataSize = 400`) or 216 (`dataSize = 220`); it is never a discovery filter for recovery.
 
 ### 8.3 `close_settled_state`
 
@@ -517,7 +521,7 @@ Live with stock `wallet2` (KS2): claim and refund sweeps for `s_a + s_b < l` and
 
 A party that lost its device recovers from its seed alone:
 
-1. Derive candidate `alice_refund_auth` / `bob_claim_auth` keys across the BIP-44 gap limit and query `getProgramAccounts` on the escrow program (Section 8.2 filters: `dataSize = 400` with `memcmp` at 40 or 72, `dataSize = 216` with `memcmp` at 24 or 56). The matching offset tells the party its role.
+1. Derive candidate `alice_refund_auth` / `bob_claim_auth` keys across the BIP-44 gap limit and query `getProgramAccounts` on the escrow program (Section 8.2 filters: `dataSize = 400` with `memcmp` at 40 or 72, `dataSize = 220` with `memcmp` at 24 or 56). The matching offset tells the party its role.
 2. Read the recovery tuple from `EscrowState`:
    - full layout (before settlement): `asset_chain_tag`, own salt, `S_a`, `S_b`, `U_a`, `U_b`, `zeph_height_hint`, `status`, `revealed_scalar`;
    - settled layout: `asset_chain_tag`, `recovery_salt` (own salt), `counterparty_U`, `counterparty_S`, `zeph_height_hint`, `status`, `revealed_scalar`.
@@ -534,7 +538,7 @@ The 30-day retention of the settled layout is what makes step 2 possible after t
 
 ### 11.1 Recovery Input Matrix
 
-What a party can do from its **seed plus the live or settled on-chain `EscrowState` alone** (`400 B` full or `216 B` settled layout, read through the quorum of Section 6.4 item 2), and what additionally needs the `304 B` `SwapTermsV3` from the local WAL, the maker quote record, or archival `open_swap_public` / `create_swap` transaction calldata:
+What a party can do from its **seed plus the live or settled on-chain `EscrowState` alone** (`400 B` full or `220 B` settled layout, read through the quorum of Section 6.4 item 2), and what additionally needs the `308 B` `SwapTermsV3` from the local WAL, the maker quote record, or archival `open_swap_public` / `create_swap` transaction calldata:
 
 | Party and state | Seed + on-chain account alone | Additionally needs `SwapTermsV3` |
 | :--- | :--- | :--- |
@@ -557,7 +561,7 @@ Discriminator is the first data byte. Custom error codes are implementation-defi
 
 | Disc | Instruction | Data after the discriminator | Accounts (in order) |
 | :--- | :--- | :--- | :--- |
-| `0x00` | `open_swap_public` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program |
+| `0x00` | `open_swap_public` | `SwapTermsV3` (308 B) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program |
 | `0x01` | `set_ready` | none | `escrow_state` (w), `alice_refund_auth` (s), `escrow_vault` (w), `bob_claim_auth` (w required iff `claim_stipend > 0 && !is_unpayable(bob_claim_auth)`), System program |
 | `0x02` | `claim` | `s_b` (32 B LE) | `escrow_state` (w), `bob_claim_auth` (s) |
 | `0x03` | `refund` | `s_a` (32 B LE) | `escrow_state` (w), `alice_refund_auth` (s) |
@@ -566,7 +570,7 @@ Discriminator is the first data byte. Custom error codes are implementation-defi
 | `0x06` | `settle_public` | none | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `destination` (w), `deployer_fee_recipient` (w required iff `status == Claimed && deployer_fee > 0 && !is_unpayable(deployer_fee_recipient)`), `fee_payer` (w, s), System program |
 | `0x07` | `settle_to_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; `flags & 0x02` MUST be `0`) | `escrow_state` (w), winner auth (s), `escrow_vault` (w), `deployer_fee_recipient` (w required iff `status == Claimed && deployer_fee > 0 && !is_unpayable(deployer_fee_recipient)`), `fee_payer` (w, s), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
 | `0x08` | `close_settled_state` | none | `escrow_state` (w), `alice_refund_auth` (w; signer for early close), `bob_claim_auth` (signer for early close) |
-| `0x09` | `create_swap` | `SwapTermsV3` (304 B) | `payer` (w, s), `escrow_state` (w), System program |
+| `0x09` | `create_swap` | `SwapTermsV3` (308 B) | `payer` (w, s), `escrow_state` (w), System program |
 | `0x0a` | `fund_swap_from_pool` | `transact` fields of `PROTOCOL_POOL.md` Section 5.2.2 bytes 1 to 493 (exactly 493 B; the escrow sets `flags \|= 0x02` and appends `terms_hash`) | `payer` (w, s), `escrow_state` (w), `escrow_vault` (w), System program, `parnote-pool` program, then the pool's `pool_state` (w), `root_history` (w), `pool_vault` (w), `nf_0` (w), `nf_1` (w), `fee_recipient` (w) |
 | `0x0b` | `close_unfunded` | none | `escrow_state` (w), `escrow_vault` (w), `state_rent_dest` (w; MUST equal the stored `alice_refund_auth`), System program |
 
@@ -592,7 +596,7 @@ Discriminators `0x01` to `0x08` are unchanged from the first Gate 0 freeze; `0x0
 | E-8 | No double theft; no ransom deadlock; crash and seed recovery safe; safe under dropped honest broadcasts given the irrevocable-retry rule | 6, 11 | TLC (Gate 0), Section 13.1; seed-only phone-loss test (2) |
 | E-9 | Vault lamports counted towards `vault_required` never exist without an `EscrowState` for the same terms: funding happens only inside `open_swap_public` or `fund_swap_from_pool`; `fund_swap_from_pool` only in `Unfunded` and `now < t0`; `close_unfunded` only in `Unfunded` and `now >= t0`, leaving the vault at `0` | 5.4, 5.5 | `ref-state-machine` `unfunded_lifecycle`, `lamport_conservation_and_zero_vault`; TLC `FundingConsistent`; `LiteSVM` instruction-ripping test (2) |
 | E-10 | Escrow account aliasing: `destination`, `fee_payer`, `deployer_fee_recipient` and the pool `fee_recipient` never equal `escrow_vault_pda` / `escrow_state_pda`; `settle_public` destination is system-owned; `settle_to_pool` has `has_adapter_data_hash = 0`; exact conservation under every permitted aliasing | 7.1, 12 | `ref-state-machine` `settlement_account_aliasing`, `lamport_conservation_and_zero_vault`; Kani `kani_escrow_no_deadlock_unfunded_and_zero_dust_sweep` with `deployer_fee_recipient` ranging over every account index (mutant `M35`) (2) |
-| E-11 | `EscrowState` layouts are gap-free and exactly `400 B` / `216 B`; settled layout carries `asset_chain_tag` and `counterparty_S` with `revealed * G == counterparty_S` | 8, 11 | `ref-state-machine` `escrow_state_layouts`; seed-only phone-loss test (2) |
+| E-11 | `EscrowState` layouts are gap-free and exactly `400 B` / `220 B`; settled layout carries `asset_chain_tag`, `integrator_id` and `counterparty_S` with `revealed * G == counterparty_S` | 8, 11 | `ref-state-machine` `escrow_state_layouts`; seed-only phone-loss test (2) |
 
 ### 13.1 Scope of the TLA+ Proof: Assumptions and Residual Risks
 

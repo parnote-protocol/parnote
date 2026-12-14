@@ -57,8 +57,8 @@ Mirrors reconstruct pool events from `transact` instruction data. An adapter-ini
 
   | Transaction | Signers | Derived size (no `ComputeBudget` instructions) | Limit |
   | :--- | :--- | ---: | :--- |
-  | `create_swap` (304 B of terms) | `payer` | `544 B` | MUST be `<= 920 B` |
-  | `open_swap_public` (304 B of terms) | `payer` | `577 B` | MUST be `<= 920 B` |
+  | `create_swap` (308 B of terms) | `payer` | `548 B` | MUST be `<= 920 B` |
+  | `open_swap_public` (308 B of terms) | `payer` | `581 B` | MUST be `<= 920 B` |
   | `fund_swap_from_pool` (493 B of `transact` fields) | `payer` | `876 B` | budget `899 B`, MUST be `<= 920 B` |
   | `settle_to_pool` (493 B, `has_adapter_data_hash = 0`), winner auth is also `fee_payer` | 1 | `879 B` | budget `899 B`, MUST be `<= 920 B` |
   | `settle_to_pool`, separate `fee_payer` | 2 | `975 B` | budget `995 B`, MUST be `<= 1,232 B` |
