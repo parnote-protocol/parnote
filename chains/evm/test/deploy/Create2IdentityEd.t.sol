@@ -82,6 +82,9 @@ contract Create2IdentityEdTest is Test {
         );
         deployCodeTo("MockLiquity.sol:MockTroveManager", LiquityMainnet.TROVE_MANAGER);
         deployCodeTo("MockLiquity.sol:MockActivePool", LiquityMainnet.ACTIVE_POOL);
+        // The redeem adapter constructor cross-checks TroveManager.activePool().
+        MockTroveManager(LiquityMainnet.TROVE_MANAGER)
+            .init(MockLUSD(LiquityMainnet.LUSD), MockActivePool(payable(LiquityMainnet.ACTIVE_POOL)), 2000e18);
         DeployDeterministic.L1Lusd memory l =
             d.deployL1Lusd(s.pool, LiquityMainnet.LUSD, LiquityMainnet.TROVE_MANAGER, LiquityMainnet.ACTIVE_POOL);
         address edl = d.deployL1LusdEd(l.poolLusd, LiquityMainnet.LUSD, e.table);

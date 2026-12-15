@@ -274,25 +274,64 @@ contract PoolUnitTest is Base {
         _expect(_next(1, 0, 0), GWEI, 0x5010);
     }
 
-    // ------------------------------------------------------------ root ring (EP-10)
-    function test_EP10_RootRingTimestampTagging() public {
+    // ------------------------------------------------------------ root ring (EP-10, EVM-P2-1)
+    function test_EP10_RootRingAdvancesOnEveryInsert() public {
         vm.warp(T + 1);
         _deposit(1e9);
         assertEq(pool.rootHead(), 1);
         uint256 r1 = pool.currentRoot();
-        _deposit(1e9); // same timestamp: overwrite
-        assertEq(pool.rootHead(), 1);
+        _deposit(1e9); // same timestamp: a new slot, never an overwrite
+        assertEq(pool.rootHead(), 2);
+        assertEq(pool.roots(1), r1);
         assertTrue(pool.currentRoot() != r1);
         assertEq(pool.lastRootTs(), T + 1);
         vm.warp(T + 2);
         _deposit(1e9);
-        assertEq(pool.rootHead(), 2);
+        assertEq(pool.rootHead(), 3);
+        assertEq(pool.lastRootTs(), T + 2);
         assertEq(pool.roots(0), MerkleZeros.ZERO_32);
-        // An overwritten intra-timestamp root is no longer accepted.
+        // The earlier intra-timestamp root is still accepted.
         IParnotePool.TransactArgs memory a = _next(1, 0, 0);
         a.root = r1;
         a.rootIndex = 1;
-        _expect(a, GWEI, 0x500C);
+        _send(a);
+        assertEq(pool.rootHead(), 4);
+    }
+
+    /// @dev EVM-P2-1 regression: sub-second chains (Arbitrum One about 0.25 s, BSC
+    /// about 0.75 s) produce consecutive blocks with one block.timestamp. A proof built
+    /// against the root at the end of block N stays valid after block N + 1 inserts.
+    function test_EVM_P2_1_SameTimestampBlocksKeepBothRoots() public {
+        vm.warp(T + 10);
+        vm.roll(100);
+        _deposit(1e9);
+        uint16 h1 = pool.rootHead();
+        uint256 r1 = pool.currentRoot();
+        vm.roll(101); // next block, same integer second
+        _deposit(1e9);
+        uint16 h2 = pool.rootHead();
+        uint256 r2 = pool.currentRoot();
+        assertEq(h2, (h1 + 1) & 4095);
+        assertTrue(r1 != r2);
+        assertEq(pool.roots(h1), r1, "block N root retained");
+        assertEq(pool.roots(h2), r2, "block N + 1 root retained");
+        // Spend against both roots, still in the same second.
+        vm.roll(102);
+        IParnotePool.TransactArgs memory a = _next(0, 1e9, 0);
+        a.recipient = RECIPIENT;
+        a.root = r1;
+        a.rootIndex = h1;
+        _send(a);
+        a = _next(0, 1e9, 0);
+        a.recipient = RECIPIENT;
+        a.root = r2;
+        a.rootIndex = h2;
+        _send(a);
+        assertEq(RECIPIENT.balance, 2 ether);
+        // Each withdrawal also inserts its two output commitments: two more slots.
+        assertEq(pool.rootHead(), (h1 + 3) & 4095);
+        assertEq(pool.roots(h1), r1);
+        assertEq(pool.roots(h2), r2);
     }
 
     function test_EP10_RingWraps() public {

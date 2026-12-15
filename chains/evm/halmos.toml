@@ -1,0 +1,6 @@
+# halmos settings for test/formal/HalmosInvariants.t.sol (read from the project root).
+# z3: the default yices backend returned an invalid counterexample for the 256-bit
+# division in the TVL ramp (cap(e) checked against 01-SPEC Section 16), which z3 proves.
+[global]
+solver = "z3"
+solver-timeout-assertion = "10m"

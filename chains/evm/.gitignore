@@ -2,3 +2,5 @@ cache/
 out/
 broadcast/
 /lib/
+out-halmos/
+cache-halmos/

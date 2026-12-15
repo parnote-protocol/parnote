@@ -264,10 +264,12 @@ function encodeProof(p) {
   return w.map(h32);
 }
 
-// Pool simulator: one sparse tree plus the timestamp-tagged root ring.
+// Pool simulator: one sparse tree plus the root ring, which advances on every
+// insert (01-SPEC Section 10.3, EVM-P2-1); last_root_ts is recorded only.
 class PoolSim {
-  constructor(address) {
+  constructor(address, chainId = CHAIN_ID) {
     this.address = address;
+    this.chainId = chainId;
     this.tree = new SparseMerkleTree();
     this.next = 0n;
     this.head = 0;
@@ -279,10 +281,8 @@ class PoolSim {
     this.tree.set(this.next + 1n, cm1);
     const leaf = this.next;
     this.next += 2n;
-    if (ts !== this.lastTs) {
-      this.head = (this.head + 1) & 4095;
-      this.lastTs = ts;
-    }
+    this.head = (this.head + 1) & 4095;
+    this.lastTs = ts;
     this.ring.set(this.head, this.tree.root());
     return leaf;
   }
@@ -298,6 +298,7 @@ async function prove(sim, step) {
   const ct = Buffer.concat([ct0, ct1]);
   const flags = step.flags ?? 0;
   const ext = extHashEvm({
+    chainId: sim.chainId,
     pool: sim.address,
     flags,
     caller: step.caller,
@@ -852,6 +853,55 @@ async function scenarioRedeem() {
   return { ethToPoolGwei: Number(ethToPoolGwei), deposit };
 }
 
+// Ethereum mainnet fork suite (test/fork/LiquityMainnetFork.t.sol): chain id 1 and the
+// fork deployment addresses below, each proof against the empty tree of a fresh pool.
+export const FORK = {
+  P_ETH: "0x50000000000000000000000000000000000000f1",
+  P_LUSD: "0x50000000000000000000000000000000000000f2",
+  ESC_LUSD: "0x50000000000000000000000000000000000000f4",
+  REDEEM: "0x50000000000000000000000000000000000000f6",
+};
+const FORK_LUSD_OWNER_SK = 0x10a5f0e4000000000000000000000000000000000000000000000000000000f1n;
+
+function addressOf(sk) {
+  const pub = secp256k1.getPublicKey(be(sk, 32), false);
+  return "0x" + Buffer.from(keccak_256(pub.slice(1))).subarray(12).toString("hex");
+}
+
+async function scenarioForkMainnet() {
+  const owner = addressOf(FORK_LUSD_OWNER_SK);
+  const simL = new PoolSim(FORK.P_LUSD, 1n);
+  const lusdUnits = 1_000_000_000_000n; // 1,000 LUSD in 10^-9 LUSD pool units
+  const lusdDeposit = await prove(simL, {
+    name: "fork.lusd.deposit",
+    caller: owner,
+    ts: 0n,
+    publicIn: lusdUnits,
+    rootIndex: 0,
+    inputs: [dummy(), dummy()],
+    outputs: [note(lusdUnits, 61n, 62n), zeroNote(31)],
+    ctSeed: 71,
+  });
+  const simE = new PoolSim(FORK.P_ETH, 1n);
+  const ethToPoolGwei = 500_000_000n; // 0.5 ETH
+  const redeemDeposit = await prove(simE, {
+    name: "fork.redeem.deposit",
+    caller: FORK.REDEEM,
+    ts: 0n,
+    publicIn: ethToPoolGwei,
+    rootIndex: 0,
+    inputs: [dummy(), dummy()],
+    outputs: [note(ethToPoolGwei, 63n, 64n), zeroNote(33)],
+    ctSeed: 73,
+  });
+  return {
+    fork: { chainId: 1, addresses: FORK, lusdOwner: owner, lusdOwnerSk: h32(FORK_LUSD_OWNER_SK) },
+    ethToPoolGwei: Number(ethToPoolGwei),
+    lusdDeposit,
+    redeemDeposit,
+  };
+}
+
 // ------------------------------------------------------------------ main
 async function main() {
   if (!existsSync(WASM)) throw new Error("circuits/build missing: run circuits/scripts/build.sh");
@@ -872,6 +922,7 @@ async function main() {
     redeem: scenarioRedeem,
     escrow_ed: scenarioEscrowEd,
     rfq: scenarioRfq,
+    fork_mainnet: scenarioForkMainnet,
   };
   const only = process.argv[2];
   for (const [name, fn] of Object.entries(scenarios)) {
