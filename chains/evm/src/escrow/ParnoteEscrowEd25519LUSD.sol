@@ -108,11 +108,11 @@ contract ParnoteEscrowEd25519LUSD is EscrowCoreEd25519 {
             || a == BORROWER_OPERATIONS;
     }
 
-    /// @dev Forbids the LUSD set, this escrow and POOL always; address(0) only when fee > 0.
+    /// @dev Forbids the LUSD set, this escrow, POOL and TABLE always; address(0) only when fee > 0.
     function _checkFeeRecipient(address fr, uint256 fee) internal view override {
         if (
-            fr == address(this) || fr == POOL || fr == LUSD || fr == TROVE_MANAGER || fr == STABILITY_POOL
-                || fr == BORROWER_OPERATIONS || (fr == address(0) && fee != 0)
+            fr == address(this) || fr == POOL || fr == TABLE || fr == LUSD || fr == TROVE_MANAGER
+                || fr == STABILITY_POOL || fr == BORROWER_OPERATIONS || (fr == address(0) && fee != 0)
         ) revert EscrowError(E_ALIAS);
     }
 

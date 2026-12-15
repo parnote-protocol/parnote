@@ -191,7 +191,7 @@ contract ParnoteRfqRouter {
         if (poolArgs.publicIn != order.nativeNetGwei || poolArgs.publicOut != 0 || poolArgs.flags & 0xFC != 0) {
             revert RfqError(E_MODE);
         }
-        _checkPoolFeeRecipient(poolArgs.feeRecipient);
+        _checkPoolFeeRecipient(poolArgs.feeRecipient, poolArgs.fee);
         (bytes32 digest, uint256 netWei, uint256 feeGwei) = _takerLegs(order, sig, permitData);
         emit RfqFilled(
             digest,
@@ -238,7 +238,7 @@ contract ParnoteRfqRouter {
         if (poolArgs.recipient != address(this) || poolArgs.flags & 0xFC != 0 || poolArgs.flags & 0x02 == 0) {
             revert RfqError(E_MODE);
         }
-        _checkPoolFeeRecipient(poolArgs.feeRecipient);
+        _checkPoolFeeRecipient(poolArgs.feeRecipient, poolArgs.fee);
         if (poolArgs.adapterDataHash != keccak256(abi.encode(POOL_TO_TOKEN_TAG, digest, recipient))) {
             revert RfqError(E_POOL_BINDING);
         }
@@ -453,9 +453,10 @@ contract ParnoteRfqRouter {
     }
 
     /// @dev A relayer fee of a router-submitted transact may not be paid to this
-    /// router or to POOL; else 0xA007 (checked before any token or native transfer).
-    function _checkPoolFeeRecipient(address fr) internal view {
-        if (fr == address(this) || fr == POOL) revert RfqError(E_BAD_RECIPIENT);
+    /// router or to POOL, nor to address(0) when fee > 0; else 0xA007 (checked before
+    /// any token or native transfer, so the pool's own address(0) refusal is never reached).
+    function _checkPoolFeeRecipient(address fr, uint64 fee) internal view {
+        if (fr == address(this) || fr == POOL || (fr == address(0) && fee != 0)) revert RfqError(E_BAD_RECIPIENT);
     }
 
     /// @dev TokenLib.validateToken: not zero, POOL or this router, and has code; else 0xA008.

@@ -350,8 +350,9 @@ abstract contract EscrowCoreSecp256k1 {
         bytes32 h = _termsHash(terms);
         if (msg.sender != _alice(terms)) revert EscrowError(E_UNAUTHORIZED);
         uint256 w = _swapCore[h];
-        // EVM-P2-2: Alice's irrevocable cancel consent forbids her own forward transition.
-        if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);
+        // EVM-P2-2 and T32-P2-1: either party's irrevocable cancel consent forbids the forward
+        // transition (no stipend push once Bob has consented; Alice completes the cancel instead).
+        if (w & 0xff != S_OPEN || (w >> 8) & (F_CANCEL_ALICE | F_CANCEL_BOB) != 0) revert EscrowError(E_STATE);
         if (block.timestamp >= _tReady(terms)) revert EscrowError(E_TOO_LATE);
         uint256 tcd = block.timestamp + _claimWindow(terms);
         w = (w & ~uint256(0xff) & ~(uint256(type(uint40).max) << 16)) | S_READY | (tcd << 16);

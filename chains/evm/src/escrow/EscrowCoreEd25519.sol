@@ -159,9 +159,11 @@ abstract contract EscrowCoreEd25519 {
     }
 
     /// @dev Reverts 0x8011 if `fr` may not be a pool fee recipient of an
-    /// escrow-submitted transact: this escrow and POOL always, address(0) when fee > 0.
+    /// escrow-submitted transact: this escrow, POOL and TABLE always, address(0) when fee > 0.
     function _checkFeeRecipient(address fr, uint256 fee) internal view virtual {
-        if (fr == address(this) || fr == POOL || (fr == address(0) && fee != 0)) revert EscrowError(E_ALIAS);
+        if (fr == address(this) || fr == POOL || fr == TABLE || (fr == address(0) && fee != 0)) {
+            revert EscrowError(E_ALIAS);
+        }
     }
 
     /// @dev Pays `amountBase` to `to` forwarding all gas; returns false on failure.
@@ -350,8 +352,9 @@ abstract contract EscrowCoreEd25519 {
         bytes32 h = _termsHash(terms);
         if (msg.sender != _alice(terms)) revert EscrowError(E_UNAUTHORIZED);
         uint256 w = _swapCore[h];
-        // EVM-P2-2: Alice's irrevocable cancel consent forbids her own forward transition.
-        if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);
+        // EVM-P2-2 and T32-P2-1: either party's irrevocable cancel consent forbids the forward
+        // transition (no stipend push once Bob has consented; Alice completes the cancel instead).
+        if (w & 0xff != S_OPEN || (w >> 8) & (F_CANCEL_ALICE | F_CANCEL_BOB) != 0) revert EscrowError(E_STATE);
         if (block.timestamp > _tReady(terms)) revert EscrowError(E_TOO_LATE);
         uint256 tcd = block.timestamp + _claimWindow(terms);
         w = (w & ~uint256(0xff) & ~(uint256(type(uint40).max) << 16)) | S_READY | (tcd << 16);
