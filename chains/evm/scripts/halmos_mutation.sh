@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Anti-vacuity gate for test/formal/HalmosInvariants.t.sol: applies 12 targeted mutants
-# (H01..H12) of the production contracts, one at a time, each in its own temporary copy of
+# Anti-vacuity gate for test/formal/HalmosInvariants.t.sol: applies 18 targeted mutants
+# (H01..H18) of the production contracts, one at a time, each in its own temporary copy of
 # chains/evm (the working tree is never modified), and runs the halmos check that the
 # mutant targets. A mutant is CAUGHT when that check reports a counterexample ([FAIL]),
 # SURVIVED when it passes, and BUILD-ERR when the mutation text is not found exactly once,
 # the build fails, or halmos ends without a verdict (error or timeout).
 #
-# Gate: 12 / 12 CAUGHT, 0 SURVIVED, 0 BUILD-ERR (exit 0); anything else exits 1.
+# Gate: 18 / 18 CAUGHT, 0 SURVIVED, 0 BUILD-ERR (exit 0); anything else exits 1.
 #
 # Usage (from anywhere): HALMOS_PYTHON=<venv>/bin/python bash chains/evm/scripts/halmos_mutation.sh [-j N] [IDS...]
 #   HALMOS_PYTHON  interpreter with halmos 0.3.x installed (default: python3)
@@ -48,6 +48,12 @@ MUTANTS=(
   "H10|bond/ParnoteBond.sol|check_bond_unbonding_and_conservation|unbonding delay off by one (withdraw one second early)"
   "H11|rfq/ParnoteRfqRouter.sol|check_rfq_fee_and_nonce_bitmap|nonceBitmap bit mask collision (nonce & 0x7f)"
   "H12|rfq/ParnoteRfqRouter.sol|check_rfq_fee_and_nonce_bitmap|deployer fee rounded up instead of floor"
+  "H13|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_timelocks_cancel_and_fee|T32-P2-1 F_CANCEL_BOB guard dropped from setReady"
+  "H14|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|T32-P2-1 F_CANCEL_BOB guard dropped from setReady"
+  "H15|pool/PoolCore.sol|check_pool_root_ring_same_second_and_tvl_cap|deposit E_TVL_CAP guard removed"
+  "H16|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|S_left ignores STIPEND_DISBURSED (stipend paid twice)"
+  "H17|rfq/ParnoteRfqRouter.sol|check_rfq_fee_and_nonce_bitmap|_feeMath reverts unconditionally (non-vacuity)"
+  "H18|bond/ParnoteBond.sol|check_bond_unbonding_and_conservation|unbonding delay testnet on every chain id but 1 (Base 8453)"
 )
 
 # Applies mutant $1 to file $2 (exact text, exactly one occurrence) with Python, no regex.
@@ -70,8 +76,8 @@ M = {
             "            winnerGwei = _payout(terms) + sLeft;\n            feeGwei = fee;\n"),
     "H07": ("uint256 internal constant MIN_REFUND_WINDOW_S = 86_400;",
             "uint256 internal constant MIN_REFUND_WINDOW_S = 86_399;"),
-    "H08": ("if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);",
-            "if (w & 0xff != S_OPEN) revert EscrowError(E_STATE);"),
+    "H08": ("if (w & 0xff != S_OPEN || (w >> 8) & (F_CANCEL_ALICE | F_CANCEL_BOB) != 0) revert EscrowError(E_STATE);",
+            "if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_BOB != 0) revert EscrowError(E_STATE);"),
     "H09": ("if (block.timestamp < _t2(terms)) revert EscrowError(E_TOO_EARLY);",
             "if (block.timestamp + 1 < _t2(terms)) revert EscrowError(E_TOO_EARLY);"),
     "H10": ("if (block.timestamp < uint256(uint40(w1 >> 40)) + _delay()) revert BondError(E_UNBONDING);",
@@ -80,6 +86,18 @@ M = {
             "uint256 mask = 1 << (nonce & 0x7f);"),
     "H12": ("feeGwei = (uint256(nativeNetGwei) * DEPLOYER_FEE_BPS) / 10_000;",
             "feeGwei = (uint256(nativeNetGwei) * DEPLOYER_FEE_BPS + 9_999) / 10_000;"),
+    "H13": ("if (w & 0xff != S_OPEN || (w >> 8) & (F_CANCEL_ALICE | F_CANCEL_BOB) != 0) revert EscrowError(E_STATE);",
+            "if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);"),
+    "H14": ("if (w & 0xff != S_OPEN || (w >> 8) & (F_CANCEL_ALICE | F_CANCEL_BOB) != 0) revert EscrowError(E_STATE);",
+            "if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);"),
+    "H15": ("            if (newTvl > tracked && newTvl > _capAt(s)) revert PoolError(E_TVL_CAP);\n",
+            ""),
+    "H16": ("uint256 sLeft = (w >> 8) & F_STIPEND_DISBURSED != 0 ? 0 : _stipend(terms);",
+            "uint256 sLeft = st == S_CLAIMED ? 0 : _stipend(terms);"),
+    "H17": ("        if (nativeNetGwei == 0) revert RfqError(E_BAD_AMOUNT);\n        feeGwei =",
+            "        revert RfqError(E_BAD_AMOUNT);\n        feeGwei ="),
+    "H18": ("        return (block.chainid == 11_155_111 || block.chainid == 84_532)\n            ? UNBONDING_DELAY_TESTNET_S\n            : UNBONDING_DELAY_MAINNET_S;\n",
+            "        return block.chainid == 1 ? UNBONDING_DELAY_MAINNET_S : UNBONDING_DELAY_TESTNET_S;\n"),
 }
 old, new = M[mid]
 with open(path, encoding="ascii") as fh:

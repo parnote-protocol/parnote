@@ -15,7 +15,7 @@
 #   7. hygiene: ASCII only (0x09, 0x0A, 0x20..0x7E), no local paths or hostnames
 # Optional, enabled by environment:
 #   8. HALMOS_PYTHON=<venv>/bin/python: halmos over test/formal/HalmosInvariants.t.sol
-#      (scripts/halmos_run.py) and the 12-mutant anti-vacuity gate (scripts/halmos_mutation.sh)
+#      (scripts/halmos_run.py) and the 18-mutant anti-vacuity gate (scripts/halmos_mutation.sh -j 1)
 #   9. ETH_RPC_URL=<mainnet archive RPC>: the read-only mainnet fork suites in test/fork/
 #      at block 26_635_000 (nothing is broadcast)
 set -euo pipefail
@@ -85,7 +85,7 @@ echo "$(echo "$files" | wc -l) files: ASCII only, no local paths or hostnames"
 if [ -n "${HALMOS_PYTHON:-}" ]; then
   step "8. halmos and mutation gate"
   "$HALMOS_PYTHON" -I scripts/halmos_run.py --contract HalmosInvariants --no-status
-  bash scripts/halmos_mutation.sh
+  HALMOS_PYTHON="$HALMOS_PYTHON" bash scripts/halmos_mutation.sh -j 1
 fi
 
 if [ -n "${ETH_RPC_URL:-}" ]; then

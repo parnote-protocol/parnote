@@ -12,7 +12,9 @@ This launcher loads `halmos.sevm` from the installed package, replaces exactly t
 sort declarations with `BitVecSorts[arg_size * 8]`, and then calls the unchanged halmos
 entry point with the same arguments. Nothing on disk is modified. It refuses to run if the
 installed source does not contain exactly the two expected declarations, so a fixed or
-restructured halmos release fails loudly here instead of being patched blindly.
+restructured halmos release fails loudly here instead of being patched blindly, and it
+refuses to run if halmos.sevm is already in sys.modules, so an early import can never
+bypass the fix.
 
 It also builds into out-halmos/ and cache-halmos/ (FOUNDRY_OUT, FOUNDRY_CACHE_PATH) with
 test/formal as the only test tree (FOUNDRY_TEST), so the AST-enabled halmos build and the
@@ -31,7 +33,17 @@ FIXED = ("BitVecSorts[arg_size * 8], BitVecSort256", "BitVecSorts[arg_size * 8],
 
 
 def _load_patched_sevm() -> None:
+    # An earlier import of halmos.sevm (by halmos/__init__.py, a plugin or a sitecustomize
+    # hook) would leave the unpatched module in sys.modules, and every later
+    # `from halmos.sevm import ...` would silently bypass the bit-width fix. Refuse instead.
+    # Checked both before and after find_spec (which imports the parent package). An
+    # explicit exit rather than a bare assert, so `python -O` cannot strip the guard.
+    assert "halmos.sevm" not in sys.modules, "halmos.sevm imported before the patch"
+    if "halmos.sevm" in sys.modules:
+        sys.exit("halmos_run: halmos.sevm was imported before the patch; refusing to run")
     spec = importlib.util.find_spec("halmos.sevm")
+    if "halmos.sevm" in sys.modules:
+        sys.exit("halmos_run: importing halmos imported halmos.sevm before the patch; refusing to run")
     if spec is None or spec.origin is None:
         sys.exit("halmos_run: halmos is not installed in this interpreter")
     with open(spec.origin, encoding="utf-8") as fh:

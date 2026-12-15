@@ -11,6 +11,7 @@ import {ParnoteEscrowEd25519} from "../../src/escrow/ParnoteEscrowEd25519.sol";
 import {ParnoteEd25519Table} from "../../src/ed25519/ParnoteEd25519Table.sol";
 import {ParnoteBond} from "../../src/bond/ParnoteBond.sol";
 import {ParnoteRfqRouter} from "../../src/rfq/ParnoteRfqRouter.sol";
+import {ParnotePool} from "../../src/pool/ParnotePool.sol";
 import {ParnotePoolHarness} from "../harness/PoolHarness.sol";
 
 /// @dev Exposes the internal fee math of 06-SPEC Section 2; every other function is the router's own.
@@ -30,9 +31,11 @@ contract RfqFeeHarness is ParnoteRfqRouter {
 /// @dev Modelling notes. The pool is the stub-verifier harness (Groth16 is out of scope
 /// here and covered by the real-proof suites). Under halmos, SHA-256 and ecrecover are
 /// uninterpreted functions, so a secret check passes on some paths and fails on others;
-/// properties that need a successful claim or refund keep only the passing paths
-/// (`vm.assume(ok)`), and properties about guards that precede the secret check hold on
-/// every path. Run through scripts/halmos_run.py (halmos 0.3.x SHA-256 sort fix).
+/// properties that need a successful secp256k1 claim or refund keep only the passing paths
+/// (`vm.assume(ok)`, after asserting that the only refusal is the secret check 0x700E),
+/// and properties about guards that precede the secret check hold on every path. Every
+/// other state transition is called through `_ok` / `_okV`, which assert success, so a
+/// broken liveness path is a counterexample rather than a silently pruned revert. Run through scripts/halmos_run.py (halmos 0.3.x SHA-256 sort fix).
 contract HalmosInvariants is Test {
     // ------------------------------------------------------------ spec constants
     uint256 internal constant GWEI = 1e9;
@@ -64,6 +67,7 @@ contract HalmosInvariants is Test {
     address internal constant BOB = address(0xB0B0001);
     address internal constant DEP = address(0xD0001);
     address internal constant DEST = address(0xD0002);
+    address internal constant DEST_B = address(0xD0003);
     address internal constant COLD = address(0xC01D0001);
 
     ParnotePoolHarness internal pool;
@@ -165,27 +169,74 @@ contract HalmosInvariants is Test {
         v = p + f + s;
     }
 
+    /// @dev Calls `target` (honouring a pending vm.prank) and asserts success, so a broken
+    /// liveness path is a counterexample instead of a silently pruned revert.
+    function _ok(address target, bytes memory data) internal returns (bytes memory ret) {
+        bool ok;
+        (ok, ret) = target.call(data);
+        assert(ok);
+    }
+
+    function _okV(address target, uint256 value, bytes memory data) internal returns (bytes memory ret) {
+        bool ok;
+        (ok, ret) = target.call{value: value}(data);
+        assert(ok);
+    }
+
+    /// @dev Under halmos, SHA-256 is an uninterpreted function (also on concrete inputs), so
+    /// two different terms may receive the same terms_hash and an opening may land on a
+    /// slot already in use. SHA-256 collision resistance is stated here explicitly: the
+    /// terms_hash of every new swap names an empty slot. Without it, the strict `_ok`
+    /// liveness asserts report such collision paths as (spurious) counterexamples.
+    function _fresh(address esc, bytes memory terms) internal view {
+        (bool ok, bytes memory r) = esc.staticcall(abi.encodeWithSignature("termsHashOf(bytes)", terms));
+        assert(ok);
+        (ok, r) = esc.staticcall(abi.encodeWithSignature("getSwap(bytes32)", abi.decode(r, (bytes32))));
+        assert(ok);
+        (uint8 st,,,,) = abi.decode(r, (uint8, uint8, uint40, uint40, bytes32));
+        vm.assume(st == 0);
+    }
+
+    /// @dev setReady with a non-zero stipend reads gasleft() (02-SPEC Section 7.3, 04-SPEC
+    /// Section 8.3: the 80_000 gas floor before the push), which halmos models as a free
+    /// symbol. The only refusal allowed is that gas floor (`gasCode`); every other revert is
+    /// a counterexample. Paths with too little gas are then dropped (an environment input).
+    function _ready(address esc, bytes memory terms, bytes4 sel, uint16 gasCode) internal {
+        vm.prank(ALICE);
+        (bool ok, bytes memory ret) = esc.call(abi.encodeWithSignature("setReady(bytes)", terms));
+        assert(ok || _isErr(ret, sel, gasCode));
+        vm.assume(ok);
+    }
+
     // ============================================================ 1. pool
     /// @notice 01-SPEC Section 10.3 (EVM-P2-1): every insert advances root_head, so two
-    /// inserts in one block.timestamp keep two distinct live roots. Section 16 and EP-9:
-    /// cap(e) is exactly TVL_START at e = 0, TVL_START + floor(990e9 * e / 7_776_000) for
-    /// 0 < e < 7_776_000 and 2^64 - 1 from 7_776_000 s on, for every symbolic e.
-    /// Monotonicity follows from that exact form (floor of a non-decreasing linear function)
-    /// with the region boundaries ordered as asserted below; a direct symbolic e1 <= e2
-    /// query over the 256-bit division times out in z3 after 10 minutes, so it is not posed.
-    /// Section 7.3 step 13: the cap is checked only when new_tvl > tracked_tvl, so a
-    /// withdrawal is never refused, even with tracked_tvl above cap(now).
-    function check_pool_root_ring_same_second_and_tvl_cap(uint40 dt, uint40 e, uint64 tracked) public {
+    /// inserts in one block.timestamp keep two distinct live roots, and the ring wraps from
+    /// root_head == 4095 to (4095 + 1) & 4095 == 0 without touching roots[4095]. Section 16
+    /// and EP-9: cap(e) is exactly TVL_START at e = 0, TVL_START + floor(990e9 * e /
+    /// 7_776_000) for 0 < e < 7_776_000 and 2^64 - 1 from 7_776_000 s on, for every symbolic
+    /// e. Monotonicity follows from that exact form (floor of a non-decreasing linear
+    /// function) with the region boundaries ordered as asserted below; a direct symbolic
+    /// e1 <= e2 query over the 256-bit division times out in z3 after 10 minutes, so it is
+    /// not posed. Section 7.3 step 13: the cap is checked only when new_tvl > tracked_tvl, so
+    /// a withdrawal is never refused, even with tracked_tvl above cap(now), and a deposit
+    /// during the ramp is refused 0x5010 iff tracked_tvl + public_in > cap(now).
+    /// The pool under test is ParnotePoolHarness, which inherits ParnotePool and overrides
+    /// only _verifyProof (the `ParnotePool base = pool` conversion below does not compile
+    /// otherwise), so the TVL constants are the production ones, checked against the spec
+    /// values in part (b).
+    function check_pool_root_ring_same_second_and_tvl_cap(uint40 dt, uint40 e, uint64 tracked, uint32 eCap) public {
+        ParnotePool base = pool;
+        bytes4 sel = PoolCore.PoolError.selector;
         // (a) Same-second inserts at any timestamp from the end of the ramp on (the cap is
         // then 2^64 - 1, which keeps the 256-bit ramp division out of this path).
         vm.assume(dt >= SPEC_TVL_RAMP_S && dt < 1 << 32);
         vm.warp(T0 + dt);
         vm.prank(DEP);
-        pool.transact{value: 1 ether}(_poolArgs(1, 1e9, 0, address(0)));
+        _okV(address(base), 1 ether, abi.encodeCall(pool.transact, (_poolArgs(1, 1e9, 0, address(0)))));
         uint16 h1 = pool.rootHead();
         uint256 r1 = pool.currentRoot();
         vm.prank(DEP);
-        pool.transact{value: 1 ether}(_poolArgs(2, 1e9, 0, address(0)));
+        _okV(address(pool), 1 ether, abi.encodeCall(pool.transact, (_poolArgs(2, 1e9, 0, address(0)))));
         uint16 h2 = pool.rootHead();
         uint256 r2 = pool.currentRoot();
         assert(h2 == (uint256(h1) + 1) % SPEC_ROOT_HISTORY_LEN);
@@ -193,11 +244,29 @@ contract HalmosInvariants is Test {
         assert(pool.roots(h1) == r1);
         assert(pool.roots(h2) == r2);
 
+        // (a2) Ring wrap-around: force root_head = 4095 (slot 0 bits [104, 120), Section 10.1
+        // packing) with the live root in roots[4095] (slot 35 + 4095), then insert once.
+        {
+            uint256 s0 = uint256(vm.load(address(pool), bytes32(0)));
+            uint256 last = SPEC_ROOT_HISTORY_LEN - 1;
+            vm.store(address(pool), bytes32(0), bytes32((s0 & ~(uint256(0xffff) << 104)) | (last << 104)));
+            vm.store(address(pool), bytes32(uint256(35 + last)), bytes32(r2));
+            assert(pool.rootHead() == last && pool.currentRoot() == r2);
+            vm.prank(DEP);
+            _okV(address(pool), 1 ether, abi.encodeCall(pool.transact, (_poolArgs(4, 1e9, 0, address(0)))));
+            uint256 rw = pool.currentRoot();
+            assert(pool.rootHead() == (last + 1) & (SPEC_ROOT_HISTORY_LEN - 1));
+            assert(pool.rootHead() == 0);
+            assert(rw != r2 && pool.roots(0) == rw && pool.roots(last) == r2);
+        }
+
         // (b) TVL ramp: exact spec form in all three regions, ordered region boundaries.
         vm.assume(e < 1 << 33);
         vm.warp(T0 + SPEC_TVL_RAMP_S - 1);
-        uint256 last = pool.tvlCapGwei();
-        assert(SPEC_TVL_START_GWEI <= last && last <= SPEC_TVL_END_GWEI && last < SPEC_TVL_UNCAPPED);
+        {
+            uint256 lastCap = pool.tvlCapGwei();
+            assert(SPEC_TVL_START_GWEI <= lastCap && lastCap <= SPEC_TVL_END_GWEI && lastCap < SPEC_TVL_UNCAPPED);
+        }
         vm.warp(T0 + e);
         uint256 c = pool.tvlCapGwei();
         if (e == 0) {
@@ -217,20 +286,45 @@ contract HalmosInvariants is Test {
         uint256 s = uint256(vm.load(address(pool), bytes32(0)));
         vm.store(address(pool), bytes32(0), bytes32((s & ~uint256(type(uint64).max)) | tracked));
         vm.deal(address(pool), uint256(tracked) * GWEI);
-        (bool ok,) = address(pool).call(abi.encodeCall(pool.transact, (_poolArgs(3, 0, 1e9, DEST))));
-        assert(ok);
+        _ok(address(pool), abi.encodeCall(pool.transact, (_poolArgs(3, 0, 1e9, DEST))));
         assert(pool.trackedTvlGwei() == tracked - 1e9);
         assert(DEST.balance == 1 ether);
+
+        // (d) Deposits during the ramp (0 <= eCap < 7_776_000): refused 0x5010 iff
+        // tracked_tvl + public_in > cap(eCap) (spec form), accepted otherwise. public_in is a
+        // concrete 1 ETH for the reason given in (c); tracked spans both sides of every cap.
+        vm.assume(eCap < SPEC_TVL_RAMP_S);
+        vm.warp(T0 + eCap);
+        s = uint256(vm.load(address(pool), bytes32(0)));
+        vm.store(address(pool), bytes32(0), bytes32((s & ~uint256(type(uint64).max)) | tracked));
+        vm.deal(address(pool), uint256(tracked) * GWEI);
+        uint256 capS = eCap == 0
+            ? SPEC_TVL_START_GWEI
+            : SPEC_TVL_START_GWEI + ((SPEC_TVL_END_GWEI - SPEC_TVL_START_GWEI) * eCap) / SPEC_TVL_RAMP_S;
+        vm.prank(DEP);
+        (bool ok, bytes memory ret) =
+            address(pool).call{value: 1 ether}(abi.encodeCall(pool.transact, (_poolArgs(5, 1e9, 0, address(0)))));
+        if (uint256(tracked) + 1e9 > capS) {
+            assert(!ok && _isErr(ret, sel, 0x5010));
+            assert(pool.trackedTvlGwei() == tracked);
+        } else {
+            assert(ok);
+            assert(pool.trackedTvlGwei() == uint256(tracked) + 1e9);
+        }
     }
 
     // ============================================================ 2. secp256k1 escrow
     /// @notice 02-SPEC Section 4 (0x7007): an opening succeeds iff block.timestamp < t0 <
     /// t_ready_deadline, 500_000_000 <= t_target_refund <= 0xFFFFFFFF, t_target_refund >=
     /// t_ready_deadline + claim_window + 86_400 and claim_window >= 1_200. Section 7 with
-    /// EVM-P2-2: Alice's consent forbids setReady and Bob's forbids claim (0x700A); Alice's
-    /// consent never blocks her refund. Section 8: Claimed accrues exactly
-    /// F = floor(P * 5 / 10_000), Refunded and Cancelled accrue 0, and the conservation
-    /// identity (S - S_left) + winner + fee == V leaves zero dust.
+    /// EVM-P2-2 and T32-P2-1: Alice's or Bob's consent forbids setReady and Bob's forbids
+    /// claim (0x700A); Alice's consent never blocks her refund; after Bob's consent in Open
+    /// no stipend is pushed and Alice's consent completes the cancel with V returned in
+    /// full. Section 8: Claimed accrues exactly F = floor(P * 5 / 10_000), Refunded and
+    /// Cancelled (from Open or Ready) accrue 0, and the conservation identity
+    /// (S - S_left) + winner + fee == V leaves zero dust. Every transition that does not
+    /// depend on ecrecover (an uninterpreted function under halmos: openSwapPublic, claim,
+    /// refund) must succeed (`_ok`); the ecrecover-dependent ones may fail only with 0x700E.
     function check_escrow_secp_timelocks_cancel_and_fee(
         uint64 t0,
         uint64 tr,
@@ -242,12 +336,13 @@ contract HalmosInvariants is Test {
         uint40 dtAct
     ) public {
         bytes4 sel = EscrowCoreSecp256k1.EscrowError.selector;
+        address esc = address(escS);
         // (a) Timelocks, both directions.
         {
             bytes memory t = _secpTerms(1e9, 0, t0, tr, ttr, cw, bytes16("timelocks"));
             (, uint256 v) = _specVault(1e9, 0);
             vm.prank(ALICE);
-            (bool ok,) = address(escS).call{value: v * GWEI}(abi.encodeCall(escS.openSwapPublic, (t)));
+            (bool ok,) = esc.call{value: v * GWEI}(abi.encodeCall(escS.openSwapPublic, (t)));
             bool rules = block.timestamp < t0 && t0 < tr && ttr >= 500_000_000 && ttr <= 0xFFFFFFFF
                 && uint256(ttr) >= uint256(tr) + cw + SPEC_MIN_TARGET_REFUND_GAP_S && cw >= SPEC_MIN_CLAIM_WINDOW_S;
             assert(ok == rules);
@@ -256,104 +351,136 @@ contract HalmosInvariants is Test {
         uint64 ar = uint64(T0 + 7200);
         uint32 acw = 3600;
         uint64 attr = ar + acw + 172_800;
-        // (b) EVM-P2-2 cancel guards.
+        // (b) EVM-P2-2 and T32-P2-1 cancel guards.
         {
             bytes memory t = _secpTerms(1e9, 1e6, a0, ar, attr, acw, bytes16("cancel-a"));
             (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
             vm.prank(ALICE);
             escS.openSwapPublic{value: v * GWEI}(t);
             vm.prank(ALICE);
-            escS.cancelMutual(t);
+            _ok(esc, abi.encodeCall(escS.cancelMutual, (t)));
             vm.prank(ALICE);
-            (bool ok, bytes memory ret) = address(escS).call(abi.encodeCall(escS.setReady, (t)));
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escS.setReady, (t)));
             assert(!ok && _isErr(ret, sel, 0x700A));
             // Her own consent never blocks her refund: it can fail only on the secret.
             vm.warp(uint256(a0) + (dtAct % 1_000_000));
             vm.prank(ALICE);
-            (ok, ret) = address(escS).call(abi.encodeCall(escS.refund, (t, bytes32(uint256(1)))));
+            (ok, ret) = esc.call(abi.encodeCall(escS.refund, (t, bytes32(uint256(1)))));
             assert(ok || _isErr(ret, sel, 0x700E));
             vm.warp(T0);
         }
         {
             bytes memory t = _secpTerms(1e9, 1e6, a0, ar, attr, acw, bytes16("cancel-b"));
             (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
             vm.prank(ALICE);
             escS.openSwapPublic{value: v * GWEI}(t);
-            vm.prank(ALICE);
-            escS.setReady(t);
+            _ready(esc, t, sel, 0x7018);
             vm.prank(BOB);
-            escS.cancelMutual(t);
+            _ok(esc, abi.encodeCall(escS.cancelMutual, (t)));
             vm.warp(T0 + (dtAct % acw));
             vm.prank(BOB);
-            (bool ok, bytes memory ret) = address(escS).call(abi.encodeCall(escS.claim, (t, bytes32(uint256(2)))));
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escS.claim, (t, bytes32(uint256(2)))));
             assert(!ok && _isErr(ret, sel, 0x700A));
             vm.warp(T0);
         }
-        // (c) Fee accrual and zero dust over the three terminal paths.
-        vm.assume(payout != 0 && payout < 1 << 40 && stipend < 1 << 32 && path < 3);
+        {
+            // T32-P2-1: Bob consents in Open; setReady is refused before any stipend push and
+            // Alice's consent completes the cancel, returning V = P + F + S in full.
+            bytes memory t = _secpTerms(1e9, 1e6, a0, ar, attr, acw, bytes16("cancel-bob-open"));
+            (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
+            vm.prank(ALICE);
+            escS.openSwapPublic{value: v * GWEI}(t);
+            vm.prank(BOB);
+            _ok(esc, abi.encodeCall(escS.cancelMutual, (t)));
+            uint256 bobB = BOB.balance;
+            vm.prank(ALICE);
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escS.setReady, (t)));
+            assert(!ok && _isErr(ret, sel, 0x700A));
+            assert(BOB.balance == bobB);
+            vm.prank(ALICE);
+            _ok(esc, abi.encodeCall(escS.cancelMutual, (t)));
+            vm.prank(ALICE);
+            _ok(esc, abi.encodeCall(escS.settlePublic, (t, DEST_B)));
+            assert(DEST_B.balance == v * GWEI);
+        }
+        // (c) Fee accrual and zero dust over the five terminal paths: Open -> Ready ->
+        // Claimed, Open -> Refunded, Open -> Cancelled, Ready -> Refunded, Ready -> Cancelled.
+        vm.assume(payout != 0 && payout < 1 << 40 && stipend < 1 << 32 && path < 5);
         (uint256 fee, uint256 vault) = _specVault(payout, stipend);
         bytes memory terms = _secpTerms(payout, stipend, a0, ar, attr, acw, bytes16("fee"));
         uint256 acc0 = escS.accruedDeployerFeeWei();
-        uint256 esc0 = address(escS).balance;
+        uint256 esc0 = esc.balance;
+        uint256 bob0 = BOB.balance;
+        _fresh(esc, terms);
         vm.prank(ALICE);
         escS.openSwapPublic{value: vault * GWEI}(terms);
-        uint256 stipendPaid;
-        uint256 bob0 = BOB.balance;
+        if (path == 0 || path >= 3) _ready(esc, terms, sel, 0x7018);
         if (path == 0) {
-            vm.prank(ALICE);
-            escS.setReady(terms);
-            stipendPaid = BOB.balance - bob0;
             vm.prank(BOB);
-            (bool ok,) = address(escS).call(abi.encodeCall(escS.claim, (terms, bytes32(uint256(2)))));
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escS.claim, (terms, bytes32(uint256(2)))));
+            assert(ok || _isErr(ret, sel, 0x700E));
             vm.assume(ok);
             vm.prank(BOB);
-            escS.settlePublic(terms, DEST);
-        } else if (path == 1) {
-            vm.warp(a0);
+            _ok(esc, abi.encodeCall(escS.settlePublic, (terms, DEST)));
+        } else if (path == 1 || path == 3) {
+            // From Open at t0; from Ready at t_claim_deadline = T0 + claim_window.
+            vm.warp(path == 1 ? a0 : T0 + acw);
             vm.prank(ALICE);
-            (bool ok,) = address(escS).call(abi.encodeCall(escS.refund, (terms, bytes32(uint256(1)))));
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escS.refund, (terms, bytes32(uint256(1)))));
+            assert(ok || _isErr(ret, sel, 0x700E));
             vm.assume(ok);
             vm.prank(ALICE);
-            escS.settlePublic(terms, DEST);
+            _ok(esc, abi.encodeCall(escS.settlePublic, (terms, DEST)));
         } else {
             vm.prank(ALICE);
-            escS.cancelMutual(terms);
+            _ok(esc, abi.encodeCall(escS.cancelMutual, (terms)));
             vm.prank(BOB);
-            escS.cancelMutual(terms);
+            _ok(esc, abi.encodeCall(escS.cancelMutual, (terms)));
             vm.prank(ALICE);
-            escS.settlePublic(terms, DEST);
+            _ok(esc, abi.encodeCall(escS.settlePublic, (terms, DEST)));
         }
+        uint256 stipendPaid = BOB.balance - bob0;
         uint256 accrued = escS.accruedDeployerFeeWei() - acc0;
+        assert(stipendPaid == ((path == 0 || path >= 3) ? stipend * GWEI : 0));
         assert(accrued == (path == 0 ? fee * GWEI : 0));
         assert(stipendPaid + DEST.balance + accrued == vault * GWEI);
-        assert(address(escS).balance - esc0 == accrued);
+        assert(esc.balance - esc0 == accrued);
     }
 
     // ============================================================ 3. Ed25519 escrow
     /// @notice 04-SPEC Section 4 (0x8007): an opening succeeds iff block.timestamp < t0 <=
     /// t_ready_deadline, t2 <= 0xFFFFFFFFFF, t_ready_deadline + claim_window + 86_400 <= t2
-    /// and claim_window >= 1_200. Section 8 with EVM-P2-2: Alice's consent forbids setReady
-    /// and Bob's forbids claim (0x800A); Alice's consent never blocks her refund (the honest
-    /// s_a refunds after it). Section 8.4: punish from Open
-    /// succeeds iff block.timestamp >= t2. Section 9: Claimed accrues exactly F, Refunded,
-    /// Punished and Cancelled accrue 0, and the conservation identity leaves zero dust.
+    /// and claim_window >= 1_200. Section 8 with EVM-P2-2 and T32-P2-1: Alice's or Bob's
+    /// consent forbids setReady and Bob's forbids claim (0x800A); Alice's consent never
+    /// blocks her refund (the honest s_a refunds after it); after Bob's consent in Open no
+    /// stipend is pushed and Alice's consent completes the cancel with V returned in full.
+    /// Section 8.4: punish from Open succeeds iff block.timestamp >= t2. Section 9: Claimed
+    /// accrues exactly F, Refunded, Punished and Cancelled (from Open or Ready) accrue 0,
+    /// a stipend pushed at setReady is never paid again (S_left == 0 once
+    /// STIPEND_DISBURSED is set), and the conservation identity leaves zero dust. All
+    /// Ed25519 arithmetic is concrete here, so every transition must succeed (`_ok`).
     function check_escrow_ed25519_timelocks_cancel_and_fee(
         uint64 t0,
         uint64 tr,
         uint64 t2,
         uint32 cw,
         uint64 payout,
+        uint64 stipend,
         uint8 path,
         uint40 dtAct
     ) public {
         bytes4 sel = EscrowCoreEd25519.EscrowError.selector;
+        address esc = address(escE);
         uint256[8] memory q = edQ;
         // (a) Timelocks, both directions.
         {
             bytes memory t = _edTerms(1e9, 0, t0, tr, t2, cw, bytes16("timelocks"));
             (, uint256 v) = _specVault(1e9, 0);
             vm.prank(ALICE);
-            (bool ok,) = address(escE).call{value: v * GWEI}(abi.encodeCall(escE.openSwapPublic, (t, q)));
+            (bool ok,) = esc.call{value: v * GWEI}(abi.encodeCall(escE.openSwapPublic, (t, q)));
             bool rules = block.timestamp < t0 && t0 <= tr && t2 <= 0xFFFFFFFFFF
                 && uint256(tr) + cw + SPEC_MIN_REFUND_WINDOW_S <= uint256(t2) && cw >= SPEC_MIN_CLAIM_WINDOW_S;
             assert(ok == rules);
@@ -362,117 +489,148 @@ contract HalmosInvariants is Test {
         uint64 ar = uint64(T0 + 7200);
         uint32 acw = 3600;
         uint64 a2 = ar + acw + 172_800;
-        // (b) EVM-P2-2 cancel guards and the punish window.
+        // (b) EVM-P2-2 and T32-P2-1 cancel guards and the punish window.
         {
             bytes memory t = _edTerms(1e9, 1e6, a0, ar, a2, acw, bytes16("cancel-a"));
             (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
             vm.prank(ALICE);
-            escE.openSwapPublic{value: v * GWEI}(t, q);
+            _okV(esc, v * GWEI, abi.encodeCall(escE.openSwapPublic, (t, q)));
             vm.prank(ALICE);
-            escE.cancelMutual(t);
+            _ok(esc, abi.encodeCall(escE.cancelMutual, (t)));
             vm.prank(ALICE);
-            (bool ok, bytes memory ret) = address(escE).call(abi.encodeCall(escE.setReady, (t)));
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escE.setReady, (t)));
             assert(!ok && _isErr(ret, sel, 0x800A));
             // Her own consent never blocks her refund (the honest secret is computed concretely).
             vm.warp(a0);
             vm.prank(ALICE);
-            (ok,) = address(escE).call(abi.encodeCall(escE.refund, (t, edSa)));
-            assert(ok);
+            _ok(esc, abi.encodeCall(escE.refund, (t, edSa)));
             vm.warp(T0);
         }
         {
             // Punish window on an Open swap.
             bytes memory t = _edTerms(1e9, 1e6, a0, ar, a2, acw, bytes16("punish"));
             (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
             vm.prank(ALICE);
-            escE.openSwapPublic{value: v * GWEI}(t, q);
+            _okV(esc, v * GWEI, abi.encodeCall(escE.openSwapPublic, (t, q)));
             vm.warp(uint256(a2) - 500_000 + (dtAct % 1_000_000));
             vm.prank(BOB);
-            (bool ok,) = address(escE).call(abi.encodeCall(escE.punish, (t)));
+            (bool ok,) = esc.call(abi.encodeCall(escE.punish, (t)));
             assert(ok == (block.timestamp >= a2));
             vm.warp(T0);
         }
         {
             bytes memory t = _edTerms(1e9, 1e6, a0, ar, a2, acw, bytes16("cancel-b"));
             (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
             vm.prank(ALICE);
-            escE.openSwapPublic{value: v * GWEI}(t, q);
-            vm.prank(ALICE);
-            escE.setReady(t);
+            _okV(esc, v * GWEI, abi.encodeCall(escE.openSwapPublic, (t, q)));
+            _ready(esc, t, sel, 0x8018);
             vm.prank(BOB);
-            escE.cancelMutual(t);
+            _ok(esc, abi.encodeCall(escE.cancelMutual, (t)));
             vm.warp(T0 + (dtAct % acw));
             vm.prank(BOB);
-            (bool ok, bytes memory ret) = address(escE).call(abi.encodeCall(escE.claim, (t, edSb)));
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escE.claim, (t, edSb)));
             assert(!ok && _isErr(ret, sel, 0x800A));
             vm.warp(T0);
         }
-        // (c) Fee accrual and zero dust over the four terminal paths (stipend 0: no push).
-        vm.assume(payout != 0 && payout < 1 << 40 && path < 4);
-        (uint256 fee, uint256 vault) = _specVault(payout, 0);
-        bytes memory terms = _edTerms(payout, 0, a0, ar, a2, acw, bytes16("fee"));
+        {
+            // T32-P2-1: Bob consents in Open; setReady is refused before any stipend push and
+            // Alice's consent completes the cancel, returning V = P + F + S in full.
+            bytes memory t = _edTerms(1e9, 1e6, a0, ar, a2, acw, bytes16("cancel-bob-open"));
+            (, uint256 v) = _specVault(1e9, 1e6);
+            _fresh(esc, t);
+            vm.prank(ALICE);
+            _okV(esc, v * GWEI, abi.encodeCall(escE.openSwapPublic, (t, q)));
+            vm.prank(BOB);
+            _ok(esc, abi.encodeCall(escE.cancelMutual, (t)));
+            uint256 bobB = BOB.balance;
+            vm.prank(ALICE);
+            (bool ok, bytes memory ret) = esc.call(abi.encodeCall(escE.setReady, (t)));
+            assert(!ok && _isErr(ret, sel, 0x800A));
+            assert(BOB.balance == bobB);
+            vm.prank(ALICE);
+            _ok(esc, abi.encodeCall(escE.cancelMutual, (t)));
+            vm.prank(ALICE);
+            _ok(esc, abi.encodeCall(escE.settlePublic, (t, DEST_B)));
+            assert(DEST_B.balance == v * GWEI);
+        }
+        // (c) Fee accrual, stipend and zero dust over the seven terminal paths: Open -> Ready
+        // -> Claimed, Open -> Refunded, Open -> Punished, Open -> Cancelled, Ready ->
+        // Refunded, Ready -> Cancelled, Ready -> Punished, with a symbolic stipend.
+        vm.assume(payout != 0 && payout < 1 << 40 && stipend < 1 << 32 && path < 7);
+        (uint256 fee, uint256 vault) = _specVault(payout, stipend);
+        bytes memory terms = _edTerms(payout, stipend, a0, ar, a2, acw, bytes16("fee"));
         uint256 acc0 = escE.accruedDeployerFeeWei();
-        uint256 esc0 = address(escE).balance;
+        uint256 esc0 = esc.balance;
+        uint256 bob0 = BOB.balance;
+        _fresh(esc, terms);
         vm.prank(ALICE);
-        escE.openSwapPublic{value: vault * GWEI}(terms, q);
+        _okV(esc, vault * GWEI, abi.encodeCall(escE.openSwapPublic, (terms, q)));
+        bool readyFirst = path == 0 || path >= 4;
+        if (readyFirst) _ready(esc, terms, sel, 0x8018);
+        bool bobWins = path == 0 || path == 2 || path == 6;
         if (path == 0) {
-            vm.prank(ALICE);
-            escE.setReady(terms);
             vm.prank(BOB);
-            escE.claim(terms, edSb);
-            vm.prank(BOB);
-            escE.settlePublic(terms, DEST);
-        } else if (path == 1) {
-            vm.warp(a0);
+            _ok(esc, abi.encodeCall(escE.claim, (terms, edSb)));
+        } else if (path == 1 || path == 4) {
+            // From Open at t0; from Ready at t_claim_deadline = T0 + claim_window.
+            vm.warp(path == 1 ? a0 : T0 + acw);
             vm.prank(ALICE);
-            escE.refund(terms, edSa);
-            vm.prank(ALICE);
-            escE.settlePublic(terms, DEST);
-        } else if (path == 2) {
+            _ok(esc, abi.encodeCall(escE.refund, (terms, edSa)));
+        } else if (path == 2 || path == 6) {
             vm.warp(a2);
             vm.prank(BOB);
-            escE.punish(terms);
-            vm.prank(BOB);
-            escE.settlePublic(terms, DEST);
+            _ok(esc, abi.encodeCall(escE.punish, (terms)));
         } else {
             vm.prank(BOB);
-            escE.cancelMutual(terms);
+            _ok(esc, abi.encodeCall(escE.cancelMutual, (terms)));
             vm.prank(ALICE);
-            escE.cancelMutual(terms);
-            vm.prank(ALICE);
-            escE.settlePublic(terms, DEST);
+            _ok(esc, abi.encodeCall(escE.cancelMutual, (terms)));
         }
+        vm.prank(bobWins ? BOB : ALICE);
+        _ok(esc, abi.encodeCall(escE.settlePublic, (terms, DEST)));
+        uint256 stipendPaid = BOB.balance - bob0;
         uint256 accrued = escE.accruedDeployerFeeWei() - acc0;
+        assert(stipendPaid == (readyFirst ? stipend * GWEI : 0));
         assert(accrued == (path == 0 ? fee * GWEI : 0));
-        assert(DEST.balance + accrued == vault * GWEI);
-        assert(address(escE).balance - esc0 == accrued);
+        assert(stipendPaid + DEST.balance + accrued == vault * GWEI);
+        assert(esc.balance - esc0 == accrued);
     }
 
     // ============================================================ 4. bond
     /// @notice 03-SPEC Sections 4 and 9: 0 bps (the withdrawal pays exactly bonded_gwei *
     /// 10^9 and the bond keeps nothing), the unbonding delay is 600 s on chain ids 11155111
-    /// and 84532 and 604_800 s elsewhere (withdrawal succeeds iff now >= unlock_requested_at
-    /// + delay), and the state moves Unfunded -> Active -> Unlocking -> None only.
-    function check_bond_unbonding_and_conservation(uint8 m, uint8 net, uint40 dtUnlock, uint40 dtWithdraw) public {
-        vm.assume(m != 0 && net < 3 && dtUnlock < 1 << 32 && dtWithdraw < 1 << 32);
-        uint256 chain = net == 0 ? 11_155_111 : (net == 1 ? 84_532 : 1);
+    /// and 84532 and 604_800 s on every other chain id (Ethereum 1, Base 8453, Arbitrum
+    /// 42161, BSC 56, ...: `chain` is a free uint64), withdrawal succeeds iff now >=
+    /// unlock_requested_at + delay, and the state moves Unfunded -> Active -> Unlocking ->
+    /// None only. Every transition before the withdrawal must succeed (`_ok`).
+    function check_bond_unbonding_and_conservation(uint8 m, uint64 chain, uint40 dtUnlock, uint40 dtWithdraw) public {
+        vm.assume(m != 0 && chain != 0 && dtUnlock < 1 << 32 && dtWithdraw < 1 << 32);
         vm.chainId(chain);
-        uint256 delay = chain == 1 ? SPEC_UNBONDING_MAINNET_S : SPEC_UNBONDING_TESTNET_S;
+        uint256 delay = (chain == 11_155_111 || chain == 84_532) ? SPEC_UNBONDING_TESTNET_S : SPEC_UNBONDING_MAINNET_S;
         uint64 bonded = uint64(uint256(m) * SPEC_MIN_BOND_GWEI);
         vm.prank(COLD);
-        bytes32 id = bond.createBond(bonded, bytes16("salt"), bytes32(uint256(7)), bytes32(uint256(8)), 1);
+        bytes memory r = _ok(
+            address(bond),
+            abi.encodeCall(bond.createBond, (bonded, bytes16("salt"), bytes32(uint256(7)), bytes32(uint256(8)), 1))
+        );
+        bytes32 id = abi.decode(r, (bytes32));
         (uint8 st,,,,,,,,,) = bond.getBond(id);
         assert(st == 1);
         vm.prank(DEP);
-        pool.transact{value: uint256(bonded) * GWEI}(_poolArgs(1, bonded, 0, address(0)));
-        bond.fundBondFromPool(id, _poolArgs(2, 0, bonded, address(bond)));
+        _okV(
+            address(pool), uint256(bonded) * GWEI, abi.encodeCall(pool.transact, (_poolArgs(1, bonded, 0, address(0))))
+        );
+        _ok(address(bond), abi.encodeCall(bond.fundBondFromPool, (id, _poolArgs(2, 0, bonded, address(bond)))));
         (st,,,,,,,,,) = bond.getBond(id);
         assert(st == 2);
         assert(bond.totalBondedGwei() == bonded);
         assert(address(bond).balance == uint256(bonded) * GWEI);
         vm.warp(T0 + dtUnlock);
         vm.prank(COLD);
-        bond.requestUnlock(id);
+        _ok(address(bond), abi.encodeCall(bond.requestUnlock, (id)));
         (st,,,,,,,,,) = bond.getBond(id);
         assert(st == 3);
         uint256 tUnlock = block.timestamp;
@@ -493,42 +651,58 @@ contract HalmosInvariants is Test {
     }
 
     // ============================================================ 5. RFQ router
-    /// @notice 06-SPEC Section 2: every accepted net has feeGwei = floor(net * 5 / 10_000),
-    /// gross = net + fee <= 2^64 - 1 and netWei = net * 10^9 (so nativeGrossWei = gross * 10^9
-    /// < 2^94 cannot overflow), and net == 0 is refused. Section 4: nonceBitmap word = nonce >> 8, bit = nonce & 0xff, so marking one
-    /// nonce never marks another, and a used nonce is refused 0xA005.
+    /// @dev Concrete fee-math point: accepted with the spec fee, gross and wei values.
+    function _feeAt(uint64 net, uint256 expectedFee) internal view {
+        (bool ok, bytes memory ret) = address(rfq).staticcall(abi.encodeCall(rfq.feeMath, (net)));
+        assert(ok);
+        (uint256 netWei, uint256 grossGwei, uint256 feeGwei) = abi.decode(ret, (uint256, uint256, uint256));
+        assert(feeGwei == expectedFee && feeGwei == (uint256(net) * SPEC_FEE_BPS) / 10_000);
+        assert(grossGwei == uint256(net) + expectedFee && grossGwei <= type(uint64).max);
+        assert(netWei == uint256(net) * GWEI);
+    }
+
+    /// @notice 06-SPEC Section 2: every net in (0, 2^40) is accepted (asserted, not assumed,
+    /// so a refusing _feeMath is a counterexample) with feeGwei = floor(net * 5 / 10_000),
+    /// gross = net + fee <= 2^64 - 1 and netWei = net * 10^9 (so nativeGrossWei = gross *
+    /// 10^9 < 2^94 cannot overflow), and net == 0 is refused 0xA006. Concrete boundaries:
+    /// 1, 1_999 (fee 0), 2_000 (fee 1), 10^9, the largest accepted net 18_437_525_311_054_024_603
+    /// (gross == 2^64 - 1) and the first refused one. Section 4: nonceBitmap word = nonce >>
+    /// 8, bit = nonce & 0xff, so marking one nonce never marks another, and a used nonce is
+    /// refused 0xA005.
     function check_rfq_fee_and_nonce_bitmap(uint64 net, uint256 n1, uint256 n2, address signer) public {
-        // Fee math against the spec expression.
-        uint256 m = type(uint64).max;
-        uint256 specFee = (uint256(net) * SPEC_FEE_BPS) / 10_000;
+        bytes4 rsel = ParnoteRfqRouter.RfqError.selector;
+        // Fee math against the spec expression. The symbolic domain is bounded to (0, 2^40):
+        // above it z3 cannot rule out the checked-multiplication Panic branch of net * 10^9
+        // within 10 minutes; the concrete points below cover the top of the uint64 range.
         (bool ok, bytes memory ret) = address(rfq).call(abi.encodeCall(rfq.feeMath, (net)));
-        if (ok) {
+        if (net == 0) {
+            assert(!ok && _isErr(ret, rsel, 0xA006));
+        } else if (net < 1 << 40) {
+            assert(ok);
             (uint256 netWei, uint256 grossGwei, uint256 feeGwei) = abi.decode(ret, (uint256, uint256, uint256));
-            assert(net != 0);
+            uint256 specFee = (uint256(net) * SPEC_FEE_BPS) / 10_000;
             assert(feeGwei == specFee);
-            assert(grossGwei == uint256(net) + specFee && grossGwei <= m);
+            assert(grossGwei == uint256(net) + specFee && grossGwei <= type(uint64).max);
             assert(netWei == uint256(net) * GWEI);
-            // grossGwei <= 2^64 - 1, so nativeGrossWei = grossGwei * 10^9 < 2^94 cannot overflow and
-            // equals (net + fee) * 10^9 by the line above; the distributive identity itself is not
-            // posed (z3 times out on it at 10 minutes).
         }
-        // net == 0 is refused. Two properties are left to the Forge suites (Rfq.t.sol: "zero
-        // amounts and uint64 overflow 0xA006", testFuzz_G5_ExactFeeAccrual): that every refusal
-        // carries 0xA006, and that only gross > 2^64 - 1 is refused. Both need the solver to
-        // rule out the checked-multiplication Panic branch of net * 10^9, which z3 cannot do
-        // within 10 minutes.
-        if (net == 0) assert(!ok);
+        _feeAt(1, 0);
+        _feeAt(1999, 0);
+        _feeAt(2000, 1);
+        _feeAt(1e9, 500_000);
+        _feeAt(18_437_525_311_054_024_603, 9_218_762_655_527_012);
+        (ok, ret) = address(rfq).staticcall(abi.encodeCall(rfq.feeMath, (18_437_525_311_054_024_604)));
+        assert(!ok && _isErr(ret, rsel, 0xA006));
         // Nonce bitmap bijection.
         vm.assume(n1 != n2 && signer != address(0) && signer != address(this));
         vm.prank(signer);
-        rfq.cancelNonce(n1);
+        _ok(address(rfq), abi.encodeCall(rfq.cancelNonce, (n1)));
         assert(rfq.isNonceUsed(signer, n1));
         assert(!rfq.isNonceUsed(signer, n2));
         assert(!rfq.isNonceUsed(address(this), n1));
         assert(rfq.nonceBitmap(signer, n1 >> 8) & (uint256(1) << (n1 & 0xff)) != 0);
         vm.prank(signer);
         (ok, ret) = address(rfq).call(abi.encodeCall(rfq.cancelNonce, (n1)));
-        assert(!ok && _isErr(ret, ParnoteRfqRouter.RfqError.selector, 0xA005));
+        assert(!ok && _isErr(ret, rsel, 0xA005));
         vm.prank(signer);
         (ok,) = address(rfq).call(abi.encodeCall(rfq.cancelNonce, (n2)));
         assert(ok);

@@ -115,16 +115,32 @@ contract AuditSecpTest is EscrowBase, TransientProbe {
         vm.prank(alice);
         vm.expectRevert(_err(0x700A));
         escEth.setReady(terms);
-        // Bob's consent alone does not block Alice's setReady on another swap.
-        f.aliceSalt = bytes16(keccak256("p2-2"));
-        terms = _enc(f);
-        bytes32 h2 = _open();
+        assertEq(_status(h), 1);
+    }
+
+    /// @dev T32-P2-1: Bob's cancel consent in Open also forbids setReady, so the stipend is
+    /// never pushed to a Bob who already walked away, and Alice's own consent then completes
+    /// the cancel and returns payout + fee + stipend to her in full.
+    function test_T32_P2_1_BobConsentBlocksSetReady() public {
+        bytes32 h = _open();
         vm.prank(bob);
         escEth.cancelMutual(terms);
+        uint256 bob0 = bob.balance;
+        uint256 acc0 = escEth.accruedDeployerFeeWei();
         vm.prank(alice);
+        vm.expectRevert(_err(0x700A));
         escEth.setReady(terms);
-        assertEq(_status(h2), 2);
+        assertEq(bob.balance, bob0, "stipend not disbursed");
         assertEq(_status(h), 1);
+        vm.prank(alice);
+        escEth.cancelMutual(terms);
+        assertEq(_status(h), 5);
+        address dest = address(0xD7);
+        vm.prank(alice);
+        escEth.settlePublic(terms, dest);
+        assertEq(dest.balance, vault * GWEI, "payout + fee + stipend");
+        assertEq(escEth.accruedDeployerFeeWei(), acc0);
+        assertEq(ESC_ETH_A.balance, acc0);
     }
 
     function test_P2_2_BobConsentBlocksClaim() public {
@@ -395,14 +411,110 @@ contract AuditEdTest is EdBase, TransientProbe {
         vm.prank(ealice);
         vm.expectRevert(_errE(0x800A));
         escEdEth.setReady(terms);
-        _resalt("ed-p2-2");
-        bytes32 h2 = _open();
+        assertEq(_status(h), 1);
+    }
+
+    /// @dev T32-P2-1 on the Ed25519 escrow: Bob's consent in Open forbids setReady (no
+    /// stipend push), and Alice's consent completes the cancel with a full refund.
+    function test_T32_P2_1_Ed_BobConsentBlocksSetReady() public {
+        bytes32 h = _open();
         vm.prank(ebob);
         escEdEth.cancelMutual(terms);
+        uint256 bob0 = ebob.balance;
+        uint256 acc0 = escEdEth.accruedDeployerFeeWei();
         vm.prank(ealice);
+        vm.expectRevert(_errE(0x800A));
         escEdEth.setReady(terms);
-        assertEq(_status(h2), 2);
+        assertEq(ebob.balance, bob0, "stipend not disbursed");
         assertEq(_status(h), 1);
+        vm.prank(ealice);
+        escEdEth.cancelMutual(terms);
+        assertEq(_status(h), 6);
+        address dest = address(0xD7);
+        vm.prank(ealice);
+        escEdEth.settlePublic(terms, dest);
+        assertEq(dest.balance, vault * GWEI, "payout + fee + stipend");
+        assertEq(escEdEth.accruedDeployerFeeWei(), acc0);
+        assertEq(ESC_ED_ETH_A.balance, acc0);
+    }
+
+    /// @dev T32-P2-1 on the Ed25519 LUSD leaf (shared core).
+    function test_T32_P2_1_EdLusd_BobConsentBlocksSetReady() public {
+        Keys memory kl = _keys(fx, ".lusd");
+        TE memory g = _defaultsE(kl);
+        g.tag = bytes16("ethereum:LUSD");
+        g.payout = 2000e9;
+        bytes memory t = _encE(g);
+        (, uint256 v) = _vaultE(g);
+        lusd.mint(ealice, v * GWEI);
+        vm.prank(ealice);
+        lusd.approve(ESC_ED_LUSD_A, type(uint256).max);
+        vm.prank(ealice);
+        escEdLusd.openSwapPublic(t, kl.q);
+        vm.prank(ebob);
+        escEdLusd.cancelMutual(t);
+        vm.prank(ealice);
+        vm.expectRevert(_errE(0x800A));
+        escEdLusd.setReady(t);
+        assertEq(lusd.balanceOf(ebob), 0, "stipend not disbursed");
+        vm.prank(ealice);
+        escEdLusd.cancelMutual(t);
+        vm.prank(ealice);
+        escEdLusd.settlePublic(t, address(0xD7));
+        assertEq(lusd.balanceOf(address(0xD7)), v * GWEI);
+    }
+
+    // ------------------------------------------------------------ T32-P3-1
+    /// @dev TABLE (runtime starts with 0x00 STOP, no receive path) may never be the pool
+    /// fee recipient of an escrow-submitted transact, on either leaf, with or without fee.
+    function test_T32_P3_1_TableIsForbiddenFeeRecipient() public {
+        vm.prank(DEPOSITOR);
+        IParnotePool(P_ETH_A).transact{value: 5 ether}(_stub(IParnotePool(P_ETH_A), 1, 5e9, 0, 0));
+        IParnotePool.TransactArgs memory a = _fundArgsE(IParnotePool(P_ETH_A), ESC_ED_ETH_A, 2, uint64(vault));
+        a.feeRecipient = ED_TABLE_A;
+        a.fee = 1;
+        vm.expectRevert(_errE(0x8011));
+        escEdEth.fundSwapFromPool(terms, k.q, a);
+        a.fee = 0;
+        vm.expectRevert(_errE(0x8011));
+        escEdEth.fundSwapFromPool(terms, k.q, a);
+        // settleToPool on the ETH leaf.
+        _open();
+        vm.warp(f.t0);
+        vm.prank(ealice);
+        escEdEth.refund(terms, k.sa);
+        IParnotePool.TransactArgs memory d = _stub(IParnotePool(P_ETH_A), 3, uint64(vault), 0, 0);
+        d.feeRecipient = ED_TABLE_A;
+        vm.prank(ealice);
+        vm.expectRevert(_errE(0x8011));
+        escEdEth.settleToPool(terms, d);
+        d.feeRecipient = address(0);
+        vm.prank(ealice);
+        escEdEth.settleToPool(terms, d);
+        // settleToPool on the LUSD leaf (its own _checkFeeRecipient override).
+        Keys memory kl = _keys(fx, ".lusd");
+        TE memory g = _defaultsE(kl);
+        g.tag = bytes16("ethereum:LUSD");
+        g.payout = 2000e9;
+        bytes memory t = _encE(g);
+        (, uint256 v) = _vaultE(g);
+        lusd.mint(ealice, v * GWEI);
+        vm.prank(ealice);
+        lusd.approve(ESC_ED_LUSD_A, type(uint256).max);
+        vm.prank(ealice);
+        escEdLusd.openSwapPublic(t, kl.q);
+        vm.warp(g.t0);
+        vm.prank(ealice);
+        escEdLusd.refund(t, kl.sa);
+        IParnotePool.TransactArgs memory e = _stub(IParnotePool(P_LUSD_A), 5, uint64(v), 0, 0);
+        e.feeRecipient = ED_TABLE_A;
+        vm.prank(ealice);
+        vm.expectRevert(_errE(0x8011));
+        escEdLusd.settleToPool(t, e);
+        e.feeRecipient = address(0);
+        vm.prank(ealice);
+        escEdLusd.settleToPool(t, e);
+        assertEq(lusd.balanceOf(ESC_ED_LUSD_A), 0);
     }
 
     function test_P2_2_Ed_BobConsentBlocksClaim() public {
@@ -648,6 +760,44 @@ contract AuditEdTest is EdBase, TransientProbe {
         assertEq(maker.balance - makerBefore, uint256(q2.nativeNetGwei) * GWEI);
         assertEq(token.balanceOfMap(recipient), q2.tokenAmount);
         assertEq(slot2, 0, "POOL_RECEIVED_WEI cleared");
+    }
+
+    // ------------------------------------------------------------ T32-P3-2
+    /// @dev A router-submitted transact with fee > 0 and fee recipient address(0) fails fast
+    /// with the router's own 0xA007, before any token or native leg, on both pool paths.
+    function test_T32_P3_2_ZeroFeeRecipientWithFeeFailsFast() public {
+        MockToken token = _token();
+        address taker = vm.addr(TAKER_SK);
+        address maker = vm.addr(MAKER_SK);
+        token.mint(taker, 1_000_000e6);
+        token.mint(maker, 1_000_000e6);
+        vm.prank(taker);
+        token.approve(RFQ_A, type(uint256).max);
+        vm.prank(maker);
+        token.approve(RFQ_A, type(uint256).max);
+        vm.deal(maker, 10 ether);
+        uint64 net = 500_000_000;
+        uint256 gross = (uint256(net) + (uint256(net) * 5) / 10_000) * GWEI;
+        // fillTokenToPool.
+        IParnotePool.TransactArgs memory pa = _stub(IParnotePool(P_ETH_A), 70, net, 0, 1);
+        assertEq(pa.feeRecipient, address(0));
+        (ParnoteRfqRouter.TokenToNativeOrder memory o, bytes memory sig) = _signedOrder(pa);
+        vm.prank(maker);
+        vm.expectRevert(_errR(0xA007));
+        rfq.fillTokenToPool{value: gross}(o, sig, "", pa);
+        // fillPoolToToken.
+        vm.prank(DEPOSITOR);
+        IParnotePool(P_ETH_A).transact{value: 5 ether}(_stub(IParnotePool(P_ETH_A), 1, 5e9, 0, 0));
+        (ParnoteRfqRouter.NativeToTokenQuote memory q, bytes memory qsig, uint64 qgross) = _quote(400);
+        IParnotePool.TransactArgs memory pb = _poolArgs(q, address(0xbeef03), 71, qgross);
+        pb.fee = 1;
+        vm.expectRevert(_errR(0xA007));
+        rfq.fillPoolToToken(q, qsig, address(0xbeef03), pb);
+        // Nothing moved and both nonces stay unused.
+        assertEq(token.balanceOfMap(taker), 1_000_000e6);
+        assertEq(token.balanceOfMap(maker), 1_000_000e6);
+        assertFalse(rfq.isNonceUsed(taker, o.nonce));
+        assertFalse(rfq.isNonceUsed(maker, q.nonce));
     }
 }
 
