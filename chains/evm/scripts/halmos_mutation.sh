@@ -36,22 +36,22 @@ trap 'rm -rf "$WORK"' EXIT
 
 # id|file (under src/)|check|description
 MUTANTS=(
-  "H01|pool/PoolCore.sol|check_pool_root_ring_same_second_and_tvl_cap|EVM-P2-1 reverted: same-second insert overwrites the ring slot"
-  "H02|pool/PoolCore.sol|check_pool_root_ring_same_second_and_tvl_cap|TVL cap applied to withdrawals (new_tvl > tracked guard dropped)"
-  "H03|pool/PoolCore.sol|check_pool_root_ring_same_second_and_tvl_cap|TVL ramp off by one: uncapped only after 7_776_000 s"
-  "H04|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_timelocks_cancel_and_fee|EVM-P2-2 F_CANCEL_BOB guard dropped from claim"
-  "H05|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_timelocks_cancel_and_fee|MIN_CLAIM_WINDOW_S off by one (1_199)"
-  "H06|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_timelocks_cancel_and_fee|deployer fee accrued on Refunded and Cancelled"
-  "H07|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|MIN_REFUND_WINDOW_S off by one (86_399)"
-  "H08|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|EVM-P2-2 F_CANCEL_ALICE guard dropped from setReady"
-  "H09|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|punish window opens one second before t2"
+  "H01|pool/PoolCore.sol|check_pool_root_ring_and_wrap|EVM-P2-1 reverted: same-second insert overwrites the ring slot"
+  "H02|pool/PoolCore.sol|check_pool_tvl_cap_withdrawal|TVL cap applied to withdrawals (new_tvl > tracked guard dropped)"
+  "H03|pool/PoolCore.sol|check_pool_tvl_ramp_formula|TVL ramp off by one: uncapped only after 7_776_000 s"
+  "H04|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_cancel_guards|EVM-P2-2 F_CANCEL_BOB guard dropped from claim"
+  "H05|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_timelocks|MIN_CLAIM_WINDOW_S off by one (1_199)"
+  "H06|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_fee_and_conservation|deployer fee accrued on Refunded and Cancelled"
+  "H07|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks|MIN_REFUND_WINDOW_S off by one (86_399)"
+  "H08|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_cancel_guards|EVM-P2-2 F_CANCEL_ALICE guard dropped from setReady"
+  "H09|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_cancel_guards|punish window opens one second before t2"
   "H10|bond/ParnoteBond.sol|check_bond_unbonding_and_conservation|unbonding delay off by one (withdraw one second early)"
   "H11|rfq/ParnoteRfqRouter.sol|check_rfq_fee_and_nonce_bitmap|nonceBitmap bit mask collision (nonce & 0x7f)"
   "H12|rfq/ParnoteRfqRouter.sol|check_rfq_fee_and_nonce_bitmap|deployer fee rounded up instead of floor"
-  "H13|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_timelocks_cancel_and_fee|T32-P2-1 F_CANCEL_BOB guard dropped from setReady"
-  "H14|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|T32-P2-1 F_CANCEL_BOB guard dropped from setReady"
-  "H15|pool/PoolCore.sol|check_pool_root_ring_same_second_and_tvl_cap|deposit E_TVL_CAP guard removed"
-  "H16|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_timelocks_cancel_and_fee|S_left ignores STIPEND_DISBURSED (stipend paid twice)"
+  "H13|escrow/EscrowCoreSecp256k1.sol|check_escrow_secp_cancel_guards|T32-P2-1 F_CANCEL_BOB guard dropped from setReady"
+  "H14|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_cancel_guards|T32-P2-1 F_CANCEL_BOB guard dropped from setReady"
+  "H15|pool/PoolCore.sol|check_pool_tvl_cap_deposit|deposit E_TVL_CAP guard removed"
+  "H16|escrow/EscrowCoreEd25519.sol|check_escrow_ed25519_fee_and_conservation|S_left ignores STIPEND_DISBURSED (stipend paid twice)"
   "H17|rfq/ParnoteRfqRouter.sol|check_rfq_fee_and_nonce_bitmap|_feeMath reverts unconditionally (non-vacuity)"
   "H18|bond/ParnoteBond.sol|check_bond_unbonding_and_conservation|unbonding delay testnet on every chain id but 1 (Base 8453)"
 )
@@ -152,12 +152,12 @@ caught=0
 survived=0
 builderr=0
 total=0
-printf '\n%-4s  %-9s  %-46s  %s\n' ID VERDICT CHECK MUTANT
+printf '\n%-4s  %-9s  %-41s  %s\n' ID VERDICT CHECK MUTANT
 for m in "${MUTANTS[@]}"; do
   IFS='|' read -r id _ check desc <<<"$m"
   [ -f "$WORK/$id.verdict" ] || continue
   v="$(cut -d' ' -f2 "$WORK/$id.verdict")"
-  printf '%-4s  %-9s  %-46s  %s\n' "$id" "$v" "$check" "$desc"
+  printf '%-4s  %-9s  %-41s  %s\n' "$id" "$v" "$check" "$desc"
   total=$((total + 1))
   case "$v" in
     CAUGHT) caught=$((caught + 1)) ;;

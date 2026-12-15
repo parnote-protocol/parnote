@@ -38,7 +38,6 @@ def _load_patched_sevm() -> None:
     # `from halmos.sevm import ...` would silently bypass the bit-width fix. Refuse instead.
     # Checked both before and after find_spec (which imports the parent package). An
     # explicit exit rather than a bare assert, so `python -O` cannot strip the guard.
-    assert "halmos.sevm" not in sys.modules, "halmos.sevm imported before the patch"
     if "halmos.sevm" in sys.modules:
         sys.exit("halmos_run: halmos.sevm was imported before the patch; refusing to run")
     spec = importlib.util.find_spec("halmos.sevm")
