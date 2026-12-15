@@ -13,6 +13,9 @@ bytecode_hash = "none"
 cbor_metadata = false
 fs_permissions = [{ access = "read", path = "./test/fixtures" }, { access = "read", path = "../../spec/vectors" }, { access = "read", path = "../../circuits/keys/devnet_test_only" }]
 gas_snapshot_check = false
+# FFI runs only the in-repo curve25519-dalek reference helper (tools/ed25519-ref) for the
+# Ed25519 differential tests; no other test invokes a process.
+ffi = true
 
 [profile.default.fuzz]
 runs = 256

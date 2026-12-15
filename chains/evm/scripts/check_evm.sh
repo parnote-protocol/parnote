@@ -3,7 +3,8 @@
 #
 # chains/evm CI gate. Usage (from anywhere): bash chains/evm/scripts/check_evm.sh [BASE_REF]
 #   0. with BASE_REF: the preserved paths are byte-identical to BASE_REF
-#   1. generated sources and the ABI vectors have not drifted
+#   1. generated sources, the Ed25519 comb table (cross-checked against
+#      curve25519-dalek) and the ABI vectors have not drifted
 #   2. forbidden keyword and opcode scan of src/
 #   3. forge fmt --check
 #   4. forge build --sizes (EIP-170 runtime and EIP-3860 initcode limits)
@@ -21,7 +22,14 @@ step() { printf '\n== %s\n' "$1"; }
 
 if [ -n "$BASE" ]; then
   step "0. preservation gate against $BASE"
-  bytes=$(git -C "$REPO" diff "$BASE" -- chains/solana/ circuits/ sdk/ maker/ walletd/ tests/ | wc -c)
+  # Frozen EVM paths are added when they exist at BASE (Task 30 contracts from 092e535 on).
+  paths=(chains/solana/ circuits/ sdk/ maker/ walletd/ tests/)
+  for p in chains/evm/src/pool/ chains/evm/src/bond/ chains/evm/src/adapters/ \
+    chains/evm/src/escrow/EscrowCoreSecp256k1.sol chains/evm/src/escrow/ParnoteEscrowSecp256k1.sol \
+    chains/evm/src/escrow/ParnoteEscrowSecp256k1LUSD.sol; do
+    if git -C "$REPO" cat-file -e "$BASE:${p%/}" 2>/dev/null; then paths+=("$p"); fi
+  done
+  bytes=$(git -C "$REPO" diff "$BASE" -- "${paths[@]}" | wc -c)
   [ "$bytes" -eq 0 ] || { echo "preserved paths changed ($bytes bytes)"; exit 1; }
   echo "0 bytes"
 fi
@@ -29,9 +37,11 @@ fi
 step "dependencies"
 bash scripts/install_deps.sh
 
-step "1. generated sources and ABI vectors"
+step "1. generated sources, Ed25519 table and ABI vectors"
 node tools/gen_sources.mjs >/dev/null
 git -C "$REPO" diff --exit-code -- chains/evm/src/crypto chains/evm/test/utils/PoseidonRef.sol
+cargo build --release --locked --quiet --manifest-path tools/ed25519-ref/Cargo.toml
+python3 -I tools/gen_ed25519_table.py --check
 bash tools/gen_abi_vectors.sh --check
 
 step "2. forbidden keyword and opcode scan"

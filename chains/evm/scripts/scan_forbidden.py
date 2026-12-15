@@ -13,6 +13,10 @@
    The code region ends after as many instructions as the compiler source
    map has entries; the bytes after it are the optimizer's constant data
    (read with CODECOPY), which is not executable and is not scanned.
+3. Ed25519 comb table: the runtime code of ParnoteEd25519Table is the data
+   returned by its constructor, rebuilt here from the hex literals of its
+   source. It must be exactly 12_289 bytes and start with 0x00 (STOP), so
+   execution at any call halts at byte 0 and no table byte is reachable.
 Usage (from chains/evm, after forge build): python3 -I scripts/scan_forbidden.py
 """
 import json
@@ -30,7 +34,12 @@ CONTRACTS = {
     "ParnoteEscrowSecp256k1LUSD.sol": "ParnoteEscrowSecp256k1LUSD",
     "ParnoteBond.sol": "ParnoteBond",
     "ParnoteRedeemAdapter.sol": "ParnoteRedeemAdapter",
+    "ParnoteEscrowEd25519.sol": "ParnoteEscrowEd25519",
+    "ParnoteEscrowEd25519LUSD.sol": "ParnoteEscrowEd25519LUSD",
+    "ParnoteRfqRouter.sol": "ParnoteRfqRouter",
+    "ParnoteEd25519Table.sol": "ParnoteEd25519Table",
 }
+TABLE_SOL = SRC / "ed25519" / "ParnoteEd25519Table.sol"
 WORDS = [
     r"\btx\s*\.\s*origin\b",
     r"\bblock\s*\.\s*number\b",
@@ -112,12 +121,26 @@ def scan_bytecode() -> list:
     return bad
 
 
+def scan_table() -> list:
+    text = TABLE_SOL.read_text(encoding="ascii")
+    data = bytes.fromhex("".join(re.findall(r'hex"([0-9a-f]*)"', text)))
+    bad = []
+    if len(data) != 12_289:
+        bad.append(f"ParnoteEd25519Table: runtime is {len(data)} bytes, expected 12289")
+    if not data or data[0] != 0x00:
+        bad.append("ParnoteEd25519Table: runtime does not start with 0x00 (STOP)")
+    return bad
+
+
 def main() -> int:
-    bad = scan_sources() + scan_bytecode()
+    bad = scan_sources() + scan_bytecode() + scan_table()
     if bad:
         print("forbidden keywords or opcodes:\n  " + "\n  ".join(bad))
         return 1
-    print("forbidden scan: 0 findings in src/ sources and in the code regions of 6 runtime bytecodes")
+    print(
+        f"forbidden scan: 0 findings in src/ sources and in the code regions of {len(CONTRACTS)} runtime "
+        "bytecodes; the Ed25519 table runtime is 12289 bytes behind a leading STOP"
+    )
     return 0
 
 
