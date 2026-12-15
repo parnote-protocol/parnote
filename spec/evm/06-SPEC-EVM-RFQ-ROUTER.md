@@ -205,7 +205,7 @@ interface IParnoteRfqRouter {
 2. Validate `block.timestamp <= order.deadline` (`0xA002`), `order.taker != address(0)` (`0xA011`), `order.taker != msg.sender` (`0xA003`), `order.maker == address(0) || order.maker == msg.sender` (`0xA003`), `order.tokenAmount > 0` (`0xA006`), `validateToken(order.token)` (`0xA008`).
 3. Mode checks:
    - `fillTokenToNative`: require `order.poolArgsHash == bytes32(0)` (`0xA012`), `order.recipient != address(0)` (`0xA011`), `order.recipient != address(this) && order.recipient != POOL && order.recipient != order.token` (`0xA007`).
-   - `fillTokenToPool`: require `order.recipient == address(0)` (`0xA012`), `order.poolArgsHash != bytes32(0)` (`0xA012`), `keccak256(abi.encode(poolArgs)) == order.poolArgsHash` (`0xA00B`), `poolArgs.publicIn == order.nativeNetGwei && poolArgs.publicOut == 0 && (poolArgs.flags & 0xFC) == 0` (`0xA012`), `poolArgs.feeRecipient != address(this) && poolArgs.feeRecipient != POOL` (`0xA007`). These checks precede every token and native transfer.
+   - `fillTokenToPool`: require `order.recipient == address(0)` (`0xA012`), `order.poolArgsHash != bytes32(0)` (`0xA012`), `keccak256(abi.encode(poolArgs)) == order.poolArgsHash` (`0xA00B`), `poolArgs.publicIn == order.nativeNetGwei && poolArgs.publicOut == 0 && (poolArgs.flags & 0xFC) == 0` (`0xA012`), `poolArgs.feeRecipient != address(this) && poolArgs.feeRecipient != POOL && (poolArgs.feeRecipient != address(0) || poolArgs.fee == 0)` (`0xA007`, `T32-P3-2`). These checks precede every token and native transfer.
 4. Compute gwei fee math (Section 2); require `msg.value == nativeGrossWei` (`0xA00A`).
 5. Compute EIP-712 `orderDigest`; verify `order.taker` signature (`0xA004`); test-and-set `nonceBitmap[order.taker][order.nonce >> 8]` bit `order.nonce & 0xff` (`0xA005` if already set).
 6. Call `tryPermit(order.token, order.taker, order.tokenAmount, permitData)`.
@@ -225,7 +225,7 @@ interface IParnoteRfqRouter {
 5. Collect native leg:
    - `fillNativeToToken`: require `msg.value == nativeGrossWei` (`0xA00A`).
    - `fillPoolToToken` (`nonpayable`):
-     - Require `poolArgs.publicIn == 0` (`0xA012`), `poolArgs.publicOut == nativeGrossGwei` (`0xA00C`), `poolArgs.recipient == address(this)` (`0xA012`), `(poolArgs.flags & 0xFC) == 0 && (poolArgs.flags & 0x02) != 0` (`0xA012`), `poolArgs.feeRecipient != address(this) && poolArgs.feeRecipient != POOL` (`0xA007`).
+     - Require `poolArgs.publicIn == 0` (`0xA012`), `poolArgs.publicOut == nativeGrossGwei` (`0xA00C`), `poolArgs.recipient == address(this)` (`0xA012`), `(poolArgs.flags & 0xFC) == 0 && (poolArgs.flags & 0x02) != 0` (`0xA012`), `poolArgs.feeRecipient != address(this) && poolArgs.feeRecipient != POOL && (poolArgs.feeRecipient != address(0) || poolArgs.fee == 0)` (`0xA007`, `T32-P3-2`; fails fast instead of reaching the pool's own `address(0)` refusal).
      - Require `poolArgs.adapterDataHash == keccak256(abi.encode(POOL_TO_TOKEN_TAG, quoteDigest, recipient))` (`0xA00B`). *(Cryptographically binds Alice's shielded Groth16 withdrawal to the exact quote and `recipient`, preventing mempool front-running and quote-substitution theft even when `quote.taker == address(0)` for relayer privacy.)*
      - Set `tstore(1, 1)` (`EXPECT_POOL`) and `tstore(2, 0)` (`POOL_RECEIVED_WEI`), call `POOL.transact(poolArgs)`, clear `tstore(1, 0)`, read `tload(2)` and clear `tstore(2, 0)`, require the value read `== nativeGrossWei` (`0xA00C`).
 6. Call `safeTransferFromExact(quote.token, quote.maker, recipient, quote.tokenAmount)`.

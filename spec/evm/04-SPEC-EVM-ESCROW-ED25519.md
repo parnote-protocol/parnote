@@ -479,7 +479,7 @@ Single-transaction shielded opening. The Solana `create_swap`, `fund_swap_from_p
    - `args.publicOut >= vault_required`;
    - `args.flags & 0xFC == 0`;
    - `args.recipient == address(this)`;
-   - `args.feeRecipient` is neither `address(this)` nor `POOL`, and is not `address(0)` when `args.fee > 0`.
+   - `args.feeRecipient` is neither `address(this)`, `POOL` nor `TABLE_ADDR` (`T32-P3-1`: its runtime starts with `0x00` `STOP`, so a fee pushed there is burned), and is not `address(0)` when `args.fee > 0`.
 3. Copy `args` to memory. Set `flags = (flags & 0x01) | 0x02` and `adapterDataHash = terms_hash`. The escrow supplies the hash; the caller cannot substitute it.
 4. Write `status = Open` and emit `SwapOpened(..., fromPool = true, terms)`.
 5. Set `EXPECT_POOL = 1` and `POOL_RECEIVED_WEI = 0`, call `POOL.transact(args)` with zero value, then set `EXPECT_POOL = 0`, read `POOL_RECEIVED_WEI` and reset it to `0`, so no transient value survives the call. Any pool revert bubbles up.
@@ -496,7 +496,7 @@ Security properties:
 
 ### 8.3 `setReady(terms)`
 
-Requirements: caller is Alice (`0x800B`), `status == Open` and `CANCEL_ALICE` clear (`0x800A`, `EVM-P2-2`), `block.timestamp <= t_ready_deadline` (`0x800D`).
+Requirements: caller is Alice (`0x800B`), `status == Open` and both `CANCEL_ALICE` and `CANCEL_BOB` clear (`0x800A`, `EVM-P2-2`, `T32-P2-1`), `block.timestamp <= t_ready_deadline` (`0x800D`).
 
 Effects: `status = Ready`, `t_claim_deadline = block.timestamp + claim_window`.
 
@@ -535,7 +535,7 @@ Emit `SwapReady`.
 - Requirements: `status` is `Open` or `Ready` (`0x800A`); caller is Alice or Bob (`0x800B`).
 - Effect: use two independent `if` checks (not `else if`). If `msg.sender == Alice`, set `CANCEL_ALICE` and emit `SwapCancelConsent(terms_hash, Alice)`. If `msg.sender == Bob`, set `CANCEL_BOB` and emit `SwapCancelConsent(terms_hash, Bob)`. A self-swap with `alice_refund_auth == bob_claim_auth` thus cancels in one call. When both bits are set, `status = Cancelled` and `SwapCancelled` is emitted.
 - Consent is not revocable and reveals no secret. `Cancelled` is the only state in which Alice recovers her ETH without `s_a`. The SDK rules that make this safe for Bob are in Section 11.5.
-- **On-chain consent guards (`EVM-P2-2`):** a party's own consent forbids its forward transition with `0x800A`: `CANCEL_ALICE` blocks `setReady`, `CANCEL_BOB` blocks `claim`. The counterparty's consent alone blocks nothing, and `punish` is not consent-guarded. `refund` is deliberately not guarded: if Bob withholds his consent, Alice still refunds from `t0` (`Open`) or `t_claim_deadline` (`Ready`) under the Section 11.4 cutoffs, so Bob can never refuse `cancelMutual` and hold her vault until `punish` at `t2`.
+- **On-chain consent guards (`EVM-P2-2`, `T32-P2-1`):** consent forbids a forward transition with `0x800A`: `CANCEL_ALICE` or `CANCEL_BOB` blocks `setReady`, and `CANCEL_BOB` blocks `claim`. Bob's consent in `Open` therefore also blocks `setReady`, so the stipend is never pushed to a Bob who has already abandoned the swap; Alice completes the cancel with her own `cancelMutual` and recovers `payout + fee + stipend` in full at settlement. Alice's consent alone does not block `claim`, and `punish` is not consent-guarded. `refund` is deliberately not guarded: if Bob withholds his consent, Alice still refunds from `t0` (`Open`) or `t_claim_deadline` (`Ready`) under the Section 11.4 cutoffs, so Bob can never refuse `cancelMutual` and hold her vault until `punish` at `t2`.
 
 ### 8.6 `settlePublic(terms, destination)` and `settleToPool(terms, args)`
 
@@ -556,7 +556,7 @@ Amounts are in Section 9.
 - **`settlePublic`:** `destination` MUST NOT be `address(0)`, `address(this)`, `POOL` or `TABLE_ADDR` (`0x8011`). Push `winner_gwei * 10^9` wei with all gas; revert `0x8014` on failure. Nothing changes on a revert, and the winner retries with another destination.
 - **`settleToPool`:**
   - require `args.publicIn == winner_gwei`, `args.publicOut == 0`, `args.flags & 0xFE == 0` and `args.adapterDataHash == 0`, else `0x8010`;
-  - require `args.feeRecipient` to be neither `address(this)` nor `POOL`, and not `address(0)` when `args.fee > 0`, else `0x8011`;
+  - require `args.feeRecipient` to be neither `address(this)`, `POOL` nor `TABLE_ADDR` (`T32-P3-1`), and not `address(0)` when `args.fee > 0`, else `0x8011`;
   - call `POOL.transact{value: winner_gwei * 10^9}(args)`.
   - The escrow is the pool depositor (`msg.sender` of the pool call), and it is bound in the proof.
   - A pool revert reverts the settlement, and the winner retries with a fresh proof.
@@ -832,7 +832,7 @@ A party that receives a quote failing any item in stage 1 MUST refuse the swap. 
   - he has not broadcast `claim`;
   - he appended and `fsync`ed `LOCAL_ABORTED` to his WAL before signing. After `LOCAL_ABORTED` he never locks target funds for this swap, whether or not the cancel completes.
 - After consenting, Bob MUST NEVER broadcast `claim`. After broadcasting `claim`, Bob MUST NEVER consent. Otherwise Alice could complete the cancel with `s_b` in hand.
-- After consenting, Alice MUST NEVER call `setReady`. Alice may consent at any time.
+- After consenting, Alice MUST NEVER call `setReady`. Alice may consent at any time. Once Bob's consent is visible in `Open`, `setReady` reverts `0x800A` and Alice consents to complete the cancel.
 
 ### 11.6 Chain View and Clock Handling
 
@@ -1079,7 +1079,7 @@ abstract EscrowCoreEd25519       // 452 B terms parsing, terms_hash, state machi
 
 ### 14.1 LUSD Leaf Rules (Ethereum L1 Only)
 - **Not deployed on Base L2:** Base L2 remains strictly native ETH-only.
-- **Inheritance & full LUSD parity:** Inherits all hardened LUSD leaf rules from `02-SPEC-EVM-ESCROW-SECP256K1.md` Section 14.1 (`internal` core entry points in `EscrowCoreEd25519`, non-payable `external` leaf, mainnet `block.chainid == 1` LUSD/Liquity pin, `IERC20Metadata(LUSD).decimals() == 18`, `openSwapPublic` `safeTransferFrom` + balance-delta check `0x800F`, `fundSwapFromPool` exact `args.publicOut == vault_required` (`0x8010`) + synchronous `P[LUSD].transact(args)` under Pool Rule A-1 + balance-delta check `0x8012`, `settleToPool` exact debit `before - after == winner_gwei * 10^9` around `P[LUSD].transact(args)` (`0x8012`), `LUSD_STIPEND_PUSH_GAS = 65_000` / `LUSD_STIPEND_PUSH_MIN_GASLEFT = 120_000`, `5 bps` fee accrued in kind in `accruedDeployerFeeWei`, rejection of all 5 Liquity forbidden recipients for auths / `destination` / `feeRecipient` / `DEPLOYER_FEE_RECIPIENT`, and L1 ETH pre-funding for LUSD-leg EOA authorities).
+- **Inheritance & full LUSD parity:** Inherits all hardened LUSD leaf rules from `02-SPEC-EVM-ESCROW-SECP256K1.md` Section 14.1 (`internal` core entry points in `EscrowCoreEd25519`, non-payable `external` leaf, mainnet `block.chainid == 1` LUSD/Liquity pin, `IERC20Metadata(LUSD).decimals() == 18`, `openSwapPublic` `safeTransferFrom` + balance-delta check `0x800F`, `fundSwapFromPool` exact `args.publicOut == vault_required` (`0x8010`) + synchronous `P[LUSD].transact(args)` under Pool Rule A-1 + balance-delta check `0x8012`, `settleToPool` exact debit `before - after == winner_gwei * 10^9` around `P[LUSD].transact(args)` (`0x8012`), `LUSD_STIPEND_PUSH_GAS = 65_000` / `LUSD_STIPEND_PUSH_MIN_GASLEFT = 120_000`, `5 bps` fee accrued in kind in `accruedDeployerFeeWei`, rejection of all 5 Liquity forbidden recipients for auths / `destination` / `feeRecipient` / `DEPLOYER_FEE_RECIPIENT`, rejection of `TABLE_ADDR` as `feeRecipient` (`T32-P3-1`, in the leaf's own override), and L1 ETH pre-funding for LUSD-leg EOA authorities).
 
 ### 14.2 Shared `CREATE2` Comb-Table Data Contract (Normative for v1)
 - To guarantee ample EIP-170 headroom for both `ParnoteEscrowEd25519` and `ParnoteEscrowEd25519LUSD` and save about `2_400_000` deploy gas per escrow leaf, `COMB_TABLE` is deployed once via `CREATE2` (`0x4e59b44847b379578588920cA78FbF26c0B4956C`, salt `SALT_ED25519_TABLE = SHA256("parnote-evm-ed25519-table-v1")`) as an immutable data-only contract `ParnoteEd25519Table` (`12_289` bytes: leading `0x00` `STOP` byte followed by the `12_288`-byte `COMB_TABLE`; identical deterministic address on all chains).

@@ -284,7 +284,7 @@ Security properties:
 
 ### 7.3 `setReady(terms)`
 
-Requirements: caller is Alice (`0x700B`), `status == Open` and `CANCEL_ALICE` clear (`0x700A`, `EVM-P2-2`), `block.timestamp < t_ready_deadline` (`0x700D`).
+Requirements: caller is Alice (`0x700B`), `status == Open` and both `CANCEL_ALICE` and `CANCEL_BOB` clear (`0x700A`, `EVM-P2-2`, `T32-P2-1`), `block.timestamp < t_ready_deadline` (`0x700D`).
 
 Effects: `status = Ready`, `t_claim_deadline = block.timestamp + claim_window`.
 
@@ -320,11 +320,12 @@ Emit `SwapReady`.
 - Requirements: `status` is `Open` or `Ready` (`0x700A`); caller is Alice or Bob (`0x700B`).
 - Effect: use two independent `if` checks (not `else if`) so that if `msg.sender == Alice`, set `CANCEL_ALICE` and emit `SwapCancelConsent(terms_hash, Alice)`, and if `msg.sender == Bob`, set `CANCEL_BOB` and emit `SwapCancelConsent(terms_hash, Bob)` (so a self-swap with `alice_refund_auth == bob_claim_auth` cancels in one call instead of deadlocking). When both bits are set, `status = Cancelled` and `SwapCancelled` is emitted.
 - Consent is not revocable. It is equivalent to handing the counterparty a signature.
-- **On-chain consent guards (`EVM-P2-2`):** a party's own consent forbids its forward transition with `0x700A`: `CANCEL_ALICE` blocks `setReady`, `CANCEL_BOB` blocks `claim`. The counterparty's consent alone blocks nothing. `refund` is deliberately not guarded: Alice's consent never takes away her timeout exit, so a Bob who withholds his consent cannot hold her vault.
+- **On-chain consent guards (`EVM-P2-2`, `T32-P2-1`):** consent forbids a forward transition with `0x700A`: `CANCEL_ALICE` or `CANCEL_BOB` blocks `setReady`, and `CANCEL_BOB` blocks `claim`. Bob's consent in `Open` therefore also blocks `setReady`, so the stipend is never pushed to a Bob who has already abandoned the swap; Alice completes the cancel with her own `cancelMutual` and recovers `payout + fee + stipend` in full at settlement. Alice's consent alone does not block `claim`. `refund` is deliberately not guarded: Alice's consent never takes away her timeout exit, so a Bob who withholds his consent cannot hold her vault.
 - SDK rules (the first and third are also enforced on chain; refunding after her own consent is allowed and reveals `u_a` as any refund does):
   - after consenting, Bob MUST NEVER broadcast `claim`;
   - after broadcasting `claim`, Bob MUST NEVER consent;
-  - after consenting, Alice MUST NEVER call `setReady`.
+  - after consenting, Alice MUST NEVER call `setReady`;
+  - once Bob's consent is visible in `Open`, Alice does not call `setReady` (it reverts `0x700A`) and consents herself to complete the cancel.
 
 ### 7.6 `settlePublic(terms, destination)` and `settleToPool(terms, args)`
 
