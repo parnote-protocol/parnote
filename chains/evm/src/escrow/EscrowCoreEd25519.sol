@@ -120,6 +120,7 @@ abstract contract EscrowCoreEd25519 {
             DEPLOYER_FEE_BPS > DeployerFeeConfig.MAX_DEPLOYER_FEE_BPS || r == address(0) || uint160(r) <= 0xffff
                 || (uint160(r) >> 11) == (uint160(0x4200000000000000000000000000000000000000) >> 11) || r == pool
                 || r == address(this) || r == table || uint160(pool) <= 0xffff || pool == address(this)
+                || pool.code.length == 0 || pool == table
         ) revert EscrowError(E_SELF_TEST);
         if (!_selfTest(table)) revert EscrowError(E_SELF_TEST);
         POOL = pool;
@@ -154,13 +155,13 @@ abstract contract EscrowCoreEd25519 {
     // ------------------------------------------------------------ hooks
     /// @dev True if `a` may not be an authority or a public settlement destination.
     function _isForbiddenParty(address a) internal view virtual returns (bool) {
-        return a == address(0) || a == address(this) || a == POOL;
+        return a == address(0) || a == address(this) || a == POOL || a == TABLE;
     }
 
-    /// @dev Reverts 0x8011 if `fr` may not be a pool fee recipient of an escrow-submitted transact.
+    /// @dev Reverts 0x8011 if `fr` may not be a pool fee recipient of an
+    /// escrow-submitted transact: this escrow and POOL always, address(0) when fee > 0.
     function _checkFeeRecipient(address fr, uint256 fee) internal view virtual {
-        fee;
-        if (fr == address(this) || fr == POOL) revert EscrowError(E_ALIAS);
+        if (fr == address(this) || fr == POOL || (fr == address(0) && fee != 0)) revert EscrowError(E_ALIAS);
     }
 
     /// @dev Pays `amountBase` to `to` forwarding all gas; returns false on failure.
@@ -178,17 +179,17 @@ abstract contract EscrowCoreEd25519 {
     // ------------------------------------------------------------ lock
     function _lock() internal {
         uint256 l;
-        assembly {
+        assembly ("memory-safe") {
             l := tload(0)
         }
         if (l != 0) revert EscrowError(E_REENTRANCY);
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 1)
         }
     }
 
     function _unlock() internal {
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 0)
         }
     }
@@ -196,7 +197,7 @@ abstract contract EscrowCoreEd25519 {
     // ------------------------------------------------------------ terms (Section 4)
     /// @dev Big-endian word at byte `off` of `t` (bytes past the end read as calldata that follows).
     function _w(bytes calldata t, uint256 off) internal pure returns (uint256 v) {
-        assembly {
+        assembly ("memory-safe") {
             v := calldataload(add(t.offset, off))
         }
     }
@@ -349,7 +350,8 @@ abstract contract EscrowCoreEd25519 {
         bytes32 h = _termsHash(terms);
         if (msg.sender != _alice(terms)) revert EscrowError(E_UNAUTHORIZED);
         uint256 w = _swapCore[h];
-        if (w & 0xff != S_OPEN) revert EscrowError(E_STATE);
+        // EVM-P2-2: Alice's irrevocable cancel consent forbids her own forward transition.
+        if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);
         if (block.timestamp > _tReady(terms)) revert EscrowError(E_TOO_LATE);
         uint256 tcd = block.timestamp + _claimWindow(terms);
         w = (w & ~uint256(0xff) & ~(uint256(type(uint40).max) << 16)) | S_READY | (tcd << 16);
@@ -374,7 +376,8 @@ abstract contract EscrowCoreEd25519 {
         bytes32 h = _termsHash(terms);
         if (msg.sender != _bob(terms)) revert EscrowError(E_UNAUTHORIZED);
         uint256 w = _swapCore[h];
-        if (w & 0xff != S_READY) revert EscrowError(E_STATE);
+        // EVM-P2-2: Bob's irrevocable cancel consent forbids a claim.
+        if (w & 0xff != S_READY || (w >> 8) & F_CANCEL_BOB != 0) revert EscrowError(E_STATE);
         if (block.timestamp >= uint40(w >> 16)) revert EscrowError(E_TOO_LATE);
         if (!Ed25519Yul.mulBaseEq(TABLE, uint256(sB), _w(terms, 128), _w(terms, 160))) revert EscrowError(E_SECRET);
         _revealedSecret[h] = sB;

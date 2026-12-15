@@ -77,14 +77,24 @@ contract ParnoteRedeemAdapter {
     uint256 internal immutable CACHED_CHAIN_ID;
     bytes32 internal immutable CACHED_DOMAIN_SEPARATOR;
 
-    /// @dev Reverts 0x900A unless all four addresses have code, LUSD reports 18
-    /// decimals and names `troveManager` as its TroveManager, and, on chain id
-    /// 1, all addresses are the canonical Liquity v1 / P[ETH] deployment values.
+    /// @dev Reverts 0x900A unless all four addresses have code and are pairwise
+    /// distinct, LUSD reports 18 decimals and names `troveManager` as its
+    /// TroveManager, `troveManager.activePool()` (when the getter answers) is
+    /// `activePool`, and, on chain id 1, all addresses are the canonical Liquity
+    /// v1 / P[ETH] deployment values.
     constructor(address pEth, address lusd, address troveManager, address activePool) {
         if (
             pEth.code.length == 0 || lusd.code.length == 0 || troveManager.code.length == 0
-                || activePool.code.length == 0
+                || activePool.code.length == 0 || pEth == lusd || pEth == troveManager || pEth == activePool
+                || lusd == troveManager || lusd == activePool || troveManager == activePool
         ) revert RedeemError(E_CONFIG);
+        {
+            (bool ok, bytes memory ret) =
+                troveManager.staticcall(abi.encodeWithSelector(ITroveManager.activePool.selector));
+            if (ok && ret.length >= 32 && abi.decode(ret, (uint256)) != uint160(activePool)) {
+                revert RedeemError(E_CONFIG);
+            }
+        }
         if (
             _word(lusd, ILUSDToken.decimals.selector) != 18
                 || _word(lusd, ILUSDToken.troveManagerAddress.selector) != uint160(troveManager)
@@ -172,11 +182,11 @@ contract ParnoteRedeemAdapter {
         // 1. Lock.
         {
             uint256 l;
-            assembly {
+            assembly ("memory-safe") {
                 l := tload(0)
             }
             if (l != 0) revert RedeemError(E_REENTRANCY);
-            assembly {
+            assembly ("memory-safe") {
                 tstore(0, 1)
             }
         }
@@ -204,10 +214,15 @@ contract ParnoteRedeemAdapter {
         if (!TokenLib.tryTransferFrom(LUSD, intent.owner, address(this), intent.lusdIn)) {
             revert RedeemError(E_INCOMPLETE);
         }
-        if (_lusdBalance() - lusdBalBefore != intent.lusdIn) revert RedeemError(E_INCOMPLETE);
+        {
+            uint256 afterBal = _lusdBalance();
+            if (afterBal < lusdBalBefore || afterBal - lusdBalBefore != intent.lusdIn) {
+                revert RedeemError(E_INCOMPLETE);
+            }
+        }
         // 8..9. Redeem; ETH arrives from ActivePool only inside this window.
         uint256 ethBalBefore = address(this).balance;
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 1)
         }
         ITroveManager(TROVE_MANAGER)
@@ -220,7 +235,7 @@ contract ParnoteRedeemAdapter {
                 hints.maxIterations,
                 intent.maxFeePct
             );
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 0)
         }
         // 10. Unburned LUSD (MIN_NET_DEBT truncation) is refunded or rejected.
@@ -248,14 +263,14 @@ contract ParnoteRedeemAdapter {
         uint256 surplus = ethReceived - intent.ethToPool;
         if (surplus != 0) {
             bool ok;
-            assembly {
+            assembly ("memory-safe") {
                 ok := call(gas(), caller(), surplus, 0, 0, 0, 0)
             }
             if (!ok) revert RedeemError(E_RELAYER_PAYOUT);
         }
         // 14. Event; 15. unlock.
         emit RedeemedToPool(intent.owner, intent.lusdIn - unburned, intent.ethToPool, surplus, msg.sender);
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 0)
         }
     }
@@ -263,7 +278,7 @@ contract ParnoteRedeemAdapter {
     /// @notice Accepts ETH only from Liquity ActivePool during redeemCollateral; else 0x9007.
     receive() external payable {
         uint256 expect;
-        assembly {
+        assembly ("memory-safe") {
             expect := tload(1)
         }
         if (msg.sender != ACTIVE_POOL || expect != 1) revert RedeemError(E_UNEXPECTED_ETHER);

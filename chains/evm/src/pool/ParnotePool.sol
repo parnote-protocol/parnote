@@ -40,7 +40,7 @@ contract ParnotePool is PoolCore {
     /// @dev Forwards all gas and copies no return data (defeats return-data bombs).
     function _push(address to, uint256 amountBaseUnits, uint16 errCode) internal override {
         bool ok;
-        assembly {
+        assembly ("memory-safe") {
             ok := call(gas(), to, amountBaseUnits, 0, 0, 0, 0)
         }
         if (!ok) revert PoolError(errCode);

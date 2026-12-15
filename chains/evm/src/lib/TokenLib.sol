@@ -49,14 +49,15 @@ library TokenLib {
         }
     }
 
-    /// @notice `token.balanceOf(who)`; `ok` is false unless the call succeeded with >= 32 bytes.
+    /// @notice `token.balanceOf(who)`; `ok` is false unless the call succeeded with
+    /// >= 32 bytes, and `bal` is 0 whenever `ok` is false.
     function tryBalanceOf(address token, address who) internal view returns (bool ok, uint256 bal) {
         assembly ("memory-safe") {
             mstore(0x00, shl(224, 0x70a08231))
             mstore(0x04, and(who, 0xffffffffffffffffffffffffffffffffffffffff))
             ok := staticcall(gas(), token, 0x00, 0x24, 0x00, 0x20)
             ok := and(ok, gt(returndatasize(), 0x1f))
-            bal := mload(0x00)
+            bal := mul(ok, mload(0x00))
         }
     }
 }

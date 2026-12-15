@@ -69,8 +69,11 @@ contract ParnotePoolLUSD is PoolCore {
         if (!ok || balanceAfter < before || balanceAfter - before != amountBaseUnits) revert PoolError(E_SOLVENCY);
     }
 
+    /// @dev A failed `balanceOf` reverts 0x5011 instead of reporting a zero balance.
     function _poolBalance() internal view override returns (uint256 bal) {
-        (, bal) = TokenLib.tryBalanceOf(LUSD, address(this));
+        bool ok;
+        (ok, bal) = TokenLib.tryBalanceOf(LUSD, address(this));
+        if (!ok) revert PoolError(E_SOLVENCY);
     }
 
     /// @dev Low-level `LUSD.transfer`; any failure (including a Liquity-forbidden

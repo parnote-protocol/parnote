@@ -129,17 +129,17 @@ contract ParnoteRfqRouter {
     // ------------------------------------------------------------ lock
     function _lock() internal {
         uint256 l;
-        assembly {
+        assembly ("memory-safe") {
             l := tload(0)
         }
         if (l != 0) revert RfqError(E_REENTRANCY);
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 1)
         }
     }
 
     function _unlock() internal {
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 0)
         }
     }
@@ -188,7 +188,10 @@ contract ParnoteRfqRouter {
         _checkOrder(order);
         if (order.recipient != address(0) || order.poolArgsHash == bytes32(0)) revert RfqError(E_MODE);
         if (keccak256(abi.encode(poolArgs)) != order.poolArgsHash) revert RfqError(E_POOL_BINDING);
-        if (poolArgs.publicIn != order.nativeNetGwei || poolArgs.publicOut != 0) revert RfqError(E_MODE);
+        if (poolArgs.publicIn != order.nativeNetGwei || poolArgs.publicOut != 0 || poolArgs.flags & 0xFC != 0) {
+            revert RfqError(E_MODE);
+        }
+        _checkPoolFeeRecipient(poolArgs.feeRecipient);
         (bytes32 digest, uint256 netWei, uint256 feeGwei) = _takerLegs(order, sig, permitData);
         emit RfqFilled(
             digest,
@@ -232,19 +235,23 @@ contract ParnoteRfqRouter {
         (bytes32 digest, uint256 netWei, uint256 grossGwei, uint256 feeGwei) = _checkQuote(quote, sig, recipient);
         if (poolArgs.publicIn != 0) revert RfqError(E_MODE);
         if (poolArgs.publicOut != grossGwei) revert RfqError(E_POOL_OUTPUT);
-        if (poolArgs.recipient != address(this) || poolArgs.flags & 0x02 == 0) revert RfqError(E_MODE);
+        if (poolArgs.recipient != address(this) || poolArgs.flags & 0xFC != 0 || poolArgs.flags & 0x02 == 0) {
+            revert RfqError(E_MODE);
+        }
+        _checkPoolFeeRecipient(poolArgs.feeRecipient);
         if (poolArgs.adapterDataHash != keccak256(abi.encode(POOL_TO_TOKEN_TAG, digest, recipient))) {
             revert RfqError(E_POOL_BINDING);
         }
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 1)
             tstore(2, 0)
         }
         IParnotePool(POOL).transact(poolArgs);
         uint256 received;
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 0)
             received := tload(2)
+            tstore(2, 0)
         }
         if (received != grossGwei * GWEI) revert RfqError(E_POOL_OUTPUT);
         _makerLegs(quote, recipient, digest, netWei, feeGwei, true);
@@ -274,12 +281,12 @@ contract ParnoteRfqRouter {
     receive() external payable {
         uint256 locked;
         uint256 expect;
-        assembly {
+        assembly ("memory-safe") {
             locked := tload(0)
             expect := tload(1)
         }
         if (msg.sender != POOL || locked != 1 || expect != 1) revert RfqError(E_UNEXPECTED_ETH);
-        assembly {
+        assembly ("memory-safe") {
             tstore(2, add(tload(2), callvalue()))
         }
     }
@@ -427,7 +434,7 @@ contract ParnoteRfqRouter {
         bytes32 r;
         bytes32 s;
         uint8 v;
-        assembly {
+        assembly ("memory-safe") {
             r := calldataload(sig.offset)
             s := calldataload(add(sig.offset, 32))
             v := byte(0, calldataload(add(sig.offset, 64)))
@@ -443,6 +450,12 @@ contract ParnoteRfqRouter {
         uint256 word = nonceBitmap[signer][nonce >> 8];
         if (word & mask != 0) revert RfqError(E_NONCE_USED);
         nonceBitmap[signer][nonce >> 8] = word | mask;
+    }
+
+    /// @dev A relayer fee of a router-submitted transact may not be paid to this
+    /// router or to POOL; else 0xA007 (checked before any token or native transfer).
+    function _checkPoolFeeRecipient(address fr) internal view {
+        if (fr == address(this) || fr == POOL) revert RfqError(E_BAD_RECIPIENT);
     }
 
     /// @dev TokenLib.validateToken: not zero, POOL or this router, and has code; else 0xA008.
@@ -483,7 +496,7 @@ contract ParnoteRfqRouter {
         if (permitData.length != 160) revert RfqError(E_PERMIT_DATA);
         uint256 value;
         uint256 v;
-        assembly {
+        assembly ("memory-safe") {
             value := calldataload(permitData.offset)
             v := calldataload(add(permitData.offset, 64))
         }
@@ -502,7 +515,7 @@ contract ParnoteRfqRouter {
     /// @dev Zero-returndata-copy native transfer forwarding all gas; reverts 0xA00E on failure.
     function _sendNative(address to, uint256 amountWei) internal {
         bool ok;
-        assembly {
+        assembly ("memory-safe") {
             ok := call(gas(), to, amountWei, 0, 0, 0, 0)
         }
         if (!ok) revert RfqError(E_NATIVE_TRANSFER);

@@ -20,8 +20,11 @@ interface ILUSDToken {
 }
 
 /// @title ITroveManager
-/// @notice The Liquity v1 `TroveManager.redeemCollateral` entry point.
+/// @notice The Liquity v1 `TroveManager.redeemCollateral` entry point and its
+/// public `activePool` getter (checked once by the redeem adapter constructor).
 interface ITroveManager {
+    function activePool() external view returns (address);
+
     function redeemCollateral(
         uint256 lusdAmount,
         address firstRedemptionHint,

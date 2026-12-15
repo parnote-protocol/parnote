@@ -9,7 +9,9 @@ import {EscrowCoreSecp256k1} from "./EscrowCoreSecp256k1.sol";
 /// shared bytecode (02-SPEC-EVM-ESCROW-SECP256K1.md). Funds from and settles
 /// into `P[ETH]`. Zero ERC-20 code. No owner, no admin, no pause.
 contract ParnoteEscrowSecp256k1 is EscrowCoreSecp256k1 {
-    /// @notice ETH stipend push gas and the gasleft() floor before it.
+    /// @notice ETH stipend push gas and the gasleft() floor before it. The CALL
+    /// carries value, so the callee receives STIPEND_PUSH_GAS plus the 2,300 gas
+    /// EVM call stipend (32,300 in total); the caller pays the 9,000 value surcharge.
     uint256 internal constant STIPEND_PUSH_GAS = 30_000;
     uint256 internal constant STIPEND_PUSH_MIN_GASLEFT = 80_000;
 
@@ -38,15 +40,16 @@ contract ParnoteEscrowSecp256k1 is EscrowCoreSecp256k1 {
         if (args.publicOut < vault) revert EscrowError(E_TRANSACT_ARGS);
         IParnotePool.TransactArgs memory a = _poolFundArgs(args, termsHash);
         _markOpen(termsHash, terms, true);
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 1)
             tstore(2, 0)
         }
         IParnotePool(POOL).transact(a);
         uint256 received;
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 0)
             received := tload(2)
+            tstore(2, 0)
         }
         if (received != uint256(args.publicOut) * GWEI) revert EscrowError(E_POOL_RECEIVE);
         uint256 drop = uint256(args.publicOut) - vault;
@@ -57,23 +60,23 @@ contract ParnoteEscrowSecp256k1 is EscrowCoreSecp256k1 {
     /// @notice Accepts ETH only from POOL during fundSwapFromPool; anything else reverts 0x7013.
     receive() external payable {
         uint256 expect;
-        assembly {
+        assembly ("memory-safe") {
             expect := tload(1)
         }
         if (msg.sender != POOL || expect != 1) revert EscrowError(E_UNEXPECTED_ETHER);
-        assembly {
+        assembly ("memory-safe") {
             tstore(2, add(tload(2), callvalue()))
         }
     }
 
     function _pushPayout(address to, uint256 amountBase) internal override returns (bool ok) {
-        assembly {
+        assembly ("memory-safe") {
             ok := call(gas(), to, amountBase, 0, 0, 0, 0)
         }
     }
 
     function _pushStipend(address to, uint256 amountBase) internal override returns (bool ok) {
-        assembly {
+        assembly ("memory-safe") {
             ok := call(STIPEND_PUSH_GAS, to, amountBase, 0, 0, 0, 0)
         }
     }

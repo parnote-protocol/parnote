@@ -76,25 +76,27 @@ contract ParnoteBond {
     /// @notice The P[ETH] pool.
     address public immutable POOL;
 
-    /// @dev Reads no msg.sender and writes no storage.
+    /// @dev Reads no msg.sender and writes no storage. Reverts 0x100E unless
+    /// `pool` is outside the precompile range, is not this contract and has code.
     constructor(address pool) {
+        if (uint160(pool) <= 0xffff || pool == address(this) || pool.code.length == 0) revert BondError(E_ALIAS);
         POOL = pool;
     }
 
     // ------------------------------------------------------------ lock
     function _lock() internal {
         uint256 l;
-        assembly {
+        assembly ("memory-safe") {
             l := tload(0)
         }
         if (l != 0) revert BondError(E_REENTRANCY);
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 1)
         }
     }
 
     function _unlock() internal {
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 0)
         }
     }
@@ -220,15 +222,16 @@ contract ParnoteBond {
         b.w1 = (b.w1 & ~uint256(type(uint40).max) & ~(uint256(type(uint40).max) << 80)) | block.timestamp
             | (block.timestamp << 80);
         emit BondFunded(bondId, uint64(bonded), uint40(block.timestamp));
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 1)
             tstore(2, 0)
         }
         IParnotePool(POOL).transact(a);
         uint256 received;
-        assembly {
+        assembly ("memory-safe") {
             tstore(1, 0)
             received := tload(2)
+            tstore(2, 0)
         }
         if (received != bonded * GWEI) revert BondError(E_VAULT_MISMATCH);
         _unlock();
@@ -307,7 +310,7 @@ contract ParnoteBond {
         emit BondWithdrawn(bondId, exitRecipient, uint64(bonded));
         bool ok;
         uint256 amount = bonded * GWEI;
-        assembly {
+        assembly ("memory-safe") {
             ok := call(gas(), exitRecipient, amount, 0, 0, 0, 0)
         }
         if (!ok) revert BondError(E_PAYOUT);
@@ -331,11 +334,11 @@ contract ParnoteBond {
     /// @notice Accepts ETH only from POOL during fundBondFromPool; anything else reverts 0x1013.
     receive() external payable {
         uint256 expect;
-        assembly {
+        assembly ("memory-safe") {
             expect := tload(1)
         }
         if (msg.sender != POOL || expect != 1) revert BondError(E_UNEXPECTED_ETHER);
-        assembly {
+        assembly ("memory-safe") {
             tstore(2, add(tload(2), callvalue()))
         }
     }

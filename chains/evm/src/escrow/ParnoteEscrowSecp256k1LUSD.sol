@@ -26,6 +26,9 @@ contract ParnoteEscrowSecp256k1LUSD is EscrowCoreSecp256k1 {
     /// pins the same LUSD, the Liquity addresses read from LUSD are non-zero
     /// (and canonical on chain id 1), DEPLOYER_FEE_RECIPIENT is not a
     /// forbidden LUSD recipient, and the one-time max approval of POOL holds.
+    /// Liquity v1 `LUSDToken.transferFrom` decrements every allowance, including
+    /// `type(uint256).max`, by the amount pulled. The approval therefore shrinks
+    /// with each P[LUSD] pull but cannot run out: the total LUSD supply is far below 2^255.
     constructor(address poolLusd, address lusd) EscrowCoreSecp256k1(poolLusd) {
         if (lusd.code.length == 0 || poolLusd.code.length == 0) revert EscrowError(E_SELF_TEST);
         if (_word(lusd, ILUSDToken.decimals.selector) != 18) revert EscrowError(E_SELF_TEST);
@@ -124,9 +127,14 @@ contract ParnoteEscrowSecp256k1LUSD is EscrowCoreSecp256k1 {
         return LUSD_STIPEND_PUSH_MIN_GASLEFT;
     }
 
-    /// @dev P[LUSD] pulls `amountBase` from this escrow through the constructor-time max approval.
+    /// @dev P[LUSD] pulls `amountBase` from this escrow through the constructor-time
+    /// max approval; this escrow's balance MUST fall by exactly `amountBase` (0x7012).
     function _depositToPool(IParnotePool.TransactArgs calldata args, uint256 amountBase) internal override {
-        amountBase;
+        (bool ok, uint256 before) = TokenLib.tryBalanceOf(LUSD, address(this));
+        if (!ok) revert EscrowError(E_POOL_RECEIVE);
         IParnotePool(POOL).transact(args);
+        uint256 afterBal;
+        (ok, afterBal) = TokenLib.tryBalanceOf(LUSD, address(this));
+        if (!ok || before < afterBal || before - afterBal != amountBase) revert EscrowError(E_POOL_RECEIVE);
     }
 }

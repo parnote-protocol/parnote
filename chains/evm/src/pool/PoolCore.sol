@@ -9,7 +9,7 @@ import {MerkleZeros} from "../crypto/MerkleZeros.sol";
 /// @title PoolCore
 /// @notice Asset-agnostic core of the Parnote EVM shielded pool
 /// (01-SPEC-EVM-POOL.md): depth-32 Poseidon tree with a single-write
-/// frontier, 4096-entry timestamp-tagged root ring, nullifier set, Groth16
+/// frontier, 4096-entry root ring advanced on every insert, nullifier set, Groth16
 /// verification with the shared circuit key, ext_hash, sync accumulator,
 /// tracked TVL with a guarded-launch cap, and an EIP-1153 reentrancy lock.
 /// @dev Leaves move value through three hooks: `_pull` (step 4, before step
@@ -87,7 +87,7 @@ abstract contract PoolCore is Groth16Verifier {
     uint256[4096] internal _roots; // slots 35..4130
 
     constructor() {
-        // deploy_ts = now; last_root_ts = 0 so the first insert advances root_head to 1.
+        // deploy_ts = now; last_root_ts = 0; the first insert writes roots[1] and keeps ZEROS[32] at roots[0].
         _state = block.timestamp << 120;
         _roots[0] = MerkleZeros.ZERO_32;
     }
@@ -111,17 +111,17 @@ abstract contract PoolCore is Groth16Verifier {
     // ------------------------------------------------------------ lock
     function _lock() internal {
         uint256 l;
-        assembly {
+        assembly ("memory-safe") {
             l := tload(0)
         }
         if (l != 0) revert PoolError(E_REENTRANCY);
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 1)
         }
     }
 
     function _unlock() internal {
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 0)
         }
     }
@@ -178,7 +178,7 @@ abstract contract PoolCore is Groth16Verifier {
         // 12. Groth16.
         {
             uint256 argsCd;
-            assembly {
+            assembly ("memory-safe") {
                 argsCd := a
             }
             uint256 code = _verifyProof(argsCd, packed, ext);
@@ -202,11 +202,12 @@ abstract contract PoolCore is Groth16Verifier {
         if (terminal) {
             newRoot = _roots[head];
         } else {
+            // EVM-P2-1: every insert advances the ring, so a root of an earlier
+            // block in the same block.timestamp (sub-second L2 blocks) is never
+            // overwritten. block.timestamp is only recorded, never compared.
             newRoot = _insertPair(next, a.cm0, a.cm1);
-            if (block.timestamp != lastTs) {
-                head = (head + 1) & (ROOT_HISTORY_LEN - 1);
-                lastTs = block.timestamp;
-            }
+            head = (head + 1) & (ROOT_HISTORY_LEN - 1);
+            lastTs = block.timestamp;
             _roots[head] = newRoot;
             next += 2;
         }
@@ -296,18 +297,24 @@ abstract contract PoolCore is Groth16Verifier {
         for (uint256 lvl = 1; lvl < 32; ++lvl) {
             if ((i >> (lvl - 1)) & 1 == 1) {
                 uint256 left;
-                assembly {
+                assembly ("memory-safe") {
                     left := sload(add(SLOT_FILLED, lvl))
                 }
                 node = PoseidonBN254.hash2(left, node);
             } else {
                 if (!wrote) {
-                    assembly {
+                    assembly ("memory-safe") {
                         sstore(add(SLOT_FILLED, lvl), node)
                     }
                     wrote = true;
                 }
                 uint256 zl;
+                // The one inline assembly block of the pools without the "memory-safe"
+                // annotation, kept on purpose although it only reads the allocated
+                // table `z`. Annotating it lets via_ir move stack slots to memory in
+                // P[ETH] and P[LUSD], which grows both runtimes by about 1.9 KB and
+                // pushes P[LUSD] past the EIP-170 limit. The pools compile without
+                // stack-to-memory spilling.
                 assembly {
                     zl := mload(add(z, shl(5, lvl)))
                 }

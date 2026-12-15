@@ -112,7 +112,7 @@ abstract contract EscrowCoreSecp256k1 {
         if (
             DEPLOYER_FEE_BPS > DeployerFeeConfig.MAX_DEPLOYER_FEE_BPS || r == address(0) || uint160(r) <= 0xffff
                 || (uint160(r) >> 11) == (uint160(0x4200000000000000000000000000000000000000) >> 11) || r == pool
-                || r == address(this) || pool == address(0)
+                || r == address(this) || uint160(pool) <= 0xffff || pool == address(this) || pool.code.length == 0
         ) revert EscrowError(E_SELF_TEST);
         if (
             !_mulBaseEq(1, 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf)
@@ -127,10 +127,10 @@ abstract contract EscrowCoreSecp256k1 {
         return a == address(0) || a == address(this) || a == POOL;
     }
 
-    /// @dev Reverts 0x7011 if `fr` may not be a pool fee recipient of an escrow-submitted transact.
+    /// @dev Reverts 0x7011 if `fr` may not be a pool fee recipient of an
+    /// escrow-submitted transact: this escrow and POOL always, address(0) when fee > 0.
     function _checkFeeRecipient(address fr, uint256 fee) internal view virtual {
-        fee;
-        if (fr == address(this) || fr == POOL) revert EscrowError(E_ALIAS);
+        if (fr == address(this) || fr == POOL || (fr == address(0) && fee != 0)) revert EscrowError(E_ALIAS);
     }
 
     /// @dev Pays `amountBase` to `to` forwarding all gas; returns false on failure.
@@ -148,17 +148,17 @@ abstract contract EscrowCoreSecp256k1 {
     // ------------------------------------------------------------ lock
     function _lock() internal {
         uint256 l;
-        assembly {
+        assembly ("memory-safe") {
             l := tload(0)
         }
         if (l != 0) revert EscrowError(E_REENTRANCY);
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 1)
         }
     }
 
     function _unlock() internal {
-        assembly {
+        assembly ("memory-safe") {
             tstore(0, 0)
         }
     }
@@ -166,7 +166,7 @@ abstract contract EscrowCoreSecp256k1 {
     // ------------------------------------------------------------ terms
     /// @dev Big-endian word at byte `off` of `t` (bytes past the end read as calldata that follows).
     function _w(bytes calldata t, uint256 off) internal pure returns (uint256 v) {
-        assembly {
+        assembly ("memory-safe") {
             v := calldataload(add(t.offset, off))
         }
     }
@@ -217,6 +217,12 @@ abstract contract EscrowCoreSecp256k1 {
         uint256 p = _payout(t);
         fee = (p * DEPLOYER_FEE_BPS) / 10_000;
         vault = p + fee + _stipend(t);
+    }
+
+    /// @dev Amount rules (0x7006): payout_gwei > 0, target_amount > 0, vault_required <= 2^64 - 1.
+    function _checkAmounts(bytes calldata t) internal pure returns (uint256 fee, uint256 vault) {
+        (fee, vault) = _feeAndVault(t);
+        if (_payout(t) == 0 || (_w(t, 280) >> 192) == 0 || vault > type(uint64).max) revert EscrowError(E_AMOUNTS);
     }
 
     /// @dev terms_hash = SHA256("parnote-secp-evm-v1" || address(this) || terms) (395 bytes). Reverts 0x7001.
@@ -273,13 +279,7 @@ abstract contract EscrowCoreSecp256k1 {
             if (xo == 0 || xo >= SECP_P || xo == uax || xo == ubx) revert EscrowError(E_XONLY);
         }
         // 0x7006 amounts.
-        {
-            uint256 fee;
-            (fee, vault) = _feeAndVault(t);
-            if (_payout(t) == 0 || (_w(t, 280) >> 192) == 0 || vault > type(uint64).max) {
-                revert EscrowError(E_AMOUNTS);
-            }
-        }
+        (, vault) = _checkAmounts(t);
         // 0x7007 timelocks (uint256 arithmetic, no Panic).
         {
             uint256 t0 = _t0(t);
@@ -350,7 +350,8 @@ abstract contract EscrowCoreSecp256k1 {
         bytes32 h = _termsHash(terms);
         if (msg.sender != _alice(terms)) revert EscrowError(E_UNAUTHORIZED);
         uint256 w = _swapCore[h];
-        if (w & 0xff != S_OPEN) revert EscrowError(E_STATE);
+        // EVM-P2-2: Alice's irrevocable cancel consent forbids her own forward transition.
+        if (w & 0xff != S_OPEN || (w >> 8) & F_CANCEL_ALICE != 0) revert EscrowError(E_STATE);
         if (block.timestamp >= _tReady(terms)) revert EscrowError(E_TOO_LATE);
         uint256 tcd = block.timestamp + _claimWindow(terms);
         w = (w & ~uint256(0xff) & ~(uint256(type(uint40).max) << 16)) | S_READY | (tcd << 16);
@@ -375,7 +376,8 @@ abstract contract EscrowCoreSecp256k1 {
         bytes32 h = _termsHash(terms);
         if (msg.sender != _bob(terms)) revert EscrowError(E_UNAUTHORIZED);
         uint256 w = _swapCore[h];
-        if (w & 0xff != S_READY) revert EscrowError(E_STATE);
+        // EVM-P2-2: Bob's irrevocable cancel consent forbids a claim.
+        if (w & 0xff != S_READY || (w >> 8) & F_CANCEL_BOB != 0) revert EscrowError(E_STATE);
         if (block.timestamp >= uint40(w >> 16)) revert EscrowError(E_TOO_LATE);
         if (!_mulBaseEq(uint256(uB), _pointAddr(terms, 128))) revert EscrowError(E_SECRET);
         _revealedSecret[h] = uB;
@@ -538,8 +540,7 @@ abstract contract EscrowCoreSecp256k1 {
     /// @notice Deployer fee and vault size in pool units; reverts 0x7001 / 0x7006.
     function quote(bytes calldata terms) external pure returns (uint64 deployerFeeGwei, uint64 vaultRequiredGwei) {
         if (terms.length != SWAP_TERMS_LEN) revert EscrowError(E_TERMS_LENGTH);
-        (uint256 fee, uint256 vault) = _feeAndVault(terms);
-        if (vault > type(uint64).max) revert EscrowError(E_AMOUNTS);
+        (uint256 fee, uint256 vault) = _checkAmounts(terms);
         return (uint64(fee), uint64(vault));
     }
 
