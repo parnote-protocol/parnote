@@ -1,10 +1,12 @@
 {
   "name": "evm_abi_v1",
-  "spec": "spec/evm/01-SPEC-EVM-POOL.md Section 6.1, 02 Section 6, 03 Section 7, 05 Section 4",
+  "spec": "spec/evm/01-SPEC-EVM-POOL.md Section 6.1, 02 Section 6, 03 Section 7, 04 Section 7, 05 Section 4, 06 Section 4",
   "license": "CC0-1.0",
   "generated_by": "chains/evm/tools/gen_abi_vectors.sh (forge inspect, solc 0.8.28)",
   "note": "Selectors are bytes4(keccak256(signature)); event topics are keccak256(signature). CI regenerates this file and fails on drift.",
   "transact_args_tuple": "(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes)",
+  "rfq_order_tuple": "(address,address,address,address,uint256,uint64,bytes32,uint64,uint256,uint32)",
+  "rfq_quote_tuple": "(address,address,address,uint256,uint64,uint64,uint256,uint32)",
   "contracts": {
     "ParnotePool": {
       "functions": {
@@ -191,6 +193,124 @@
       },
       "errors": {
         "RedeemError(uint16)": "0x11bd8523"
+      }
+    },
+    "ParnoteEscrowEd25519": {
+      "functions": {
+        "DEPLOYER_FEE_BPS()": "0x71ac0876",
+        "DEPLOYER_FEE_RECIPIENT()": "0x47178369",
+        "POOL()": "0x7535d246",
+        "TABLE()": "0xf48edb9f",
+        "accruedDeployerFeeWei()": "0x1532dd58",
+        "cancelMutual(bytes)": "0xe1e56941",
+        "claim(bytes,bytes32)": "0x0280ffb6",
+        "closeSettled(bytes)": "0x66b04fe1",
+        "combTableSha256()": "0x404ae3f1",
+        "fundSwapFromPool(bytes,uint256[8],(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xc828a8c0",
+        "getSwap(bytes32)": "0x3da0e66e",
+        "mulBaseEq(bytes32,uint256,uint256)": "0x79a934a5",
+        "openSwapPublic(bytes,uint256[8])": "0xa73d969f",
+        "pointCheck(uint256,uint256,uint256,uint256)": "0x079ea017",
+        "punish(bytes)": "0x3620d149",
+        "quote(bytes)": "0xedfa3568",
+        "refund(bytes,bytes32)": "0x2ceeab5c",
+        "setReady(bytes)": "0x9435ada5",
+        "settlePublic(bytes,address)": "0xfe2de213",
+        "settleToPool(bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x9fb6ed4f",
+        "sweepDeployerFee()": "0x8d559206",
+        "termsHashOf(bytes)": "0x412e8090"
+      },
+      "events": {
+        "DeployerFeeSwept(uint256)": "0x134840e96290c0e0a0077cc58903c79bd634d5f77606d5047cb4d5b975d9c313",
+        "SwapCancelConsent(bytes32,address)": "0xb03eceeaccb5e8b3687dec9c3f3a5ffe7ec647f67468253046155195c4d0f8f4",
+        "SwapCancelled(bytes32)": "0x5a399591cfd74c375a1ffd61c20221db0db82381f65516889ed13c8cd1f99d5b",
+        "SwapClaimed(bytes32,bytes32)": "0xd79a6850ae41e0d94ed17c94038e2cf387863b2cb63f414ba0b3be4c6a9fcb3e",
+        "SwapClosed(bytes32)": "0x11ba23df44ea6c9c9cacf1cf15424233bf5d9b305d453bb3515e0680c597af56",
+        "SwapOpened(bytes32,address,address,bool,bytes)": "0xd40e0009433bc30f78862f9feeb732985ca0f370bed36390d5b285b66fdeba53",
+        "SwapPunished(bytes32)": "0x012f19b307620ac2b826b5a793939d1d483f998d2af773a9ea0f56242769e38d",
+        "SwapReady(bytes32,uint40,bool)": "0x5109d5bda600acdddde688f39662fe41002611e46edbc1e6997694465cf792a5",
+        "SwapRefunded(bytes32,bytes32)": "0xdb5ade4effa253aae9bef95994b76da3fe75eb0d634e715ec4261c6fd55c06f1",
+        "SwapSettled(bytes32,uint8,address,uint64,uint64)": "0x9ebf3ff3a745d68eb8233a2cd94cec3109f81d55b2e95454d324898c8efb736d"
+      },
+      "errors": {
+        "EscrowError(uint16)": "0x9173236d"
+      }
+    },
+    "ParnoteEscrowEd25519LUSD": {
+      "functions": {
+        "BORROWER_OPERATIONS()": "0xa616236a",
+        "DEPLOYER_FEE_BPS()": "0x71ac0876",
+        "DEPLOYER_FEE_RECIPIENT()": "0x47178369",
+        "LUSD()": "0xcf59d563",
+        "POOL()": "0x7535d246",
+        "STABILITY_POOL()": "0x3829b6ec",
+        "TABLE()": "0xf48edb9f",
+        "TROVE_MANAGER()": "0xa96e874d",
+        "accruedDeployerFeeWei()": "0x1532dd58",
+        "cancelMutual(bytes)": "0xe1e56941",
+        "claim(bytes,bytes32)": "0x0280ffb6",
+        "closeSettled(bytes)": "0x66b04fe1",
+        "combTableSha256()": "0x404ae3f1",
+        "fundSwapFromPool(bytes,uint256[8],(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xc828a8c0",
+        "getSwap(bytes32)": "0x3da0e66e",
+        "mulBaseEq(bytes32,uint256,uint256)": "0x79a934a5",
+        "openSwapPublic(bytes,uint256[8])": "0xa73d969f",
+        "pointCheck(uint256,uint256,uint256,uint256)": "0x079ea017",
+        "punish(bytes)": "0x3620d149",
+        "quote(bytes)": "0xedfa3568",
+        "refund(bytes,bytes32)": "0x2ceeab5c",
+        "setReady(bytes)": "0x9435ada5",
+        "settlePublic(bytes,address)": "0xfe2de213",
+        "settleToPool(bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x9fb6ed4f",
+        "sweepDeployerFee()": "0x8d559206",
+        "termsHashOf(bytes)": "0x412e8090"
+      },
+      "events": {
+        "DeployerFeeSwept(uint256)": "0x134840e96290c0e0a0077cc58903c79bd634d5f77606d5047cb4d5b975d9c313",
+        "SwapCancelConsent(bytes32,address)": "0xb03eceeaccb5e8b3687dec9c3f3a5ffe7ec647f67468253046155195c4d0f8f4",
+        "SwapCancelled(bytes32)": "0x5a399591cfd74c375a1ffd61c20221db0db82381f65516889ed13c8cd1f99d5b",
+        "SwapClaimed(bytes32,bytes32)": "0xd79a6850ae41e0d94ed17c94038e2cf387863b2cb63f414ba0b3be4c6a9fcb3e",
+        "SwapClosed(bytes32)": "0x11ba23df44ea6c9c9cacf1cf15424233bf5d9b305d453bb3515e0680c597af56",
+        "SwapOpened(bytes32,address,address,bool,bytes)": "0xd40e0009433bc30f78862f9feeb732985ca0f370bed36390d5b285b66fdeba53",
+        "SwapPunished(bytes32)": "0x012f19b307620ac2b826b5a793939d1d483f998d2af773a9ea0f56242769e38d",
+        "SwapReady(bytes32,uint40,bool)": "0x5109d5bda600acdddde688f39662fe41002611e46edbc1e6997694465cf792a5",
+        "SwapRefunded(bytes32,bytes32)": "0xdb5ade4effa253aae9bef95994b76da3fe75eb0d634e715ec4261c6fd55c06f1",
+        "SwapSettled(bytes32,uint8,address,uint64,uint64)": "0x9ebf3ff3a745d68eb8233a2cd94cec3109f81d55b2e95454d324898c8efb736d"
+      },
+      "errors": {
+        "EscrowError(uint16)": "0x9173236d"
+      }
+    },
+    "ParnoteRfqRouter": {
+      "functions": {
+        "DEPLOYER_FEE_BPS()": "0x71ac0876",
+        "DEPLOYER_FEE_RECIPIENT()": "0x47178369",
+        "EIP712_DOMAIN_TYPEHASH()": "0xc7977be7",
+        "MAX_DEPLOYER_FEE_BPS()": "0x25f3e5ad",
+        "NATIVE_TO_TOKEN_TYPEHASH()": "0x87e15f61",
+        "POOL()": "0x7535d246",
+        "POOL_TO_TOKEN_TAG()": "0xb66c3122",
+        "TOKEN_TO_NATIVE_TYPEHASH()": "0xff64292c",
+        "accruedDeployerFeeWei()": "0x1532dd58",
+        "cancelNonce(uint256)": "0xcfdd7aea",
+        "domainSeparator()": "0xf698da25",
+        "fillNativeToToken((address,address,address,uint256,uint64,uint64,uint256,uint32),bytes,address)": "0x433af9e5",
+        "fillPoolToToken((address,address,address,uint256,uint64,uint64,uint256,uint32),bytes,address,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xa775b5c4",
+        "fillTokenToNative((address,address,address,address,uint256,uint64,bytes32,uint64,uint256,uint32),bytes,bytes)": "0xbd8cfa89",
+        "fillTokenToPool((address,address,address,address,uint256,uint64,bytes32,uint64,uint256,uint32),bytes,bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x3251c8d6",
+        "hashNativeToTokenQuote((address,address,address,uint256,uint64,uint64,uint256,uint32))": "0xf5325dcb",
+        "hashTokenToNativeOrder((address,address,address,address,uint256,uint64,bytes32,uint64,uint256,uint32))": "0x93fcd0e9",
+        "isNonceUsed(address,uint256)": "0xcab7e8eb",
+        "nonceBitmap(address,uint256)": "0x4fe02b44",
+        "sweepDeployerFee()": "0x8d559206"
+      },
+      "events": {
+        "DeployerFeeSwept(uint256)": "0x134840e96290c0e0a0077cc58903c79bd634d5f77606d5047cb4d5b975d9c313",
+        "NonceCancelled(address,uint256)": "0x26ccf9904b9b2fb069d347553978928fd2fc65efb2638dcbeb8d142e974479f0",
+        "RfqFilled(bytes32,address,address,address,uint256,uint64,uint64,bool,bool,uint32)": "0x811e6a3d7179b3e768a7d1fed7f1985aae99a49282a33e444a211eef863afb97"
+      },
+      "errors": {
+        "RfqError(uint16)": "0x4bbd40a4"
       }
     }
   }
