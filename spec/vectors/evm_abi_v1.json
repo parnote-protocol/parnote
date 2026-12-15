@@ -1,0 +1,197 @@
+{
+  "name": "evm_abi_v1",
+  "spec": "spec/evm/01-SPEC-EVM-POOL.md Section 6.1, 02 Section 6, 03 Section 7, 05 Section 4",
+  "license": "CC0-1.0",
+  "generated_by": "chains/evm/tools/gen_abi_vectors.sh (forge inspect, solc 0.8.28)",
+  "note": "Selectors are bytes4(keccak256(signature)); event topics are keccak256(signature). CI regenerates this file and fails on drift.",
+  "transact_args_tuple": "(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes)",
+  "contracts": {
+    "ParnotePool": {
+      "functions": {
+        "computeExtHash((uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes),address)": "0x20bbc62a",
+        "currentRoot()": "0xfdab463d",
+        "deployTs()": "0x28ea0a58",
+        "filledSubtrees(uint256)": "0xf178e47c",
+        "lastRootTs()": "0xfb0b10b5",
+        "nextLeafIndex()": "0x0be4f422",
+        "nullifierSpent(uint256)": "0x69aa8088",
+        "poolBalance()": "0x96365d44",
+        "poseidon2(uint256,uint256)": "0x6e9c433b",
+        "rootHead()": "0x876d7165",
+        "roots(uint256)": "0xc2b40ae4",
+        "syncAccumulator()": "0x58a3942c",
+        "trackedTvlGwei()": "0x3b2d1b44",
+        "transact((uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xb41bae7d",
+        "tvlCapGwei()": "0xcb75e091",
+        "vkSha256()": "0x75080f27"
+      },
+      "events": {
+        "Transact(uint64,bool,uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,bytes32,bytes)": "0x9e9c9f36c6cf22b753f29a257725c0aca23dd5504ea9dd88447866c37cec9a96"
+      },
+      "errors": {
+        "PoolError(uint16)": "0xa06f2e7d"
+      }
+    },
+    "ParnotePoolLUSD": {
+      "functions": {
+        "LUSD()": "0xcf59d563",
+        "computeExtHash((uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes),address)": "0x20bbc62a",
+        "currentRoot()": "0xfdab463d",
+        "deployTs()": "0x28ea0a58",
+        "filledSubtrees(uint256)": "0xf178e47c",
+        "lastRootTs()": "0xfb0b10b5",
+        "nextLeafIndex()": "0x0be4f422",
+        "nullifierSpent(uint256)": "0x69aa8088",
+        "poolBalance()": "0x96365d44",
+        "poseidon2(uint256,uint256)": "0x6e9c433b",
+        "rootHead()": "0x876d7165",
+        "roots(uint256)": "0xc2b40ae4",
+        "syncAccumulator()": "0x58a3942c",
+        "trackedTvlGwei()": "0x3b2d1b44",
+        "transact((uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xb41bae7d",
+        "transactWithPermit((uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes),uint256,uint8,bytes32,bytes32)": "0xa32e3883",
+        "tvlCapGwei()": "0xcb75e091",
+        "vkSha256()": "0x75080f27"
+      },
+      "events": {
+        "Transact(uint64,bool,uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,bytes32,bytes)": "0x9e9c9f36c6cf22b753f29a257725c0aca23dd5504ea9dd88447866c37cec9a96"
+      },
+      "errors": {
+        "PoolError(uint16)": "0xa06f2e7d"
+      }
+    },
+    "ParnoteEscrowSecp256k1": {
+      "functions": {
+        "DEPLOYER_FEE_BPS()": "0x71ac0876",
+        "DEPLOYER_FEE_RECIPIENT()": "0x47178369",
+        "POOL()": "0x7535d246",
+        "accruedDeployerFeeWei()": "0x1532dd58",
+        "cancelMutual(bytes)": "0xe1e56941",
+        "claim(bytes,bytes32)": "0x0280ffb6",
+        "closeSettled(bytes)": "0x66b04fe1",
+        "fundSwapFromPool(bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x0129bb92",
+        "getSwap(bytes32)": "0x3da0e66e",
+        "mulBaseEq(bytes32,address)": "0x6e6b55c8",
+        "openSwapPublic(bytes)": "0xeded1687",
+        "quote(bytes)": "0xedfa3568",
+        "refund(bytes,bytes32)": "0x2ceeab5c",
+        "refundSecretless(bytes)": "0x05454a3c",
+        "setReady(bytes)": "0x9435ada5",
+        "settlePublic(bytes,address)": "0xfe2de213",
+        "settleToPool(bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x9fb6ed4f",
+        "sweepDeployerFee()": "0x8d559206",
+        "termsHashOf(bytes)": "0x412e8090"
+      },
+      "events": {
+        "DeployerFeeSwept(uint256)": "0x134840e96290c0e0a0077cc58903c79bd634d5f77606d5047cb4d5b975d9c313",
+        "SwapCancelConsent(bytes32,address)": "0xb03eceeaccb5e8b3687dec9c3f3a5ffe7ec647f67468253046155195c4d0f8f4",
+        "SwapCancelled(bytes32)": "0x5a399591cfd74c375a1ffd61c20221db0db82381f65516889ed13c8cd1f99d5b",
+        "SwapClaimed(bytes32,bytes32)": "0xd79a6850ae41e0d94ed17c94038e2cf387863b2cb63f414ba0b3be4c6a9fcb3e",
+        "SwapClosed(bytes32)": "0x11ba23df44ea6c9c9cacf1cf15424233bf5d9b305d453bb3515e0680c597af56",
+        "SwapOpened(bytes32,address,address,bool,bytes)": "0xd40e0009433bc30f78862f9feeb732985ca0f370bed36390d5b285b66fdeba53",
+        "SwapReady(bytes32,uint40,bool)": "0x5109d5bda600acdddde688f39662fe41002611e46edbc1e6997694465cf792a5",
+        "SwapRefunded(bytes32,bytes32)": "0xdb5ade4effa253aae9bef95994b76da3fe75eb0d634e715ec4261c6fd55c06f1",
+        "SwapSettled(bytes32,uint8,address,uint64,uint64)": "0x9ebf3ff3a745d68eb8233a2cd94cec3109f81d55b2e95454d324898c8efb736d"
+      },
+      "errors": {
+        "EscrowError(uint16)": "0x9173236d"
+      }
+    },
+    "ParnoteEscrowSecp256k1LUSD": {
+      "functions": {
+        "BORROWER_OPERATIONS()": "0xa616236a",
+        "DEPLOYER_FEE_BPS()": "0x71ac0876",
+        "DEPLOYER_FEE_RECIPIENT()": "0x47178369",
+        "LUSD()": "0xcf59d563",
+        "POOL()": "0x7535d246",
+        "STABILITY_POOL()": "0x3829b6ec",
+        "TROVE_MANAGER()": "0xa96e874d",
+        "accruedDeployerFeeWei()": "0x1532dd58",
+        "cancelMutual(bytes)": "0xe1e56941",
+        "claim(bytes,bytes32)": "0x0280ffb6",
+        "closeSettled(bytes)": "0x66b04fe1",
+        "fundSwapFromPool(bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x0129bb92",
+        "getSwap(bytes32)": "0x3da0e66e",
+        "mulBaseEq(bytes32,address)": "0x6e6b55c8",
+        "openSwapPublic(bytes)": "0xeded1687",
+        "quote(bytes)": "0xedfa3568",
+        "refund(bytes,bytes32)": "0x2ceeab5c",
+        "refundSecretless(bytes)": "0x05454a3c",
+        "setReady(bytes)": "0x9435ada5",
+        "settlePublic(bytes,address)": "0xfe2de213",
+        "settleToPool(bytes,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0x9fb6ed4f",
+        "sweepDeployerFee()": "0x8d559206",
+        "termsHashOf(bytes)": "0x412e8090"
+      },
+      "events": {
+        "DeployerFeeSwept(uint256)": "0x134840e96290c0e0a0077cc58903c79bd634d5f77606d5047cb4d5b975d9c313",
+        "SwapCancelConsent(bytes32,address)": "0xb03eceeaccb5e8b3687dec9c3f3a5ffe7ec647f67468253046155195c4d0f8f4",
+        "SwapCancelled(bytes32)": "0x5a399591cfd74c375a1ffd61c20221db0db82381f65516889ed13c8cd1f99d5b",
+        "SwapClaimed(bytes32,bytes32)": "0xd79a6850ae41e0d94ed17c94038e2cf387863b2cb63f414ba0b3be4c6a9fcb3e",
+        "SwapClosed(bytes32)": "0x11ba23df44ea6c9c9cacf1cf15424233bf5d9b305d453bb3515e0680c597af56",
+        "SwapOpened(bytes32,address,address,bool,bytes)": "0xd40e0009433bc30f78862f9feeb732985ca0f370bed36390d5b285b66fdeba53",
+        "SwapReady(bytes32,uint40,bool)": "0x5109d5bda600acdddde688f39662fe41002611e46edbc1e6997694465cf792a5",
+        "SwapRefunded(bytes32,bytes32)": "0xdb5ade4effa253aae9bef95994b76da3fe75eb0d634e715ec4261c6fd55c06f1",
+        "SwapSettled(bytes32,uint8,address,uint64,uint64)": "0x9ebf3ff3a745d68eb8233a2cd94cec3109f81d55b2e95454d324898c8efb736d"
+      },
+      "errors": {
+        "EscrowError(uint16)": "0x9173236d"
+      }
+    },
+    "ParnoteBond": {
+      "functions": {
+        "MIN_BOND_GWEI()": "0x4767cb32",
+        "POOL()": "0x7535d246",
+        "adapterDataHashOf(bytes32)": "0x623960e0",
+        "bondIdOf(address,bytes16)": "0x144a10c3",
+        "cancelUnlock(bytes32)": "0x6842efac",
+        "closeUnfunded(bytes32)": "0xc39365e3",
+        "createBond(uint64,bytes16,bytes32,bytes32,uint64)": "0x93b39481",
+        "fundBondFromPool(bytes32,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xb78c885e",
+        "getBond(bytes32)": "0x26d6c97b",
+        "requestUnlock(bytes32)": "0x03d83328",
+        "rotateHotKey(bytes32,bytes32)": "0x179d8843",
+        "totalBondedGwei()": "0x99b8c271",
+        "unbondingDelayS()": "0x1eba4240",
+        "updateDescriptor(bytes32,bytes32,uint64)": "0xaadc20c2",
+        "withdrawPublic(bytes32,address)": "0x3f4e1fa3",
+        "withdrawToPool(bytes32,(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xdf613ace",
+        "withdrawableAt(bytes32)": "0x620194ec"
+      },
+      "events": {
+        "BondClosedUnfunded(bytes32)": "0x89837cde03eb7efa0ab5d65b040ba774e82288b46899755519b47bf0838b66d9",
+        "BondCreated(bytes32,address,bytes32,bytes16,uint64,bytes32,uint64)": "0x450acd9ffd20ee0fb48b1a3803d835ef3f284d61761d94a3e7a01f4207ea2c72",
+        "BondFunded(bytes32,uint64,uint40)": "0xbc786e362f10737d98e76d8b2f36f88a7e445dcf1aa4097bb7798a24490321dc",
+        "BondWithdrawn(bytes32,address,uint64)": "0x49d167162cc2712970e254fdce9ca14bc8a1583a9122b301cea1de1f67dd05da",
+        "DescriptorUpdated(bytes32,bytes32,uint64,uint64)": "0x1e3c86ce78184f8af92f5680dceca12fbe2292ddaa080e98cebd33c9605e504b",
+        "HotKeyRotated(bytes32,bytes32,uint64)": "0x40fc06c12753dc18748003720e23460d6388b6bc36f1533fd8190dd8461005fa",
+        "UnlockCancelled(bytes32,uint40)": "0x02da08101d74fe11aee80830994ce9d1f9484bd71be4f523df82a6bd4ed5edbd",
+        "UnlockRequested(bytes32,uint40)": "0x605bab6f958e76af62b46643152d6368d5fec69205cdb19550021e7b8f0a7723"
+      },
+      "errors": {
+        "BondError(uint16)": "0x363e141d"
+      }
+    },
+    "ParnoteRedeemAdapter": {
+      "functions": {
+        "ACTIVE_POOL()": "0xd0d44075",
+        "BORROWER_OPERATIONS()": "0xa616236a",
+        "LUSD()": "0xcf59d563",
+        "P_ETH()": "0x95b3e2fb",
+        "REDEEM_INTENT_TYPEHASH()": "0x22f09063",
+        "STABILITY_POOL()": "0x3829b6ec",
+        "TROVE_MANAGER()": "0xa96e874d",
+        "domainSeparator()": "0xf698da25",
+        "eip712Domain()": "0x84b0196e",
+        "intentDigest((address,address,uint256,uint256,bytes32,uint256,uint256))": "0x50d182e4",
+        "redeemToPool((address,address,uint256,uint256,bytes32,uint256,uint256),(uint8,bytes32,bytes32),(uint8,bytes32,bytes32),(address,address,address,uint256,uint256),(uint256[8],uint256,uint256,uint256,uint256,uint256,uint64,uint64,uint64,uint16,uint8,address,address,bytes32,bytes))": "0xf9586f16"
+      },
+      "events": {
+        "RedeemedToPool(address,uint256,uint256,uint256,address)": "0xdba26d72792d3e1d35688ff77b18b55edaae47aa6bd858a79e7de98c52b7eff6"
+      },
+      "errors": {
+        "RedeemError(uint16)": "0x11bd8523"
+      }
+    }
+  }
+}

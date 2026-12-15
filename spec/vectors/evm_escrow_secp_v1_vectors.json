@@ -1,0 +1,508 @@
+{
+  "name": "evm_escrow_secp_v1_vectors",
+  "spec": "spec/evm/02-SPEC-EVM-ESCROW-SECP256K1.md Section 13.2",
+  "license": "CC0-1.0",
+  "generated_by": "chains/evm/tools/gen_vectors.mjs (Node crypto, @noble/curves, @noble/hashes, @solana/web3.js)",
+  "verified_by": [
+    "chains/evm/test/escrow/EvmVectors.t.sol"
+  ],
+  "deferred_families": [
+    "key_derivation_evm",
+    "pok_evm",
+    "taproot_handover_evm",
+    "two_sided"
+  ],
+  "deferred_note": "Off-chain SDK families; generated with the EVM SDK task. The two_sided on-chain flow is covered by chains/evm/test/escrow/Swap2s.t.sol with real proofs.",
+  "constants": {
+    "deployer_fee_bps": 5,
+    "swap_terms_len": 356,
+    "terms_tag": "parnote-secp-evm-v1",
+    "instance_tag": "parnote-evm-instance-v1"
+  },
+  "terms_evm": {
+    "fields": {
+      "hostChainId": "31337",
+      "tag": "bitcoin:tBTC",
+      "alice": "0xa11ce00000000000000000000000000000000001",
+      "bob": "0xb0b0000000000000000000000000000000000002",
+      "Ua": {
+        "x": "75221223216311887306861837533223841729485564114807879972090188088299498410242",
+        "y": "104793596283570523629727795043746590785336132422936401037143650436263909707418"
+      },
+      "Ub": {
+        "x": "42188411916006783261732237566508439095451230486295426792778247834716998154981",
+        "y": "74470196238810747619217866158264310893073953612795207453036733669706755480027"
+      },
+      "bobRefundXonly": "114531669066252530444991005307546275674619297139691458144478630521943233587810",
+      "aliceSalt": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "bobSalt": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "targetHeightHint": "900000",
+      "payoutGwei": "1000000000",
+      "claimStipendGwei": "1000000",
+      "targetAmount": "100000000",
+      "t0": "1800003600",
+      "tReadyDeadline": "1800007200",
+      "tTargetRefund": "1800183600",
+      "claimWindow": "3600",
+      "targetMinConf": "1",
+      "targetNetworkId": "0x0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+      "integratorId": "3237998081"
+    },
+    "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+    "layout": [
+      {
+        "field": "host_chain_id",
+        "offset": 0,
+        "length": 8
+      },
+      {
+        "field": "asset_chain_tag",
+        "offset": 8,
+        "length": 16
+      },
+      {
+        "field": "alice_refund_auth",
+        "offset": 24,
+        "length": 20
+      },
+      {
+        "field": "bob_claim_auth",
+        "offset": 44,
+        "length": 20
+      },
+      {
+        "field": "U_a",
+        "offset": 64,
+        "length": 64
+      },
+      {
+        "field": "U_b",
+        "offset": 128,
+        "length": 64
+      },
+      {
+        "field": "bob_refund_xonly",
+        "offset": 192,
+        "length": 32
+      },
+      {
+        "field": "alice_salt",
+        "offset": 224,
+        "length": 16
+      },
+      {
+        "field": "bob_salt",
+        "offset": 240,
+        "length": 16
+      },
+      {
+        "field": "target_height_hint",
+        "offset": 256,
+        "length": 8
+      },
+      {
+        "field": "payout_gwei",
+        "offset": 264,
+        "length": 8
+      },
+      {
+        "field": "claim_stipend_gwei",
+        "offset": 272,
+        "length": 8
+      },
+      {
+        "field": "target_amount",
+        "offset": 280,
+        "length": 8
+      },
+      {
+        "field": "t0",
+        "offset": 288,
+        "length": 8
+      },
+      {
+        "field": "t_ready_deadline",
+        "offset": 296,
+        "length": 8
+      },
+      {
+        "field": "t_target_refund",
+        "offset": 304,
+        "length": 8
+      },
+      {
+        "field": "claim_window",
+        "offset": 312,
+        "length": 4
+      },
+      {
+        "field": "target_min_conf",
+        "offset": 316,
+        "length": 4
+      },
+      {
+        "field": "target_network_id",
+        "offset": 320,
+        "length": 32
+      },
+      {
+        "field": "integrator_id",
+        "offset": 352,
+        "length": 4
+      }
+    ],
+    "decoded": {
+      "host_chain_id": "0x0000000000007a69",
+      "asset_chain_tag": "0x626974636f696e3a7442544300000000",
+      "alice_refund_auth": "0xa11ce00000000000000000000000000000000001",
+      "bob_claim_auth": "0xb0b0000000000000000000000000000000000002",
+      "U_a": "0xa64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a",
+      "U_b": "0x5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019db",
+      "bob_refund_xonly": "0xfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62",
+      "alice_salt": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "bob_salt": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "target_height_hint": "0x00000000000dbba0",
+      "payout_gwei": "0x000000003b9aca00",
+      "claim_stipend_gwei": "0x00000000000f4240",
+      "target_amount": "0x0000000005f5e100",
+      "t0": "0x000000006b49e010",
+      "t_ready_deadline": "0x000000006b49ee20",
+      "t_target_refund": "0x000000006b4c9f30",
+      "claim_window": "0x00000e10",
+      "target_min_conf": "0x00000001",
+      "target_network_id": "0x0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+      "integrator_id": "0xc0ffee01"
+    },
+    "rejections": [
+      {
+        "name": "tag_without_colon",
+        "terms_hex": "0x0000000000007a69626974636f696e744254430000000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7002"
+      },
+      {
+        "name": "authority_zero",
+        "terms_hex": "0x0000000000007a69626974636f696e3a74425443000000000000000000000000000000000000000000000000b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7003"
+      },
+      {
+        "name": "U_b_same_x_as_U_a",
+        "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9aa64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa91021850ed291f8dc7182a0a0916295ad67cc5cf08c7af8a028bfd6247fe65a52d95fd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7004"
+      },
+      {
+        "name": "xonly_equals_U_a_x",
+        "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dba64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7005"
+      },
+      {
+        "name": "payout_zero",
+        "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000000000000000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7006"
+      },
+      {
+        "name": "claim_window_below_1200",
+        "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f30000004af000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7007"
+      },
+      {
+        "name": "refund_gap_below_86400",
+        "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4b4daf00000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7007"
+      },
+      {
+        "name": "host_chain_id_mismatch",
+        "terms_hex": "0x0000000000000001626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7008"
+      },
+      {
+        "name": "target_min_conf_zero",
+        "terms_hex": "0x0000000000007a69626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000000f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+        "expected_error": "0x7008"
+      }
+    ]
+  },
+  "terms_hash_evm": [
+    {
+      "host_chain_id": 1,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "terms_hex": "0x0000000000000001626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+      "terms_hash": "0xe354e6edf7994ae4f39acf36f158dc6d16f39c7bf72cc90b560c5cb62bf1054e"
+    },
+    {
+      "host_chain_id": 11155111,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "terms_hex": "0x0000000000aa36a7626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+      "terms_hash": "0x7693efd799a3a55ce9e4ac28d2c8a0948b761d66be2811161baa77a5115c9210"
+    },
+    {
+      "host_chain_id": 8453,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "terms_hex": "0x0000000000002105626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+      "terms_hash": "0x8d711ff01b29542d661ec5c8f3b737a7498035d0f6fa2bd99f493c82acb790ae"
+    },
+    {
+      "host_chain_id": 84532,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "terms_hex": "0x0000000000014a34626974636f696e3a7442544300000000a11ce00000000000000000000000000000000001b0b0000000000000000000000000000000000002a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102e7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a5d45cb81aa765d69ca52e3869491ecf0e8fdf6a63d64e65b5213647ee4973ae5a4a4a32b51a76d77773517e7c103a7dcfdab36fe3cafa2bdb17f82b12fd019dbfd36a0a17d8af5e97e75083e9607dee24f03356908077b1987270a20aa3eea62a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b100000000000dbba0000000003b9aca0000000000000f42400000000005f5e100000000006b49e010000000006b49ee20000000006b4c9f3000000e10000000010f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206c0ffee01",
+      "terms_hash": "0xcf4d1ab4d3b45e1b3629f70af9022ec48cf56fc8a02421284afe74ab886c5776"
+    }
+  ],
+  "evm_instance_id": [
+    {
+      "chain_id": 1,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "evm_instance_id": "0x52a95770b9fdd9a7027f25500f0d4896e99a991b6e7ebc2299da57b714e11af5"
+    },
+    {
+      "chain_id": 11155111,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "evm_instance_id": "0x7e113fbba0e3b937af8806893bb3b8f017257d016c7c721790281a3e44866f82"
+    },
+    {
+      "chain_id": 8453,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "evm_instance_id": "0xc0083d1d0a4eb59ebcb0cdc3feb5865254aa9d2f09c0eb924ee9daa113338be3"
+    },
+    {
+      "chain_id": 84532,
+      "escrow": "0x5000000000000000000000000000000000000003",
+      "evm_instance_id": "0xa40b9d5866d9894365c9bbd3a19f2c08fc521aef51a2c48b600f7c5dbffa960e"
+    }
+  ],
+  "sol_instance_id": [
+    {
+      "cluster": "mainnet-beta",
+      "genesis_hash_hex": "0x45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0",
+      "escrow_program_id_hex": "0x69607429e471fc179d6c667fada9e7b4bd321d84d79dca94d04db703c8f07e1e",
+      "sol_instance_id": "0xc925da4f15086a7be379e7ca54b05014b25265bea6aa8b538410ae51c2fd5190"
+    },
+    {
+      "cluster": "devnet",
+      "genesis_hash_hex": "0xce59db5080fc2c6d3bcf7ca90712d3c2e5e6c28f27f0dfbb9953bdb0894c03ab",
+      "escrow_program_id_hex": "0x69607429e471fc179d6c667fada9e7b4bd321d84d79dca94d04db703c8f07e1e",
+      "sol_instance_id": "0xddcfc2ec8f0c43ac9b2142798a1761ebf05372f421251371eff2836bd2610219"
+    }
+  ],
+  "mul_base_eq_evm": [
+    {
+      "name": "u_1_low_s_v27",
+      "u": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "s": "0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "v": 27,
+      "expected_address": "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+      "result": true
+    },
+    {
+      "name": "u_2_high_s_v28",
+      "u": "0x0000000000000000000000000000000000000000000000000000000000000002",
+      "s": "0xf37cccfdf3b97758ab40c52b9d0e160e0537f9b65b9c51b2b3e502b62df02f30",
+      "v": 28,
+      "expected_address": "0x2b5ad5c4795c026514f8317c7a215e218dccd6cf",
+      "result": true
+    },
+    {
+      "name": "u_n_minus_1",
+      "u": "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+      "s": "0x8641998106234453aa5f9d6a3178f4f7b812e00b817a776265dfdd31b93e29a9",
+      "v": 28,
+      "expected_address": "0x80c0dbf239224071c59dd8970ab9d542e3414ab2",
+      "result": true
+    },
+    {
+      "name": "s_equals_half_n",
+      "u": "0xf113bc260a87566cfab50ba3016704f95a23f3b04957a5825f75f2b960d3b0c2",
+      "s": "0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0",
+      "v": 27,
+      "expected_address": "0x4b7e739ad2f122fc61b9842aa2d0a77fcb6c138b",
+      "result": true
+    },
+    {
+      "name": "s_equals_half_n_plus_1",
+      "u": "0x0eec43d9f578a993054af45cfe98fb05608ae93665f0fab9605c6bd36f62907f",
+      "s": "0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a1",
+      "v": 28,
+      "expected_address": "0x856d52db34774ce0cd013b27b478e1d15c5cacb8",
+      "result": true
+    },
+    {
+      "name": "u_zero",
+      "u": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "result": false
+    },
+    {
+      "name": "u_n",
+      "u": "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+      "result": false
+    }
+  ],
+  "addr_of_point": [
+    {
+      "scalar": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "x": "0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "y": "0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
+      "sec1": "0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "address": "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+    },
+    {
+      "scalar": "0x0000000000000000000000000000000000000000000000000000000000000002",
+      "x": "0xc6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "y": "0x1ae168fea63dc339a3c58419466ceaeef7f632653266d0e1236431a950cfe52a",
+      "sec1": "0x02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "address": "0x2b5ad5c4795c026514f8317c7a215e218dccd6cf"
+    },
+    {
+      "scalar": "0x00000000000000000000000000000000000000000000000000000000000a11ce",
+      "x": "0xa64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102",
+      "y": "0xe7af12d6e07238e7d5f5f6e9d6a529833a30f7385075fd74029db8009a5ace9a",
+      "sec1": "0x02a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102",
+      "address": "0xe05fcc23807536bee418f142d19fa0d21bb0cff7"
+    }
+  ],
+  "swap_core_packing": [
+    {
+      "status": 2,
+      "flags": 1,
+      "t_claim_deadline": 1800010800,
+      "settled_at": 0,
+      "word": "0x00000000000000000000000000000000000000000000000000006b49fc300102"
+    },
+    {
+      "status": 3,
+      "flags": 3,
+      "t_claim_deadline": 1800010800,
+      "settled_at": 1800020000,
+      "word": "0x0000000000000000000000000000000000000000006b4a2020006b49fc300303"
+    },
+    {
+      "status": 5,
+      "flags": 14,
+      "t_claim_deadline": 0,
+      "settled_at": 1800000500,
+      "word": "0x0000000000000000000000000000000000000000006b49d3f400000000000e05"
+    }
+  ],
+  "fee_and_conservation": [
+    {
+      "payout_gwei": "1000000000",
+      "claim_stipend_gwei": "2000000",
+      "stipend_disbursed": false,
+      "deployer_fee_gwei": "500000",
+      "vault_required_gwei": "1002500000",
+      "vault_fits_u64": true,
+      "claimed": {
+        "winner_gwei": "1002000000",
+        "fee_accrued_gwei": "500000"
+      },
+      "refunded_or_cancelled": {
+        "winner_gwei": "1002500000",
+        "fee_accrued_gwei": "0"
+      }
+    },
+    {
+      "payout_gwei": "1000000000",
+      "claim_stipend_gwei": "2000000",
+      "stipend_disbursed": true,
+      "deployer_fee_gwei": "500000",
+      "vault_required_gwei": "1002500000",
+      "vault_fits_u64": true,
+      "claimed": {
+        "winner_gwei": "1000000000",
+        "fee_accrued_gwei": "500000"
+      },
+      "refunded_or_cancelled": {
+        "winner_gwei": "1000500000",
+        "fee_accrued_gwei": "0"
+      }
+    },
+    {
+      "payout_gwei": "1999",
+      "claim_stipend_gwei": "0",
+      "stipend_disbursed": false,
+      "deployer_fee_gwei": "0",
+      "vault_required_gwei": "1999",
+      "vault_fits_u64": true,
+      "claimed": {
+        "winner_gwei": "1999",
+        "fee_accrued_gwei": "0"
+      },
+      "refunded_or_cancelled": {
+        "winner_gwei": "1999",
+        "fee_accrued_gwei": "0"
+      }
+    },
+    {
+      "payout_gwei": "2000",
+      "claim_stipend_gwei": "7",
+      "stipend_disbursed": false,
+      "deployer_fee_gwei": "1",
+      "vault_required_gwei": "2008",
+      "vault_fits_u64": true,
+      "claimed": {
+        "winner_gwei": "2007",
+        "fee_accrued_gwei": "1"
+      },
+      "refunded_or_cancelled": {
+        "winner_gwei": "2008",
+        "fee_accrued_gwei": "0"
+      }
+    },
+    {
+      "payout_gwei": "18000000000000000000",
+      "claim_stipend_gwei": "0",
+      "stipend_disbursed": false,
+      "deployer_fee_gwei": "9000000000000000",
+      "vault_required_gwei": "18009000000000000000",
+      "vault_fits_u64": true,
+      "claimed": {
+        "winner_gwei": "18000000000000000000",
+        "fee_accrued_gwei": "9000000000000000"
+      },
+      "refunded_or_cancelled": {
+        "winner_gwei": "18009000000000000000",
+        "fee_accrued_gwei": "0"
+      }
+    }
+  ],
+  "forced_deposit": {
+    "alias": [
+      {
+        "l1": "0x0000000000000000000000000000000000000000",
+        "l2": "0x1111000000000000000000000000000000001111"
+      },
+      {
+        "l1": "0xffffffffffffffffffffffffffffffffffffffff",
+        "l2": "0x1111000000000000000000000000000000001110"
+      }
+    ],
+    "opaque_data_layout": {
+      "mint": [
+        0,
+        32
+      ],
+      "value": [
+        32,
+        64
+      ],
+      "gas_limit": [
+        64,
+        72
+      ],
+      "is_creation": [
+        72,
+        73
+      ],
+      "data": [
+        73,
+        null
+      ]
+    },
+    "claim_scalar_calldata_range": [
+      36,
+      68
+    ],
+    "claim_scalar_opaque_data_range": [
+      109,
+      141
+    ]
+  }
+}
