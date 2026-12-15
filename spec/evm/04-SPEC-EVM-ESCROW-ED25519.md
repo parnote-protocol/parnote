@@ -110,7 +110,7 @@ All times use `block.timestamp`. `block.number` and `tx.origin` are never read.
   - `DEPLOYER_FEE_BPS <= 200`;
   - `DEPLOYER_FEE_RECIPIENT != address(0)`;
   - `DEPLOYER_FEE_RECIPIENT` is not in `0x01..0xffff`, not an OP-Stack predeploy (`0x4200...` range), and not the pool, the escrow or the bond address;
-  - `POOL != address(0)`, `POOL` is not in `0x01..0xffff`, and `POOL != address(this)`.
+  - `POOL != address(0)`, `POOL` is not in `0x01..0xffff`, `POOL != address(this)`, `POOL` has code (`POOL.code.length != 0`) and `POOL != TABLE_ADDR` (all `0x801A`).
 - The constructor MUST NOT read `msg.sender`.
 
 ### 3.2 Constructor Self-Test
@@ -150,8 +150,8 @@ Passed as `bytes calldata terms` of exactly 452 bytes to every function. Every p
 | ---: | ---: | :--- | :--- | :--- |
 | `0` | `8` | `host_chain_id` | `u64` | MUST equal `block.chainid` at opening (`0x8008`) |
 | `8` | `16` | `asset_chain_tag` | bytes | Non-empty printable ASCII (`0x21..=0x7E`) containing `:`, followed only by `0x00` bytes (`0x8002`) |
-| `24` | `20` | `alice_refund_auth` | address | Not `address(0)`, `address(this)` or `POOL` (`0x8003`) |
-| `44` | `20` | `bob_claim_auth` | address | Not `address(0)`, `address(this)` or `POOL` (`0x8003`) |
+| `24` | `20` | `alice_refund_auth` | address | Not `address(0)`, `address(this)`, `POOL` or `TABLE_ADDR` (`0x8003`) |
+| `44` | `20` | `bob_claim_auth` | address | Not `address(0)`, `address(this)`, `POOL` or `TABLE_ADDR` (`0x8003`) |
 | `64` | `64` | `S_a` | `x[32] \|\| y[32]` | `pointCheck` with witness `Q_0` (Section 5.3; `0x8004`/`0x8005`) |
 | `128` | `64` | `S_b` | `x[32] \|\| y[32]` | `pointCheck` with `Q_1`; `S_b.y != S_a.y` (so `S_b != +/- S_a`) (`0x8004`/`0x8005`) |
 | `192` | `64` | `U_a` | `x[32] \|\| y[32]` | `pointCheck` with `Q_2` (`0x8004`/`0x8005`) |
@@ -479,10 +479,10 @@ Single-transaction shielded opening. The Solana `create_swap`, `fund_swap_from_p
    - `args.publicOut >= vault_required`;
    - `args.flags & 0xFC == 0`;
    - `args.recipient == address(this)`;
-   - `args.feeRecipient` is neither `address(this)` nor `POOL`.
+   - `args.feeRecipient` is neither `address(this)` nor `POOL`, and is not `address(0)` when `args.fee > 0`.
 3. Copy `args` to memory. Set `flags = (flags & 0x01) | 0x02` and `adapterDataHash = terms_hash`. The escrow supplies the hash; the caller cannot substitute it.
 4. Write `status = Open` and emit `SwapOpened(..., fromPool = true, terms)`.
-5. Set `EXPECT_POOL = 1` and `POOL_RECEIVED_WEI = 0`, call `POOL.transact(args)` with zero value, then set `EXPECT_POOL = 0`. Any pool revert bubbles up.
+5. Set `EXPECT_POOL = 1` and `POOL_RECEIVED_WEI = 0`, call `POOL.transact(args)` with zero value, then set `EXPECT_POOL = 0`, read `POOL_RECEIVED_WEI` and reset it to `0`, so no transient value survives the call. Any pool revert bubbles up.
 6. Require `POOL_RECEIVED_WEI == args.publicOut * 10^9` (`0x8012`).
 7. **Gas drop:** `drop = args.publicOut - vault_required`. If `drop > 0`, push `drop * 10^9` wei to Alice with all gas, and revert `0x8014` on failure. A shielded Alice uses a fresh authority address that has no ETH for `setReady`, `refund` or settlement. The drop is bound by the proof through `public_out`.
 
@@ -496,7 +496,7 @@ Security properties:
 
 ### 8.3 `setReady(terms)`
 
-Requirements: caller is Alice (`0x800B`), `status == Open` (`0x800A`), `block.timestamp <= t_ready_deadline` (`0x800D`).
+Requirements: caller is Alice (`0x800B`), `status == Open` and `CANCEL_ALICE` clear (`0x800A`, `EVM-P2-2`), `block.timestamp <= t_ready_deadline` (`0x800D`).
 
 Effects: `status = Ready`, `t_claim_deadline = block.timestamp + claim_window`.
 
@@ -504,7 +504,7 @@ Stipend push, when `claim_stipend_gwei > 0`:
 
 1. Require `gasleft() >= 80_000` (`0x8018`).
 2. Set `STIPEND_DISBURSED`.
-3. `call` Bob with `claim_stipend_gwei * 10^9` wei and exactly `30_000` gas, copying no return data.
+3. `call` Bob with `claim_stipend_gwei * 10^9` wei and exactly `30_000` gas, copying no return data. The call carries value, so the EVM adds its `2_300` gas call stipend: Bob's code runs with `32_300` gas.
 4. On failure, clear `STIPEND_DISBURSED` and continue.
 
 The gas floor stops Alice from forcing the push to fail by under-supplying gas. An undisbursed stipend stays escrowed and is paid at settlement (Section 9).
@@ -515,11 +515,11 @@ Emit `SwapReady`.
 
 | Function | Caller | State and time condition | Effect |
 | :--- | :--- | :--- | :--- |
-| `claim` | Bob | `Ready && block.timestamp < t_claim_deadline` | require `mulBaseEq(sB, S_b.x, S_b.y)` (`0x800E`); `revealedSecret = sB`; `status = Claimed` |
+| `claim` | Bob | `Ready && !CANCEL_BOB && block.timestamp < t_claim_deadline` | require `mulBaseEq(sB, S_b.x, S_b.y)` (`0x800E`); `revealedSecret = sB`; `status = Claimed` |
 | `refund` | Alice | `(Open && block.timestamp >= t0) \|\| (Ready && block.timestamp >= t_claim_deadline)` | require `mulBaseEq(sA, S_a.x, S_a.y)` (`0x800E`); `revealedSecret = sA`; `status = Refunded` |
 | `punish` | Bob | `(Open \|\| Ready) && block.timestamp >= t2` | `revealedSecret` stays zero; `status = Punished` |
 
-- Errors: `0x800B` (caller), `0x800A` (state), `0x800C` or `0x800D` (time), `0x800E` (secret).
+- Errors: `0x800B` (caller), `0x800A` (state; for `claim` also Bob's own cancel consent), `0x800C` or `0x800D` (time), `0x800E` (secret). The consent check precedes the time and secret checks.
 - `settled_at` stays `0`, no ETH moves, and there is no external call other than precompile `0x02`.
 - `claim` and `refund` are mutually exclusive in time for a `Ready` swap. `claim` and `punish` are too: `t_claim_deadline <= t2 - 86_400`.
 - **`refund` has no upper bound.** It stays valid after `t2` until a `punish` lands, so Alice can still exit after a chain or sequencer outage. From `t2` the two calls race. The SDK cutoffs of Section 11.4 keep an honest Alice out of that race.
@@ -535,6 +535,7 @@ Emit `SwapReady`.
 - Requirements: `status` is `Open` or `Ready` (`0x800A`); caller is Alice or Bob (`0x800B`).
 - Effect: use two independent `if` checks (not `else if`). If `msg.sender == Alice`, set `CANCEL_ALICE` and emit `SwapCancelConsent(terms_hash, Alice)`. If `msg.sender == Bob`, set `CANCEL_BOB` and emit `SwapCancelConsent(terms_hash, Bob)`. A self-swap with `alice_refund_auth == bob_claim_auth` thus cancels in one call. When both bits are set, `status = Cancelled` and `SwapCancelled` is emitted.
 - Consent is not revocable and reveals no secret. `Cancelled` is the only state in which Alice recovers her ETH without `s_a`. The SDK rules that make this safe for Bob are in Section 11.5.
+- **On-chain consent guards (`EVM-P2-2`):** a party's own consent forbids its forward transition with `0x800A`: `CANCEL_ALICE` blocks `setReady`, `CANCEL_BOB` blocks `claim`. The counterparty's consent alone blocks nothing, and `punish` is not consent-guarded. `refund` is deliberately not guarded: if Bob withholds his consent, Alice still refunds from `t0` (`Open`) or `t_claim_deadline` (`Ready`) under the Section 11.4 cutoffs, so Bob can never refuse `cancelMutual` and hold her vault until `punish` at `t2`.
 
 ### 8.6 `settlePublic(terms, destination)` and `settleToPool(terms, args)`
 
@@ -552,10 +553,10 @@ Common effects, before any external call:
 
 Amounts are in Section 9.
 
-- **`settlePublic`:** `destination` MUST NOT be `address(0)`, `address(this)` or `POOL` (`0x8011`). Push `winner_gwei * 10^9` wei with all gas; revert `0x8014` on failure. Nothing changes on a revert, and the winner retries with another destination.
+- **`settlePublic`:** `destination` MUST NOT be `address(0)`, `address(this)`, `POOL` or `TABLE_ADDR` (`0x8011`). Push `winner_gwei * 10^9` wei with all gas; revert `0x8014` on failure. Nothing changes on a revert, and the winner retries with another destination.
 - **`settleToPool`:**
   - require `args.publicIn == winner_gwei`, `args.publicOut == 0`, `args.flags & 0xFE == 0` and `args.adapterDataHash == 0`, else `0x8010`;
-  - require `args.feeRecipient` to be neither `address(this)` nor `POOL`, else `0x8011`;
+  - require `args.feeRecipient` to be neither `address(this)` nor `POOL`, and not `address(0)` when `args.fee > 0`, else `0x8011`;
   - call `POOL.transact{value: winner_gwei * 10^9}(args)`.
   - The escrow is the pool depositor (`msg.sender` of the pool call), and it is bound in the proof.
   - A pool revert reverts the settlement, and the winner retries with a fresh proof.
@@ -1078,7 +1079,7 @@ abstract EscrowCoreEd25519       // 452 B terms parsing, terms_hash, state machi
 
 ### 14.1 LUSD Leaf Rules (Ethereum L1 Only)
 - **Not deployed on Base L2:** Base L2 remains strictly native ETH-only.
-- **Inheritance & full LUSD parity:** Inherits all hardened LUSD leaf rules from `02-SPEC-EVM-ESCROW-SECP256K1.md` Section 14.1 (`internal` core entry points in `EscrowCoreEd25519`, non-payable `external` leaf, mainnet `block.chainid == 1` LUSD/Liquity pin, `IERC20Metadata(LUSD).decimals() == 18`, `openSwapPublic` `safeTransferFrom` + balance-delta check `0x800F`, `fundSwapFromPool` exact `args.publicOut == vault_required` (`0x8010`) + synchronous `P[LUSD].transact(args)` under Pool Rule A-1 + balance-delta check `0x8012`, `LUSD_STIPEND_PUSH_GAS = 65_000` / `LUSD_STIPEND_PUSH_MIN_GASLEFT = 120_000`, `5 bps` fee accrued in kind in `accruedDeployerFeeWei`, rejection of all 5 Liquity forbidden recipients for auths / `destination` / `feeRecipient` / `DEPLOYER_FEE_RECIPIENT`, and L1 ETH pre-funding for LUSD-leg EOA authorities).
+- **Inheritance & full LUSD parity:** Inherits all hardened LUSD leaf rules from `02-SPEC-EVM-ESCROW-SECP256K1.md` Section 14.1 (`internal` core entry points in `EscrowCoreEd25519`, non-payable `external` leaf, mainnet `block.chainid == 1` LUSD/Liquity pin, `IERC20Metadata(LUSD).decimals() == 18`, `openSwapPublic` `safeTransferFrom` + balance-delta check `0x800F`, `fundSwapFromPool` exact `args.publicOut == vault_required` (`0x8010`) + synchronous `P[LUSD].transact(args)` under Pool Rule A-1 + balance-delta check `0x8012`, `settleToPool` exact debit `before - after == winner_gwei * 10^9` around `P[LUSD].transact(args)` (`0x8012`), `LUSD_STIPEND_PUSH_GAS = 65_000` / `LUSD_STIPEND_PUSH_MIN_GASLEFT = 120_000`, `5 bps` fee accrued in kind in `accruedDeployerFeeWei`, rejection of all 5 Liquity forbidden recipients for auths / `destination` / `feeRecipient` / `DEPLOYER_FEE_RECIPIENT`, and L1 ETH pre-funding for LUSD-leg EOA authorities).
 
 ### 14.2 Shared `CREATE2` Comb-Table Data Contract (Normative for v1)
 - To guarantee ample EIP-170 headroom for both `ParnoteEscrowEd25519` and `ParnoteEscrowEd25519LUSD` and save about `2_400_000` deploy gas per escrow leaf, `COMB_TABLE` is deployed once via `CREATE2` (`0x4e59b44847b379578588920cA78FbF26c0B4956C`, salt `SALT_ED25519_TABLE = SHA256("parnote-evm-ed25519-table-v1")`) as an immutable data-only contract `ParnoteEd25519Table` (`12_289` bytes: leading `0x00` `STOP` byte followed by the `12_288`-byte `COMB_TABLE`; identical deterministic address on all chains).

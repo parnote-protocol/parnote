@@ -44,7 +44,7 @@ Constructor parameters (immutable):
 - `TROVE_MANAGER` (`address`): Liquity v1 `TroveManager` (`0xA39739EF8b0231DbFA0DcdA07d7e29faAbCf4bb2` on mainnet)
 - `ACTIVE_POOL` (`address`): Liquity v1 `ActivePool` (`0xDf9Eb223bAFBE5c5271415C75aeCD68C21fE3D7F` on mainnet)
 
-Constructor checks (revert `0x900A`): all four addresses non-zero with `code.length > 0`, `IERC20Metadata(LUSD).decimals() == 18`, and `if (block.chainid == 1)` require exact equality with the four canonical mainnet addresses above (mock addresses permitted only on Sepolia). Also caches Liquity's `STABILITY_POOL` and `BORROWER_OPERATIONS` from `LUSD` for `refundRecipient` validation.
+Constructor checks (revert `0x900A`): all four addresses non-zero with `code.length > 0` and pairwise distinct (`P_ETH` is none of `LUSD`, `TROVE_MANAGER`, `ACTIVE_POOL`), `TROVE_MANAGER.activePool() == ACTIVE_POOL` whenever that getter answers with a 32-byte word (Liquity v1 exposes it), `IERC20Metadata(LUSD).decimals() == 18`, and `if (block.chainid == 1)` require exact equality with the four canonical mainnet addresses above (mock addresses permitted only on Sepolia). Also caches Liquity's `STABILITY_POOL` and `BORROWER_OPERATIONS` from `LUSD` for `refundRecipient` validation.
 
 EIP-712 domain separator (computed dynamically using `block.chainid` and `address(this)`, exposed via EIP-5267 `eip712Domain()`):
 - `name = "ParnoteRedeemAdapter"`
@@ -137,7 +137,7 @@ interface IParnoteRedeemAdapter {
 4. Validate `keccak256(abi.encode(ethArgs)) == intent.ethTransactHash` (`0x9004`).
 5. Verify EIP-712 signature `intentSig` over `intent`: require `intentSig.v in {27, 28}`, `uint256(intentSig.s) <= SECP_HALF_N`, `recovered != address(0)`, and `recovered == intent.owner` (`0x9003`).
 6. If `permitSig.r != bytes32(0)`: execute `try ILUSD(LUSD).permit(intent.owner, address(this), intent.lusdIn, intent.deadline, permitSig.v, permitSig.r, permitSig.s) {} catch {}` (tolerant of front-run permit).
-7. Record `lusdBalBefore = LUSD.balanceOf(address(this))` and pull `intent.lusdIn` via `SafeERC20.safeTransferFrom(LUSD, intent.owner, address(this), intent.lusdIn)`. Require `LUSD.balanceOf(address(this)) - lusdBalBefore == intent.lusdIn` (`0x9005`).
+7. Record `lusdBalBefore = LUSD.balanceOf(address(this))` and pull `intent.lusdIn` via `SafeERC20.safeTransferFrom(LUSD, intent.owner, address(this), intent.lusdIn)`. Require `lusdBalAfterPull >= lusdBalBefore && lusdBalAfterPull - lusdBalBefore == intent.lusdIn` with `lusdBalAfterPull = LUSD.balanceOf(address(this))` (`0x9005`, never `Panic(0x11)` on a shrinking balance).
 8. Record `ethBalBefore = address(this).balance`.
 9. Set transient `EXPECT_ACTIVE_POOL = 1`, call `ITroveManager(TROVE_MANAGER).redeemCollateral(intent.lusdIn, hints.firstRedemptionHint, hints.upperPartialRedemptionHint, hints.lowerPartialRedemptionHint, hints.partialRedemptionHintNICR, hints.maxIterations, intent.maxFeePct)`, then clear `EXPECT_ACTIVE_POOL = 0`.
 10. Compute `lusdBalAfter = LUSD.balanceOf(address(this))`. Require `lusdBalAfter >= lusdBalBefore && lusdBalAfter <= lusdBalBefore + intent.lusdIn` (`0x9005`). Let `unburned = lusdBalAfter - lusdBalBefore`. If `unburned > 0`: require `intent.refundRecipient != address(0)` (`0x9005`) and transfer `unburned` LUSD to `intent.refundRecipient` via `SafeERC20.safeTransfer`. Require `LUSD.balanceOf(address(this)) == lusdBalBefore` (`0x9005`).

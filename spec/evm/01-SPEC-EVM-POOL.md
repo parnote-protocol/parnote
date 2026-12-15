@@ -127,12 +127,12 @@ Packed slot `0`:
 | `[64, 104)` | `next_leaf_index` | `uint40` | always even, `<= 2^32` |
 | `[104, 120)` | `root_head` | `uint16` | index of the newest root, `< 4096` |
 | `[120, 160)` | `deploy_ts` | `uint40` | `block.timestamp` at construction |
-| `[160, 200)` | `last_root_ts` | `uint40` | `block.timestamp` of the newest root |
+| `[160, 200)` | `last_root_ts` | `uint40` | `block.timestamp` of the newest root (recorded only, never compared) |
 | `[200, 256)` | reserved | | zero |
 
 Transient storage (EIP-1153): slot `0` is the reentrancy lock (`0` unlocked, `1` locked).
 
-Constructor effects: `deploy_ts = block.timestamp`, `last_root_ts = 0`, `next_leaf_index = 0`, `tracked_tvl = 0`, `root_head = 0`, `roots[0] = ZEROS[32]`, `syncAccumulator = 0`. Setting `last_root_ts = 0` ensures the first transaction in the deployment block advances `root_head` from `0` to `1` instead of overwriting `ZEROS[32]` at `roots[0]`. `filledSubtrees` stays zero and is never read before it is written (Section 10.2). There is no separate `current_root` variable; the current root is `roots[root_head]`.
+Constructor effects: `deploy_ts = block.timestamp`, `last_root_ts = 0`, `next_leaf_index = 0`, `tracked_tvl = 0`, `root_head = 0`, `roots[0] = ZEROS[32]`, `syncAccumulator = 0`. Every insert advances `root_head` (Section 10.3), so the first insert writes `roots[1]` and `ZEROS[32]` stays at `roots[0]` until the ring wraps. `filledSubtrees` stays zero and is never read before it is written (Section 10.2). There is no separate `current_root` variable; the current root is `roots[root_head]`.
 
 ## 6. ABI
 
@@ -424,20 +424,17 @@ next_leaf_index += 2
 ### 10.3 Root Ring
 
 - **Lookup:** O(1) through `rootIndex` (step 10). An index `>= 4096` or a zero root always rejects, so an unwritten slot never matches.
-- **Update** after a non-terminal insert:
+- **Update** after a non-terminal insert (`EVM-P2-1`):
 
 ```text
-if block.timestamp == last_root_ts:
-    roots[root_head] = new_root                       // same-timestamp overwrite
-else:
-    root_head = (root_head + 1) & 4095
-    roots[root_head] = new_root
-    last_root_ts = block.timestamp
+root_head = (root_head + 1) & 4095
+roots[root_head] = new_root
+last_root_ts = block.timestamp
 ```
 
-- The ring holds one root per distinct `block.timestamp` that inserted. `block.timestamp` is used only as an equality tag here. `block.number` is not used anywhere.
-- **Minimum horizon:** 4,096 distinct timestamps. That is at least `49_152` s (13.65 h) on L1 and at least `8_192` s (2.27 h) on Base, even if every block inserts.
-- The overwrite rule is a liveness defence. Without it, 4,096 cheap transactions on Base could flush the ring within seconds.
+- Every insert gets its own slot. `block.timestamp` is recorded in `last_root_ts` for indexers and is never compared. `block.number` is not used anywhere.
+- **Why no same-timestamp overwrite.** Earlier drafts overwrote `roots[root_head]` when `block.timestamp == last_root_ts`. On chains with sub-second blocks (Arbitrum One about 0.25 s, BSC about 0.75 s) consecutive blocks share one integer second, so that rule overwrote the finalized root of block N with the root of block N + 1. A proof built against the end of block N then failed `0x500C`, even though the SDK followed the completed-block rule below.
+- **Horizon:** the last 4,096 inserts. A root stays valid until 4,096 further non-terminal `transact` calls land. Measured in time the horizon is `4_096 * G_tx / gas_throughput`, with `G_tx` about `0.83M` to `1.05M` gas per `transact` (Section 12). It is minutes, not hours, if blocks are filled with pool calls. A flushed root costs a rebuilt proof and never funds: the pool has no deadline.
 - The SDK MUST build proofs against the root at the end of a completed block, never against an intra-block or preconfirmed (flashblock) root.
 
 ## 11. Sync Accumulator and Event
@@ -481,7 +478,7 @@ Arithmetic from EIP-1108, EIP-2929 and EIP-2028. `forge snapshot` values in CI a
 | **Core subtotal (no tree)** | **about `327_000`** | |
 | 32 Poseidon hashes | `32 * P2` = `448_000` to `672_000` | |
 | Frontier write and reads | `5_000 + 2_100 * popcount(i)` | first write per level `22_100` |
-| Root ring write | `22_100` first 4,096 advances, then `5_000` | same-timestamp overwrite `5_000` |
+| Root ring write | `22_100` first 4,096 inserts, then `5_000` | every insert advances (Section 10.3) |
 | **`transact` private transfer** | **about `0.83M` to `1.05M`** | |
 | Withdrawal extra | `11_600` per payee, plus `25_000` if the account is new | |
 
@@ -514,7 +511,7 @@ This is the one open design decision that can move L1 cost materially. It MUST b
 | Chain id | `1` / `11155111` | `8453` / `84532` | bound at run time in `ext_hash` |
 | Block time | 12 s slots | 2 s | `block.timestamp` only; ramp is `7_776_000` s on both |
 | Timestamp control | fixed by slot | fixed cadence; L2 time may lag wall time during a sequencer outage | lag only delays the ramp; no deadline exists in the pool |
-| Root ring horizon | at least 13.65 h | at least 2.27 h | same-timestamp overwrite (Section 10.3) |
+| Root ring horizon | last 4,096 inserts | last 4,096 inserts | every insert advances (Section 10.3) |
 | Mempool | public | private sequencer | relayers simulate; no secret exists in pool calldata |
 | Censorship | proposer and builder level | sequencer; forced inclusion from L1 | Section 14.1 |
 | `msg.sender` for forced tx | n/a | L1 EOA unchanged; L1 contract aliased | `tx.origin` never read; rules A-1, A-2 use `msg.sender` |
@@ -531,7 +528,7 @@ A user censored by the Base sequencer calls `OptimismPortal.depositTransaction(t
 
 1. **Withdrawal (`publicOut > 0`, flag `0x02` clear):** callable by any L1 sender. The proof binds `recipient`, not the caller. Always reachable.
 2. **Deposit (`publicIn > 0`):** the proof MUST be built with `depositor` equal to the L2 `msg.sender` of the forced transaction. That is the L1 EOA address itself, or `applyL1ToL2Alias(l1Contract) = l1Contract + 0x1111000000000000000000000000000000001111` (mod `2^160`) for an L1 contract. The L1 call MUST pass both `msg.value == publicIn * 10^9` and `_value == publicIn * 10^9` to `depositTransaction` so that the minted L2 value delivered to the pool equals `publicIn * 10^9`.
-3. **Execution time:** the forced transaction executes in the first L2 block of its L1 origin epoch. Its `block.timestamp` is at most `BASE_MAX_SEQ_DRIFT_S = 1_800` s after the L1 block timestamp. That is far inside the 8,192 s ring horizon, so a root that was current at L1 submission is still in the ring.
+3. **Execution time:** the forced transaction executes in the first L2 block of its L1 origin epoch. Its `block.timestamp` is at most `BASE_MAX_SEQ_DRIFT_S = 1_800` s after the L1 block timestamp. The root it proves against stays in the ring until 4,096 further inserts land (Section 10.3). A sequencer that both censors and fills the ring with 4,096 valid `transact` calls inside that window can make the forced call fail `0x500C`. The SDK then rebuilds the proof against a newer root and resubmits; funds are never at risk (item 4), but each round costs the user an L1 deposit. This is the price of `EVM-P2-1` and is tracked as open item `EVM-P2-1-O1` in the Task 32 report.
 4. **Canonicity:** the sequencer may withhold batches for up to the sequencing window (3,600 L1 blocks; `BASE_SEQ_WINDOW_S = 54_000` s conservatively absorbs >=20% missed L1 slots). After that the deposit is derived from L1 alone. The pool has no deadline, so this delays a user but never costs funds. A proof whose root expired is simply rebuilt.
 5. **Forced gas limit:** the SDK MUST pass `_gasLimit >= 1_400_000` (`SDK_FORCED_L2_GAS_LIMIT_POOL`) for any forced transaction calling `transact` (directly or through escrow/bond) to cover cold storage, Groth16, Poseidon2 insertion, callback payouts, and EIP-150 63/64 margin.
 6. The SDK resolves the portal address and the rollup parameters from the Superchain registry and pins them. The two constants above are worst-case design bounds, not on-chain values.
@@ -565,7 +562,7 @@ Notes are not chain-separated inside the circuit: `DOMAIN_CM` and the nullifier 
 | `EP-7` | `next_leaf_index` even, non-decreasing, `<= 2^32`; `+2` below capacity with non-zero commitments, `+0` at capacity with zero commitments | invariant, storage-cheat test at capacity |
 | `EP-8` | A nullifier is accepted at most once; `nf0 != nf1`; `nf` and `nf + R_BN254` cannot both be spent | fuzz |
 | `EP-9` | `cap` is non-decreasing in time, `10 ETH` at deploy, uncapped from `7_776_000` s, never rejects `new_tvl <= tracked_tvl` | `halmos`, vectors |
-| `EP-10` | Root lookup is O(1); index `>= 4096` or zero root rejects; same-timestamp overwrite vs advance | unit with `vm.warp` |
+| `EP-10` | Root lookup is O(1); index `>= 4096` or zero root rejects; every insert advances `root_head`, and two inserts in one `block.timestamp` keep both roots (`EVM-P2-1`) | unit with `vm.warp` and `vm.roll`, `halmos` |
 | `EP-11` | Rule A-1: a copied adapter-bound withdrawal from any other caller reverts and spends nothing | unit |
 | `EP-12` | `ext_hash` matches the reference encoder; changing `chainid` (`vm.chainId`), pool address, caller, recipient, any flag or any ciphertext byte changes it | differential fuzz |
 | `EP-13` | One valid proof fails after `vm.chainId` changes or at a second deployment address | unit |
@@ -598,7 +595,7 @@ The cap is enforced only when `new_tvl > tracked_tvl`. Donations are excluded.
 
 ## 17. Test Vectors
 
-`vectors/evm_pool_v1_vectors.json` families: `ext_hash_evm` (all four flag combinations, deposit, withdrawal, private transfer, each on the four chain ids), `packed_amounts`, `groth16_evm_encoding` (snarkjs proof to 8 words, and Solana 128 B proof to the same 8 words), `vk_sha256`, `merkle_insert` (shared with Solana), `root_ring_timestamp`, `tvl_cap_gwei`, `sync_accumulator_evm`, `unit_scaling`. Shared families reused unchanged from `vectors/v3_test_vectors.json`: `poseidon`, `merkle_zeros`, `merkle_order`, `bn254_canonical`, `truncate248`.
+`vectors/evm_pool_v1_vectors.json` families: `ext_hash_evm` (all four flag combinations, deposit, withdrawal, private transfer, each on the four chain ids), `packed_amounts`, `groth16_evm_encoding` (snarkjs proof to 8 words, and Solana 128 B proof to the same 8 words), `vk_sha256`, `merkle_insert` (shared with Solana), `root_ring_advance`, `tvl_cap_gwei`, `sync_accumulator_evm`, `unit_scaling`. Shared families reused unchanged from `vectors/v3_test_vectors.json`: `poseidon`, `merkle_zeros`, `merkle_order`, `bn254_canonical`, `truncate248`.
 
 ## 18. Deviations from the Solana Pool
 
@@ -636,6 +633,7 @@ abstract PoolCore            // Internal _transact: Merkle tree, nullifiers, Gro
   - **`_pull(publicIn * 10^9)`:** always pulls from `msg.sender` (NEVER from a caller-supplied `depositor` parameter), recording `balBefore = LUSD.balanceOf(address(this))`, calling `SafeERC20.safeTransferFrom(LUSD, msg.sender, address(this), amount)`, and requiring `LUSD.balanceOf(address(this)) >= balBefore` and `LUSD.balanceOf(address(this)) - balBefore == amount` (`0x5011`).
   - **`_push(to, amount, errCode)`:** calls low-level `LUSD.call(abi.encodeCall(IERC20.transfer, (to, amount)))`, requiring `success && (returndatasize == 0 || (returndatasize >= 32 && abi.decode(ret, (bool))))`, else reverting `PoolError(errCode)` (so all failures revert with `PoolError(code)` per Section 6.2; Liquity-forbidden recipients revert atomically at Step 15 without spending nullifiers).
   - **`transactWithPermit(TransactArgs calldata args, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external returns (uint64 leafIndex, uint256 newRoot)`:** acquires transient lock (`tstore(0, 1)`), requires `args.publicIn > 0` (`0x5004`), executes `try ILUSD(LUSD).permit(msg.sender, address(this), uint256(args.publicIn) * 10^9, deadline, v, r, s) {} catch {}` (tolerant of front-run permit), then calls internal `_transactUnlocked(args)` and clears `tstore(0, 0)`.
+  - **`poolBalance()`:** a failed or short `LUSD.balanceOf` reverts `0x5011` instead of reporting `0`.
   - **Solvency invariant:** `LUSD.balanceOf(address(this)) >= uint256(tracked_tvl) * 10^9` after every call. Direct LUSD transfers to the pool are untracked donations and never credit `tracked_tvl`.
   - **Domain separation:** `ext_hash` binds `block.chainid` and `address(this)`. Because `ParnotePool` and `ParnotePoolLUSD` have distinct addresses, proofs can never replay between `P[ETH]` and `P[LUSD]`. Wallets MUST derive note blindings per pool address.
   - **Relayer fees:** Paid in kind (`LUSD`) via `args.fee`, allowing `P[LUSD]` users to transact without holding public `ETH`.

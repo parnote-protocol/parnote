@@ -66,7 +66,7 @@ unbonding_delay_s = 600        if block.chainid == 11155111 or block.chainid == 
 
 - Compiler settings as in `01-SPEC-EVM-POOL.md` Section 4.1.
 - Deployed with `CREATE2` through `0x4e59b44847b379578588920cA78FbF26c0B4956C`, salt `SHA256("parnote-evm-bond-v1")`, constructor argument `POOL`. The pool address is identical on all chains, so the init code, the bond address and the runtime bytecode are identical too.
-- The constructor MUST NOT read `msg.sender` and writes no storage.
+- The constructor MUST NOT read `msg.sender` and writes no storage. It reverts `0x100E` unless `POOL` is outside `0x00..0xffff`, is not the bond itself and has code (`POOL.code.length != 0`).
 - The SDK pins the bond address and `keccak256(runtime code)` per chain.
 
 ## 4. Zero-Fee Design
@@ -259,7 +259,7 @@ Every `uint64` bitmask is accepted, including `0`. The function is not payable.
    - `args.feeRecipient` is neither `address(this)` nor `POOL`.
 3. Copy `args` to memory. Set `flags = (flags & 0x01) | 0x02` and `adapterDataHash` to the value of Section 8.
 4. Effects: widen `uint256(totalBondedGwei) + uint256(bonded_gwei)` and require `<= type(uint64).max` (`0x1012`) before storing `totalBondedGwei = uint64(...)` so custom error `0x1012` fires instead of `Panic(0x11)`. Set `state = Active`, `funded_at = descriptor_updated_at = block.timestamp`. Emit `BondFunded`.
-5. Set `EXPECT_POOL = 1` and `POOL_RECEIVED_WEI = 0`, call `POOL.transact(args)` with zero value, then set `EXPECT_POOL = 0`. Any pool revert bubbles up and undoes step 4.
+5. Set `EXPECT_POOL = 1` and `POOL_RECEIVED_WEI = 0`, call `POOL.transact(args)` with zero value, then set `EXPECT_POOL = 0`, read `POOL_RECEIVED_WEI` and reset it to `0`, so no transient value survives the call. Any pool revert bubbles up and undoes step 4.
 6. Require `POOL_RECEIVED_WEI == bonded_gwei * 10^9` (`0x1010`).
 
 Security properties:
