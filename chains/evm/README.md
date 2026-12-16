@@ -41,7 +41,12 @@ forge test                           # all suites
 forge build --sizes --skip test --skip script
 forge snapshot                       # .gas-snapshot; the gas suite also writes snapshots/evm.json
 python3 -I scripts/scan_forbidden.py # forbidden keywords (source) and opcodes (runtime code)
+FOUNDRY_INVARIANT_RUNS=128 FOUNDRY_INVARIANT_DEPTH=50 forge test --match-contract ParnoteInvariants -vv
+bash scripts/fuzz_l2_negative_control.sh # 5 injected bugs; the stateful fuzzer must catch all 5
+medusa fuzz --config medusa.json --workers 4 --timeout 60 # Medusa smoke (GCP Spot: --workers 24)
 ```
+
+The Stage B stateful differential fuzzer lives in `test/invariant/`: `ReferenceModel.sol` (independent shadow model), `ParnoteInvariantHandler.sol` (bounded actions over all ten contracts with step-by-step differential checks), `ParnoteInvariants.t.sol` (Foundry `StdInvariant`) and `MedusaHarness.sol` (Medusa `property_*` entry point). See `reports/TASK33_EVM_STATEFUL_FUZZ_REPORT.md`.
 
 `scripts/check_evm.sh BASE_REF` additionally requires `git diff BASE_REF -- chains/solana/ circuits/ sdk/ maker/ walletd/ tests/` to be empty.
 

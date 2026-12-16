@@ -4,3 +4,5 @@ broadcast/
 /lib/
 out-halmos/
 cache-halmos/
+medusa-corpus/
+crytic-export/
