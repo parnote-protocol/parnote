@@ -113,6 +113,14 @@ contract ReferenceModel {
         bal[asset][to] += amt;
     }
 
+    /// @notice Addresses whose incoming transfer of `asset` fails (a receiver that reverts on
+    /// native value, or a recipient the LUSD token refuses). Configured by the handler.
+    mapping(uint256 asset => mapping(address who => bool)) public rejects;
+
+    function setRejects(uint256 asset, address who, bool r) external onlyOwner {
+        rejects[asset][who] = r;
+    }
+
     function _burn(uint256 asset, address from, uint256 amt) internal {
         bal[asset][from] -= amt;
         supply[asset] -= amt;
@@ -160,6 +168,9 @@ contract ReferenceModel {
     mapping(uint256 p => mapping(uint256 slot => uint256 root)) public ring;
     mapping(uint256 p => mapping(uint256 nf => bool)) public spent;
     mapping(uint256 p => uint256[]) internal _spentList;
+    /// @dev (slot, root) of every root overwritten by the ring wrap (insert number > 4096).
+    mapping(uint256 p => uint256[]) internal _evictedSlot;
+    mapping(uint256 p => uint256[]) internal _evictedRoot;
 
     function initPool(uint256 p, address a, uint256 asset, uint256 start, uint256 end, uint256 deployTs, uint256 root0)
         external
@@ -184,6 +195,15 @@ contract ReferenceModel {
 
     function spentAt(uint256 p, uint256 i) external view returns (uint256) {
         return _spentList[p][i];
+    }
+
+    function evictedCount(uint256 p) external view returns (uint256) {
+        return _evictedRoot[p].length;
+    }
+
+    /// @notice The i-th root evicted from pool `p`'s ring and the slot it was evicted from.
+    function evictedAt(uint256 p, uint256 i) external view returns (uint256 slot, uint256 root) {
+        return (_evictedSlot[p][i], _evictedRoot[p][i]);
     }
 
     /// @notice Guarded-launch cap in pool units (01-SPEC Section 16).
@@ -215,6 +235,9 @@ contract ReferenceModel {
         if (m.tvl + t.pin < t.pout + t.fee) return _poolErr(0x500F);
         uint256 newTvl = m.tvl + t.pin - t.pout - t.fee;
         if (newTvl > m.tvl && newTvl > capAt(t.p, ts)) return _poolErr(0x5010);
+        // Step 15: the publicOut push, then the fee push.
+        if (t.pout != 0 && rejects[m.asset][t.to]) return _poolErr(0x5012);
+        if (t.fee != 0 && rejects[m.asset][t.feeTo]) return _poolErr(0x5013);
         return "";
     }
 
@@ -231,6 +254,11 @@ contract ReferenceModel {
         _spentList[t.p].push(t.nf1);
         m.tvl = m.tvl + t.pin - t.pout - t.fee;
         m.head = (m.head + 1) % RING;
+        if (m.inserts + 1 >= RING) {
+            // The ring is full: this insert overwrites the oldest root (the initial root on the 4096th).
+            _evictedSlot[t.p].push(m.head);
+            _evictedRoot[t.p].push(ring[t.p][m.head]);
+        }
         ring[t.p][m.head] = newRoot;
         m.next += 2;
         m.inserts += 1;
@@ -265,6 +293,7 @@ contract ReferenceModel {
         bytes32 secret;
         bool closed;
         uint8 flagsAtReady;
+        bool undisbursed; // Ready entered with a stipend whose push failed (F_STIPEND clear)
     }
 
     struct EscM {
@@ -325,6 +354,13 @@ contract ReferenceModel {
 
     function _escErr(uint256 k, uint8 low) internal pure returns (bytes memory) {
         return abi.encodeWithSelector(ESC_ERR, uint16((isEd(k) ? 0x8000 : 0x7000) | uint256(low)));
+    }
+
+    /// @notice The exact swap-core storage word of 02-SPEC / 04-SPEC Section 5:
+    /// [0,8) status, [8,16) flags, [16,56) t_claim_deadline, [56,96) settled_at, all else zero.
+    function swapWord(bytes32 h) external view returns (uint256) {
+        SwapM storage w = _swaps[h];
+        return uint256(w.status) | (uint256(w.flags) << 8) | (w.tcd << 16) | (w.settledAt << 56);
     }
 
     /// @notice A swap as specified by the handler before it is encoded into terms.
@@ -406,6 +442,7 @@ contract ReferenceModel {
         w.settledAt = 0;
         w.secret = 0;
         w.closed = false;
+        w.undisbursed = false;
         _swapList[s.kind].push(h);
     }
 
@@ -418,13 +455,16 @@ contract ReferenceModel {
         return "";
     }
 
-    /// @notice Ready; the stipend push to an EOA Bob always lands.
-    function applySetReady(bytes32 h, uint256 ts) external onlyOwner {
+    /// @notice Ready. `delivered` is whether Bob's receiving side accepted the stipend push
+    /// (an EOA always does; a rejecting receiver never does). A failed push leaves F_STIPEND
+    /// clear and the stipend in the vault, so it is paid as s_left at settlement.
+    function applySetReady(bytes32 h, uint256 ts, bool delivered) external onlyOwner {
         SwapM storage w = _swaps[h];
         w.flagsAtReady = w.flags;
         w.status = S_READY;
         w.tcd = ts + w.cw;
-        if (w.stipend != 0) {
+        if (w.stipend != 0 && !delivered) w.undisbursed = true;
+        if (w.stipend != 0 && delivered) {
             w.flags |= F_STIPEND;
             EscM storage e = _escs[w.kind];
             e.held -= w.stipend;
@@ -556,6 +596,7 @@ contract ReferenceModel {
         r = _predictSettleCommon(w, caller);
         if (r.length != 0) return r;
         if (forbiddenDest || dest == address(0)) return _escErr(w.kind, 0x11);
+        if (rejects[assetOf(w.kind)][dest]) return _escErr(w.kind, 0x14);
         return "";
     }
 
@@ -818,6 +859,7 @@ contract ReferenceModel {
         r = _predictWithdrawCommon(_bonds[id], caller, ts);
         if (r.length != 0) return r;
         if (dest == address(0) || dest == bondAddr || dest == _pools[0].addr) return _bondErr(0x100E);
+        if (rejects[ETH][dest]) return _bondErr(0x1014);
         return "";
     }
 
@@ -895,6 +937,8 @@ contract ReferenceModel {
         bool badRecipient;
         bool wrongValue;
         bool poolFeeRecipientBad;
+        bool bindingBad; // poolArgs (token-to-pool) or adapterDataHash (pool-to-token) not the signed binding
+        bool recipientRejects; // the native recipient refuses the payment
     }
 
     function predictFill(Fill memory f, bool tokenToNative) external view returns (bytes memory) {
@@ -902,16 +946,19 @@ contract ReferenceModel {
         if (tokenToNative) {
             if (f.badFiller) return _rfqErr(0xA003);
             if (f.badRecipient) return _rfqErr(0xA007);
+            if (f.bindingBad) return _rfqErr(0xA00B);
             if (f.poolFeeRecipientBad) return _rfqErr(0xA007);
             if (f.wrongValue) return _rfqErr(0xA00A);
             if (f.badSig) return _rfqErr(0xA004);
             if (nonceUsed[f.signer][f.nonce]) return _rfqErr(0xA005);
+            if (f.recipientRejects) return _rfqErr(0xA00E);
         } else {
             if (f.badFiller) return _rfqErr(0xA003);
             if (f.badRecipient) return _rfqErr(0xA007);
             if (f.badSig) return _rfqErr(0xA004);
             if (nonceUsed[f.signer][f.nonce]) return _rfqErr(0xA005);
             if (f.poolFeeRecipientBad) return _rfqErr(0xA007);
+            if (f.bindingBad) return _rfqErr(0xA00B);
             if (f.wrongValue) return _rfqErr(0xA00A);
         }
         return "";
@@ -919,6 +966,27 @@ contract ReferenceModel {
 
     function useNonce(address signer, uint256 nonce) external onlyOwner {
         nonceUsed[signer][nonce] = true;
+    }
+
+    /// @dev Every (signer, nonce) pair the handler ever submitted or probed, used or not.
+    address[] internal _nonceSigner;
+    uint256[] internal _nonceValue;
+    mapping(address signer => mapping(uint256 nonce => bool)) internal _nonceLogged;
+
+    function logNonce(address signer, uint256 nonce) external onlyOwner {
+        if (!_nonceLogged[signer][nonce]) {
+            _nonceLogged[signer][nonce] = true;
+            _nonceSigner.push(signer);
+            _nonceValue.push(nonce);
+        }
+    }
+
+    function nonceLogCount() external view returns (uint256) {
+        return _nonceSigner.length;
+    }
+
+    function nonceLogAt(uint256 i) external view returns (address, uint256) {
+        return (_nonceSigner[i], _nonceValue[i]);
     }
 
     function predictCancelNonce(address signer, uint256 nonce) external view returns (bytes memory) {
@@ -1025,6 +1093,9 @@ contract ReferenceModel {
         bool expired;
         bool badSig;
         bool insufficient;
+        bool forbiddenRefund; // refundRecipient is a Liquity core address
+        bool hashTampered; // the submitted ethArgs are not the signed ethTransactHash
+        bool incomplete; // a partial redemption leaves unburned LUSD and refundRecipient == 0
         address owner_;
         address refundTo;
         address activePool;
@@ -1037,7 +1108,10 @@ contract ReferenceModel {
 
     function predictRedeem(Redeem memory r, Tx memory t, uint256 ts) external view returns (bytes memory) {
         if (r.expired) return abi.encodeWithSelector(REDEEM_ERR, uint16(0x9001));
+        if (r.forbiddenRefund) return abi.encodeWithSelector(REDEEM_ERR, uint16(0x9002));
+        if (r.hashTampered) return abi.encodeWithSelector(REDEEM_ERR, uint16(0x9004));
         if (r.badSig) return abi.encodeWithSelector(REDEEM_ERR, uint16(0x9003));
+        if (r.incomplete) return abi.encodeWithSelector(REDEEM_ERR, uint16(0x9005));
         if (r.insufficient) return abi.encodeWithSelector(REDEEM_ERR, uint16(0x9006));
         return predictTransact(t, ts);
     }

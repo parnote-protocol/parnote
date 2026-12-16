@@ -10,9 +10,13 @@ import {ParnoteInvariantHandler} from "./ParnoteInvariantHandler.sol";
 /// checks the six `property_*` functions below after every call, mirroring the six
 /// `invariant_*` checks of ParnoteInvariants.t.sol. The `Violation` event and
 /// `firstFailure()` name the first divergence of a shrunk sequence.
+/// Medusa reports two kinds of tests: these six `property_*` checks, and one assertion test
+/// per public handler action (44), which fails only on a compiler-inserted panic in the
+/// top-level call. The handler runs every action body in a guarded self-call and never
+/// reverts, so any revert inside an action becomes a sticky failure bit read here.
 /// @dev Only the hevm cheatcodes declared in `IHevm` are used (warp, deal, prank,
-/// sign, addr, chainId), all supported by Medusa. The constructor deploys the full system with
-/// `new`, so medusa.json keeps `codeSizeCheckDisabled` and raises the gas limits.
+/// sign, addr, chainId, load), all supported by Medusa. The constructor deploys the full system
+/// with `new`, so medusa.json keeps `codeSizeCheckDisabled` and raises the gas limits.
 contract MedusaHarness is ParnoteInvariantHandler {
     function property_solvency_and_conservation() public view returns (bool) {
         if (failBits & F_SOLVENCY != 0) return false;

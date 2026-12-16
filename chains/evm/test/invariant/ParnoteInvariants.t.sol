@@ -21,7 +21,7 @@ contract ParnoteInvariants is Test {
     function setUp() public {
         h = new ParnoteInvariantHandler();
         targetContract(address(h));
-        bytes4[] memory s = new bytes4[](42);
+        bytes4[] memory s = new bytes4[](44);
         s[0] = h.poolDeposit.selector;
         s[1] = h.poolWithdraw.selector;
         s[2] = h.poolTransfer.selector;
@@ -64,13 +64,20 @@ contract ParnoteInvariants is Test {
         s[39] = h.warpBy.selector;
         s[40] = h.warpLong.selector;
         s[41] = h.warpEdge.selector;
+        s[42] = h.poolPermit.selector;
+        s[43] = h.escStipendFailFlow.selector;
         targetSelector(FuzzSelector({addr: address(h), selectors: s}));
     }
 
-    /// @notice Campaign action-hit summary. Every run starts from a fresh handler, so the
-    /// per-run hits are summed in process environment variables (Foundry only) and the
-    /// cumulative table is logged; `forge test -vv` shows the table of the final call.
+    /// @notice Every run ends with zero sticky failures. With PARNOTE_COUNT_HITS=1 (local
+    /// coverage runs only) the per-run action hits are also summed across runs in process
+    /// environment variables and the cumulative table is logged (`forge test -vv` shows the
+    /// table of the last call). Unset by default, so multi-worker GCP campaigns never touch
+    /// the process-global environment. `afterInvariant` runs once per completed run of each
+    /// invariant campaign, so with N invariant functions the totals cover N campaigns.
     function afterInvariant() public {
+        assertEq(h.failBits(), 0, h.firstFailure());
+        if (!vm.envOr("PARNOTE_COUNT_HITS", false)) return;
         uint256 runs = vm.envOr("PARNOTE_T33_RUNS", uint256(0)) + 1;
         vm.setEnv("PARNOTE_T33_RUNS", vm.toString(runs));
         uint256 n = h.actionCount();
@@ -82,7 +89,6 @@ contract ParnoteInvariants is Test {
             vm.setEnv(key, vm.toString(total));
             console2.log(name, total);
         }
-        assertEq(h.failBits(), 0, h.firstFailure());
     }
 
     function _family(uint256 bit) internal view {
@@ -200,8 +206,17 @@ contract ParnoteInvariants is Test {
         h.poolWithdraw(1, 5, 1, 1);
         h.poolTransfer(0, 0);
         h.poolTransfer(0, 1 | (1 << 8));
-        for (uint256 kind; kind < 8; ++kind) {
+        for (uint256 kind; kind < 9; ++kind) {
             h.poolAdversarial(0, kind, 77 + kind);
+            h.poolAdversarial(1, kind, 177 + kind);
+        }
+        // Refusing recipients: the rejecting receiver (P[ETH]), the StabilityPool (P[LUSD]), a
+        // refusing relayer-fee recipient; then the four transactWithPermit modes.
+        h.poolWithdraw(0, 5, 1, 2);
+        h.poolWithdraw(1, 5, 1, 2);
+        h.poolWithdraw(0, 5, 1329, 1);
+        for (uint256 mode; mode < 4; ++mode) {
+            h.poolPermit(1e9 + mode, mode);
         }
         // Escrows: public and shielded openings, the full claim path (fee accrual), re-opening.
         for (uint256 k; k < 4; ++k) {
@@ -225,6 +240,18 @@ contract ParnoteInvariants is Test {
             h.escCancel(k, last, 0);
             h.escCancel(k, last, 1);
         }
+        // Stipend push refused at setReady (rejecting receiver, armed actor), then every terminal
+        // path settles s_left; settlement to a refusing or Liquity destination is rejected.
+        for (uint256 k; k < 4; ++k) {
+            for (uint256 path; path < 4; ++path) {
+                h.escStipendFailFlow(k, 9e9 + 16 * k + path, path);
+            }
+        }
+        h.escStipendFailFlow(0, 9e9 + 100, 4);
+        h.escStipendFailFlow(2, 9e9 + 101, 4);
+        h.escClaimFlow(0, 9e9 + 200, 4 << 4);
+        h.escClaimFlow(1, 9e9 + 201, 5 << 4);
+        h.escClaimFlow(3, 9e9 + 202, 5 << 4);
         // Bonds: create, fund, descriptor and hot-key updates, unlock round trip, early and
         // on-time withdrawal (the second one to the re-entrant actor), withdraw to the pool.
         h.bondCreate(0, 1, 0, 0);
@@ -237,6 +264,7 @@ contract ParnoteInvariants is Test {
         h.bondRequestUnlock(0, 0);
         h.bondWithdrawEdge(0, 0, 0);
         h.bondWithdrawEdge(0, 1, 1);
+        h.bondWithdrawEdge(3, 1, 4);
         h.bondCreate(1, 2, 1, 0);
         h.bondFund(1, 0);
         h.bondRequestUnlock(1, 0);
@@ -250,11 +278,17 @@ contract ParnoteInvariants is Test {
         h.rfqNativeToToken(5e18, 5e8, 0);
         h.rfqPoolToToken(6e18, 6e8, 0);
         h.rfqPoolToToken(7e18, 7e8, 1 << 44);
+        h.rfqTokenToNative(8e18, 8e8, 3_298_534_883_329);
+        h.rfqTokenToPool(9e18, 9e8, 1_125_899_906_842_625);
+        h.rfqPoolToToken(1e19, 1e8, 1_125_899_906_842_625);
         h.rfqCancelNonce(0, 0);
         h.rfqSweep();
         // LUSD redemptions: a truncated partial (refund) relayed by the re-entrant actor, a plain one.
         h.redeemToPool((5 << 64) | 123e18, 1);
         h.redeemToPool((7 << 64) | 456e18, 2);
+        h.redeemToPool((9 << 64) | 321e18, 4097);
+        h.redeemToPool((9 << 64) | 322e18, 12_545);
+        h.redeemToPool((9 << 64) | 323e18, 16_385);
         // Griefers: force-sent ETH, direct LUSD, refused plain ETH transfers.
         for (uint256 sel; sel < 9; ++sel) {
             h.griefEth(sel, 1e15 + sel);
@@ -293,7 +327,7 @@ contract ParnoteInvariants is Test {
 
     /// @dev One pseudo-random handler action (same entry points as the invariant campaign).
     function _random(uint256 r) internal {
-        uint256 a = r % 42;
+        uint256 a = r % 44;
         uint256 x = uint256(keccak256(abi.encode(r, "x")));
         uint256 y = uint256(keccak256(abi.encode(r, "y")));
         uint256 z = uint256(keccak256(abi.encode(r, "z")));
@@ -338,6 +372,58 @@ contract ParnoteInvariants is Test {
         else if (a == 38) h.griefDirectEth(x, y);
         else if (a == 39) h.warpBy(x);
         else if (a == 40) h.warpLong(x);
-        else h.warpEdge(x, y, z);
+        else if (a == 41) h.warpEdge(x, y, z);
+        else if (a == 42) h.poolPermit(x, y);
+        else h.escStipendFailFlow(x, y, z);
+    }
+
+    // ============================================================ root ring wrap
+    /// @notice More than 4,096 inserts through the handler and the model: the 4096-slot ring
+    /// physically wraps (head = inserts mod 4096), every root evicted from its slot is
+    /// refused (0x500C, model and pool agree), and the oldest in-window root (4,095 inserts
+    /// back) and the current root are still accepted.
+    /// @dev 4,100 inserts with full step checks cost about 8e9 gas, far above the 2^30
+    /// per-test limit (forge 1.10 ignores an inline gas_limit). Gas metering is paused for
+    /// the plain-transfer loop only: those calls push no value, pay no stipend and touch no
+    /// gas-burning receiver, so nothing on that path depends on gas. Metering is resumed for
+    /// the eviction and in-window probes and the final global checks.
+    function test_RootRingWrapDifferential() public {
+        uint256 root0 = h.model().ring(0, 0);
+        uint256 root1;
+        vm.pauseGasMetering();
+        for (uint256 i; i < 4100; ++i) {
+            h.poolTransfer(0, 0);
+            if (i == 0) root1 = h.model().ring(0, 1);
+        }
+        vm.resumeGasMetering();
+        assertEq(h.failBits(), 0, h.firstFailure());
+        uint256 inserts = h.model().pool(0).inserts;
+        assertEq(inserts, 4100);
+        assertEq(h.model().pool(0).head, inserts % 4096);
+        assertEq(uint256(h.pEth().rootHead()), inserts % 4096);
+        assertEq(h.pEth().nextLeafIndex(), 2 * inserts);
+        // Slots 0..4 were overwritten by inserts 4096..4100.
+        assertEq(h.model().evictedCount(0), 5);
+        (uint256 slot, uint256 root) = h.model().evictedAt(0, 0);
+        assertEq(slot, 0);
+        assertEq(root, root0);
+        (slot, root) = h.model().evictedAt(0, 1);
+        assertEq(slot, 1);
+        assertEq(root, root1);
+        assertTrue(h.pEth().roots(0) != root0 && h.pEth().roots(1) != root1, "ring slots not overwritten");
+        // Evicted roots at their former slots: refused with exactly 0x500C.
+        for (uint256 j; j < 5; ++j) {
+            h.poolTransfer(0, 3 | (j << 8));
+        }
+        assertEq(h.hitsOf("ring.evictedRootRejected"), 5);
+        // The oldest in-window root (back = 4,095) and the current root: accepted.
+        uint256 historic = h.hitsOf("pool.historicRoot");
+        h.poolTransfer(0, 1 | (4094 << 8));
+        assertEq(h.hitsOf("pool.historicRoot"), historic + 1);
+        uint256 transfers = h.hitsOf("pool.transfer");
+        h.poolTransfer(0, 0);
+        assertEq(h.hitsOf("pool.transfer"), transfers + 1);
+        assertEq(h.failBits(), 0, h.firstFailure());
+        _allChecks();
     }
 }

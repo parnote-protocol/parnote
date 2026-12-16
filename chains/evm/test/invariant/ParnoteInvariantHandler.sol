@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pragma solidity 0.8.28;
 
-import {IParnotePool} from "../../src/interfaces/IParnotePool.sol";
+import {IParnotePool, IParnotePoolLUSD} from "../../src/interfaces/IParnotePool.sol";
 import {EscrowCoreSecp256k1} from "../../src/escrow/EscrowCoreSecp256k1.sol";
 import {EscrowCoreEd25519} from "../../src/escrow/EscrowCoreEd25519.sol";
 import {ParnoteEscrowSecp256k1} from "../../src/escrow/ParnoteEscrowSecp256k1.sol";
@@ -19,6 +19,7 @@ import {ReferenceModel} from "./ReferenceModel.sol";
 
 /// @dev The cheatcodes this suite uses, at the hevm address. Every one of them is
 /// implemented by both Foundry and Medusa (crytic/medusa); nothing else is called.
+/// `load` only reads the escrows' swap-core storage word (spec Section 5 layout).
 /// `etch` is deliberately not used: under Medusa 1.5.1 two etched contracts executed in
 /// one transaction hit `invalid jump destination`.
 interface IHevm {
@@ -28,6 +29,20 @@ interface IHevm {
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function addr(uint256 privateKey) external returns (address);
     function chainId(uint256 newChainId) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+/// @notice A receiver that refuses every native transfer (it has code, so the push really fails).
+/// It is a valid escrow Bob, pool recipient, settlement destination, bond exit recipient and
+/// RFQ recipient: every push of native value to it must take the target's failure path.
+contract RejectingReceiver {
+    receive() external payable {
+        revert("rejecting receiver");
+    }
+
+    fallback() external payable {
+        revert("rejecting receiver");
+    }
 }
 
 /// @notice Malicious receiver: on every incoming native transfer it re-enters an armed
@@ -84,8 +99,12 @@ contract ReentrantActor {
 /// revert data, applies the model on success, and then compares every tracked
 /// balance and scalar state against the model.
 /// @dev Failures are sticky (`failBits`, `firstFailure`) so both Foundry `StdInvariant`
-/// and Medusa `property_*` checks see them; the handler itself never reverts by design,
-/// so the Foundry suite runs with fail_on_revert = true. The system is deployed with
+/// and Medusa `property_*` checks see them. The handler never reverts: every action runs
+/// its body in a self-call (`action` modifier) and turns any revert of that body (a
+/// helper view, a return-data decode, a model update, a cheatcode) into a sticky failure
+/// of the action's family. A reverting top-level call would roll back `failBits` under
+/// Medusa and lose the violation. The Foundry suite still runs with fail_on_revert = true
+/// as a second net. The system is deployed with
 /// `new` (Liquity mocks included) under a chain id other than 1, so the same handler
 /// deploys under Foundry (31337) and Medusa (1).
 contract ParnoteInvariantHandler {
@@ -176,6 +195,7 @@ contract ParnoteInvariantHandler {
     MockLUSD public lusd;
     MockToken public token;
     ReentrantActor public actor;
+    RejectingReceiver public rejector;
     address public taker;
     address public maker;
     address public owner;
@@ -192,6 +212,8 @@ contract ParnoteInvariantHandler {
     uint256 internal _nonce;
     uint256 internal _rfqNonce;
     mapping(bytes32 h => bytes terms) internal _terms;
+    /// @dev True only while an action body runs in its guarded self-call.
+    bool internal _inAction;
 
     /// @notice Hits per action key (keccak256 of the action name): successful transitions
     /// and correctly rejected adversarial attempts.
@@ -222,6 +244,7 @@ contract ParnoteInvariantHandler {
         rfq = new ParnoteRfqRouter(address(pEth));
         token = new MockToken(18);
         actor = new ReentrantActor();
+        rejector = new RejectingReceiver();
         taker = hevm.addr(TAKER_KEY);
         maker = hevm.addr(MAKER_KEY);
         owner = hevm.addr(OWNER_KEY);
@@ -258,7 +281,7 @@ contract ParnoteInvariantHandler {
         m.initBond(address(bondReg));
         m.initRfq(address(rfq));
         m.initRedeem(address(redeem));
-        address[33] memory list = [
+        address[34] memory list = [
             address(pEth),
             address(pLusd),
             address(escSecpEth),
@@ -274,6 +297,7 @@ contract ParnoteInvariantHandler {
             AP_A,
             address(token),
             address(actor),
+            address(rejector),
             address(this),
             address(m),
             ALICE,
@@ -297,6 +321,14 @@ contract ParnoteInvariantHandler {
             m.track(list[i]);
             if (list[i].balance != 0) m.inject(ETH, list[i], list[i].balance);
         }
+        // Who refuses which incoming transfer: the rejecting receiver refuses native value;
+        // LUSD refuses the zero address, itself and the three Liquity core contracts.
+        m.setRejects(ETH, address(rejector), true);
+        m.setRejects(LUSD_ASSET, address(0), true);
+        m.setRejects(LUSD_ASSET, LUSD_A, true);
+        m.setRejects(LUSD_ASSET, TM_A, true);
+        m.setRejects(LUSD_ASSET, SP_A, true);
+        m.setRejects(LUSD_ASSET, BO_A, true);
     }
 
     // ============================================================ bookkeeping
@@ -308,13 +340,22 @@ contract ParnoteInvariantHandler {
         _actionNames.push("pool.capEdgeAccepted");
         _actionNames.push("pool.capEdgeRejected");
         _actionNames.push("pool.reject.dupNullifier");
-        _actionNames.push("pool.reject.replayNullifier");
+        _actionNames.push("pool.reject.replayNf1");
+        _actionNames.push("pool.reject.replayNf0");
         _actionNames.push("pool.reject.unknownRoot");
         _actionNames.push("pool.reject.badProof");
         _actionNames.push("pool.reject.overdraw");
         _actionNames.push("pool.reject.adapterCaller");
         _actionNames.push("pool.reject.wrongValue");
         _actionNames.push("pool.reentryBlocked");
+        _actionNames.push("pool.reject.lusdValue");
+        _actionNames.push("pool.reject.payoutFailed");
+        _actionNames.push("pool.reject.feePayoutFailed");
+        _actionNames.push("pool.reject.liquityRecipient");
+        _actionNames.push("pool.permitDeposit");
+        _actionNames.push("pool.permitFrontRun");
+        _actionNames.push("pool.reject.permitZeroIn");
+        _actionNames.push("pool.reject.permitNoAllowance");
         _actionNames.push("esc.openPublic");
         _actionNames.push("esc.fundFromPool");
         _actionNames.push("esc.setReady");
@@ -334,6 +375,14 @@ contract ParnoteInvariantHandler {
         _actionNames.push("esc.reject.timelock");
         _actionNames.push("esc.reject.duplicateOpen");
         _actionNames.push("esc.reentryBlocked");
+        _actionNames.push("esc.stipendPushFailed");
+        _actionNames.push("esc.stipendReentrantBob");
+        _actionNames.push("esc.sLeft.claimed");
+        _actionNames.push("esc.sLeft.refunded");
+        _actionNames.push("esc.sLeft.punished");
+        _actionNames.push("esc.sLeft.cancelled");
+        _actionNames.push("esc.reject.payoutFailed");
+        _actionNames.push("esc.reject.liquityDest");
         _actionNames.push("bond.create");
         _actionNames.push("bond.fund");
         _actionNames.push("bond.updateDescriptor");
@@ -346,9 +395,13 @@ contract ParnoteInvariantHandler {
         _actionNames.push("bond.reject.early");
         _actionNames.push("bond.reject.hotKey");
         _actionNames.push("bond.reentryBlocked");
+        _actionNames.push("bond.reject.payoutFailed");
         _actionNames.push("redeem.toPool");
         _actionNames.push("redeem.lusdRefund");
         _actionNames.push("redeem.reentryBlocked");
+        _actionNames.push("redeem.reject.forbiddenRefund");
+        _actionNames.push("redeem.reject.incomplete");
+        _actionNames.push("redeem.reject.txHashTampered");
         _actionNames.push("rfq.tokenToNative");
         _actionNames.push("rfq.tokenToPool");
         _actionNames.push("rfq.nativeToToken");
@@ -358,6 +411,9 @@ contract ParnoteInvariantHandler {
         _actionNames.push("rfq.sweep");
         _actionNames.push("rfq.zeroFeeRecipient");
         _actionNames.push("rfq.nonZeroFeeRecipient");
+        _actionNames.push("rfq.reject.poolArgsTampered");
+        _actionNames.push("rfq.reject.adapterDataTampered");
+        _actionNames.push("rfq.reject.nativeTransferFailed");
         _actionNames.push("grief.eth");
         _actionNames.push("grief.lusd");
         _actionNames.push("grief.directEthRejected");
@@ -396,6 +452,38 @@ contract ParnoteInvariantHandler {
         failBits |= family;
         failCount += 1;
         emit Violation(family, why);
+    }
+
+    /// @dev Runs the action body in a self-call. The outer frame (the fuzzer's call) never
+    /// reverts: a revert of the body rolls back the body's protocol and model effects
+    /// together and is recorded as a sticky failure of `fam`, so neither Medusa nor
+    /// Foundry can lose a violation to a rolled-back transaction. The inner frame is
+    /// recognised by msg.sender == this while `_inAction` is set by the outer frame.
+    modifier action(uint256 fam, string memory name) {
+        if (msg.sender == address(this) && _inAction) {
+            _begin();
+            _;
+            _end();
+        } else {
+            _inAction = true;
+            (bool ok, bytes memory ret) = address(this).call(msg.data);
+            _inAction = false;
+            if (!ok) _fail(fam, string.concat(name, ": handler body reverted, data ", _hex4(ret)));
+        }
+    }
+
+    /// @dev The first 4 bytes of `b` in hex ("none" if shorter), for failure messages.
+    function _hex4(bytes memory b) internal pure returns (string memory) {
+        if (b.length < 4) return "none";
+        bytes memory o = new bytes(10);
+        bytes16 digits = "0123456789abcdef";
+        o[0] = "0";
+        o[1] = "x";
+        for (uint256 i; i < 4; ++i) {
+            o[2 + 2 * i] = digits[uint8(b[i]) >> 4];
+            o[3 + 2 * i] = digits[uint8(b[i]) & 15];
+        }
+        return string(o);
     }
 
     /// @dev Time never runs backwards between actions (Medusa may start a sequence earlier).
@@ -548,7 +636,27 @@ contract ParnoteInvariantHandler {
         uint256 prevHead = model.pool(t.p).head;
         (bool ok, bytes memory ret) = _poolCall(t);
         if (!_expect(fam, what, exp, ok, ret)) return false;
-        (, uint256 newRoot) = abi.decode(ret, (uint64, uint256));
+        return _afterTransact(t, fam, what, prevHead, ret);
+    }
+
+    /// @dev Applies a successful direct pool call: exact 64-byte return data (no decode can
+    /// revert), the returned leaf index equals the model's, then the model update and the
+    /// post-insert checks.
+    function _afterTransact(
+        ReferenceModel.Tx memory t,
+        uint256 fam,
+        string memory what,
+        uint256 prevHead,
+        bytes memory ret
+    ) internal returns (bool) {
+        if (ret.length != 64) {
+            _fail(fam, string.concat(what, ": malformed transact return data"));
+            return false;
+        }
+        (uint256 leaf, uint256 newRoot) = abi.decode(ret, (uint256, uint256));
+        if (leaf != model.pool(t.p).next) {
+            _fail(F_NULLIFIER, string.concat(what, ": returned leaf index differs from the model"));
+        }
         model.applyTransact(t, newRoot);
         _checkInsert(t, prevHead, newRoot);
         return true;
@@ -572,8 +680,7 @@ contract ParnoteInvariantHandler {
     }
 
     // ============================================================ pool actions
-    function poolDeposit(uint256 which, uint256 amtSeed, uint256 feeSeed) external {
-        _begin();
+    function poolDeposit(uint256 which, uint256 amtSeed, uint256 feeSeed) external action(F_TVL, "poolDeposit") {
         uint256 p = which % 2;
         uint256 pin = 1 + amtSeed % (p == 0 ? 3e9 : 5e12);
         uint256 fee = feeSeed % 4 == 0 ? (feeSeed >> 8) % (pin + 1) : 0;
@@ -581,11 +688,16 @@ contract ParnoteInvariantHandler {
         bytes memory exp = model.predictTransact(t, block.timestamp);
         if (_transact(t, F_TVL, "poolDeposit")) _hit("pool.deposit");
         else if (exp.length != 0) _hit("pool.capEdgeRejected");
-        _end();
     }
 
-    function poolWithdraw(uint256 which, uint256 amtSeed, uint256 feeSeed, uint256 mode) external {
-        _begin();
+    /// @notice Shielded withdrawal to an EOA sink, to the re-entrant actor (P[ETH]), or to a
+    /// refusing recipient: the rejecting receiver on P[ETH], the Liquity StabilityPool or
+    /// BorrowerOperations (refused by LUSD) on P[LUSD]; the failed push must revert 0x5012.
+    /// A non-zero relayer fee may likewise go to a refusing fee recipient (0x5013).
+    function poolWithdraw(uint256 which, uint256 amtSeed, uint256 feeSeed, uint256 mode)
+        external
+        action(F_TVL, "poolWithdraw")
+    {
         uint256 p = which % 2;
         uint256 tvl = model.pool(p).tvl;
         if (tvl == 0) {
@@ -595,39 +707,53 @@ contract ParnoteInvariantHandler {
         uint256 pout = tvl == 0 ? 0 : 1 + amtSeed % tvl;
         uint256 fee = feeSeed % 3 == 0 ? (feeSeed >> 8) % (tvl - pout + 1) : 0;
         bool reenter = p == 0 && mode % 4 == 0;
-        address to = reenter ? address(actor) : WSINK;
-        ReferenceModel.Tx memory t = _tx(p, address(this), to, fee != 0 ? FEE_SINK : address(0), 0, pout, fee);
+        address to = WSINK;
+        if (reenter) to = address(actor);
+        else if (mode % 8 == 2) to = p == 0 ? address(rejector) : ((mode >> 3) % 2 == 0 ? SP_A : BO_A);
+        address feeTo = address(0);
+        if (fee != 0) feeTo = (feeSeed >> 4) % 4 == 3 ? (p == 0 ? address(rejector) : SP_A) : FEE_SINK;
+        ReferenceModel.Tx memory t = _tx(p, address(this), to, feeTo, 0, pout, fee);
         if (reenter) {
             ReferenceModel.Tx memory inner = _tx(p, address(actor), address(0), address(0), 0, 0, 0);
             actor.arm(address(pEth), abi.encodeCall(IParnotePool.transact, (_args(inner))));
         }
         uint256 before = actor.attempts();
+        bytes memory exp = model.predictTransact(t, block.timestamp);
         if (_transact(t, F_TVL, "poolWithdraw")) {
             _hit(pout == 0 ? "pool.transfer" : "pool.withdraw");
             if (reenter) _checkReentry(before, F_SOLVENCY, _err("PoolError(uint16)", 0x5014), "pool.reentryBlocked");
+        } else if (keccak256(exp) == keccak256(_err("PoolError(uint16)", 0x5012))) {
+            _hit(p == 0 ? "pool.reject.payoutFailed" : "pool.reject.liquityRecipient");
+        } else if (keccak256(exp) == keccak256(_err("PoolError(uint16)", 0x5013))) {
+            _hit("pool.reject.feePayoutFailed");
         }
         if (reenter) actor.disarm();
-        _end();
     }
 
-    function poolTransfer(uint256 which, uint256 rootSel) external {
-        _begin();
+    function poolTransfer(uint256 which, uint256 rootSel) external action(F_NULLIFIER, "poolTransfer") {
         uint256 p = which % 2;
         ReferenceModel.Tx memory t = _tx(p, address(this), address(0), address(0), 0, 0, 0);
         ReferenceModel.PoolM memory m = model.pool(p);
-        bool historic = rootSel % 2 == 1 && m.inserts > 1;
-        if (historic) {
+        // After a ring wrap (more than 4,095 inserts) a root evicted from its slot must be refused.
+        bool evicted = rootSel % 4 == 3 && model.evictedCount(p) != 0;
+        bool historic = !evicted && rootSel % 2 == 1 && m.inserts > 1;
+        if (evicted) {
+            (t.rootIndex, t.root) = model.evictedAt(p, (rootSel >> 8) % model.evictedCount(p));
+        } else if (historic) {
             uint256 back = 1 + (rootSel >> 8) % (m.inserts < 4095 ? m.inserts : 4095);
             t.rootIndex = (m.head + 4096 - back) % 4096;
             t.root = model.ring(p, t.rootIndex);
         }
-        if (_transact(t, F_NULLIFIER, "poolTransfer")) _hit(historic ? "pool.historicRoot" : "pool.transfer");
-        _end();
+        bytes memory exp = model.predictTransact(t, block.timestamp);
+        if (_transact(t, F_NULLIFIER, "poolTransfer")) {
+            _hit(historic ? "pool.historicRoot" : "pool.transfer");
+        } else if (evicted && keccak256(exp) == keccak256(_err("PoolError(uint16)", 0x500C))) {
+            _hit("ring.evictedRootRejected");
+        }
     }
 
     /// @notice Deposit exactly at the guarded-launch cap edge: cap - 1, cap, cap + 1.
-    function poolDepositCapEdge(uint256 which, uint256 edge) external {
-        _begin();
+    function poolDepositCapEdge(uint256 which, uint256 edge) external action(F_TVL, "poolDepositCapEdge") {
         uint256 p = which % 2;
         uint256 cap = model.capAt(p, block.timestamp);
         uint256 tvl = model.pool(p).tvl;
@@ -638,32 +764,42 @@ contract ParnoteInvariantHandler {
             if (_transact(t, F_TVL, "poolDepositCapEdge")) _hit("pool.capEdgeAccepted");
             else if (exp.length != 0) _hit("pool.capEdgeRejected");
         }
-        _end();
     }
 
-    /// @notice Adversarial pool calls: duplicate or replayed nullifiers, unknown or stale
-    /// roots, invalid proofs, overdraws, adapter-binding violations and wrong msg.value.
-    function poolAdversarial(uint256 which, uint256 kind, uint256 seed) external {
-        _begin();
+    /// @notice Adversarial pool calls: duplicate nullifiers, a replayed nf1 or nf0, unknown or
+    /// stale roots, invalid proofs, overdraws, adapter-binding violations, a wrong msg.value on
+    /// P[ETH], and any msg.value attached to the non-payable P[LUSD] (empty revert data).
+    function poolAdversarial(uint256 which, uint256 kind, uint256 seed)
+        external
+        action(F_NULLIFIER, "poolAdversarial")
+    {
         uint256 p = which % 2;
-        kind = kind % 8;
+        kind = kind % 9;
+        if (kind == 7 && p == 1) {
+            _lusdPoolWithValue(seed);
+            return;
+        }
         ReferenceModel.Tx memory t = _tx(p, address(this), address(0), address(0), 0, 0, 0);
         string memory key;
         if (kind == 0) {
             t.nf1 = t.nf0;
             key = "pool.reject.dupNullifier";
-        } else if (kind == 1) {
+        } else if (kind == 1 || kind == 8) {
             uint256 n = model.spentCount(p);
             if (n == 0) {
                 _deposit(p, 1 + seed % 1e6, "poolAdversarial.seed");
                 n = model.spentCount(p);
             }
             if (n == 0) {
-                _end();
                 return;
             }
-            t.nf1 = model.spentAt(p, seed % n);
-            key = "pool.reject.replayNullifier";
+            if (kind == 1) {
+                t.nf1 = model.spentAt(p, seed % n);
+                key = "pool.reject.replayNf1";
+            } else {
+                t.nf0 = model.spentAt(p, seed % n);
+                key = "pool.reject.replayNf0";
+            }
         } else if (kind == 2) {
             t.root = (uint256(keccak256(abi.encode("parnote-t33-stale", seed))) % (R_BN254 - 1)) + 1;
             key = "pool.reject.unknownRoot";
@@ -684,10 +820,6 @@ contract ParnoteInvariantHandler {
             t.adapterCallerMismatch = true;
             key = "pool.reject.adapterCaller";
         } else {
-            if (p != 0) {
-                _end();
-                return;
-            }
             t.pin = 1 + seed % 1e6;
             t.wrongValue = true;
             key = "pool.reject.wrongValue";
@@ -699,7 +831,52 @@ contract ParnoteInvariantHandler {
         } else if (!_transact(t, F_NULLIFIER, key)) {
             _hit(key);
         }
-        _end();
+    }
+
+    /// @dev P[LUSD].transact is non-payable: any attached msg.value reverts with empty data.
+    function _lusdPoolWithValue(uint256 seed) internal {
+        ReferenceModel.Tx memory t = _tx(1, address(this), address(0), address(0), 0, 0, 0);
+        uint256 value = 1 + seed % 1e15;
+        _fundSelf(ETH, value);
+        (bool ok, bytes memory ret) =
+            address(pLusd).call{value: value}(abi.encodeCall(IParnotePool.transact, (_args(t))));
+        if (ok) {
+            _fail(F_NULLIFIER, "poolAdversarial: P[LUSD] accepted msg.value");
+        } else if (ret.length != 0) {
+            _fail(F_NULLIFIER, "poolAdversarial: P[LUSD] msg.value: wrong revert data");
+        } else {
+            _hit("pool.reject.lusdValue");
+        }
+    }
+
+    /// @notice P[LUSD] transactWithPermit by a key-holding depositor: a valid permit (mode 0),
+    /// a zero publicIn (mode 1, 0x5004 before the permit), an invalid permit with no allowance
+    /// (mode 2, 0x5004 at the pull) and a permit front-run straight to LUSD (mode 3: the
+    /// tolerant permit call fails, the allowance is in place, the deposit lands).
+    function poolPermit(uint256 amtSeed, uint256 mode) external action(F_TVL, "poolPermit") {
+        mode = mode % 4;
+        address dep = owner;
+        uint256 pin = mode == 1 ? 0 : 1 + amtSeed % 5e12;
+        if (pin != 0) _mintTo(LUSD_ASSET, dep, pin * GWEI);
+        _callAs(dep, LUSD_A, abi.encodeCall(MockLUSD.approve, (address(pLusd), 0)));
+        ReferenceModel.Tx memory t = _tx(1, dep, address(0), address(0), pin, 0, 0);
+        t.wrongValue = mode == 1 || mode == 2;
+        uint256 deadline = block.timestamp + 600;
+        bytes32 digest = lusd.permitDigest(dep, address(pLusd), pin * GWEI, lusd.nonces(dep), deadline);
+        (uint8 v, bytes32 rr, bytes32 ss) = hevm.sign(mode == 2 ? WRONG_KEY : OWNER_KEY, digest);
+        if (mode == 3) lusd.permit(dep, address(pLusd), pin * GWEI, deadline, v, rr, ss);
+        bytes memory exp = model.predictTransact(t, block.timestamp);
+        uint256 prevHead = model.pool(1).head;
+        (bool ok, bytes memory ret) = _callAs(
+            dep, address(pLusd), abi.encodeCall(IParnotePoolLUSD.transactWithPermit, (_args(t), deadline, v, rr, ss))
+        );
+        if (_expect(F_TVL, "poolPermit", exp, ok, ret)) {
+            if (_afterTransact(t, F_TVL, "poolPermit", prevHead, ret)) {
+                _hit(mode == 3 ? "pool.permitFrontRun" : "pool.permitDeposit");
+            }
+        } else if (keccak256(exp) == keccak256(_err("PoolError(uint16)", 0x5004))) {
+            _hit(mode == 1 ? "pool.reject.permitZeroIn" : "pool.reject.permitNoAllowance");
+        }
     }
 
     // ============================================================ escrow helpers
@@ -734,11 +911,13 @@ contract ParnoteInvariantHandler {
         );
     }
 
-    /// @dev A valid swap specification relative to now.
+    /// @dev A valid swap specification relative to now. Bob is an EOA for 6 of 8 seeds, else a
+    /// contract: the rejecting receiver (refuses the stipend push) or the re-entrant actor.
     function _spec(uint256 k, uint256 seed) internal view returns (ReferenceModel.SwapSpec memory s) {
         s.kind = k;
         s.alice = ALICE;
-        s.bob = BOB;
+        uint256 bobSel = (seed >> 176) % 8;
+        s.bob = bobSel == 6 ? address(rejector) : (bobSel == 7 ? address(actor) : BOB);
         s.payout = 1 + seed % (k % 2 == 0 ? 2e9 : 5e12);
         s.stipend = (seed >> 64) % 3 == 0 ? 0 : 1 + (seed >> 72) % 1e7;
         s.t0 = block.timestamp + 1 + (seed >> 96) % 7200;
@@ -818,11 +997,24 @@ contract ParnoteInvariantHandler {
         if (st != w.status || fl != w.flags || tcd != w.tcd || settledAt != w.settledAt || secret != w.secret) {
             _fail(F_ESCROW, "escrow: swap word differs from the model");
         }
+        if (_rawSwapWord(k, h) != model.swapWord(h)) {
+            _fail(F_ESCROW, "escrow: raw swap-core word differs from the model");
+        }
+    }
+
+    /// @dev The escrow's swap-core storage word (slot 0 mapping, 02-SPEC / 04-SPEC Section 5),
+    /// read raw so that bits outside the getSwap fields are checked too.
+    function _rawSwapWord(uint256 k, bytes32 h) internal view returns (uint256) {
+        return uint256(hevm.load(_escAddr(k), keccak256(abi.encode(h, uint256(0)))));
     }
 
     // ============================================================ escrow transitions
     function _openPublic(uint256 k, uint256 seed, bool wrongValue) internal returns (bool, bytes32) {
-        ReferenceModel.SwapSpec memory s = _spec(k, seed);
+        return _openSpec(_spec(k, seed), wrongValue);
+    }
+
+    function _openSpec(ReferenceModel.SwapSpec memory s, bool wrongValue) internal returns (bool, bytes32) {
+        uint256 k = s.kind;
         bytes memory terms = _encode(s, bytes16(uint128(++_nonce)));
         bytes32 h = model.termsHash(k, terms);
         uint256 amt = (s.payout + model.feeOf(s.payout) + s.stipend) * GWEI;
@@ -848,7 +1040,7 @@ contract ParnoteInvariantHandler {
             if (wrongValue) lusd.approve(e, type(uint256).max);
         }
         if (!_expect(F_ESCROW, "escOpenPublic", exp, ok, ret)) return (false, h);
-        if (abi.decode(ret, (bytes32)) != h) _fail(F_ESCROW, "escOpenPublic: terms_hash differs from the model");
+        if (ret.length != 32 || bytes32(ret) != h) _fail(F_ESCROW, "escOpenPublic: terms_hash differs from the model");
         _terms[h] = terms;
         model.applyOpenPublic(h, s, address(this));
         _checkSwap(k, h);
@@ -877,7 +1069,9 @@ contract ParnoteInvariantHandler {
         uint256 prevHead = model.pool(p).head;
         (bool ok, bytes memory ret) = _escAddr(k).call(data);
         if (!_expect(F_ESCROW, "escFundFromPool", exp, ok, ret)) return (false, h);
-        if (abi.decode(ret, (bytes32)) != h) _fail(F_ESCROW, "escFundFromPool: terms_hash differs from the model");
+        if (ret.length != 32 || bytes32(ret) != h) {
+            _fail(F_ESCROW, "escFundFromPool: terms_hash differs from the model");
+        }
         uint256 newRoot = IParnotePool(_poolAddr(p)).currentRoot();
         _terms[h] = terms;
         model.applyFund(h, s, t, newRoot);
@@ -887,15 +1081,35 @@ contract ParnoteInvariantHandler {
         return (true, h);
     }
 
+    /// @dev setReady with Bob's receiving side modelled: an EOA (or the disarmed actor) accepts
+    /// the stipend push; the rejecting receiver refuses native value, and on the LUSD leaves its
+    /// LUSD receive is made to fail with MockLUSD's gas-burner knob, scoped to this one call.
+    /// An armed actor Bob re-enters the escrow from the stipend push; whether its receive fits
+    /// the push gas is observed from the actor itself (attempts), never from the escrow. A
+    /// failed push must leave F_STIPEND clear and the stipend in the vault (paid as s_left).
     function _setReady(uint256 k, bytes32 h, address caller) internal returns (bool) {
         bytes memory exp = model.predictSetReady(h, caller, block.timestamp);
         ReferenceModel.SwapM memory w = model.swap(h);
+        bool lusdLeaf = k % 2 == 1;
+        bool refuses = w.bob == address(rejector);
+        bool armedBob = w.bob == address(actor) && !lusdLeaf && w.stipend != 0;
+        if (refuses && lusdLeaf) lusd.setGasBurner(address(rejector));
+        if (armedBob) actor.arm(_escAddr(k), abi.encodeCall(EscrowCoreSecp256k1.sweepDeployerFee, ()));
+        uint256 before = actor.attempts();
         (bool ok, bytes memory ret) =
             _callAs(caller, _escAddr(k), abi.encodeCall(EscrowCoreSecp256k1.setReady, (_terms[h])));
+        if (refuses && lusdLeaf) lusd.setGasBurner(address(0));
+        bool delivered = !refuses && (!armedBob || actor.attempts() != before);
+        if (armedBob) actor.disarm();
         bool done = _expect(F_ESCROW, "escSetReady", exp, ok, ret);
         if (done) {
-            model.applySetReady(h, block.timestamp);
+            model.applySetReady(h, block.timestamp, delivered);
             _hit("esc.setReady");
+            if (w.stipend != 0 && !delivered) _hit("esc.stipendPushFailed");
+            if (armedBob) {
+                _hit("esc.stipendReentrantBob");
+                _checkReentry(before, F_ESCROW, _escErr(k, 0x17), "esc.reentryBlocked");
+            }
         } else if (exp.length != 0) {
             _rejectHit(k, exp, w.status == 1 && (w.flags & 0x0C) != 0);
         }
@@ -932,13 +1146,19 @@ contract ParnoteInvariantHandler {
         return done;
     }
 
+    /// @dev Destinations: an EOA, the re-entrant actor, the escrow or its pool (0x11), the
+    /// rejecting receiver (a failed ETH push reverts 0x14; LUSD to a contract lands), and on
+    /// the LUSD leaves the Liquity StabilityPool or BorrowerOperations (forbidden, 0x11).
     function _settlePublic(uint256 k, bytes32 h, address caller, uint256 destSel) internal returns (bool) {
         destSel = destSel % 8;
         address dest = DEST;
         if (destSel == 1) dest = address(actor);
         else if (destSel == 2) dest = _escAddr(k);
         else if (destSel == 3) dest = _poolAddr(k % 2);
-        bool forbidden = destSel == 2 || destSel == 3;
+        else if (destSel == 4) dest = address(rejector);
+        else if (destSel == 5 && k % 2 == 1) dest = uint256(h) % 2 == 0 ? SP_A : BO_A;
+        bool liquity = dest == SP_A || dest == BO_A;
+        bool forbidden = destSel == 2 || destSel == 3 || liquity;
         bool reenter = destSel == 1 && k % 2 == 0;
         if (reenter) actor.arm(_escAddr(k), abi.encodeCall(EscrowCoreSecp256k1.sweepDeployerFee, ()));
         uint256 before = actor.attempts();
@@ -949,7 +1169,12 @@ contract ParnoteInvariantHandler {
         if (done) {
             model.applySettlePublic(h, dest, block.timestamp);
             _hit("esc.settlePublic");
+            _sLeftHit(h);
             if (reenter) _checkReentry(before, F_ESCROW, _escErr(k, 0x17), "esc.reentryBlocked");
+        } else if (keccak256(exp) == keccak256(_escErr(k, 0x14))) {
+            _hit("esc.reject.payoutFailed");
+        } else if (liquity && keccak256(exp) == keccak256(_escErr(k, 0x11))) {
+            _hit("esc.reject.liquityDest");
         } else if (exp.length != 0) {
             _rejectHit(k, exp, false);
         }
@@ -958,22 +1183,63 @@ contract ParnoteInvariantHandler {
         return done;
     }
 
-    // ============================================================ escrow actions
-    function escOpenPublic(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
-        _openPublic(kSeed % 4, seed, mode % 8 == 0);
-        _end();
+    /// @dev Settlement of a swap whose stipend push failed at setReady pays s_left to the winner.
+    function _sLeftHit(bytes32 h) internal {
+        ReferenceModel.SwapM memory w = model.swap(h);
+        if (!w.undisbursed) return;
+        if (w.status == 3) _hit("esc.sLeft.claimed");
+        else if (w.status == 4) _hit("esc.sLeft.refunded");
+        else if (w.status == model.cancelledStatus(w.kind)) _hit("esc.sLeft.cancelled");
+        else _hit("esc.sLeft.punished");
     }
 
-    function escFundFromPool(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function _refund(uint256 k, bytes32 h, address caller, bool good) internal returns (bool done) {
+        bytes32 secret = _secretFor(k, false, good);
+        bytes memory exp = model.predictRefund(h, caller, good, block.timestamp);
+        (bool ok, bytes memory ret) =
+            _callAs(caller, _escAddr(k), abi.encodeCall(EscrowCoreSecp256k1.refund, (_terms[h], secret)));
+        done = _expect(F_ESCROW, "escRefund", exp, ok, ret);
+        if (done) {
+            model.applyRefund(h, secret);
+            _hit("esc.refund");
+        } else if (exp.length != 0) {
+            _rejectHit(k, exp, false);
+        }
+        _checkSwap(k, h);
+    }
+
+    /// @dev secp kinds: refundSecretless; Ed25519 kinds: punish (both after the long timelock).
+    function _punishOrSecretless(uint256 k, bytes32 h, address caller) internal returns (bool done) {
+        bool ed = k >= 2;
+        bytes memory exp = ed
+            ? model.predictPunish(h, caller, block.timestamp)
+            : model.predictRefundSecretless(h, caller, block.timestamp);
+        bytes memory data = ed
+            ? abi.encodeCall(EscrowCoreEd25519.punish, (_terms[h]))
+            : abi.encodeCall(EscrowCoreSecp256k1.refundSecretless, (_terms[h]));
+        (bool ok, bytes memory ret) = _callAs(caller, _escAddr(k), data);
+        done = _expect(F_ESCROW, ed ? "escPunish" : "escRefundSecretless", exp, ok, ret);
+        if (done) {
+            if (ed) model.applyPunish(h);
+            else model.applyRefundSecretless(h);
+            _hit(ed ? "esc.punish" : "esc.refundSecretless");
+        } else if (exp.length != 0) {
+            _rejectHit(k, exp, false);
+        }
+        _checkSwap(k, h);
+    }
+
+    // ============================================================ escrow actions
+    function escOpenPublic(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escOpenPublic") {
+        _openPublic(kSeed % 4, seed, mode % 8 == 0);
+    }
+
+    function escFundFromPool(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escFundFromPool") {
         _fundFromPool(kSeed % 4, seed, mode);
-        _end();
     }
 
     /// @notice Re-opening live terms: 0x09, or 0x07 once t0 has passed.
-    function escDuplicateOpen(uint256 kSeed, uint256 seed) external {
-        _begin();
+    function escDuplicateOpen(uint256 kSeed, uint256 seed) external action(F_ESCROW, "escDuplicateOpen") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 0x7E, 0);
         if (found && !model.swap(h).closed) {
@@ -998,87 +1264,50 @@ contract ParnoteInvariantHandler {
             }
             _checkSwap(k, h);
         }
-        _end();
     }
 
-    function escSetReady(uint256 kSeed, uint256 seed, uint256 callerSel) external {
-        _begin();
+    function escSetReady(uint256 kSeed, uint256 seed, uint256 callerSel) external action(F_ESCROW, "escSetReady") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 1 << 1, 1);
         if (found) _setReady(k, h, callerSel % 5 == 4 ? STRANGER : (callerSel % 5 == 3 ? BOB : ALICE));
-        _end();
     }
 
     /// @notice Adversarial: a partial (Bob or Alice) or full cancel consent, then setReady (T32-P2-1).
-    function escSetReadyAfterCancel(uint256 kSeed, uint256 seed, uint256 who) external {
-        _begin();
+    function escSetReadyAfterCancel(uint256 kSeed, uint256 seed, uint256 who)
+        external
+        action(F_ESCROW, "escSetReadyAfterCancel")
+    {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 1 << 1, 1);
         if (!found || model.swap(h).status != 1) (found, h) = _openPublic(k, seed, false);
         if (found && model.swap(h).status == 1) {
             who = who % 3;
-            if (who != 1) _cancel(k, h, BOB);
+            if (who != 1) _cancel(k, h, model.swap(h).bob);
             if (who != 0) _cancel(k, h, ALICE);
             _setReady(k, h, ALICE);
         }
-        _end();
     }
 
-    function escClaim(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function escClaim(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escClaim") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 1 << 2, 1);
-        if (found) _claim(k, h, mode % 5 == 4 ? STRANGER : BOB, mode % 4 != 3);
-        _end();
+        if (found) _claim(k, h, mode % 5 == 4 ? STRANGER : model.swap(h).bob, mode % 4 != 3);
     }
 
-    function escRefund(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function escRefund(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escRefund") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, (1 << 1) | (1 << 2), 1);
-        if (found) {
-            address caller = mode % 5 == 4 ? BOB : ALICE;
-            bool good = mode % 4 != 3;
-            bytes32 secret = _secretFor(k, false, good);
-            bytes memory exp = model.predictRefund(h, caller, good, block.timestamp);
-            (bool ok, bytes memory ret) =
-                _callAs(caller, _escAddr(k), abi.encodeCall(EscrowCoreSecp256k1.refund, (_terms[h], secret)));
-            if (_expect(F_ESCROW, "escRefund", exp, ok, ret)) {
-                model.applyRefund(h, secret);
-                _hit("esc.refund");
-            } else if (exp.length != 0) {
-                _rejectHit(k, exp, false);
-            }
-            _checkSwap(k, h);
-        }
-        _end();
+        if (found) _refund(k, h, mode % 5 == 4 ? BOB : ALICE, mode % 4 != 3);
     }
 
     /// @notice secp kinds: refundSecretless; Ed25519 kinds: punish (both after the long timelock).
-    function escRefundSecretlessOrPunish(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function escRefundSecretlessOrPunish(uint256 kSeed, uint256 seed, uint256 mode)
+        external
+        action(F_ESCROW, "escRefundSecretlessOrPunish")
+    {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, (1 << 1) | (1 << 2), 1);
-        if (found) {
-            bool ed = k >= 2;
-            address caller = mode % 4 == 3 ? STRANGER : (ed ? BOB : ALICE);
-            bytes memory exp = ed
-                ? model.predictPunish(h, caller, block.timestamp)
-                : model.predictRefundSecretless(h, caller, block.timestamp);
-            bytes memory data = ed
-                ? abi.encodeCall(EscrowCoreEd25519.punish, (_terms[h]))
-                : abi.encodeCall(EscrowCoreSecp256k1.refundSecretless, (_terms[h]));
-            (bool ok, bytes memory ret) = _callAs(caller, _escAddr(k), data);
-            if (_expect(F_ESCROW, ed ? "escPunish" : "escRefundSecretless", exp, ok, ret)) {
-                if (ed) model.applyPunish(h);
-                else model.applyRefundSecretless(h);
-                _hit(ed ? "esc.punish" : "esc.refundSecretless");
-            } else if (exp.length != 0) {
-                _rejectHit(k, exp, false);
-            }
-            _checkSwap(k, h);
-        }
-        _end();
+        if (found) _punishOrSecretless(k, h, mode % 4 == 3 ? STRANGER : (k >= 2 ? model.swap(h).bob : ALICE));
     }
 
     function _cancel(uint256 k, bytes32 h, address caller) internal returns (bool done) {
@@ -1095,24 +1324,19 @@ contract ParnoteInvariantHandler {
         _checkSwap(k, h);
     }
 
-    function escCancel(uint256 kSeed, uint256 seed, uint256 who) external {
-        _begin();
+    function escCancel(uint256 kSeed, uint256 seed, uint256 who) external action(F_ESCROW, "escCancel") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, (1 << 1) | (1 << 2), 1);
-        if (found) _cancel(k, h, who % 5 == 4 ? STRANGER : (who % 2 == 0 ? ALICE : BOB));
-        _end();
+        if (found) _cancel(k, h, who % 5 == 4 ? STRANGER : (who % 2 == 0 ? ALICE : model.swap(h).bob));
     }
 
-    function escSettlePublic(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function escSettlePublic(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escSettlePublic") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 0x78, 1);
         if (found) _settlePublic(k, h, mode % 7 == 6 ? STRANGER : model.winnerOf(h), mode >> 3);
-        _end();
     }
 
-    function escSettleToPool(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function escSettleToPool(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escSettleToPool") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 0x78, 1);
         if (found) {
@@ -1133,16 +1357,15 @@ contract ParnoteInvariantHandler {
                 model.applySettleToPool(h, t, newRoot, block.timestamp);
                 _checkInsert(t, prevHead, newRoot);
                 _hit("esc.settleToPool");
+                _sLeftHit(h);
             } else if (exp.length != 0) {
                 _rejectHit(k, exp, false);
             }
             _checkSwap(k, h);
         }
-        _end();
     }
 
-    function escCloseSettled(uint256 kSeed, uint256 seed) external {
-        _begin();
+    function escCloseSettled(uint256 kSeed, uint256 seed) external action(F_ESCROW, "escCloseSettled") {
         uint256 k = kSeed % 4;
         (bool found, bytes32 h) = _pick(k, seed, 0x7F, 2);
         if (found) {
@@ -1155,11 +1378,9 @@ contract ParnoteInvariantHandler {
             }
             _checkSwap(k, h);
         }
-        _end();
     }
 
-    function escSweep(uint256 kSeed) external {
-        _begin();
+    function escSweep(uint256 kSeed) external action(F_ESCROW, "escSweep") {
         uint256 k = kSeed % 4;
         bytes memory exp = model.predictSweep(k);
         (bool ok, bytes memory ret) = _escAddr(k).call(abi.encodeCall(EscrowCoreSecp256k1.sweepDeployerFee, ()));
@@ -1167,19 +1388,50 @@ contract ParnoteInvariantHandler {
             model.applySweep(k);
             _hit("esc.sweep");
         }
-        _end();
     }
 
     /// @notice Scenario: open (public or shielded), setReady, claim, settle (exercises the 5 bps fee path).
-    function escClaimFlow(uint256 kSeed, uint256 seed, uint256 mode) external {
-        _begin();
+    function escClaimFlow(uint256 kSeed, uint256 seed, uint256 mode) external action(F_ESCROW, "escClaimFlow") {
         uint256 k = kSeed % 4;
         (bool done, bytes32 h) = mode % 2 == 0 ? _openPublic(k, seed, false) : _fundFromPool(k, seed, mode | 2);
         if (done) {
+            address bob = model.swap(h).bob;
             _warpTo(model.swap(h).tReady - 1);
-            if (_setReady(k, h, ALICE) && _claim(k, h, BOB, true)) _settlePublic(k, h, BOB, mode >> 4);
+            if (_setReady(k, h, ALICE) && _claim(k, h, bob, true)) _settlePublic(k, h, bob, mode >> 4);
         }
-        _end();
+    }
+
+    /// @notice Scenario: a swap with a non-zero stipend whose Bob refuses the stipend push (the
+    /// rejecting receiver, or an armed re-entrant actor on the ETH leaves), setReady (F_STIPEND
+    /// must stay clear), then one terminal path (claim; refund after t_claim_deadline; punish
+    /// or secretless refund after the long timelock; mutual cancel) and a public settlement,
+    /// which must pay s_left to the winner (02-SPEC Section 8, 04-SPEC Section 9).
+    function escStipendFailFlow(uint256 kSeed, uint256 seed, uint256 mode)
+        external
+        action(F_ESCROW, "escStipendFailFlow")
+    {
+        uint256 k = kSeed % 4;
+        ReferenceModel.SwapSpec memory s = _spec(k, seed);
+        s.bob = (mode >> 2) % 2 == 1 && k % 2 == 0 ? address(actor) : address(rejector);
+        if (s.stipend == 0) s.stipend = 1 + (seed >> 200) % 1e7;
+        (bool done, bytes32 h) = _openSpec(s, false);
+        if (!done) return;
+        _warpTo(s.tReady - 1);
+        if (!_setReady(k, h, ALICE)) return;
+        ReferenceModel.SwapM memory w = model.swap(h);
+        uint256 path = mode % 4;
+        if (path == 0) {
+            done = _claim(k, h, s.bob, true);
+        } else if (path == 1) {
+            _warpTo(w.tcd);
+            done = _refund(k, h, ALICE, true);
+        } else if (path == 2) {
+            _warpTo(k >= 2 ? w.tEnd : w.tEnd + 3600);
+            done = _punishOrSecretless(k, h, k >= 2 ? s.bob : ALICE);
+        } else {
+            done = _cancel(k, h, s.bob) && _cancel(k, h, ALICE);
+        }
+        if (done) _settlePublic(k, h, model.winnerOf(h), 0);
     }
 
     // ============================================================ bond helpers
@@ -1238,13 +1490,17 @@ contract ParnoteInvariantHandler {
         bytes32 onion = mode % 16 == 13 ? bytes32(0) : keccak256(abi.encode("parnote-t33-onion", _nonce));
         uint64 mask = uint64(mode >> 8);
         bytes32 id = model.bondIdOf(cold, salt);
-        if (bondReg.bondIdOf(cold, salt) != id) _fail(F_BOND, "bond: bondId differs from the model");
+        try bondReg.bondIdOf(cold, salt) returns (bytes32 onChain) {
+            if (onChain != id) _fail(F_BOND, "bond: bondId differs from the model");
+        } catch {
+            _fail(F_BOND, "bond: bondIdOf reverted");
+        }
         bytes memory exp = model.predictCreateBond(id, amount, hot, onion);
         (bool ok, bytes memory ret) = _callAs(
             cold, address(bondReg), abi.encodeCall(ParnoteBond.createBond, (uint64(amount), salt, hot, onion, mask))
         );
         if (!_expect(F_BOND, "bondCreate", exp, ok, ret)) return (false, id);
-        if (abi.decode(ret, (bytes32)) != id) _fail(F_BOND, "bondCreate: id differs from the model");
+        if (ret.length != 32 || bytes32(ret) != id) _fail(F_BOND, "bondCreate: id differs from the model");
         model.applyCreateBond(id, cold, uint64(amount), hot, onion, mask);
         _hit("bond.create");
         _checkBond(id);
@@ -1294,6 +1550,7 @@ contract ParnoteInvariantHandler {
         if (destSel == 1) dest = address(actor);
         else if (destSel == 2) dest = address(bondReg);
         else if (destSel == 3) dest = address(pEth);
+        else if (destSel == 4) dest = address(rejector); // the exit push fails: 0x1014
         bool reenter = destSel == 1;
         if (reenter) {
             actor.arm(
@@ -1313,6 +1570,8 @@ contract ParnoteInvariantHandler {
             model.applyWithdrawPublic(id, dest);
             _hit("bond.withdrawPublic");
             if (reenter) _checkReentry(before, F_BOND, _err("BondError(uint16)", 0x1015), "bond.reentryBlocked");
+        } else if (keccak256(exp) == keccak256(_err("BondError(uint16)", 0x1014))) {
+            _hit("bond.reject.payoutFailed");
         } else if (exp.length != 0) {
             _bondReject(exp, caller, id);
         }
@@ -1321,21 +1580,22 @@ contract ParnoteInvariantHandler {
     }
 
     // ============================================================ bond actions
-    function bondCreate(uint256 coldSel, uint256 mult, uint256 saltSeed, uint256 mode) external {
-        _begin();
+    function bondCreate(uint256 coldSel, uint256 mult, uint256 saltSeed, uint256 mode)
+        external
+        action(F_BOND, "bondCreate")
+    {
         _createBond(coldSel % 2 == 0 ? COLD_A : COLD_B, mult, bytes16(uint128(saltSeed % 6)), mode);
-        _end();
     }
 
-    function bondFund(uint256 seed, uint256 mode) external {
-        _begin();
+    function bondFund(uint256 seed, uint256 mode) external action(F_BOND, "bondFund") {
         (bool found, bytes32 id) = _pickBond(seed, 1);
         if (found) _fundBond(id, mode);
-        _end();
     }
 
-    function bondUpdateDescriptor(uint256 seed, uint256 callerSel, uint256 mode) external {
-        _begin();
+    function bondUpdateDescriptor(uint256 seed, uint256 callerSel, uint256 mode)
+        external
+        action(F_BOND, "bondUpdateDescriptor")
+    {
         (bool found, bytes32 id) = _pickBond(seed, uint8(1 + mode % 2));
         if (found) {
             address caller = _bondCaller(id, callerSel);
@@ -1352,11 +1612,12 @@ contract ParnoteInvariantHandler {
             }
             _checkBond(id);
         }
-        _end();
     }
 
-    function bondRotateHotKey(uint256 seed, uint256 callerSel, uint256 mode) external {
-        _begin();
+    function bondRotateHotKey(uint256 seed, uint256 callerSel, uint256 mode)
+        external
+        action(F_BOND, "bondRotateHotKey")
+    {
         (bool found, bytes32 id) = _pickBond(seed, uint8(1 + mode % 2));
         if (found) {
             address caller = _bondCaller(id, callerSel);
@@ -1374,18 +1635,14 @@ contract ParnoteInvariantHandler {
             }
             _checkBond(id);
         }
-        _end();
     }
 
-    function bondRequestUnlock(uint256 seed, uint256 callerSel) external {
-        _begin();
+    function bondRequestUnlock(uint256 seed, uint256 callerSel) external action(F_BOND, "bondRequestUnlock") {
         (bool found, bytes32 id) = _pickBond(seed, 2);
         if (found) _requestUnlock(id, _bondCaller(id, callerSel));
-        _end();
     }
 
-    function bondCancelUnlock(uint256 seed, uint256 callerSel) external {
-        _begin();
+    function bondCancelUnlock(uint256 seed, uint256 callerSel) external action(F_BOND, "bondCancelUnlock") {
         (bool found, bytes32 id) = _pickBond(seed, 3);
         if (found) {
             address caller = _bondCaller(id, callerSel);
@@ -1400,18 +1657,20 @@ contract ParnoteInvariantHandler {
             }
             _checkBond(id);
         }
-        _end();
     }
 
-    function bondWithdrawPublic(uint256 seed, uint256 callerSel, uint256 destSel) external {
-        _begin();
+    function bondWithdrawPublic(uint256 seed, uint256 callerSel, uint256 destSel)
+        external
+        action(F_BOND, "bondWithdrawPublic")
+    {
         (bool found, bytes32 id) = _pickBond(seed, 3);
         if (found) _withdrawPublic(id, _bondCaller(id, callerSel), destSel);
-        _end();
     }
 
-    function bondWithdrawToPool(uint256 seed, uint256 callerSel, uint256 mode) external {
-        _begin();
+    function bondWithdrawToPool(uint256 seed, uint256 callerSel, uint256 mode)
+        external
+        action(F_BOND, "bondWithdrawToPool")
+    {
         (bool found, bytes32 id) = _pickBond(seed, 3);
         if (found) {
             address caller = _bondCaller(id, callerSel);
@@ -1441,11 +1700,9 @@ contract ParnoteInvariantHandler {
             }
             _checkBond(id);
         }
-        _end();
     }
 
-    function bondCloseUnfunded(uint256 seed, uint256 callerSel) external {
-        _begin();
+    function bondCloseUnfunded(uint256 seed, uint256 callerSel) external action(F_BOND, "bondCloseUnfunded") {
         (bool found, bytes32 id) = _pickBond(seed, 1);
         if (found) {
             address caller = _bondCaller(id, callerSel);
@@ -1460,13 +1717,11 @@ contract ParnoteInvariantHandler {
             }
             _checkBond(id);
         }
-        _end();
     }
 
     /// @notice Scenario: an Unlocking bond (created, funded and unlocked here if none exists),
     /// time moved to the exact unbonding edge (delay - 1, delay, delay + 1), then withdrawPublic.
-    function bondWithdrawEdge(uint256 seed, uint256 edge, uint256 destSel) external {
-        _begin();
+    function bondWithdrawEdge(uint256 seed, uint256 edge, uint256 destSel) external action(F_BOND, "bondWithdrawEdge") {
         (bool found, bytes32 id) = _pickBond(seed, 3);
         if (!found || model.bond(id).state != 3) {
             (found, id) = _createBond(seed % 2 == 0 ? COLD_A : COLD_B, 1 + seed % 20, bytes16(uint128(++_nonce)), 0);
@@ -1474,9 +1729,8 @@ contract ParnoteInvariantHandler {
         }
         if (found && model.bond(id).state == 3) {
             _warpTo(uint256(model.bond(id).unlockAt) + model.bondDelay() + (edge % 3) - 1);
-            _withdrawPublic(id, model.bond(id).cold, destSel % 2 == 0 ? 0 : destSel);
+            _withdrawPublic(id, model.bond(id).cold, destSel % 3 == 0 ? 0 : destSel);
         }
-        _end();
     }
 
     // ============================================================ RFQ
@@ -1556,12 +1810,16 @@ contract ParnoteInvariantHandler {
         _callAs(taker, address(token), abi.encodeCall(MockToken.approve, (address(rfq), o.tokenAmount)));
     }
 
-    function rfqTokenToNative(uint256 amtSeed, uint256 netSeed, uint256 mode) external {
-        _begin();
+    function rfqTokenToNative(uint256 amtSeed, uint256 netSeed, uint256 mode)
+        external
+        action(F_ADAPTER, "rfqTokenToNative")
+    {
         (ParnoteRfqRouter.TokenToNativeOrder memory o, ReferenceModel.Fill memory f) = _order(amtSeed, netSeed, mode);
         uint256 recSel = (mode >> 40) % 5;
         o.recipient = recSel == 1 ? address(actor) : (recSel == 2 ? address(rfq) : RFQ_RECIP);
+        if (recSel == 3) o.recipient = address(rejector);
         f.badRecipient = recSel == 2;
+        f.recipientRejects = recSel == 3;
         bool reenter = recSel == 1;
         uint256 actorNonce = uint256(keccak256(abi.encode("parnote-t33-actor-nonce", ++_nonce)));
         if (reenter) actor.arm(address(rfq), abi.encodeCall(ParnoteRfqRouter.cancelNonce, (actorNonce)));
@@ -1577,15 +1835,19 @@ contract ParnoteInvariantHandler {
             model.applyTokenToNative(taker, address(this), o.recipient, o.tokenAmount, o.nativeNetGwei, o.nonce);
             _hit("rfq.tokenToNative");
             if (reenter) _checkReentry(before, F_ADAPTER, _err("RfqError(uint16)", 0xA001), "rfq.reentryBlocked");
+        } else if (keccak256(exp) == keccak256(_err("RfqError(uint16)", 0xA00E))) {
+            _hit("rfq.reject.nativeTransferFailed");
         }
         if (reenter) actor.disarm();
+        model.logNonce(address(actor), actorNonce);
         if (rfq.isNonceUsed(address(actor), actorNonce)) _fail(F_ADAPTER, "rfq: re-entrant cancelNonce landed");
         _checkNonce(taker, o.nonce);
-        _end();
     }
 
-    function rfqTokenToPool(uint256 amtSeed, uint256 netSeed, uint256 mode) external {
-        _begin();
+    function rfqTokenToPool(uint256 amtSeed, uint256 netSeed, uint256 mode)
+        external
+        action(F_ADAPTER, "rfqTokenToPool")
+    {
         (ParnoteRfqRouter.TokenToNativeOrder memory o, ReferenceModel.Fill memory f) = _order(amtSeed, netSeed, mode);
         uint256 feeSel = (mode >> 40) % 4;
         uint256 poolFee = feeSel == 1 || feeSel == 3 ? 1 + (amtSeed >> 128) % o.nativeNetGwei : 0;
@@ -1597,6 +1859,9 @@ contract ParnoteInvariantHandler {
         IParnotePool.TransactArgs memory a = _args(t);
         o.poolArgsHash = keccak256(abi.encode(a));
         bytes memory sig = _sig(f.badSig ? WRONG_KEY : TAKER_KEY, _orderDigest(o));
+        // Tampered binding: the taker validly signed poolArgsHash, the filler submits other poolArgs.
+        f.bindingBad = (mode >> 48) % 5 == 4;
+        if (f.bindingBad) a.nf0 = (a.nf0 + 1) % R_BN254;
         (,, uint256 feeGwei) = model.rfqFeeMath(o.nativeNetGwei);
         uint256 value = (uint256(o.nativeNetGwei) + feeGwei) * GWEI + (f.wrongValue ? 1 : 0);
         _fundSelf(ETH, value);
@@ -1611,9 +1876,10 @@ contract ParnoteInvariantHandler {
             _checkInsert(t, prevHead, newRoot);
             _hit("rfq.tokenToPool");
             _hit(feeTo == address(0) ? "rfq.zeroFeeRecipient" : "rfq.nonZeroFeeRecipient");
+        } else if (keccak256(exp) == keccak256(_err("RfqError(uint16)", 0xA00B))) {
+            _hit("rfq.reject.poolArgsTampered");
         }
         _checkNonce(taker, o.nonce);
-        _end();
     }
 
     function _quote(uint256 amtSeed, uint256 netSeed, uint256 mode)
@@ -1639,8 +1905,10 @@ contract ParnoteInvariantHandler {
         _callAs(maker, address(token), abi.encodeCall(MockToken.approve, (address(rfq), q.tokenAmount)));
     }
 
-    function rfqNativeToToken(uint256 amtSeed, uint256 netSeed, uint256 mode) external {
-        _begin();
+    function rfqNativeToToken(uint256 amtSeed, uint256 netSeed, uint256 mode)
+        external
+        action(F_ADAPTER, "rfqNativeToToken")
+    {
         (ParnoteRfqRouter.NativeToTokenQuote memory q, ReferenceModel.Fill memory f, address recipient) =
             _quote(amtSeed, netSeed, mode);
         f.wrongValue = mode % 19 == 18;
@@ -1656,11 +1924,12 @@ contract ParnoteInvariantHandler {
             _hit("rfq.nativeToToken");
         }
         _checkNonce(maker, q.nonce);
-        _end();
     }
 
-    function rfqPoolToToken(uint256 amtSeed, uint256 netSeed, uint256 mode) external {
-        _begin();
+    function rfqPoolToToken(uint256 amtSeed, uint256 netSeed, uint256 mode)
+        external
+        action(F_ADAPTER, "rfqPoolToToken")
+    {
         (ParnoteRfqRouter.NativeToTokenQuote memory q, ReferenceModel.Fill memory f, address recipient) =
             _quote(amtSeed, netSeed, mode);
         (,, uint256 feeGwei) = model.rfqFeeMath(q.nativeNetGwei);
@@ -1675,6 +1944,9 @@ contract ParnoteInvariantHandler {
         bytes32 digest = _quoteDigest(q);
         IParnotePool.TransactArgs memory a = _args(t);
         a.adapterDataHash = keccak256(abi.encode(POOL_TO_TOKEN_TAG, digest, recipient));
+        // Tampered binding: a valid maker signature, but adapterDataHash binds another recipient.
+        f.bindingBad = (mode >> 48) % 5 == 4;
+        if (f.bindingBad) a.adapterDataHash = keccak256(abi.encode(POOL_TO_TOKEN_TAG, digest, STRANGER));
         bytes memory sig = _sig(f.badSig ? WRONG_KEY : MAKER_KEY, digest);
         bytes memory exp = model.predictFill(f, false);
         if (exp.length == 0) exp = model.predictTransact(t, block.timestamp);
@@ -1687,13 +1959,13 @@ contract ParnoteInvariantHandler {
             _checkInsert(t, prevHead, newRoot);
             _hit("rfq.poolToToken");
             _hit(feeTo == address(0) ? "rfq.zeroFeeRecipient" : "rfq.nonZeroFeeRecipient");
+        } else if (keccak256(exp) == keccak256(_err("RfqError(uint16)", 0xA00B))) {
+            _hit("rfq.reject.adapterDataTampered");
         }
         _checkNonce(maker, q.nonce);
-        _end();
     }
 
-    function rfqCancelNonce(uint256 signerSel, uint256 nonceSeed) external {
-        _begin();
+    function rfqCancelNonce(uint256 signerSel, uint256 nonceSeed) external action(F_ADAPTER, "rfqCancelNonce") {
         address signer = signerSel % 2 == 0 ? taker : maker;
         uint256 nonce = nonceSeed % 3 == 0 ? _rfqNonce + 1 : (_rfqNonce == 0 ? 1 : 1 + nonceSeed % _rfqNonce);
         bytes memory exp = model.predictCancelNonce(signer, nonce);
@@ -1704,21 +1976,19 @@ contract ParnoteInvariantHandler {
             _hit("rfq.cancelNonce");
         }
         _checkNonce(signer, nonce);
-        _end();
     }
 
-    function rfqSweep() external {
-        _begin();
+    function rfqSweep() external action(F_ADAPTER, "rfqSweep") {
         bytes memory exp = model.predictRfqSweep();
         (bool ok, bytes memory ret) = address(rfq).call(abi.encodeCall(ParnoteRfqRouter.sweepDeployerFee, ()));
         if (_expect(F_ADAPTER, "rfqSweep", exp, ok, ret)) {
             model.applyRfqSweep();
             _hit("rfq.sweep");
         }
-        _end();
     }
 
     function _checkNonce(address signer, uint256 nonce) internal {
+        model.logNonce(signer, nonce);
         if (rfq.isNonceUsed(signer, nonce) != model.nonceUsed(signer, nonce)) {
             _fail(F_ADAPTER, "rfq: nonce bitmap differs from the model");
         }
@@ -1748,12 +2018,14 @@ contract ParnoteInvariantHandler {
 
     /// @notice Liquity redemption into P[ETH]: a fully redeemed trove, optionally followed by
     /// a cancelled partial (MIN_NET_DEBT truncation, unburned LUSD refunded), relayed by an
-    /// EOA or by the re-entrant actor (surplus callback re-enters the adapter).
-    function redeemToPool(uint256 xSeed, uint256 mode) external {
-        _begin();
+    /// EOA or by the re-entrant actor (surplus callback re-enters the adapter). Negative
+    /// selectors: a Liquity core refund recipient (0x9002), ethArgs other than the signed
+    /// ethTransactHash (0x9004), and a truncated partial with refundRecipient == 0 (0x9005).
+    function redeemToPool(uint256 xSeed, uint256 mode) external action(F_ADAPTER, "redeemToPool") {
         ReferenceModel.Redeem memory r;
         uint256 x = 1e18 + xSeed % 5000e18;
-        bool partialTrove = mode % 3 == 1;
+        uint256 sel = (mode >> 12) % 6;
+        bool partialTrove = mode % 3 == 1 || sel == 3;
         uint256 y = partialTrove ? 1e18 + (xSeed >> 128) % 100e18 : 0;
         MockTroveManager tmm = MockTroveManager(TM_A);
         tmm.clearTroves();
@@ -1764,6 +2036,14 @@ contract ParnoteInvariantHandler {
         model.inject(ETH, AP_A, total);
         r.owner_ = owner;
         r.refundTo = partialTrove || mode % 5 == 0 ? REFUND_TO : address(0);
+        if (sel == 1 || sel == 2) {
+            r.refundTo = sel == 1 ? SP_A : BO_A;
+            r.forbiddenRefund = true;
+        } else if (sel == 3) {
+            r.refundTo = address(0);
+            r.incomplete = true;
+        }
+        r.hashTampered = sel == 4;
         r.activePool = AP_A;
         r.lusdIn = x + y;
         r.burned = x;
@@ -1788,6 +2068,7 @@ contract ParnoteInvariantHandler {
             deadline: r.expired ? block.timestamp - 1 : block.timestamp + 600
         });
         (uint8 v, bytes32 rr, bytes32 ss) = hevm.sign(r.badSig ? WRONG_KEY : OWNER_KEY, _redeemDigest(it));
+        if (r.hashTampered) a.nf0 = (a.nf0 + 1) % R_BN254;
         ParnoteRedeemAdapter.Sig memory noPermit;
         ParnoteRedeemAdapter.RedeemHints memory hints;
         bytes memory data = abi.encodeCall(
@@ -1816,8 +2097,13 @@ contract ParnoteInvariantHandler {
             if (viaActor) {
                 _checkReentry(before, F_ADAPTER, _err("RedeemError(uint16)", 0x9009), "redeem.reentryBlocked");
             }
+        } else if (keccak256(exp) == keccak256(_err("RedeemError(uint16)", 0x9002))) {
+            _hit("redeem.reject.forbiddenRefund");
+        } else if (keccak256(exp) == keccak256(_err("RedeemError(uint16)", 0x9004))) {
+            _hit("redeem.reject.txHashTampered");
+        } else if (keccak256(exp) == keccak256(_err("RedeemError(uint16)", 0x9005))) {
+            _hit("redeem.reject.incomplete");
         }
-        _end();
     }
 
     // ============================================================ griefers and time
@@ -1831,32 +2117,27 @@ contract ParnoteInvariantHandler {
     }
 
     /// @notice Force-sends ETH (SELFDESTRUCT, no receive hook) to any protocol contract.
-    function griefEth(uint256 sel, uint256 amtSeed) external {
-        _begin();
+    function griefEth(uint256 sel, uint256 amtSeed) external action(F_SOLVENCY, "griefEth") {
         address target = _griefTarget(sel);
         uint256 amt = 1 + amtSeed % 1e18;
         _fundSelf(ETH, amt);
         new ForceSender{value: amt}(payable(target));
         model.grief(ETH, address(this), target, amt);
         _hit("grief.eth");
-        _end();
     }
 
     /// @notice Transfers LUSD directly to any protocol contract.
-    function griefLusd(uint256 sel, uint256 amtSeed) external {
-        _begin();
+    function griefLusd(uint256 sel, uint256 amtSeed) external action(F_SOLVENCY, "griefLusd") {
         address target = _griefTarget(sel);
         uint256 amt = 1 + amtSeed % 1e21;
         _fundSelf(LUSD_ASSET, amt);
         if (!lusd.transfer(target, amt)) _fail(F_SOLVENCY, "grief: LUSD transfer failed");
         model.grief(LUSD_ASSET, address(this), target, amt);
         _hit("grief.lusd");
-        _end();
     }
 
     /// @notice A plain ETH transfer outside the expected window must be refused with the typed error.
-    function griefDirectEth(uint256 sel, uint256 amtSeed) external {
-        _begin();
+    function griefDirectEth(uint256 sel, uint256 amtSeed) external action(F_SOLVENCY, "griefDirectEth") {
         address target = _griefTarget(sel);
         uint256 amt = 1 + amtSeed % 1e18;
         _fundSelf(ETH, amt);
@@ -1874,25 +2155,19 @@ contract ParnoteInvariantHandler {
         } else {
             _hit("grief.directEthRejected");
         }
-        _end();
     }
 
-    function warpBy(uint256 dt) external {
-        _begin();
+    function warpBy(uint256 dt) external action(F_SOLVENCY, "warpBy") {
         _warpTo(block.timestamp + 1 + dt % 3 days);
-        _end();
     }
 
-    function warpLong(uint256 dt) external {
-        _begin();
+    function warpLong(uint256 dt) external action(F_SOLVENCY, "warpLong") {
         _warpTo(block.timestamp + 1 days + dt % 60 days);
         _hit("time.warpLong");
-        _end();
     }
 
     /// @notice Moves time to an exact boundary (t - 1, t, t + 1) of a live swap, bond or the TVL ramp.
-    function warpEdge(uint256 sel, uint256 seed, uint256 edge) external {
-        _begin();
+    function warpEdge(uint256 sel, uint256 seed, uint256 edge) external action(F_SOLVENCY, "warpEdge") {
         sel = sel % 8;
         uint256 target;
         if (sel < 5) {
@@ -1916,7 +2191,6 @@ contract ParnoteInvariantHandler {
             _warpTo(target + (edge % 3) - 1);
             _hit("time.warpEdge");
         }
-        _end();
     }
 
     // ============================================================ checks
@@ -1933,7 +2207,7 @@ contract ParnoteInvariantHandler {
         if (bondReg.totalBondedGwei() != model.totalBonded()) {
             _fail(F_BOND, "bond: totalBondedGwei differs from the model");
         }
-        (ok, why) = checkAdapters();
+        (ok, why) = checkAdapterFunds();
         if (!ok) _fail(F_ADAPTER, why);
     }
 
@@ -2069,6 +2343,13 @@ contract ParnoteInvariantHandler {
                     return (false, "escrow: Ready entered after a cancel consent");
                 }
                 if (st == 3 && secret != _secretFor(k, true, true)) return (false, "escrow: claim secret");
+                if (_rawSwapWord(k, h) != model.swapWord(h)) {
+                    return (false, "escrow: raw swap-core word differs from the model");
+                }
+                if (e.termsHashOf(_terms[h]) != h) return (false, "escrow: termsHashOf differs from the model");
+                (uint64 feeGwei, uint64 vaultGwei) = e.quote(_terms[h]);
+                if (feeGwei != w.fee || vaultGwei != w.vault) return (false, "escrow: quote differs from the model");
+                if (w.undisbursed && (fl & 0x01) != 0) return (false, "escrow: failed stipend push marked disbursed");
             }
         }
         (bool ok, string memory why) = checkEscrowScalars();
@@ -2086,13 +2367,26 @@ contract ParnoteInvariantHandler {
         uint256 sum;
         for (uint256 i; i < n; ++i) {
             bytes32 id = model.bondAt(i);
-            (uint8 st, uint64 bonded, address cold, bytes32 hot,,,, uint40 fundedAt, uint40 unlockAt,) =
-                bondReg.getBond(id);
             ReferenceModel.BondM memory b = model.bond(id);
+            (
+                uint8 st,
+                uint64 bonded,
+                address cold,
+                bytes32 hot,
+                bytes32 onion,
+                uint64 mask,
+                uint64 rev,
+                uint40 fundedAt,
+                uint40 unlockAt,
+                uint40 updatedAt
+            ) = bondReg.getBond(id);
             if (st != b.state || bonded != b.bonded || cold != b.cold || hot != b.hot) {
                 return (false, "bond: record differs from the model");
             }
-            if (fundedAt != b.fundedAt || unlockAt != b.unlockAt) {
+            if (onion != b.onion || mask != b.mask || rev != b.rev) {
+                return (false, "bond: descriptor differs from the model");
+            }
+            if (fundedAt != b.fundedAt || unlockAt != b.unlockAt || updatedAt != b.updatedAt) {
                 return (false, "bond: timestamps differ from the model");
             }
             if (st == 2 || st == 3) sum += bonded;
@@ -2105,8 +2399,25 @@ contract ParnoteInvariantHandler {
         return (true, "");
     }
 
-    /// @notice The redeem adapter and the RFQ router never retain user funds and re-entry never lands.
+    /// @notice Global adapter check: no retained funds (below) and the full RFQ nonce history,
+    /// every (signer, nonce) pair ever submitted or probed, equals the on-chain bitmap.
     function checkAdapters() public view returns (bool, string memory) {
+        (bool ok, string memory why) = checkAdapterFunds();
+        if (!ok) return (ok, why);
+        ReferenceModel m = model;
+        uint256 n = m.nonceLogCount();
+        for (uint256 i; i < n; ++i) {
+            (address signer, uint256 nonce) = m.nonceLogAt(i);
+            if (rfq.isNonceUsed(signer, nonce) != m.nonceUsed(signer, nonce)) {
+                return (false, "adapter: RFQ nonce history differs from the model");
+            }
+        }
+        return (true, "");
+    }
+
+    /// @notice The redeem adapter and the RFQ router never retain user funds and re-entry never
+    /// lands (checked after every action; each RFQ action also checks its own nonce).
+    function checkAdapterFunds() public view returns (bool, string memory) {
         ReferenceModel m = model;
         address ra = address(redeem);
         if (ra.balance != m.dust(ETH, ra) || _lusdBal(ra) != m.dust(LUSD_ASSET, ra)) {
