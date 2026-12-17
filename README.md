@@ -1,51 +1,64 @@
 # Parnote
 
-Native cross-chain atomic swaps between `SOL` and Zephyr assets (`ZPH`, `ZSD`, `ZRS`, `ZYS`). No bridge, no wrapped tokens, no custodian, and no shared liquidity pool or vault. Every swap either executes or refunds.
+Parnote is an open-source protocol for atomic swaps between native cryptocurrencies. It consists of immutable on-chain contracts, a desktop app for takers and makers, a maker daemon and an SDK. Two parties swap directly across chains, and every swap either executes or refunds. No token, no admin keys, no bridge, no custodian.
 
-## Architecture
+- Website: [parnote.org](https://parnote.org)
+- [Manifesto](https://parnote.org/docs/manifesto/): the full argument, architecture, fees and status
+- [In Plain English](https://parnote.org/docs/plain-english/): the same letter without jargon
+- [Technical Evidence](https://parnote.org/docs/evidence/): proofs, fuzzing, deployments and live testnet transactions
 
-Parnote splits responsibilities into five layers. L0 through L3 are strictly deterministic and machine-first; human UX lives only in L4.
+## Networks and Assets
 
-- **L0 Settlement:** Solana and Zephyr native chains. There is no Parnote chain and no protocol token.
-- **L1 Custody:** Immutable (`--final`) 1-to-1 native `SOL` Groth16 shielded pool (`parnote-pool`) paired with a composable CPI interface (`parnote-cpi`) and an `edwards25519` atomic escrow adapter (`parnote-escrow-ed25519`).
-- **L2 Swap Engine:** Deterministic state machine (`Open -> Lock -> Ready -> Claim -> Sweep`) with `t0`/`t2` deadlines, crash-safe WAL persistence, local proving, and portable `OriginReceipt` (`PNRCPT01`) verification.
-- **L3 Liquidity Network:** Peer-to-peer bilateral RFQ. Makers publish signed `/announcement` quotes; Directory and Mirror provide discovery and sync. There is no global orderbook or shared vault.
-- **L4 Surfaces:**
-  - `web/` (`parnote/web`): static browser wallet with Worker-confined keys and strict CSP.
-  - [Parnote Studio](https://github.com/parnote-protocol/parnote-studio): native desktop cockpit for Takers, Makers, and protocol contributors.
-  - [`SKILL.md`](./SKILL.md) + CLI/API: deterministic machine onboarding for autonomous agents and bots.
+The protocol covers nine networks. Native shielded pools on the smart-contract chains are optional and charge a `0%` protocol fee.
 
-Built with a verification-first pipeline (`Picus`, `AWS Kani`, `LiteSVM`, reproducible `solana-verify` builds).
+| Network | Assets | Settlement |
+| :--- | :--- | :--- |
+| Ethereum L1 | `ETH`, `LUSD` | Public and shielded |
+| Solana | `SOL` | Public and shielded |
+| Base | `ETH` | Public and shielded |
+| Arbitrum One | `ETH` | Public and shielded |
+| BNB Smart Chain | `BNB` | Public and shielded |
+| Bitcoin | `BTC` | Native Taproot |
+| Litecoin | `LTC` | Native Taproot |
+| Monero | `XMR` | Native CryptoNote |
+| Zephyr | `ZSD` | Native CryptoNote |
+
+## What Is in This Repository Today
+
+This repository contains the Solana programs (shielded pool and Ed25519 escrow), the circuits, the SDK, the wallet daemon `parnote-walletd`, the maker daemon, the CLI and the browser wallet. Together they form the Solana and Zephyr Devnet release, which swaps native `SOL` against `ZPH`, `ZSD`, `ZRS` and `ZYS`.
+
+The EVM contracts, the `secp256k1` escrow adapter, and the PEX (Parnote Exchange) desktop app with its Tor v3 maker daemon are published at [github.com/parnote-protocol](https://github.com/parnote-protocol) as each part is released.
+
+Status: public testnets only, with valueless coins. Mainnet is targeted for early 2027. There is no mainnet deployment today, so never send real funds to a Parnote address or contract.
 
 ## Repository Layout
 
-```text
-parnote/
-├── SKILL.md                        # Deterministic agent onboarding contract (endpoints, states, errors, rails)
-├── spec/                           # [CC0-1.0] Protocol, CPI, escrow, mirror & registry specifications
-├── circuits/                       # [MIT OR Apache-2.0] Depth-32 transact.circom (<2^15), Picus harnesses
-├── chains/solana/                  # [MIT OR Apache-2.0] Isolated SBPF Cargo workspace
-│   ├── parnote-cpi/                # Zero-dep CPI types, ext_hash builder, invoke helpers
-│   ├── parnote-pool/               # Pinocchio --final pool, RootHistory(4096), pure state machine for Kani
-│   └── parnote-escrow-ed25519/     # Pinocchio --final ed25519 atomic escrow
-├── sdk/
-│   ├── parnote-sdk-core/           # [MIT OR Apache-2.0] Pure-Rust prover, mirror sync, HD-ECDH swap WAL
-│   ├── parnote-ffi-common/         # [MIT OR Apache-2.0] Shared deterministic FFI state machine and callbacks
-│   ├── parnote-ffi-uniffi/         # [MIT OR Apache-2.0] Kotlin (Android) & Swift (iOS) bindings
-│   ├── parnote-ffi-frb/            # [MIT OR Apache-2.0] Dart / Flutter bindings
-│   └── parnote-sdk-wasm/           # [MIT OR Apache-2.0] wasm-bindgen binding for the browser wallet
-├── oracle/                         # [MIT OR Apache-2.0] Keyless hash-chained oracle API and verifier
-├── directory/                      # [MIT OR Apache-2.0] Signed maker directory and health prober
-├── maker/                          # [AGPL-3.0-or-later] Standalone parnote-maker daemon (.onion/HTTPS)
-├── client/                         # [AGPL-3.0-or-later] CLI, open-bounty submitter, offline recovery tool
-├── web/                            # [AGPL-3.0-or-later] Static browser wallet (Worker-confined keys, strict CSP)
-└── tests/                          # [MIT OR Apache-2.0] LiteSVM e2e CPI suite and fuzzers
-```
+| Path | Contents | License |
+| :--- | :--- | :--- |
+| [`spec/`](./spec/) | Protocol, pool, escrow, maker API, mirror and registry specifications | `CC0-1.0` |
+| [`circuits/`](./circuits/) | `transact.circom`, the Groth16 2-in-2-out circuit, with Picus harnesses | `MIT OR Apache-2.0` |
+| [`chains/solana/`](./chains/solana/) | Solana programs: `parnote-pool`, `parnote-escrow-ed25519` and the `parnote-cpi` interface | `MIT OR Apache-2.0` |
+| [`sdk/`](./sdk/) | Rust core, WebAssembly, Kotlin, Swift and Dart bindings | `MIT OR Apache-2.0` |
+| [`tests/`](./tests/) | LiteSVM end-to-end suite and fuzzers | `MIT OR Apache-2.0` |
+| [`oracle/`](./oracle/) | Devnet oracle services, UI and verifier | Verifier: `MIT OR Apache-2.0`; services and UI: `AGPL-3.0-or-later` |
+| [`directory/`](./directory/) | Signed maker directory and health prober for the Devnet release | `AGPL-3.0-or-later` |
+| [`walletd/`](./walletd/) | `parnote-walletd`, the process-isolated wallet daemon with embedded Tor transport | `AGPL-3.0-or-later` |
+| [`maker/`](./maker/) | `parnote-maker`, the standalone maker daemon | `AGPL-3.0-or-later` |
+| [`client/`](./client/) | `parnote-cli` and the offline recovery tool | `AGPL-3.0-or-later` |
+| [`web/`](./web/) | Static browser wallet for Devnet | `AGPL-3.0-or-later` |
+
+## Build and Devnet
+
+- Solana programs: [`chains/solana/README.md`](./chains/solana/README.md)
+- Wallet daemon: [`walletd/README.md`](./walletd/README.md)
+- Browser wallet: [`web/README.md`](./web/README.md)
+- Devnet walkthrough: [Devnet tester guide](https://parnote.org/docs/devnet/)
+- Agents and bots: [`SKILL.md`](./SKILL.md) and [parnote-protocol/skills](https://github.com/parnote-protocol/skills)
 
 ## Licensing
 
-See [`LICENSING.md`](./LICENSING.md) for the exact per-directory license split (`CC0-1.0`, `MIT OR Apache-2.0`, `AGPL-3.0-or-later`).
+See [`LICENSING.md`](./LICENSING.md) for the authoritative per-directory license split.
 
-## Security & Contact
+## Security and Contact
 
-See [`SECURITY.md`](./SECURITY.md) (`info@parnote.org`).
+Report vulnerabilities privately to `security@parnote.org`, following [`SECURITY.md`](./SECURITY.md). General contact: `info@parnote.org`.
