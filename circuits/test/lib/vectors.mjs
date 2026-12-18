@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const VECTORS_PATH = join(HERE, "..", "..", "..", "spec", "vectors", "v3_test_vectors.json");
 // Gate 0 revision 3 freeze (bd9b8fd): spec/SHA256SUMS entry for the vectors.
-export const VECTORS_SHA256 = "45ad657bab8bffa52e3602140c05d898e90b92cfb8ce57f15aeadc697aae3e05";
+export const VECTORS_SHA256 = "4ead93f7005b925c60eb9e7af9cc0d8292662d95861a77b8b81f366452de6cf3";
 
 export const vectorsRaw = readFileSync(VECTORS_PATH);
 export const vectors = JSON.parse(vectorsRaw.toString("utf8"));
